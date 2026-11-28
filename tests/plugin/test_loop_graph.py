@@ -1014,6 +1014,31 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
     assert len(calls) == 1
 
 
+def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.models.inkling_plugin import LoopInklingModelState
+
+    relative = object.__new__(Inkling2AttentionMetadataBuilder)
+    relative.aot_schedule = True
+    other = SimpleNamespace(aot_schedule=True)
+    groups = [[SimpleNamespace(metadata_builders=[relative, other])]]
+    seen = []
+
+    def prepare(self, *args):
+        seen.append((args[6], relative.aot_schedule, other.aot_schedule))
+        return {}
+
+    monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare)
+    model_state = object.__new__(LoopInklingModelState)
+    for for_capture in (True, False):
+        model_state.prepare_attn(None, None, None, None, groups, None, for_capture=for_capture)
+
+    assert seen == [(True, False, True), (False, False, True)]
+
+
 def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     pytest.importorskip("vllm")
     from vllm.models.inkling.nvidia.sconv_swa_attn import (

@@ -16,6 +16,7 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import (
     InklingSconvMetadata,
     InklingSconvMetadataBuilder,
 )
+from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
 from vllm.models.inkling2.nvidia.loop import Inkling2LoopForConditionalGeneration
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
@@ -65,6 +66,16 @@ def _share_sconv_sequence_metadata(builder):
 
     builder.build = build
     builder._rlt_shared_sequence = True
+
+
+def _configure_metadata_builders(group):
+    for builder in group.metadata_builders:
+        if type(builder) is Inkling2AttentionMetadataBuilder:
+            # Inkling's relative attention never reads FlashAttention's FA3
+            # schedule. Its size can differ between FULL capture and replay.
+            builder.aot_schedule = False
+        else:
+            _share_sconv_sequence_metadata(builder)
 
 
 def _bind_uniform_decode_plan(layer):
@@ -151,11 +162,11 @@ class LoopInklingModelState(DefaultModelState):
             prepared.metadata = None
             prepared.metadata_layout = None
 
-        if getattr(self, "_bound_sconv_groups", None) is not attn_groups:
+        if getattr(self, "_bound_attn_groups", None) is not attn_groups:
             for groups in attn_groups:
                 for group in groups_with_metadata_builders(groups):
-                    _share_sconv_sequence_metadata(group.get_metadata_builder(0))
-            self._bound_sconv_groups = attn_groups
+                    _configure_metadata_builders(group)
+            self._bound_attn_groups = attn_groups
 
         # MRv2 already shares query geometry across KV groups. Compute the
         # short-conv row map once, keeping each group's own KV slots and table.
@@ -215,6 +226,7 @@ class LoopInklingModelState(DefaultModelState):
                             num_metadata_builders=2,
                             kv_cache_group=kv_group,
                         )
+                        _configure_metadata_builders(copied)
                         copies.append(copied)
                     groups.append(copies)
                 groups_by_depth.append(groups)
