@@ -20,15 +20,17 @@ from vllm_rlt.models import (
 )
 
 
-@pytest.mark.parametrize("family", ["ouro", "nanbeige", "huginn"])
+@pytest.mark.parametrize("family", ["ouro", "nanbeige", "huginn", "arloop"])
 def test_entry_config_preserves_properties_and_checkpoint_weights(tmp_path, monkeypatch, family):
+    from tests.test_arloop import tiny_arloop_config
     from tests.test_huginn import tiny_huginn_config
-    from vllm_rlt.models import HuginnForCausalLM
+    from vllm_rlt.models import ARLoopForCausalLM, HuginnForCausalLM
 
     config_factory, model_cls = {
         "ouro": (tiny_ouro_config, OuroForCausalLM),
         "nanbeige": (tiny_nanbeige_config, NanbeigeForCausalLM),
         "huginn": (tiny_huginn_config, HuginnForCausalLM),
+        "arloop": (tiny_arloop_config, ARLoopForCausalLM),
     }[family]
     concrete = config_factory()
     original = model_cls(concrete)

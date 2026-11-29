@@ -243,7 +243,7 @@ def plan_cache(
     # Dynamic metadata at the largest supported context is small but not zero.
     metadata_width = math.ceil(config.max_position_embeddings / cache.block_size)
     metadata_rows = scheduler.max_num_batched_tokens
-    wide_capacity = metadata_rows * (config.total_ut_steps + 2)
+    wide_capacity = metadata_rows * (2 * config.total_ut_steps + 2)
     narrow_capacity = metadata_rows * config.total_ut_steps * (metadata_width + 2) + 1
     metadata = 3 * (
         (1 << (wide_capacity - 1).bit_length()) * 8 + (1 << (narrow_capacity - 1).bit_length()) * 4

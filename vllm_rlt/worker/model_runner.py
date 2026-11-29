@@ -714,6 +714,7 @@ class ModelRunner:
             padded_rows=self._size(len(spans)),
         )[0]
         groups, positions, blocks, tokens, contexts = [], [], [], [], []
+        loop_depths = [[] for _ in range(batch.loop_count)]
         for offset in range(spans[0].token_count):
             active = [span for span in spans if offset < span.token_count]
             start = len(positions)
@@ -723,12 +724,16 @@ class ModelRunner:
                 blocks.append(base.rows[row][0].block_tables[0][position // cache.block_size])
                 tokens.append(span.input_tokens[offset])
                 contexts.append(position + 1)
+                for loop_offset in range(batch.loop_count):
+                    loop_depths[loop_offset].append(span.depth + loop_offset)
             size = self._size(len(active))
             padding = size - len(active)
             positions.extend([0] * padding)
             blocks.extend([0] * padding)
             tokens.extend([0] * padding)
             contexts.extend([0] * padding)
+            for loop_offset in range(batch.loop_count):
+                loop_depths[loop_offset].extend([0] * padding)
             outputs = tuple(
                 (row, span.request)
                 for row, span in enumerate(active)
@@ -736,14 +741,19 @@ class ModelRunner:
             )
             groups.append((start, size, active, outputs))
         n = len(positions)
+        flat_depths = [d for depths in loop_depths for d in depths]
         wide = self.input_buffers[torch.int64].append(
-            positions + blocks + [p % cache.block_size for p in positions]
+            positions + blocks + [p % cache.block_size for p in positions] + flat_depths
         )
         lengths = self.input_buffers[torch.int32].append(contexts)
         token_ids = self.input_buffers[torch.int64].append(tokens)
         inputs = []
         for start, size, active, outputs in groups:
             count, end = len(active), start + size
+            depth_views = tuple(
+                wide[(3 + loop_offset) * n + start : (3 + loop_offset) * n + end]
+                for loop_offset in range(batch.loop_count)
+            )
             metadata = self.metadata.prepare_shared_rows(
                 base,
                 active,
@@ -753,6 +763,7 @@ class ModelRunner:
                 write_offsets=wide[2 * n + start : 2 * n + start + count],
                 context_lengths=lengths[start:end],
                 loop_count=batch.loop_count,
+                depth_ids=depth_views,
             )
             kv = metadata[0]
             requests = tuple(span.request for span in active)

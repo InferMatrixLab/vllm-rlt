@@ -47,6 +47,7 @@ class KVMetadata:
     block_tables: torch.Tensor
     context_lengths: torch.Tensor
     writable: bool
+    depth_ids: torch.Tensor | None = None
     cu_seqlens_q: torch.Tensor | None = None
     max_seqlen_q: int = 1
     packed_ranges: tuple[PackedKVRange, ...] | None = None
@@ -73,6 +74,7 @@ class DeviceKVMetadata:
     context_lengths: torch.Tensor
     # Inactive pipeline slots must not overwrite any live KV address.
     write_mask: torch.Tensor | None = None
+    depth_ids: torch.Tensor | None = None
     # The device-owned path currently uses independent single-query rows.
     # These layout fields also let recurrent graphs stage the same contract.
     cu_seqlens_q: torch.Tensor | None = None
@@ -103,7 +105,13 @@ class KVLayout:
     write_offsets: list[int]
     attention: AttentionMetadataValues
     writable: bool
+    depths: list[int] | None = None
     packed_ranges: tuple[PackedKVRange, ...] | None = None
+
+    def row_depths(self) -> list[int]:
+        if self.depths is not None:
+            return self.depths
+        return [depth for _, depth, _ in self.rows]
 
 
 def _packed_ranges(rows, cumulative):
@@ -137,6 +145,19 @@ class MetadataBuilder:
             )
         )
         mask = torch.cat((decode.write_mask, decode.write_mask.new_ones(prompt_rows)))
+        depth_ids = None
+        if decode.depth_ids is not None or prompt.depth_ids is not None:
+            decode_depths = (
+                decode.depth_ids
+                if decode.depth_ids is not None
+                else decode.position_ids.new_zeros(decode_rows)
+            )
+            prompt_depths = (
+                prompt.depth_ids[:prompt_rows]
+                if prompt.depth_ids is not None
+                else decode.position_ids.new_tensor([d for _, d, _ in prompt.rows])
+            )
+            depth_ids = torch.cat((decode_depths, prompt_depths))
         return MixedRecurrentKVMetadata(
             allocations=decode.allocations + prompt.allocations,
             position_ids=torch.cat((decode.position_ids, prompt.position_ids[:prompt_rows])),
@@ -145,6 +166,7 @@ class MetadataBuilder:
             block_tables=tables,
             context_lengths=torch.cat((decode.context_lengths, prompt.context_lengths)),
             write_mask=mask,
+            depth_ids=depth_ids,
             cu_seqlens_q=cu_seqlens,
             max_seqlen_q=prompt.max_seqlen_q,
             decode_rows=decode_rows,
@@ -161,6 +183,7 @@ class MetadataBuilder:
         block_tables,
         context_lengths,
         write_mask=None,
+        depth_ids=None,
     ) -> DeviceKVMetadata:
         """Borrow stream-ordered metadata without reading device positions on CPU.
 
@@ -176,6 +199,7 @@ class MetadataBuilder:
             block_tables=block_tables,
             context_lengths=context_lengths,
             write_mask=write_mask,
+            depth_ids=depth_ids,
         )
         if write_mask is not None and (
             write_mask.shape != position_ids.shape
@@ -183,6 +207,12 @@ class MetadataBuilder:
             or write_mask.device != self.cache.device
         ):
             raise ValueError("write_mask must be bool [rows] on the cache device")
+        if depth_ids is not None and (
+            depth_ids.shape != position_ids.shape
+            or depth_ids.dtype != torch.int64
+            or depth_ids.device != self.cache.device
+        ):
+            raise ValueError("depth_ids must be int64 [rows] on the cache device")
         self.cache._require_live_batch(batch)
         rows = len(position_ids)
         for name, tensor, dtype in (
@@ -288,14 +318,16 @@ class MetadataBuilder:
                     blocks.extend([table[page]] * (end - start))
             if for_write and len(set(zip(blocks, offsets))) != len(positions):
                 raise ValueError("duplicate KV write addresses for request/depth/position rows")
+            rows = tuple(
+                (seq.allocation, seq.depth, position)
+                for seq in depth_ranges
+                for position in range(seq.start, seq.end)
+            )
+            depths = [seq.depth for seq in depth_ranges for _ in range(seq.end - seq.start)]
             layouts.append(
                 KVLayout(
                     owner=cache,
-                    rows=tuple(
-                        (seq.allocation, seq.depth, position)
-                        for seq in depth_ranges
-                        for position in range(seq.start, seq.end)
-                    ),
+                    rows=rows,
                     allocations=owners,
                     positions=positions,
                     write_blocks=blocks,
@@ -308,6 +340,7 @@ class MetadataBuilder:
                         max_seqlen_q=max_query,
                     ),
                     writable=for_write,
+                    depths=depths,
                     packed_ranges=tuple(depth_ranges),
                 )
             )
@@ -368,6 +401,7 @@ class MetadataBuilder:
                     write_offsets=offsets,
                     attention=attention,
                     writable=for_write,
+                    depths=[d for _, d, _ in rows],
                     packed_ranges=_packed_ranges(rows, attention.cu_seqlens_q),
                 )
             )
@@ -417,6 +451,7 @@ class MetadataBuilder:
             write_offsets=[layout.write_offsets[row] for row in rows],
             attention=attention,
             writable=layout.writable,
+            depths=[d for _, d, _ in selected],
             packed_ranges=_packed_ranges(selected, attention.cu_seqlens_q),
         )
 
@@ -436,6 +471,7 @@ class MetadataBuilder:
             write_offsets=view(metadata.write_offsets),
             block_tables=view(metadata.block_tables),
             context_lengths=view(metadata.context_lengths),
+            depth_ids=(None if metadata.depth_ids is None else view(metadata.depth_ids)),
             cu_seqlens_q=(None if metadata.cu_seqlens_q is None else view(metadata.cu_seqlens_q)),
         )
 
@@ -452,6 +488,7 @@ class MetadataBuilder:
             write_offsets=metadata.write_offsets[start:end],
             block_tables=metadata.block_tables[start:end],
             context_lengths=metadata.context_lengths[start:end],
+            depth_ids=(None if metadata.depth_ids is None else metadata.depth_ids[start:end]),
         )
 
     @staticmethod
@@ -464,6 +501,7 @@ class MetadataBuilder:
             position_ids=metadata.position_ids[:count],
             block_tables=metadata.block_tables[:count],
             context_lengths=metadata.context_lengths[:count],
+            depth_ids=(None if metadata.depth_ids is None else metadata.depth_ids[:count]),
         )
 
     @staticmethod
@@ -477,6 +515,7 @@ class MetadataBuilder:
         write_offsets,
         context_lengths,
         loop_count,
+        depth_ids=None,
     ):
         """Reuse one shared-plane table across token groups and loop assignments."""
         count = len(spans)
@@ -494,6 +533,10 @@ class MetadataBuilder:
             context_lengths=context_lengths,
         )
         return tuple(
-            replace(metadata, rows=tuple((a, depth + offset, pos) for a, depth, pos in rows))
+            replace(
+                metadata,
+                rows=tuple((a, depth + offset, pos) for a, depth, pos in rows),
+                depth_ids=(None if depth_ids is None else depth_ids[offset]),
+            )
             for offset in range(loop_count)
         )

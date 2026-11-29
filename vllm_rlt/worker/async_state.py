@@ -34,6 +34,7 @@ class RoutingBuffers:
             return
         device = owner.cache.device
         self.slots = torch.empty(rows, dtype=torch.int64, device=device)
+        self.depths = torch.empty_like(self.slots)
         self.positions = torch.empty_like(self.slots)
         self.blocks = torch.empty_like(self.slots)
         self.offsets = torch.empty_like(self.slots)
@@ -74,6 +75,7 @@ class RoutingBuffers:
             self.descriptor,
             self.owner.tables,
             self.slots,
+            self.depths,
             self.positions,
             self.lengths,
             self.blocks,
@@ -90,6 +92,7 @@ class RoutingBuffers:
         return replace(
             metadata,
             position_ids=self.positions[: self.size],
+            depth_ids=self.depths[: self.size],
             context_lengths=self.lengths[: self.size],
             write_blocks=self.blocks[: self.count],
             write_offsets=self.offsets[: self.count],
@@ -233,6 +236,7 @@ class AsyncState:
                 block_tables=routing_buffers.tables[:size, : routing_buffers.width],
                 context_lengths=routing_buffers.lengths[:size],
                 writable=True,
+                depth_ids=routing_buffers.host[: len(rows), 1],
             )
         return routing_buffers, batch
 

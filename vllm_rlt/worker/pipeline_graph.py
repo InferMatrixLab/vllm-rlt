@@ -186,7 +186,7 @@ class PipelineRoundGraph:
             and all(width == self.capacity for width in widths)
         )
 
-    def _kv(self, positions, tables, active):
+    def _kv(self, positions, tables, active, *, depth_ids=None):
         block_size = self.cache.block_size
         blocks = tables.gather(1, (positions // block_size)[:, None]).squeeze(1)
         return DeviceKVMetadata(
@@ -197,6 +197,7 @@ class PipelineRoundGraph:
             block_tables=tables,
             context_lengths=torch.where(active, positions + 1, 0).int(),
             write_mask=active,
+            depth_ids=depth_ids,
         )
 
     def _run(self):
@@ -217,7 +218,10 @@ class PipelineRoundGraph:
             planes = torch.where(active, depths + offset, 0)
             tables = self.tables[self.owners, planes].contiguous()
             hidden, _ = self.model.recurrent_prepared(
-                hidden, self._kv(positions, tables, active), self.cache, compute_gate=False
+                hidden,
+                self._kv(positions, tables, active, depth_ids=planes.long()),
+                self.cache,
+                compute_gate=False,
             )
         target_rows = active[self.roots] & (depths[self.roots] + draft_loops == target_loops)
         target_kv = self._kv(positions[self.roots], boundary, target_rows)

@@ -30,6 +30,7 @@ def _empty_device_batch(cache):
         write_offsets=positions,
         context_lengths=torch.empty(0, device=device, dtype=torch.int32),
         block_tables=torch.empty((0, 1), device=device, dtype=torch.int32),
+        depth_ids=positions,
     )
 
 
@@ -225,6 +226,7 @@ def _graph_entry(
             if bucketed
             else None,
             position_ids=torch.empty(count, device=cache.device, dtype=torch.long),
+            depth_ids=torch.zeros(count, device=cache.device, dtype=torch.long),
             write_blocks=torch.empty(count, device=cache.device, dtype=torch.long),
             write_offsets=torch.empty(count, device=cache.device, dtype=torch.long),
             block_tables=(
@@ -253,6 +255,7 @@ def _copy_graph_inputs(entry, hidden, batch, *, count=None, copy_tables=True):
         metadata.active_rows.fill_(count)
         entry.hidden[count:].zero_()
         metadata.position_ids[count:].zero_()
+        metadata.depth_ids[count:].zero_()
         metadata.write_blocks[count:].zero_()
         metadata.write_offsets[count:].zero_()
         # Padding has zero context, so attention never reads its (stale) table
@@ -260,6 +263,10 @@ def _copy_graph_inputs(entry, hidden, batch, *, count=None, copy_tables=True):
         metadata.context_lengths[len(batch.context_lengths) :].zero_()
     entry.hidden[:count].copy_(hidden[:count])
     metadata.position_ids[:count].copy_(batch.position_ids[:count])
+    if getattr(batch, "depth_ids", None) is not None:
+        metadata.depth_ids[:count].copy_(batch.depth_ids[:count])
+    else:
+        metadata.depth_ids[:count].zero_()
     metadata.write_blocks[:count].copy_(batch.write_blocks[:count])
     metadata.write_offsets[:count].copy_(batch.write_offsets[:count])
     if metadata.write_mask is not None:
@@ -306,6 +313,7 @@ class RecurrentGraphs:
             batch = replace(
                 batch,
                 position_ids=batch.position_ids[:count],
+                depth_ids=(None if batch.depth_ids is None else batch.depth_ids[:count]),
                 context_lengths=batch.context_lengths[:count],
                 block_tables=batch.block_tables[:count],
             )

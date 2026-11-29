@@ -8,6 +8,7 @@ from typing import Any
 
 import torch
 
+from .arloop import ARLoopConfig, ARLoopForCausalLM
 from .config import ModelConfig, prepare_model
 from .dory import DoryConfig, DoryForCausalLM
 from .huginn import HuginnConfig, HuginnForCausalLM
@@ -16,6 +17,7 @@ from .nanbeige import NanbeigeConfig, NanbeigeForCausalLM
 from .ouro import OuroConfig, OuroForCausalLM
 
 MODEL_MAPPING = {
+    "arloop": ARLoopForCausalLM,
     "ouro": OuroForCausalLM,
     "nanbeige": NanbeigeForCausalLM,
     "huginn_raven": HuginnForCausalLM,
@@ -220,6 +222,8 @@ class AutoModelForCausalLM:
 __all__ = [
     "ModelConfig",
     "prepare_model",
+    "ARLoopConfig",
+    "ARLoopForCausalLM",
     "OuroConfig",
     "OuroForCausalLM",
     "NanbeigeConfig",
