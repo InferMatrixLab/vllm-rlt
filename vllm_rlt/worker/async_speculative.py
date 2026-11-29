@@ -511,7 +511,7 @@ class AsyncSpeculativeRunner(SpeculativeRunner):
         for state in self.states.values():
             state.token, state.position = new[state.slot, 0], new[state.slot, 1]
 
-    def _device_kv(self, positions, table, allocations, active):
+    def _device_kv(self, positions, table, allocations, active, *, depth_ids=None):
         blocks = table.gather(1, (positions // self.cache.block_size)[:, None]).squeeze(1)
         return self.metadata.prepare_device(
             allocations=allocations,
@@ -523,6 +523,7 @@ class AsyncSpeculativeRunner(SpeculativeRunner):
                 (positions + 1) if active is None else torch.where(active, positions + 1, 0)
             ).int(),
             write_mask=active,
+            depth_ids=depth_ids,
         )
 
     def _execute_recurrent_step(
@@ -530,9 +531,11 @@ class AsyncSpeculativeRunner(SpeculativeRunner):
     ):
         if isinstance(depth, torch.Tensor):
             table = tables.gather(1, depth[:, None, None].expand(-1, 1, tables.shape[2])).squeeze(1)
+            depth_ids = depth.long()
         else:
             table = tables[:, depth].contiguous()
-        metadata = self._device_kv(positions, table, allocations, active)
+            depth_ids = torch.full_like(positions, depth)
+        metadata = self._device_kv(positions, table, allocations, active, depth_ids=depth_ids)
         if prompt is not None:
             runner, prepared = prompt
             prompt_forward = prepared.forwards[0].forward

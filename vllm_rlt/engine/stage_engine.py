@@ -93,6 +93,13 @@ class StageEngine:
                 )
             if self.exit_config.mode != "ouro":
                 raise ValueError("Inkling 2 Mini runs the configured number of passes")
+        if config.to_dict()["model_type"] == "arloop":
+            if cache_config.layout != "last_exited":
+                raise ValueError("ARLoop requires last_exited per-depth KV")
+            if self.exit_config.mode != "ouro":
+                raise ValueError("ARLoop runs fixed full depth and requires ouro exit mode")
+            if speculative_config is not None:
+                raise ValueError("ARLoop speculative decoding is not yet supported")
         if parameter.device.type == "npu":
             if config.to_dict()["model_type"] != "ouro" or config.total_ut_steps != 4:
                 raise ValueError("NPU currently supports Ouro with four loops")

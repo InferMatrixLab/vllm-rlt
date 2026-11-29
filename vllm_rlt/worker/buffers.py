@@ -43,11 +43,11 @@ def execution_buffer_bytes(
     total = 0
     if execution.static_buffers:
         # Existing prefill/eager workspaces remain separate from async buffer sets.
-        total += 4 * rows * (hidden + 4 * width + 36)
+        total += 4 * rows * (hidden + 4 * width + 44)
     if execution.async_scheduling and device_kv_metadata:
         planes = config.total_ut_steps if cache.layout == "last_exited" else 1
         # Four routing buffer sets, including capacity for an H2D descriptor fallback.
-        total += 4 * rows * (hidden + 4 * width + 68)
+        total += 4 * rows * (hidden + 4 * width + 76)
         total += scheduler.max_num_seqs * (hidden + 8 + planes * width * 4)
         total += 2 * scheduler.max_num_seqs * 24  # fallback exit descriptors
         # Typed sparse-write descriptors for routing and finalization buffer sets.
@@ -78,6 +78,7 @@ class Workspace:
         specs = {
             "tokens": ((rows,), torch.int64),
             "positions": ((rows,), torch.int64),
+            "depths": ((rows,), torch.int64),
             "blocks": ((rows,), torch.int64),
             "offsets": ((rows,), torch.int64),
             "tables": ((rows, width), torch.int32),
@@ -108,10 +109,11 @@ class Workspace:
             raise ValueError("workspace metadata requires single-query rows")
         if not n <= size <= len(self.tensors["positions"].cpu):
             raise ValueError("metadata size must cover query rows and fit the workspace")
-        for name in ("positions", "lengths", "tables"):
+        for name in ("positions", "depths", "lengths", "tables"):
             self.tensors[name].cpu[:size].zero_()
         for name, values in (
             ("positions", layout.positions),
+            ("depths", layout.row_depths()),
             ("lengths", attention.context_lengths),
             ("blocks", layout.write_blocks),
             ("offsets", layout.write_offsets),
@@ -132,18 +134,20 @@ class Workspace:
             block_tables=self.tensors["tables"].cpu[:size],
             context_lengths=self.tensors["lengths"].cpu[:size],
             writable=layout.writable,
+            depth_ids=self.tensors["depths"].cpu[:size],
         )
 
     def upload_metadata(self, metadata):
         """Upload prepared host inputs into the workspace's fixed device addresses."""
         n, size = len(metadata.rows), len(metadata.position_ids)
-        for name in ("positions", "lengths", "tables", "blocks", "offsets"):
+        for name in ("positions", "depths", "lengths", "tables", "blocks", "offsets"):
             count = n if name in ("blocks", "offsets") else size
             snapshot = self.tensors[name].publish(count)
             copy_tensor(snapshot, self.gpu[name][:count], use_uva=self.use_uva)
         return replace(
             metadata,
             position_ids=self.gpu["positions"][:size],
+            depth_ids=self.gpu["depths"][:size],
             write_blocks=self.gpu["blocks"][:n],
             write_offsets=self.gpu["offsets"][:n],
             block_tables=self.gpu["tables"][:size],
@@ -167,11 +171,16 @@ def stage_metadata(layouts, stage, *, padded_rows=None):
     if size < n or (size != n and first.attention.cu_seqlens_q is not None):
         raise ValueError("padding requires non-packed metadata and at least the real row count")
     wide = first.positions + [0] * (size - n) + first.write_offsets
-    narrow, shared, plans = [], {}, []
+    narrow, shared, shared_depths, plans = [], {}, {}, []
     for layout in layouts:
         attention = layout.attention
         block_start = len(wide)
         wide += layout.write_blocks
+        depths = layout.row_depths() + [0] * (size - n)
+        depth_key = tuple(depths)
+        if depth_key not in shared_depths:
+            shared_depths[depth_key] = len(wide)
+            wide += depths
         table_start = len(narrow)
         narrow += attention.block_tables + [0] * ((size - n) * attention.table_width)
         lengths = attention.context_lengths + [0] * (size - n)
@@ -180,10 +189,10 @@ def stage_metadata(layouts, stage, *, padded_rows=None):
         if key not in shared:
             shared[key] = len(narrow)
             narrow += lengths + (cumulative or [])
-        plans.append((layout, block_start, table_start, shared[key]))
+        plans.append((layout, block_start, shared_depths[depth_key], table_start, shared[key]))
     wide, narrow = stage(wide, torch.int64), stage(narrow, torch.int32)
     batches = []
-    for layout, block_start, table_start, lengths_start in plans:
+    for layout, block_start, depth_start, table_start, lengths_start in plans:
         attention = layout.attention
         t, width = attention.num_rows + size - n, attention.table_width
         batches.append(
@@ -197,6 +206,7 @@ def stage_metadata(layouts, stage, *, padded_rows=None):
                 block_tables=narrow[table_start : table_start + t * width].reshape(t, width),
                 context_lengths=narrow[lengths_start : lengths_start + t],
                 writable=layout.writable,
+                depth_ids=wide[depth_start : depth_start + size],
                 cu_seqlens_q=(
                     narrow[lengths_start + t : lengths_start + 2 * t + 1]
                     if attention.cu_seqlens_q is not None
@@ -220,6 +230,7 @@ class PackedLayout:
     rows: tuple
     packed_ranges: tuple[PackedKVRange, ...] | None
     writable: bool
+    depth_start: int
     sequence_start: int
     lengths_start: int
     cumulative_start: int
@@ -247,11 +258,16 @@ class PackedMetadataBuffer:
         if not n or len(tokens) not in (0, n):
             raise ValueError("compact inputs require nonempty rows and matching token counts")
         values = list(tokens) + first.positions
-        layouts, shared = [], {}
+        layouts, shared, shared_depths = [], {}, {}
         for item in metadata:
             plan = item.attention
             if plan.cu_seqlens_q is None:
                 raise ValueError("compact metadata currently requires packed query layouts")
+            depths = item.row_depths()
+            depth_key = tuple(depths)
+            if depth_key not in shared_depths:
+                shared_depths[depth_key] = len(values)
+                values += depths
             key = (tuple(plan.context_lengths), tuple(plan.cu_seqlens_q))
             if key not in shared:
                 sequence_ids = [
@@ -276,6 +292,7 @@ class PackedMetadataBuffer:
                     rows=item.rows,
                     packed_ranges=item.packed_ranges,
                     writable=item.writable,
+                    depth_start=shared_depths[depth_key],
                     sequence_start=sequence_start,
                     lengths_start=lengths_start,
                     cumulative_start=cumulative_start,
@@ -353,6 +370,9 @@ class PackedMetadataBuffer:
                         layout.lengths_start : layout.lengths_start + q
                     ],
                     writable=layout.writable,
+                    depth_ids=self.targets[torch.int64][
+                        layout.depth_start : layout.depth_start + n
+                    ],
                     cu_seqlens_q=self.targets[torch.int32][
                         layout.cumulative_start : layout.cumulative_start + q + 1
                     ],

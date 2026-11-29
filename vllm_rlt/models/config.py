@@ -5,6 +5,7 @@ from pathlib import Path
 
 from torch import nn
 
+from .arloop import ARLoopConfig
 from .dory import DoryConfig
 from .huginn import HuginnConfig
 from .inkling2mini import Inkling2Config
@@ -12,6 +13,7 @@ from .nanbeige import NanbeigeConfig
 from .ouro import OuroConfig
 
 _CONFIG_TYPES = {
+    "arloop": ARLoopConfig,
     "ouro": OuroConfig,
     "nanbeige": NanbeigeConfig,
     "huginn_raven": HuginnConfig,
@@ -28,7 +30,9 @@ class ModelConfig:
     limits remain properties of the concrete config rather than duplicated fields.
     """
 
-    model_specific_config: OuroConfig | NanbeigeConfig | HuginnConfig | DoryConfig | Inkling2Config
+    model_specific_config: (
+        ARLoopConfig | OuroConfig | NanbeigeConfig | HuginnConfig | DoryConfig | Inkling2Config
+    )
 
     def __post_init__(self):
         if type(self.model_specific_config) not in _CONFIG_TYPES.values():
