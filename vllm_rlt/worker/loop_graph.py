@@ -368,18 +368,12 @@ class LoopCudaGraphs:
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
-        # Every legal target runs the same prefix. Only its terminal CORE differs.
-        decode_targets = (depth, *range(1, depth)) if layout.variable_depth else (depth,)
-        steps_per_decode = depth + 2 + len(decode_targets) - 1
+        # Inkling shares each CORE graph between continuing and terminal rows.
+        graphs_per_size = depth + 2
         self.warming_up = True
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
         captured_piecewise_sizes = []
-        piecewise_targets = (
-            (depth,)
-            if full_decode and not getattr(runner, "_merge_prefill_core", False)
-            else decode_targets
-        )
         prefill_pipeline = getattr(runner, "_prefill_pipeline", False)
         try:
             packed_cache = None
@@ -399,25 +393,25 @@ class LoopCudaGraphs:
                     packed_cache = candidate
             for tokens in reversed(self.decode_sizes):
                 before = len(self.entries)
-                self._warm_shape(runner, tokens, tokens, False, decode_targets)
+                self._warm_shape(runner, tokens, tokens, False, depth)
                 if full_decode:
                     captured = len(self.entries) - before
-                    if captured == steps_per_decode:
+                    if captured == graphs_per_size:
                         captured_decode_sizes.append(tokens)
                     else:
                         logger.warning(
                             "RLT FULL batch %d captured %d/%d per-op graphs",
                             tokens,
                             captured,
-                            steps_per_decode,
+                            graphs_per_size,
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, requests, tokens, True, piecewise_targets)
+                self._warm_shape(runner, requests, tokens, True, depth)
                 captured = sum(
                     key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens for key in self.entries
                 )
-                if captured >= depth + 1 + len(piecewise_targets):
+                if captured >= graphs_per_size:
                     captured_piecewise_sizes.append(tokens)
                 if prefill_pipeline:
                     if packed_cache is None:
@@ -431,7 +425,7 @@ class LoopCudaGraphs:
                 "memory estimate capture" if profile_only else "startup warmup",
                 len(self.entries),
                 sorted(captured_decode_sizes),
-                steps_per_decode,
+                graphs_per_size,
                 sorted(captured_piecewise_sizes),
             )
             self.warmed_up = not profile_only
@@ -528,7 +522,7 @@ class LoopCudaGraphs:
         finally:
             context.cudagraph_runtime_mode, context.batch_descriptor = previous
 
-    def _warm_shape(self, runner, requests, tokens, prefill, targets):
+    def _warm_shape(self, runner, requests, tokens, prefill, num_loops):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -584,36 +578,34 @@ class LoopCudaGraphs:
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
-                tail_moe = getattr(runner, "_coda_tail_moe", False)
-                for num_loops in targets:
-                    coda_tail_moe = tail_moe
-                    states = {}
-                    plan = (
-                        [(LoopOp.PRELUDE, 0)]
-                        + [(LoopOp.CORE, depth) for depth in range(num_loops)]
-                        + [(LoopOp.CODA, 0)]
-                    )
-                    for op, depth in plan:
-                        spans = tuple(
-                            replace(
-                                row,
-                                depth=depth,
-                                last_core=op is LoopOp.CORE and depth == num_loops - 1,
-                            )
-                            for row in rows
+                coda_tail_moe = getattr(runner, "_coda_tail_moe", False)
+                states = {}
+                plan = (
+                    [(LoopOp.PRELUDE, 0)]
+                    + [(LoopOp.CORE, depth) for depth in range(num_loops)]
+                    + [(LoopOp.CODA, 0)]
+                )
+                for op, depth in plan:
+                    spans = tuple(
+                        replace(
+                            row,
+                            depth=depth,
+                            last_core=op is LoopOp.CORE and depth == num_loops - 1,
                         )
-                        step = LoopExecution(op, spans, states, {}, self)
-                        step.context_limit = self.config.model_config.max_model_len
-                        step.coda_tail_moe = coda_tail_moe
-                        step.ordered = spans
-                        context = loop_execution.set(step)
-                        try:
-                            model(
-                                input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
-                            )
-                        finally:
-                            loop_execution.reset(context)
+                        for row in rows
+                    )
+                    step = LoopExecution(op, spans, states, {}, self)
+                    step.context_limit = self.config.model_config.max_model_len
+                    step.coda_tail_moe = coda_tail_moe
+                    step.ordered = spans
+                    context = loop_execution.set(step)
+                    try:
+                        model(
+                            input_ids=inputs.input_ids[:tokens],
+                            positions=inputs.positions[:tokens],
+                        )
+                    finally:
+                        loop_execution.reset(context)
         finally:
             self._capture_metadata = None
             self._capture_piecewise = None

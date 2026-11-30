@@ -585,6 +585,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 routes = (
                     self._prepare_core_routes(step, positions.device) if step.merged_core else None
                 )
+            # For graph replay, use one CORE handoff per depth. Continuing rows
+            # rebuild their input from the prelude and this pass's saved blocks.
+            handoff_to_coda = step.graphs is not None or final or proposal or step.merged_core
             blocks, inputs = self._execute_layers(
                 step,
                 core,
@@ -593,8 +596,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 state.num_blocks,
                 state.inputs,
                 state.bank,
-                core.stop if final or proposal or step.merged_core else core.start,
-                0 if final or proposal or step.merged_core else depth + 1,
+                core.stop if handoff_to_coda else core.start,
+                0 if handoff_to_coda else depth + 1,
                 positions,
                 tau,
                 plan,
