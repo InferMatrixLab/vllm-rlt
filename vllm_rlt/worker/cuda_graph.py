@@ -23,8 +23,9 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
+from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.loop_graph")
 _SCONV_TOKEN_FIELDS = ("slot_mapping", "seq_idx", "query_start")
@@ -352,7 +353,20 @@ class LoopCudaGraphs:
             self.decode_sizes = tuple(size for size in prefill_sizes if 0 < size <= decode_limit)
         else:
             self.decode_sizes = ()
-        self.sizes = frozenset(self.prefill_sizes + self.decode_sizes)
+        options = LoopRuntimeConfig.from_additional_config(
+            getattr(config, "additional_config", None)
+        )
+        self.verify_width = options.speculative_tokens + 1
+        verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
+        self.verify_sizes = (
+            tuple(size for size in self.decode_sizes if size * self.verify_width <= verify_limit)
+            if options.speculative_tokens > 1 and mode.decode_mode() is CUDAGraphMode.FULL
+            else ()
+        )
+        self.sizes = frozenset(
+            self.prefill_sizes + self.decode_sizes
+            + tuple(size * self.verify_width for size in self.verify_sizes)
+        )
         self.entries = {}
         self.compact_core_graphs = {}
         self.packed_core_graphs = {}
@@ -362,6 +376,7 @@ class LoopCudaGraphs:
         self._capture_inputs = None
         self._capture_stacks = {}
         self.full_decode_sizes: tuple[int, ...] = ()
+        self.full_verify_sizes: tuple[int, ...] = ()
         self.piecewise_sizes: tuple[int, ...] = ()
         self.warming_up = False
         self.warmed_up = False
@@ -386,14 +401,14 @@ class LoopCudaGraphs:
                 and runner.fast_prefill is None
                 and runner._supports_input_layout(())
             ):
-                from vllm_rlt.models.inkling_packed_cache import PackedInklingCache
+                from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
 
                 candidate = PackedInklingCache(runner.get_model().model)
                 if candidate.available:
                     packed_cache = candidate
             for tokens in reversed(self.decode_sizes):
                 before = len(self.entries)
-                self._warm_shape(runner, tokens, tokens, False, depth)
+                self._warm_shape(runner, tokens, tokens, False, (depth,))
                 if full_decode:
                     captured = len(self.entries) - before
                     if captured == graphs_per_size:
@@ -407,7 +422,7 @@ class LoopCudaGraphs:
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, requests, tokens, True, depth)
+                self._warm_shape(runner, requests, tokens, True, (depth,))
                 captured = sum(
                     key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens for key in self.entries
                 )
@@ -418,6 +433,25 @@ class LoopCudaGraphs:
                         self._warm_compact_core(runner, tokens)
                     else:
                         self._warm_packed_core(runner, tokens, packed_cache)
+            verify_sizes = []
+            if self.verify_sizes and depth > 1:
+                from vllm.models.inkling2.nvidia.ops.attention import plan_decode_attention
+                layers = runner.get_model().model.layers
+                verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
+                verify_steps = graphs_per_size + len(verify_targets) - 1
+                for size in self.verify_sizes:
+                    if all(plan_decode_attention(
+                        layer.attn.is_local, size, self.verify_width, layer.attn.num_heads,
+                        layer.attn.num_kv_heads, layer.attn.rel_extent,
+                    ) for layer in layers):
+                        count = len(self.entries)
+                        self._warm_shape(
+                            runner, size, size * self.verify_width, False, verify_targets,
+                        )
+                        if len(self.entries) - count == verify_steps:
+                            verify_sizes.append(size)
+                logger.info("RLT FULL verify query width=%d request sizes=%s",
+                            self.verify_width, verify_sizes)
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
@@ -431,6 +465,7 @@ class LoopCudaGraphs:
             self.warmed_up = not profile_only
             if self.warmed_up:
                 self.full_decode_sizes = tuple(sorted(captured_decode_sizes))
+                self.full_verify_sizes = tuple(verify_sizes)
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
         finally:
             self.warming_up = False
@@ -441,6 +476,12 @@ class LoopCudaGraphs:
         if index >= len(self.full_decode_sizes):
             return None
         return self.full_decode_sizes[index]
+
+    def padded_verify_size(self, requests):
+        index = bisect_left(self.full_verify_sizes, requests)
+        if index < len(self.full_verify_sizes):
+            return self.full_verify_sizes[index]
+        return None
 
     def padded_piecewise_size(self, tokens):
         index = bisect_left(self.piecewise_sizes, tokens)
@@ -457,7 +498,7 @@ class LoopCudaGraphs:
         )
 
     def _warm_packed_core(self, runner, tokens, cache):
-        from vllm_rlt.models.inkling_packed_graph import PackedCoreGraphInputs
+        from vllm_rlt.models.inkling2.packed_core_graph import PackedCoreGraphInputs
 
         inputs = PackedCoreGraphInputs(runner, runner.get_model().model, cache, tokens)
         inputs.warm_initial_inputs()
@@ -477,7 +518,7 @@ class LoopCudaGraphs:
         return True
 
     def _warm_compact_core(self, runner, tokens):
-        from vllm_rlt.models.inkling_mixed_core import run_compact_layers
+        from vllm_rlt.models.inkling2.packed_core import run_compact_layers
 
         model = runner.get_model().model
         prototype = model.layers[model.loop_core.start].attn_norm.weight
@@ -527,7 +568,7 @@ class LoopCudaGraphs:
         finally:
             context.cudagraph_runtime_mode, context.batch_descriptor = previous
 
-    def _warm_shape(self, runner, requests, tokens, prefill, num_loops):
+    def _warm_shape(self, runner, requests, tokens, prefill, targets):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -583,34 +624,38 @@ class LoopCudaGraphs:
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
-                coda_tail_moe = getattr(runner, "_coda_tail_moe", False)
-                states = {}
-                plan = (
-                    [(LoopOp.PRELUDE, 0)]
-                    + [(LoopOp.CORE, depth) for depth in range(num_loops)]
-                    + [(LoopOp.CODA, 0)]
-                )
-                for op, depth in plan:
-                    spans = tuple(
-                        replace(
-                            row,
-                            depth=depth,
-                            last_core=op is LoopOp.CORE and depth == num_loops - 1,
-                        )
-                        for row in rows
+                tail_moe = getattr(runner, "_coda_tail_moe", False)
+                for num_loops in targets:
+                    coda_tail_moe = tail_moe
+                    states = {}
+                    plan = (
+                        [(LoopOp.PRELUDE, 0)]
+                        + [(LoopOp.CORE, depth) for depth in range(num_loops)]
+                        + [(LoopOp.CODA, 0)]
                     )
-                    step = LoopExecution(op, spans, states, {}, self)
-                    step.context_limit = self.config.model_config.max_model_len
-                    step.coda_tail_moe = coda_tail_moe
-                    step.ordered = spans
-                    context = loop_execution.set(step)
-                    try:
-                        model(
-                            input_ids=inputs.input_ids[:tokens],
-                            positions=inputs.positions[:tokens],
+                    for op, depth in plan:
+                        spans = tuple(
+                            replace(
+                                row,
+                                depth=depth,
+                                last_core=op is LoopOp.CORE and depth == num_loops - 1,
+                            )
+                            for row in rows
                         )
-                    finally:
-                        loop_execution.reset(context)
+                        step = LoopExecution(op, spans, states, {}, self)
+                        step.context_limit = self.config.model_config.max_model_len
+                        if not prefill and query_len > 1 and mode is CUDAGraphMode.FULL:
+                            step.uniform_decode = True
+                        step.coda_tail_moe = coda_tail_moe
+                        step.ordered = spans
+                        context = loop_execution.set(step)
+                        try:
+                            model(
+                                input_ids=inputs.input_ids[:tokens],
+                                positions=inputs.positions[:tokens],
+                            )
+                        finally:
+                            loop_execution.reset(context)
         finally:
             self._capture_metadata = None
             self._capture_piecewise = None

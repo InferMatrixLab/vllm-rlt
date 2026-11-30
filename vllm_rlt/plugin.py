@@ -9,8 +9,8 @@ def register() -> None:
     replace_request()
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
-        "vllm_rlt.models.inkling_plugin:LoopInklingForConditionalGeneration",
+        "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",
     )
     ModelRegistry.register_model(
-        "OuroForCausalLM", "vllm_rlt.models.ouro_plugin:LoopOuroForCausalLM"
+        "OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM"
     )

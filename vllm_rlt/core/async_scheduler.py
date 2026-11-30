@@ -1,16 +1,20 @@
 """Asynchronous loop scheduling for operations with known successors."""
 
 from vllm_rlt.core.loop import LoopOp
-from vllm_rlt.core.loop_scheduler import LoopScheduler
+from vllm_rlt.core.scheduler import LoopScheduler
 
 
 class LoopAsyncScheduler(LoopScheduler):
     def _pending_coda(self, state):
         request = state.request
-        if not self.layout.has_coda or self.self_speculation or len(state.spans) != 1:
+        if not self.layout.has_coda or len(state.spans) != 1:
             return None
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
+            return None
+        if self.self_speculation and not work.prefill and (
+            self.speculative_tokens == 1 or work.depth_limit > 1
+        ):
             return None
         if work.prefill:
             # A fixed prompt can supply its next input while CODA is in flight.
@@ -36,16 +40,21 @@ class LoopAsyncScheduler(LoopScheduler):
             state.request.num_output_placeholders += 1
         if self.decode_pipeline:
             return super()._on_submit(state, work, op, span)
+        if span.block_start is not None:
+            if op is LoopOp.CODA and not span.draft_coda:
+                return super()._on_submit(state, work, op, span)
+            self._advance(state, work, op, span, exited=False)
+            return True
         if op is LoopOp.PRELUDE or (
             op is LoopOp.CORE
             and not span.check_exit
             and not span.last_core
             and not span.propose_draft
         ):
-            self._advance(work, op, span, exited=False)
+            self._advance(state, work, op, span, exited=False)
             return True
         if op is LoopOp.CORE and span.last_core and not span.check_exit and self.layout.has_coda:
-            self._advance(work, op, span, exited=False)
+            self._advance(state, work, op, span, exited=False)
             return True
         return super()._on_submit(state, work, op, span)
 

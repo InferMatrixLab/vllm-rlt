@@ -5,8 +5,8 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 
-from vllm_rlt.models.inkling_core_routes import pack_core_inputs
-from vllm_rlt.models.inkling_mixed_core import _attend, _attention_metadata
+from vllm_rlt.models.inkling2.packed_core import _attend, _attention_metadata
+from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
 
 
 class PackedCoreGraphInputs:

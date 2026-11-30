@@ -16,6 +16,8 @@ def _prepare_rows(
     Prefill,
     TokenIds,
     LastSampled,
+    DraftTokens,
+    DraftColumns,
     NextPrefill,
     InputIds,
     Positions,
@@ -44,6 +46,7 @@ def _prepare_rows(
     slot_capacity: tl.constexpr,
     pad_slot: tl.constexpr,
     span_positions: tl.constexpr,
+    draft_stride: tl.constexpr,
 ):
     row = tl.program_id(0)
     chunk = tl.program_id(1)
@@ -109,7 +112,13 @@ def _prepare_rows(
                 NextPrefill + next_rows * next_stride + slot, next_token, next_rows < next_count
             )
     else:
-        tokens = tl.full((tile,), 0, tl.int32) + tl.load(LastSampled + slot).to(tl.int32)
+        token = tl.load(LastSampled + slot).to(tl.int32)
+        if draft_stride:
+            column = tl.load(DraftColumns + row)
+            draft = tl.load(DraftTokens + slot.to(tl.int64) * draft_stride + column,
+                            column >= 0, other=0)
+            token = tl.where(column >= 0, draft.to(tl.int32), token)
+        tokens = tl.full((tile,), 0, tl.int32) + token
     tl.store(InputIds + start + local, tokens, valid)
     tl.store(Positions + start + local, qpos.to(tl.int64), valid)
     tl.store(Padding + start + local, False, valid)
@@ -126,7 +135,8 @@ class OrdinaryInputBuilder:
         self.local_pos = torch.zeros(size, device=device, dtype=torch.int32)
         self.cpu_counts = np.arange(size + 1, dtype=np.int32)
 
-    def prepare(self, output, state, descriptor, *, prepare_decode_slots=False, positions=None):
+    def prepare(self, output, state, descriptor, *, prepare_decode_slots=False,
+                positions=None, draft_inputs=None):
         num_reqs = len(state.req_ids)
         num_tokens = state.num_tokens
         padded = max(num_tokens, descriptor.num_tokens)
@@ -140,12 +150,16 @@ class OrdinaryInputBuilder:
         cpu_offsets[0] = 0
         np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
         cpu_offsets[num_reqs + 1 :] = num_tokens
-        pack = np.empty((2 if positions is None else 3, buf.max_num_reqs + 1), dtype=np.int64)
+        pack = np.empty((2 + int(positions is not None) + int(draft_inputs is not None),
+                         buf.max_num_reqs + 1), dtype=np.int64)
         pack[0, :num_reqs] = mapping
         pack[0, num_reqs:] = 0
         pack[1] = cpu_offsets
         if positions is not None:
             pack[2, :num_reqs] = positions
+        if draft_inputs is not None:
+            draft_tokens, draft_columns = draft_inputs
+            pack[-1, :num_reqs] = draft_columns
         staged = async_tensor_h2d(pack, device=buf.device)
         indices, offsets = staged[0], staged[1]
         token_tile = 256
@@ -170,6 +184,8 @@ class OrdinaryInputBuilder:
             req.prefill_len.gpu,
             req.all_token_ids.gpu,
             req.last_sampled_tokens,
+            req.last_sampled_tokens if draft_inputs is None else draft_tokens,
+            indices if draft_inputs is None else staged[-1],
             req.next_prefill_tokens,
             buf.input_ids,
             buf.positions,
@@ -194,6 +210,7 @@ class OrdinaryInputBuilder:
             tables.slot_mappings.shape[1] if groups else 0,
             PAD_SLOT_ID,
             positions is not None,
+            0 if draft_inputs is None else draft_tokens.stride(0),
         )
 
         computed = req.num_computed_tokens_np[mapping] if positions is None else positions

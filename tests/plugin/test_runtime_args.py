@@ -33,8 +33,8 @@ def test_cli_explicit_flags_overlay_additional_config():
         "rlt_merge_decode_core": True,
         "rlt_decode_state_slots": True,
     }
-    assert args.scheduler_cls == "vllm_rlt.core.loop_scheduler.LoopScheduler"
-    assert args.worker_cls == "vllm_rlt.worker.loop_worker.LoopWorker"
+    assert args.scheduler_cls == "vllm_rlt.core.scheduler.LoopScheduler"
+    assert args.worker_cls == "vllm_rlt.worker.gpu_worker.LoopWorker"
 
 
 def test_cli_leaves_explicit_upstream_classes_and_config():

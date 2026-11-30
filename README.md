@@ -38,7 +38,7 @@ VLLM_PLUGINS=rlt vllm serve /path/to/inkling-varloop \
   --language-model-only --enforce-eager --generation-config vllm \
   --async-scheduling \
   --scheduler-cls vllm_rlt.core.async_scheduler.LoopAsyncScheduler \
-  --worker-cls vllm_rlt.worker.loop_worker.LoopWorker
+  --worker-cls vllm_rlt.worker.gpu_worker.LoopWorker
 ```
 
 ```bash
@@ -53,7 +53,7 @@ subsequent decode token to one loop. Omit `rlt_target_loops` to use the
 checkpoint's depth, which is three for Inkling-2-Mini VarLoop.
 
 For synchronous execution, use `--no-async-scheduling` and
-`--scheduler-cls vllm_rlt.core.loop_scheduler.LoopScheduler`. The verified
+`--scheduler-cls vllm_rlt.core.scheduler.LoopScheduler`. The verified
 runtime configuration uses one data-parallel and one pipeline-parallel rank.
 
 ## Inkling execution options
@@ -79,6 +79,9 @@ prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 
 `--rlt-self-speculation --rlt-decode-pipeline` allows Inkling to start one
 tentative token before verifying the prior proposal. These flags are opt-in.
+For greedy block self-speculation, use
+`--rlt-self-speculation --rlt-speculative-tokens 8` with the decode pipeline
+disabled. Requests targeting one decode loop generate directly.
 The [development log](docs/plugin-development.md) records output comparisons,
 including concurrent cases with token differences.
 

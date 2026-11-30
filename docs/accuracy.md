@@ -22,8 +22,8 @@ VLLM_PLUGINS=rlt vllm serve /path/to/ouro \
   --max-model-len 2048 --max-num-seqs 1 --max-num-batched-tokens 128 \
   --no-enable-prefix-caching --enforce-eager --attention-backend TRITON_ATTN \
   --generation-config vllm --no-async-scheduling \
-  --scheduler-cls vllm_rlt.core.loop_scheduler.LoopScheduler \
-  --worker-cls vllm_rlt.worker.loop_worker.LoopWorker \
+  --scheduler-cls vllm_rlt.core.scheduler.LoopScheduler \
+  --worker-cls vllm_rlt.worker.gpu_worker.LoopWorker \
   --additional-config '{"rlt_trace_steps":true}' > /path/to/ouro.log 2>&1
 ```
 

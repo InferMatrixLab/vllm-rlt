@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
 
-    from vllm_rlt.worker.loop_graph import LoopCudaGraphs
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
 
@@ -58,6 +58,7 @@ class LoopExecution:
     context_limit: int | None = field(init=False, default=None)
     coda_tail_moe: bool = field(init=False, default=False)
     merged_core: bool = field(init=False, default=False)
+    merged_block_l1: bool = field(init=False, default=False)
     compact_core: bool = field(init=False, default=False)
     packed_core: bool = field(init=False, default=False)
     explicit_positions: bool = field(init=False, default=False)
@@ -66,7 +67,6 @@ class LoopExecution:
     decode_slot_capacity: int = field(init=False, default=0)
     ordered: tuple[LoopSpan, ...] = field(init=False, default=())
     exit_depths: dict[str, int] = field(init=False, default_factory=dict)
-    draft_tokens: dict[str, int] = field(init=False, default_factory=dict)
     uncommitted_row_ids: torch.Tensor | None = field(init=False, default=None)
 
 

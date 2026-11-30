@@ -10,7 +10,7 @@ _BOOL_OPTIONS = {
     "decode-pipeline": "Start the next Inkling token before draft validation.",
     "mixed-core": "Share Inkling CORE projections and MoE across pass depths.",
     "compact-mixed-core": "Test shared Inkling CORE with compact MRv2 attention groups.",
-    "self-speculation": "Enable Inkling's single-candidate greedy draft.",
+    "self-speculation": "Enable Inkling greedy self-speculation.",
     "merge-decode-core": "Run terminal and continuing Inkling decode rows together at each depth.",
     "merge-prefill-core": "Share each CORE with terminal rows and rows that continue past it.",
     "decode-state-slots": "Keep Inkling decode state in GPU buffers indexed by MRv2 request slot.",
@@ -31,11 +31,16 @@ def add_runtime_args(parser: ArgumentParser) -> None:
     group.add_argument(
         "--rlt-prefill-window", type=int, help="Maximum uncompleted prefill CORE rows."
     )
+    group.add_argument(
+        "--rlt-speculative-tokens",
+        type=int,
+        help="Maximum drafts per block. Default: one candidate.",
+    )
 
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
-    for flag in (*_BOOL_OPTIONS, "prefill-chunk-size", "prefill-window"):
+    for flag in (*_BOOL_OPTIONS, "prefill-chunk-size", "prefill-window", "speculative-tokens"):
         key = "rlt_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:
@@ -46,7 +51,7 @@ def apply_runtime_args(args: Namespace) -> None:
         args.scheduler_cls = (
             "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
             if args.async_scheduling
-            else "vllm_rlt.core.loop_scheduler.LoopScheduler"
+            else "vllm_rlt.core.scheduler.LoopScheduler"
         )
     if args.worker_cls == "auto":
-        args.worker_cls = "vllm_rlt.worker.loop_worker.LoopWorker"
+        args.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"

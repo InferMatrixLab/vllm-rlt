@@ -11,8 +11,8 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
 
 from vllm_rlt.config import LoopRuntimeConfig
-from vllm_rlt.worker.kv_updates import backfill_kv, mask_slot_mapping
-from vllm_rlt.worker.loop_state import loop_execution
+from vllm_rlt.worker.kv_cache_updates import backfill_kv, mask_slot_mapping
+from vllm_rlt.worker.loop_execution import loop_execution
 
 
 class _OuroLayer(LlamaDecoderLayer):
