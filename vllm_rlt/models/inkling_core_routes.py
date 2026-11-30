@@ -8,12 +8,22 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
 
-@triton.jit(do_not_specialize=[
-    "live", "first_tokens_stride", "first_stream_stride", "later_tokens_stride",
-    "later_stream_stride", "out_stream_stride",
-])
+@triton.jit(
+    do_not_specialize=[
+        "live",
+        "first_tokens_stride",
+        "first_stream_stride",
+        "later_tokens_stride",
+        "later_stream_stride",
+        "out_stream_stride",
+    ]
+)
 def _pack_core_inputs(
-    First, Later, Routes, Weight, Out,
+    First,
+    Later,
+    Routes,
+    Weight,
+    Out,
     live,
     first_tokens_stride,
     first_stream_stride,
@@ -54,10 +64,23 @@ def pack_core_inputs(out, first, later, routes, live, norm, *, normalize_first, 
     later = out if later is None else later
     tile = triton.next_power_of_2(hidden)
     _pack_core_inputs[(width, streams)](
-        first, later, routes, norm.weight, out, live,
-        first.stride(1), first.stride(0), later.stride(1), later.stride(0), out.stride(0),
+        first,
+        later,
+        routes,
+        norm.weight,
+        out,
+        live,
+        first.stride(1),
+        first.stride(0),
+        later.stride(1),
+        later.stride(0),
+        out.stride(0),
         norm.weight.stride(0) if norm.weight.shape[0] > 1 else 0,
-        hidden, norm.eps, normalize_first, first_is_full, tile,
+        hidden,
+        norm.eps,
+        normalize_first,
+        first_is_full,
+        tile,
         num_warps=min(max(tile // 512, 1), 16),
     )
 
@@ -90,10 +113,17 @@ def prepare_routes(spans, device):
 
 # Batch row counts and strides only affect offsets and masks. Reuse the
 # compiled kernel when traffic changes the split or graph padding.
-@triton.jit(do_not_specialize=[
-    "actual", "continuing", "continue_width", "terminal",
-    "src_stack_stride", "src_terminal_stride", "src_continuation_stride",
-])
+@triton.jit(
+    do_not_specialize=[
+        "actual",
+        "continuing",
+        "continue_width",
+        "terminal",
+        "src_stack_stride",
+        "src_terminal_stride",
+        "src_continuation_stride",
+    ]
+)
 def _route_live_rows(
     SourceStack,
     SourcePrelude,

@@ -423,8 +423,12 @@ class LoopCudaGraphs:
     def padded_compact_size(self, tokens, packed):
         index = bisect_left(self.prefill_sizes, tokens)
         return next(
-            (width for width in self.prefill_sizes[index:]
-             if width in self.compact_core_graphs or (packed and width in self.packed_core_graphs)),
+            (
+                width
+                for width in self.prefill_sizes[index:]
+                if width in self.compact_core_graphs
+                or (packed and width in self.packed_core_graphs)
+            ),
             None,
         )
 
@@ -468,7 +472,10 @@ class LoopCudaGraphs:
         padding = runner.input_buffers.is_padding[:tokens]
         padding.fill_(False)
         with set_forward_context(
-            {}, self.config, num_tokens=tokens, is_padding=padding,
+            {},
+            self.config,
+            num_tokens=tokens,
+            is_padding=padding,
             batch_descriptor=BatchDescriptor(num_tokens=tokens),
         ):
             entry(*workspaces)

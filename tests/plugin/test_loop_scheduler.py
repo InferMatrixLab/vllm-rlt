@@ -220,7 +220,8 @@ def test_page_reservation_reuses_slots_and_preserves_sliding_window_evictions(sc
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_preemption_replays_saved_positions_at_fixed_decode_depth(
-    scheduler_factory, async_scheduling,
+    scheduler_factory,
+    async_scheduling,
 ):
     scheduler = scheduler_factory(async_scheduling)
     req = request("replay", loops=2, prompt=[1, 2, 3, 4], max_tokens=4)
@@ -361,7 +362,8 @@ def test_long_prefill_threshold_leaves_batch_capacity_for_other_requests(schedul
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
-    scheduler_factory, async_scheduling,
+    scheduler_factory,
+    async_scheduling,
 ):
     scheduler = scheduler_factory(async_scheduling, long_prefill_token_threshold=4, max_num_seqs=2)
     for req_id in ("a", "b"):
@@ -371,7 +373,10 @@ def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
 
     assert plan.op is LoopOp.PRELUDE
     assert [(s.request_id, s.chunk_id, s.token_start, s.token_count) for s in plan.spans] == [
-        ("a", 0, 0, 4), ("b", 0, 0, 4), ("a", 1, 4, 4), ("b", 1, 4, 4),
+        ("a", 0, 0, 4),
+        ("b", 0, 0, 4),
+        ("a", 1, 4, 4),
+        ("b", 1, 4, 4),
     ]
     assert plan.num_scheduled_tokens == {"a": 8, "b": 8}
 
@@ -429,7 +434,8 @@ def test_core_fills_a_real_gap_and_preserves_an_existing_full_batch(scheduler_fa
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_prefill_window_charges_inflight_and_pauses_admission_age(
-    scheduler_factory, async_scheduling,
+    scheduler_factory,
+    async_scheduling,
 ):
     scheduler = scheduler_factory(async_scheduling, prefill_window=48)
     scheduler.add_request(request("first", prompt=[1] * 16))
@@ -491,7 +497,8 @@ def test_prefill_is_promoted_after_two_ready_skips(scheduler_factory, async_sche
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_decode_coda_precedes_ready_core_and_prefill_first_token(
-    scheduler_factory, async_scheduling,
+    scheduler_factory,
+    async_scheduling,
 ):
     scheduler = scheduler_factory(async_scheduling)
     scheduler.add_request(request("decode"))
@@ -556,13 +563,22 @@ def test_aged_work_can_run_after_core_before_queued_coda(scheduler_factory, asyn
     assert set(plan.num_scheduled_tokens) == {"a", "b"}
 
 
-@pytest.mark.parametrize("case", (
-    "aged", "token_limit", "sequence_limit", "full_core", "lower_priority", "same_target",
-    "same_graph_width",
-))
+@pytest.mark.parametrize(
+    "case",
+    (
+        "aged",
+        "token_limit",
+        "sequence_limit",
+        "full_core",
+        "lower_priority",
+        "same_target",
+        "same_graph_width",
+    ),
+)
 def test_stage_selection_respects_coda_age_priority_and_batch_capacity(scheduler_factory, case):
     scheduler = scheduler_factory(
-        decode_graph_sizes=(1, 2, 4), policy="priority" if case == "lower_priority" else "fcfs",
+        decode_graph_sizes=(1, 2, 4),
+        policy="priority" if case == "lower_priority" else "fcfs",
     )
     for name in "abcd":
         loops = 1 if name == "a" and case != "same_target" else 3
@@ -571,7 +587,9 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(scheduler
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     waiting = {
-        "same_graph_width": "abc", "token_limit": "ab", "sequence_limit": "ab",
+        "same_graph_width": "abc",
+        "token_limit": "ab",
+        "sequence_limit": "ab",
     }.get(case, "a")
     for name in "abcd":
         work = scheduler._reserve_span(scheduler._states[name], 1, [])
@@ -608,10 +626,15 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(scheduler
     ),
 )
 def test_prompt_prelude_accounts_for_bucket_padding(
-    scheduler_factory, monkeypatch, prefill_graph_sizes, blocked_prompt, expected,
+    scheduler_factory,
+    monkeypatch,
+    prefill_graph_sizes,
+    blocked_prompt,
+    expected,
 ):
     scheduler = scheduler_factory(
-        decode_graph_sizes=(1, 2, 4), prefill_graph_sizes=prefill_graph_sizes,
+        decode_graph_sizes=(1, 2, 4),
+        prefill_graph_sizes=prefill_graph_sizes,
     )
     for name in ("left", "right"):
         scheduler.add_request(request(name))
@@ -674,14 +697,17 @@ def test_open_long_chunk_advances_before_new_prelude_and_after_ready_coda(schedu
     ),
 )
 def test_partial_coda_prices_shallow_and_deep_cohorts(
-    scheduler_factory, targets, waiting_prompt, expected,
+    scheduler_factory,
+    targets,
+    waiting_prompt,
+    expected,
 ):
     scheduler = scheduler_factory(
         additional_config={"rlt_mixed_core": True},
         decode_graph_sizes=(1, 2, 4, 8),
         max_num_seqs=8,
     )
-    names = "abcde"[:len(targets)]
+    names = "abcde"[: len(targets)]
     for name, depth in zip(names, targets, strict=True):
         scheduler.add_request(request(name, loops=depth))
     for _ in range(5):
@@ -696,7 +722,8 @@ def test_partial_coda_prices_shallow_and_deep_cohorts(
     plan = scheduler.schedule()
     assert plan.op is expected
     assert set(plan.num_scheduled_tokens) == {
-        name for name, depth in zip(names, targets, strict=True)
+        name
+        for name, depth in zip(names, targets, strict=True)
         if (depth == 1) == (expected is LoopOp.CODA)
     }
 
@@ -783,7 +810,9 @@ def test_pure_decode_core_packs_ready_rows_from_multiple_depths(scheduler_factor
 @pytest.mark.parametrize("async_scheduling", (False, True))
 @pytest.mark.parametrize("cancel_in_flight", (False, True))
 def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
-    scheduler_factory, async_scheduling, cancel_in_flight,
+    scheduler_factory,
+    async_scheduling,
+    cancel_in_flight,
 ):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -1038,7 +1067,10 @@ def test_async_prefill_stages_next_chunk_without_committing_pending_kv(
     hasher = get_request_block_hasher(4, sha256)
     prompt = list(range(24))
     scheduler = scheduler_factory(
-        async_scheduling=True, prefix=True, prefill_lookahead=True, shared_kv=True,
+        async_scheduling=True,
+        prefix=True,
+        prefill_lookahead=True,
+        shared_kv=True,
     )
     requested = request("a", prompt=prompt, block_hasher=hasher)
     probe = request("prefix_probe", prompt=prompt, block_hasher=hasher)

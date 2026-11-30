@@ -63,7 +63,8 @@ def supports_prefill_pipeline(config, options):
 
 def supports_cross_depth_decode(config, options):
     return (
-        options.cross_depth_decode and options.mixed_core
+        options.cross_depth_decode
+        and options.mixed_core
         and supports_prefill_pipeline(config, options)
     )
 

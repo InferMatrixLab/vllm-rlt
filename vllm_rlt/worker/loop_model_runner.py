@@ -74,9 +74,7 @@ class LoopModelRunner(GPUModelRunner):
             self._loop_position_slots = UvaBufferPool(
                 self.max_num_reqs, torch.int64, self._uva_capacity
             )
-            self._loop_positions = UvaBufferPool(
-                self.max_num_reqs, torch.int32, self._uva_capacity
-            )
+            self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
         self._merge_decode_core = options.merge_decode_core
         self._merge_prefill_core = options.merge_prefill_core or self._prefill_pipeline
         self._decode_state_slots = options.decode_state_slots
@@ -137,8 +135,9 @@ class LoopModelRunner(GPUModelRunner):
         for span in step.spans:
             # Gather shared block tables with the earliest live position for
             # each request. A packed CORE uses a separate start for every row.
-            starts[span.request_id] = min(starts.get(span.request_id, span.token_start),
-                                          span.token_start)
+            starts[span.request_id] = min(
+                starts.get(span.request_id, span.token_start), span.token_start
+            )
         slots = []
         positions = []
         for request_id, start in starts.items():
@@ -157,10 +156,7 @@ class LoopModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output, dummy_run):
         step = loop_execution.get()
-        if (
-            dummy_run or step is None or not step.compact_core
-            or not step.explicit_positions
-        ):
+        if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
             return super().gather_batch_req_state(scheduler_output, dummy_run)
 
         model_state = getattr(self, "model_state", None)
@@ -180,10 +176,17 @@ class LoopModelRunner(GPUModelRunner):
             # native one-row-per-request layout.
             step.ordered = tuple(sorted(step.spans, key=lambda span: span.token_count))
         else:
-            step.ordered = tuple(sorted(step.spans, key=lambda span: (
-                span.depth, span.last_core, span.token_count != self.decode_query_len,
-                span.token_count,
-            )))
+            step.ordered = tuple(
+                sorted(
+                    step.spans,
+                    key=lambda span: (
+                        span.depth,
+                        span.last_core,
+                        span.token_count != self.decode_query_len,
+                        span.token_count,
+                    ),
+                )
+            )
         req_ids = [span.request_id for span in step.ordered]
         states = self.req_states
         mapping = np.asarray([states.req_id_to_index[req_id] for req_id in req_ids], dtype=np.intp)
@@ -222,14 +225,17 @@ class LoopModelRunner(GPUModelRunner):
             native_rows = step.packed_core and len(step.ordered) == len(
                 scheduler_output.num_scheduled_tokens
             )
-            positions = None if native_rows else np.asarray(
-                [span.token_start for span in step.ordered], dtype=np.int32
+            positions = (
+                None
+                if native_rows
+                else np.asarray([span.token_start for span in step.ordered], dtype=np.int32)
             )
             real_tokens = batch_req_state.num_tokens
             graphs = self._loop_graphs
             width = (
                 graphs.padded_compact_size(real_tokens, step.packed_core)
-                if graphs is not None else None
+                if graphs is not None
+                else None
             )
             mode = CUDAGraphMode.NONE if width is None else CUDAGraphMode.PIECEWISE
             if width is not None:
@@ -558,11 +564,12 @@ class LoopModelRunner(GPUModelRunner):
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
         mixed_prefill = (
-            op is LoopOp.CORE and contains_prefill and self._prefill_pipeline
-            and mixed_depth
+            op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth
         )
         mixed_decode = (
-            op is LoopOp.CORE and not contains_prefill and mixed_depth
+            op is LoopOp.CORE
+            and not contains_prefill
+            and mixed_depth
             and getattr(self, "_cross_depth_decode", False)
             and all(
                 span.token_count == 1 and not span.check_exit for span in scheduler_output.spans
@@ -574,9 +581,7 @@ class LoopModelRunner(GPUModelRunner):
         compact_core = (
             op is LoopOp.CORE
             and mixed_depth
-            and (mixed_prefill or mixed_decode or (
-                self._mixed_core and self._compact_mixed_core
-            ))
+            and (mixed_prefill or mixed_decode or (self._mixed_core and self._compact_mixed_core))
             and getattr(self.model, "rlt_partition_core_variants", False)
             and self.parallel_config.tensor_parallel_size == 1
             and self.vllm_config.kv_transfer_config is None
@@ -585,8 +590,10 @@ class LoopModelRunner(GPUModelRunner):
             and self.fast_prefill is None
             and not scheduler_output.scheduled_spec_decode_tokens
             and self._supports_input_layout(scheduler_output.spans)
-            and (mixed_prefill or len(scheduler_output.num_scheduled_tokens)
-                 == len(scheduler_output.spans))
+            and (
+                mixed_prefill
+                or len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
+            )
         )
         pack_core = self._mixed_core or (self._packed_prefill and contains_prefill)
         if (
@@ -677,8 +684,10 @@ class LoopModelRunner(GPUModelRunner):
             step = LoopExecution(
                 op, tuple(spans), self._loop_states, self._draft_states, self._loop_graphs
             )
-            step.explicit_positions = mixed_prefill or (compact_core and mixed_decode) or any(
-                span.explicit_position for span in spans
+            step.explicit_positions = (
+                mixed_prefill
+                or (compact_core and mixed_decode)
+                or any(span.explicit_position for span in spans)
             )
             step.context_limit = getattr(self, "max_model_len", None)
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe

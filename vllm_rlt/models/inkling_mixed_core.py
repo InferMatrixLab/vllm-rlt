@@ -289,6 +289,7 @@ class _PackedCoreExecution:
             return tensor
         return tensor.index_select(-2, indices)
 
+
 _compact_core_execution = ContextVar("compact_core_execution", default=None)
 
 
@@ -301,19 +302,32 @@ def _prepare_packed_qkv(model, i, execution, qkv, inputs=None):
     if execution.later_rows is not None:
         bank = execution.bank
         execution.messages = attn_res(
-            bank[:1], bank[1], None,
-            model.message_queries[i - model.loop_core.start], None, 0.0, True,
+            bank[:1],
+            bank[1],
+            None,
+            model.message_queries[i - model.loop_core.start],
+            None,
+            0.0,
+            True,
         )
-        later = execution.later_inputs if inputs is None else execution.rows(
-            inputs, execution.later_rows
+        later = (
+            execution.later_inputs
+            if inputs is None
+            else execution.rows(inputs, execution.later_rows)
         )
         weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
         mixed = layer.blend(
             slice(0, 3), later.expand(3, -1, -1), execution.messages[:3], weights, norm.eps
         )
     pack_core_inputs(
-        qkv, first, mixed, execution.row_routes, live, norm,
-        normalize_first=inputs is not None, first_is_full=inputs is not None,
+        qkv,
+        first,
+        mixed,
+        execution.row_routes,
+        live,
+        norm,
+        normalize_first=inputs is not None,
+        first_is_full=inputs is not None,
     )
 
 
@@ -367,10 +381,17 @@ def _attend(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic):
         attn, metadata = execution.metadata[i - model.loop_core.start]
         with _attention_metadata(metadata):
             attn._attention(
-                execution.positions, q[:live], r[:live], gate[:live], sinks[:live],
-                k[:live], v[:live], None if k_dynamic is None else k_dynamic[:live],
+                execution.positions,
+                q[:live],
+                r[:live],
+                gate[:live],
+                sinks[:live],
+                k[:live],
+                v[:live],
+                None if k_dynamic is None else k_dynamic[:live],
                 None if v_dynamic is None else v_dynamic[:live],
-                None if layer.is_local else tau, out[:live],
+                None if layer.is_local else tau,
+                out[:live],
             )
         out[live:].zero_()
         return
@@ -411,21 +432,35 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
         norm = layer.mlp_norm
         with _attention_metadata(metadata):
             mixed = layer.attn_sconv.conv_mix(
-                projected[:live], execution.positions, execution.attention,
-                stack[: blocks + first], None if first else partial,
-                model.attn_res.mlp_queries[i], None if execution.later_rows is not None else norm,
+                projected[:live],
+                execution.positions,
+                execution.attention,
+                stack[: blocks + first],
+                None if first else partial,
+                model.attn_res.mlp_queries[i],
+                None if execution.later_rows is not None else norm,
                 owner=attn.conv_states[0],
             )
         later_inputs = (
             layer.blend(
-                slice(3, 4), execution.rows(mixed, execution.later_rows), execution.messages[3:],
-                norm.weight, norm.eps,
+                slice(3, 4),
+                execution.rows(mixed, execution.later_rows),
+                execution.messages[3:],
+                norm.weight,
+                norm.eps,
             )
-            if execution.later_rows is not None else None
+            if execution.later_rows is not None
+            else None
         )
         pack_core_inputs(
-            mlp_inputs.unsqueeze(0), mixed, later_inputs, execution.row_routes, live, norm,
-            normalize_first=later_inputs is not None, first_is_full=True,
+            mlp_inputs.unsqueeze(0),
+            mixed,
+            later_inputs,
+            execution.row_routes,
+            live,
+            norm,
+            normalize_first=later_inputs is not None,
+            first_is_full=True,
         )
         return
     assert execution.messages is not None
@@ -466,10 +501,15 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
         attn, metadata = execution.metadata[i - model.loop_core.start]
         with _attention_metadata(metadata):
             inputs = layer.mlp_sconv.conv_mix(
-                mlp_out[: execution.positions.numel()], execution.positions, stack[next_blocks],
-                stack[:next_blocks], None, model.attn_res.attn_queries[i],
+                mlp_out[: execution.positions.numel()],
+                execution.positions,
+                stack[next_blocks],
+                stack[:next_blocks],
+                None,
+                model.attn_res.attn_queries[i],
                 model.layers[following].attn_norm if last_layer else None,
-                addend=execution.attention, residual=None if first else partial,
+                addend=execution.attention,
+                residual=None if first else partial,
                 owner=attn.conv_states[0],
             )
         execution.blocks = next_blocks
@@ -535,7 +575,8 @@ def _run_compact_core(model, step, positions, execution):
         if not graph:
             width, hidden = positions.numel(), execution.stack.shape[-1]
             run_compact_layers(
-                model, execution.stack.new_empty((3, width, hidden)),
+                model,
+                execution.stack.new_empty((3, width, hidden)),
                 execution.stack.new_empty((width, hidden)),
             )
     finally:
@@ -574,11 +615,11 @@ def _execute_packed_core(adapter, step, positions, tau):
         None if tau is None else tau[:live],
         stack,
         first.num_blocks,
-        rows[:len(later_rows)] if later_rows else None,
+        rows[: len(later_rows)] if later_rows else None,
         torch.cat(first_inputs, dim=1) if first_inputs else None,
         torch.cat(later_inputs, dim=1) if later_inputs else None,
         torch.cat(banks, dim=1) if banks else None,
-        rows[len(later_rows):],
+        rows[len(later_rows) :],
     )
     _run_compact_core(adapter.model, step, positions, execution)
     if pool is not None:

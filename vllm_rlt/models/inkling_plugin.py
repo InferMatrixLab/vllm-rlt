@@ -708,9 +708,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             zero_storage = self._state_padding = {}
         return _InklingState.concatenate(
             [
-                item.rows(copy=len(states) == 1)
-                if isinstance(item, _InklingStateSlot)
-                else item
+                item.rows(copy=len(states) == 1) if isinstance(item, _InklingStateSlot) else item
                 for item in states
             ],
             step.padded_tokens,
@@ -752,7 +750,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             if not terminal:
                 previous = (
                     torch.cat([states[index].inputs for index in indices], dim=1)
-                    if reuse_inputs else None
+                    if reuse_inputs
+                    else None
                 )
                 self._continue_core(source, previous)
             pool.store(

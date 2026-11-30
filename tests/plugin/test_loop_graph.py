@@ -249,7 +249,8 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
 
 @pytest.mark.parametrize("explicit_positions", (False, True))
 def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
-    monkeypatch, explicit_positions,
+    monkeypatch,
+    explicit_positions,
 ):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
@@ -555,8 +556,7 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
     from vllm_rlt.worker.loop_model_runner import LoopModelRunner
     from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
-    spans = (LoopSpan("prompt", 0, 4, 1, prefill=True),
-             LoopSpan("prompt", 4, 4, 0, prefill=True))
+    spans = (LoopSpan("prompt", 0, 4, 1, prefill=True), LoopSpan("prompt", 4, 4, 0, prefill=True))
     runner = object.__new__(LoopModelRunner)
     runner._loop_graphs = runner._prepared_batch = None
     runner.model_state = SimpleNamespace(can_pack_core=lambda: packed)
@@ -590,7 +590,8 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
 
 
 @pytest.mark.parametrize(
-    ("explicit_positions", "prefill"), ((False, True), (True, True), (True, False)),
+    ("explicit_positions", "prefill"),
+    ((False, True), (True, True), (True, False)),
 )
 def test_graph_padding_preserves_actual_token_positions(monkeypatch, explicit_positions, prefill):
     pytest.importorskip("vllm")
@@ -776,8 +777,10 @@ def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch, compact
     runner._decode_state_slots = runner._trace_steps = False
     runner._compact_mixed_core = compact
     monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: True)
-    spans = (LoopSpan("decode", 24, 1, 1, last_core=True),
-             LoopSpan("prompt", 0, 8, 1, prefill=True))
+    spans = (
+        LoopSpan("decode", 24, 1, 1, last_core=True),
+        LoopSpan("prompt", 0, 8, 1, prefill=True),
+    )
     submitted = []
 
     def submit(output):
@@ -820,9 +823,7 @@ def test_packed_core_inputs_blend_dtypes_and_zero_capture_padding():
     norm = SimpleNamespace(weight=weight, eps=1e-6)
     out = torch.empty((3, width, hidden), device="cuda", dtype=torch.bfloat16)
 
-    pack_core_inputs(
-        out, first, later, routes, 3, norm, normalize_first=True, first_is_full=False
-    )
+    pack_core_inputs(out, first, later, routes, 3, norm, normalize_first=True, first_is_full=False)
 
     first_expected = rms_norm(first[0], weight[0], norm.eps, torch.bfloat16)
     torch.testing.assert_close(out[:, 0], first_expected[0].expand(3, -1), rtol=1 / 128, atol=0)
@@ -890,8 +891,12 @@ def test_live_core_routes_reuse_kernel_across_batch_shapes():
             (ti, inputs[:, coda_rows]),
         ):
             assert torch.equal(actual, expected)
-        for padding in (cstack[:2, continuing:], cp[continuing:],
-                        ci[:, continuing:], bank[:, continuing:]):
+        for padding in (
+            cstack[:2, continuing:],
+            cp[continuing:],
+            ci[:, continuing:],
+            bank[:, continuing:],
+        ):
             assert torch.count_nonzero(padding).item() == 0
 
 
@@ -907,9 +912,12 @@ def test_mixed_core_retains_owned_rows_from_a_decode_slot():
     backing = _InklingState(rows, rows[0], rows[:1], rows[1:2], 0, 2)
     prefill = backing.rows(0, 2)
     spans = (LoopSpan("decode", 8, 1, 1), LoopSpan("prompt", 0, 2, 0, prefill=True))
-    step = SimpleNamespace(state={
-        "decode": {8: _InklingStateSlot(backing, 2)}, "prompt": {0: prefill},
-    })
+    step = SimpleNamespace(
+        state={
+            "decode": {8: _InklingStateSlot(backing, 2)},
+            "prompt": {0: prefill},
+        }
+    )
 
     decode, prompt = LoopInklingForConditionalGeneration._pop_core_states(step, spans)
     rows.zero_()
@@ -951,11 +959,14 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
     scheduler_state = {}
     slots = (2, 0, 3, 1)
     spans = (
-        LoopSpan("a", 8, 1, 1, last_core=True), LoopSpan("b", 11, 1, 0),
-        LoopSpan("c", 7, 1, 1), LoopSpan("d", 13, 1, 2, last_core=True),
+        LoopSpan("a", 8, 1, 1, last_core=True),
+        LoopSpan("b", 11, 1, 0),
+        LoopSpan("c", 7, 1, 1),
+        LoopSpan("d", 13, 1, 2, last_core=True),
     )
     step = SimpleNamespace(
-        ordered=spans, state=scheduler_state,
+        ordered=spans,
+        state=scheduler_state,
         prepared_batch=SimpleNamespace(
             rows=tuple((span.request_id, slot) for span, slot in zip(spans, slots, strict=True)),
             inputs=SimpleNamespace(idx_mapping=torch.tensor(slots)),
@@ -965,10 +976,11 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
     execution = SimpleNamespace(stack=stack, blocks=2, coda_inputs=stack[:1] + 100)
     states = []
     for index, span in enumerate(spans):
-        row = stack[:, index:index + 1]
+        row = stack[:, index : index + 1]
         states.append(state_cls(row, row[0], row[:1] + 20, row[1:2] if span.depth else None, 0, 0))
     monkeypatch.setattr(
-        inkling_plugin, "async_tensor_h2d",
+        inkling_plugin,
+        "async_tensor_h2d",
         lambda values, *, device, dtype: torch.tensor(values, device=device, dtype=dtype),
     )
 
@@ -980,7 +992,11 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
     pool = inkling_plugin._InklingDecodeStatePool(4)
     adapter = SimpleNamespace(_continue_core=continue_core)
     inkling_plugin.LoopInklingForConditionalGeneration._store_packed_decode(
-        adapter, step, pool, states, execution,
+        adapter,
+        step,
+        pool,
+        states,
+        execution,
     )
     for span, slot, expected in zip(spans, slots, (100, 1, 22, 103), strict=True):
         stored = scheduler_state[span.request_id][span.token_start]
