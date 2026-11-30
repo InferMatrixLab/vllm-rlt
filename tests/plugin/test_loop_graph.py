@@ -831,6 +831,70 @@ def test_packed_core_inputs_blend_dtypes_and_zero_capture_padding():
     assert torch.count_nonzero(out[:, 3:]).item() == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
+def test_live_core_routes_reuse_kernel_across_batch_shapes():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling_core_routes import CoreRoutes, _route_live_rows, route_live_rows
+
+    hidden = 2304
+    generator = torch.Generator(device="cuda").manual_seed(413)
+    cache = _route_live_rows.device_caches[torch.cuda.current_device()][0]
+    keys = None
+    for stride, continuing, terminal, width in (
+        (36_864, 2, 2, 3),
+        (147_456, 1, 15, 16),
+        (1_769_472, 16, 1, 16),
+        (147_456, 16, 16, 32),
+    ):
+        rows = continuing + terminal
+        order = sorted(range(rows), key=lambda row: row % 2)
+        core_rows, coda_rows = sorted(order[:continuing]), sorted(order[continuing:])
+        offsets = [None] * rows
+        for lane, indices in enumerate((core_rows, coda_rows)):
+            for destination, source in enumerate(indices):
+                offsets[source] = (source, destination, lane)
+        routes = CoreRoutes(
+            ([], []),
+            (continuing, terminal),
+            torch.tensor(offsets, device="cuda", dtype=torch.int32).flatten(),
+        )
+        reference = torch.randn((3, rows, hidden), device="cuda", generator=generator).bfloat16()
+
+        def pitched(values):
+            return torch.empty_strided(
+                values.shape, (stride, hidden, 1), device="cuda", dtype=values.dtype
+            ).copy_(values)
+
+        stack = pitched(reference)
+        previous = pitched(-reference[:2])
+        inputs = pitched(reference[:2])
+        state = SimpleNamespace(
+            stack=stack, prelude=reference[2], inputs=previous, bank=True, prelude_blocks=1
+        )
+        seq_idx = torch.arange(rows, device="cuda", dtype=torch.int32)
+        cstack, cp, ci, bank, tstack, tp, ti = route_live_rows(
+            state, 2, inputs, routes, seq_idx, width
+        )
+        if keys is None:
+            keys = set(cache)
+        assert set(cache) == keys
+
+        for actual, expected in (
+            (cstack[0, :continuing], stack[0, core_rows]),
+            (cstack[1, :continuing], state.prelude[core_rows]),
+            (cp[:continuing], state.prelude[core_rows]),
+            (ci[:, :continuing], previous[:, core_rows]),
+            (bank[0, :continuing], stack[2, core_rows]),
+            (tstack, stack[:, coda_rows]),
+            (tp, state.prelude[coda_rows]),
+            (ti, inputs[:, coda_rows]),
+        ):
+            assert torch.equal(actual, expected)
+        for padding in (cstack[:2, continuing:], cp[continuing:],
+                        ci[:, continuing:], bank[:, continuing:]):
+            assert torch.count_nonzero(padding).item() == 0
+
+
 def test_mixed_core_retains_owned_rows_from_a_decode_slot():
     pytest.importorskip("vllm")
     from vllm_rlt.models.inkling_plugin import (
