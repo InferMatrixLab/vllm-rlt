@@ -414,10 +414,8 @@ def test_graph_input_layout_ignores_only_singleton_strides():
     assert _graph_input_layout(torch.empty(1, 1, 32)[:, :, ::2]) != _graph_input_layout(captured)
 
 
-@pytest.mark.parametrize(("variable", "targets"), ((True, (3, 1, 2)), (False, (3,))))
-def test_warmup_uses_separate_native_buckets_and_all_legal_decode_targets(
-    monkeypatch, variable, targets
-):
+@pytest.mark.parametrize("variable", (True, False))
+def test_warmup_uses_one_core_per_depth_in_separate_native_buckets(monkeypatch, variable):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
@@ -437,9 +435,9 @@ def test_warmup_uses_separate_native_buckets_and_all_legal_decode_targets(
     graphs = LoopCudaGraphs(config, CUDAGraphMode.FULL_AND_PIECEWISE)
     shapes = []
 
-    def warm_shape(runner, requests, tokens, prefill, loop_targets):
-        shapes.append((requests, tokens, prefill, loop_targets))
-        entries = max(loop_targets) + 1 + len(loop_targets)
+    def warm_shape(runner, requests, tokens, prefill, num_loops):
+        shapes.append((requests, tokens, prefill, num_loops))
+        entries = 5
         if not prefill and tokens == 4:
             entries -= 1  # An incomplete bucket must not be used for FULL padding.
         mode = CUDAGraphMode.PIECEWISE if prefill else CUDAGraphMode.FULL
@@ -449,10 +447,10 @@ def test_warmup_uses_separate_native_buckets_and_all_legal_decode_targets(
     monkeypatch.setattr(graphs, "_warm_shape", warm_shape)
     graphs.warmup(object(), LoopLayout(3, True, True, variable))
 
-    assert shapes == [(n, n, False, targets) for n in (6, 4, 2, 1)] + [
-        (2, 128, True, (3,)),
-        (1, 64, True, (3,)),
-        (1, 1, True, (3,)),
+    assert shapes == [(n, n, False, 3) for n in (6, 4, 2, 1)] + [
+        (2, 128, True, 3),
+        (1, 64, True, 3),
+        (1, 1, True, 3),
     ]
     assert graphs.full_decode_sizes == (1, 2, 6)
     assert graphs.padded_decode_size(3) == 6
@@ -501,7 +499,7 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
     graphs.config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
     calls = []
 
-    graphs._warm_shape(runner, 2, 11, True, (2,))
+    graphs._warm_shape(runner, 2, 11, True, 2)
 
     assert calls == [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CORE, LoopOp.CODA]
 
@@ -1100,6 +1098,31 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
     assert attention[1].tolist() == [[5, 8, 9, -1]]
     assert runner.prepare_attn(batch) is attention
     assert len(calls) == 1
+
+
+def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.models.inkling_plugin import LoopInklingModelState
+
+    relative = object.__new__(Inkling2AttentionMetadataBuilder)
+    relative.aot_schedule = True
+    other = SimpleNamespace(aot_schedule=True)
+    groups = [[SimpleNamespace(metadata_builders=[relative, other])]]
+    seen = []
+
+    def prepare(self, *args):
+        seen.append((args[6], relative.aot_schedule, other.aot_schedule))
+        return {}
+
+    monkeypatch.setattr(DefaultModelState, "prepare_attn", prepare)
+    model_state = object.__new__(LoopInklingModelState)
+    for for_capture in (True, False):
+        model_state.prepare_attn(None, None, None, None, groups, None, for_capture=for_capture)
+
+    assert seen == [(True, False, True), (False, False, True)]
 
 
 def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
