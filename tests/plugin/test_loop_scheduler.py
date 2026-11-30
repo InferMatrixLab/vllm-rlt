@@ -31,13 +31,17 @@ def scheduler_factory():
         split_prefill_coda=False,
         merge_decode_core=False,
         decode_graph_sizes=(),
+        prefill_graph_sizes=(4, 8, 16),
         max_num_seqs=4,
         max_num_batched_tokens=16,
         additional_config=None,
         kv_cache_config=None,
     ):
         text = SimpleNamespace(
-            model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True},
+            model_type="inkling2_model",
+            num_loop_passes=3,
+            num_hidden_layers=24,
+            loop_config={"is_varloop": True, "core_start": 6, "core_end": 18},
             loop_share_cache=shared_kv,
         )
         if ouro:
@@ -64,7 +68,7 @@ def scheduler_factory():
             compilation_config=SimpleNamespace(
                 cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
                 decode_cudagraph_capture_request_sizes=decode_graph_sizes,
-                prefill_cudagraph_capture_token_sizes=(4, 8, 16),
+                prefill_cudagraph_capture_token_sizes=prefill_graph_sizes,
                 max_cudagraph_capture_size=max(decode_graph_sizes, default=0),
                 max_decode_cudagraph_capture_tokens=None,
             ),
@@ -593,6 +597,108 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(scheduler
         assert plan.op is LoopOp.CORE and set(plan.num_scheduled_tokens) == {"b", "c"}
     else:
         assert plan.op is LoopOp.CODA and set(plan.num_scheduled_tokens) == set(waiting)
+
+
+@pytest.mark.parametrize(
+    ("prefill_graph_sizes", "blocked_prompt", "expected"),
+    (
+        ((4, 8, 16), False, {"prompt": 8}),
+        ((4, 8, 10, 16), False, {"left": 1, "right": 1, "prompt": 8}),
+        ((4, 8, 16), True, {"left": 1, "right": 1}),
+    ),
+)
+def test_prompt_prelude_accounts_for_bucket_padding(
+    scheduler_factory, monkeypatch, prefill_graph_sizes, blocked_prompt, expected,
+):
+    scheduler = scheduler_factory(
+        decode_graph_sizes=(1, 2, 4), prefill_graph_sizes=prefill_graph_sizes,
+    )
+    for name in ("left", "right"):
+        scheduler.add_request(request(name))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    scheduler.add_request(request("prompt", prompt=[9] * 8))
+    if blocked_prompt:
+        allocate = scheduler.kv.allocate_slots
+
+        def hold_prompt(req, *args, **kwargs):
+            if req.request_id == "prompt":
+                return None
+            return allocate(req, *args, **kwargs)
+
+        monkeypatch.setattr(scheduler.kv, "allocate_slots", hold_prompt)
+
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE
+    assert plan.num_scheduled_tokens == expected
+    if expected == {"prompt": 8}:
+        complete(scheduler, plan)
+        next_plan = scheduler.schedule()
+        assert next_plan.op is LoopOp.PRELUDE
+        assert next_plan.num_scheduled_tokens == {"left": 1, "right": 1}
+
+
+def test_open_long_chunk_advances_before_new_prelude_and_after_ready_coda(scheduler_factory):
+    scheduler = scheduler_factory(long_prefill_token_threshold=12)
+    scheduler.add_request(request("decode", loops=1))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    scheduler.add_request(request("long", prompt=[3] * 13))
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE
+    assert set(plan.num_scheduled_tokens) == {"decode", "long"}
+    complete(scheduler, plan)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE
+    assert {span.request_id for span in plan.spans} == {"decode", "long"}
+    complete(scheduler, plan)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CODA
+    assert plan.num_scheduled_tokens == {"decode": 1}
+    complete(scheduler, plan)
+
+    scheduler.add_request(request("new", prompt=[5] * 8))
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE
+    assert {span.request_id for span in plan.spans} == {"long"}
+
+
+@pytest.mark.parametrize(
+    ("targets", "waiting_prompt", "expected"),
+    (
+        ((1, 1, 1, 1, 3), False, LoopOp.CODA),
+        ((1, 1, 1, 3), False, LoopOp.CORE),
+        ((1, 1, 3, 3), False, LoopOp.CORE),
+        ((1, 1, 1, 1, 3), True, LoopOp.CORE),
+    ),
+)
+def test_partial_coda_prices_shallow_and_deep_cohorts(
+    scheduler_factory, targets, waiting_prompt, expected,
+):
+    scheduler = scheduler_factory(
+        additional_config={"rlt_mixed_core": True},
+        decode_graph_sizes=(1, 2, 4, 8),
+        max_num_seqs=8,
+    )
+    names = "abcde"[:len(targets)]
+    for name, depth in zip(names, targets, strict=True):
+        scheduler.add_request(request(name, loops=depth))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    for name, depth in zip(names, targets, strict=True):
+        work = scheduler._reserve_span(scheduler._states[name], 1, [])
+        work.next_op = LoopOp.CODA if depth == 1 else LoopOp.CORE
+        work.next_depth = depth - 1
+    if waiting_prompt:
+        scheduler.max_num_active_seqs = len(names)
+        scheduler.add_request(request("waiting", prompt=[9] * 8))
+    plan = scheduler.schedule()
+    assert plan.op is expected
+    assert set(plan.num_scheduled_tokens) == {
+        name for name, depth in zip(names, targets, strict=True)
+        if (depth == 1) == (expected is LoopOp.CODA)
+    }
 
 
 def test_ready_decode_prelude_can_refill_partial_core(scheduler_factory):

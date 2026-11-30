@@ -8,11 +8,7 @@ from functools import partial
 import torch
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
-from vllm.config.compilation import (
-    CUDAGraphMode,
-    decode_cudagraph_capture_max_tokens,
-    decode_cudagraph_capture_shapes,
-)
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
@@ -23,6 +19,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
+from vllm_rlt.config import loop_capture_sizes
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
 
@@ -326,32 +323,7 @@ class LoopCudaGraphs:
     def __init__(self, config, mode):
         self.config = config
         self.mode = mode
-        compilation = config.compilation_config
-        scheduler = config.scheduler_config
-        prefill_limit = min(
-            scheduler.max_num_batched_tokens,
-            scheduler.max_num_seqs * config.model_config.max_model_len,
-        )
-        prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
-        self.prefill_sizes = tuple(
-            size
-            for size in prefill_sizes
-            if mode.mixed_mode() is CUDAGraphMode.PIECEWISE and 0 < size <= prefill_limit
-        )
-        decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
-        if mode.decode_mode() is CUDAGraphMode.FULL:
-            self.decode_sizes = tuple(
-                requests
-                for requests, _ in decode_cudagraph_capture_shapes(
-                    compilation.decode_cudagraph_capture_request_sizes or (),
-                    {1: decode_limit},
-                    decode_cudagraph_capture_max_tokens(compilation),
-                )
-            )
-        elif mode.decode_mode() is CUDAGraphMode.PIECEWISE:
-            self.decode_sizes = tuple(size for size in prefill_sizes if 0 < size <= decode_limit)
-        else:
-            self.decode_sizes = ()
+        self.prefill_sizes, self.decode_sizes = loop_capture_sizes(config, mode)
         self.sizes = frozenset(self.prefill_sizes + self.decode_sizes)
         self.entries = {}
         self.compact_core_graphs = {}

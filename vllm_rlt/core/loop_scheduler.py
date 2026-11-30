@@ -1,5 +1,6 @@
 """Schedule one loop operation using vLLM's request and KV interfaces."""
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -19,6 +20,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
+    loop_capture_sizes,
     supports_cross_depth_decode,
     supports_prefill_pipeline,
 )
@@ -142,6 +144,15 @@ class LoopScheduler(SchedulerInterface):
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = supports_cross_depth_decode(vllm_config, options)
         self._unified_coda = options.unified_coda and self._mixed_prefill_core
+        self._prefill_graph_sizes, self._decode_graph_sizes = (), ()
+        if self._mixed_prefill_core and not vllm_config.cache_config.enable_prefix_caching:
+            self._prefill_graph_sizes, self._decode_graph_sizes = loop_capture_sizes(
+                vllm_config, vllm_config.compilation_config.cudagraph_mode
+            )
+        if self._cross_depth_decode:
+            text = vllm_config.model_config.hf_text_config
+            self._core_layers = text.loop_config["core_end"] - text.loop_config["core_start"]
+            self._boundary_layers = text.num_hidden_layers - self._core_layers
         if self.decode_pipeline and (
             not self.self_speculation
             or not config.async_scheduling
@@ -536,9 +547,18 @@ class LoopScheduler(SchedulerInterface):
         if core is None:
             return first
 
+        if first.op is LoopOp.PRELUDE and self._prefer_open_prompt_core(first, core):
+            return core
+
         if first.op is LoopOp.CODA and self._unified_coda:
             if self._priority_policy and (
                 core.work[0].state.request.priority > first.work[0].state.request.priority
+            ):
+                return first
+            if (
+                self._cross_depth_decode
+                and LoopOp.PRELUDE not in by_op
+                and self._prefer_ready_coda(first, core)
             ):
                 return first
             if (core.full and not core.work[0].prefill) or (
@@ -547,12 +567,32 @@ class LoopScheduler(SchedulerInterface):
                 return core
         elif first.op is LoopOp.CORE and not core.full:
             prelude = by_op.get(LoopOp.PRELUDE)
-            if prelude is not None and prelude.work[0].rank[0] == 4 and (
-                not self._priority_policy
-                or prelude.work[0].state.request.priority <= core.work[0].state.request.priority
+            if (
+                prelude is not None
+                and prelude.work[0].rank[0] == 4
+                and (
+                    not self._priority_policy
+                    or prelude.work[0].state.request.priority <= core.work[0].state.request.priority
+                )
+                and not self._prefer_open_prompt_core(prelude, core)
             ):
                 return prelude
         return first
+
+    def _prefer_open_prompt_core(self, prelude, core):
+        # Progress an existing chunk before admitting another prompt. Holding
+        # a ready decode CODA here would stall the next token behind prefill.
+        if not any(item.prefill and not item.state.spans for item in prelude.work):
+            return False
+        return any(
+            item.prefill
+            and item.state.request.num_prompt_tokens > self.prefill_chunk_size
+            and (
+                not self._priority_policy
+                or item.state.request.priority <= prelude.work[0].state.request.priority
+            )
+            for item in core.work
+        )
 
     def _can_merge_coda(self, coda, core):
         if not all(self._ordinary_decode(item) for item in coda.work):
@@ -569,10 +609,78 @@ class LoopScheduler(SchedulerInterface):
             item.state.request.request_id for item in combined
         }) == len(combined)
 
+    def _prefer_ready_coda(self, coda, core):
+        exits = len(coda.work)
+        rows = (*coda.work, *core.work)
+        capacity = len(rows)
+        if 2 * exits < capacity or capacity > min(self.max_num_seqs, self.max_num_scheduled_tokens):
+            return False
+        if not all(self._ordinary_decode(item) and item.progress.produces_token for item in rows):
+            return False
+        if self._priority_policy and any(item.rank[1] != coda.work[0].rank[1] for item in rows):
+            return False
+
+        depths = [item.progress.depth_limit for item in rows]
+        peak = max(depths)
+        saved = capacity * peak - sum(depths)
+        if saved * self._core_layers <= capacity * self._boundary_layers:
+            return False
+        # Coalesce the boundary if another CORE would add enough exiting rows
+        # to offset the next-token work the current exits can already begin.
+        joining = sum(item.depth + 1 == item.progress.depth_limit for item in core.work)
+        if not joining or joining * (capacity * peak - saved) > exits * exits:
+            return False
+
+        # Separate CODAs add a launch. Demand a reduction in padded row work
+        # from the captured widths before putting the shallow rows ahead.
+        sizes = self._decode_graph_sizes
+        combined = bisect_left(sizes, exits + joining)
+        if combined == len(sizes):
+            return False
+        if sizes[combined] <= sizes[bisect_left(sizes, exits)] + sizes[bisect_left(sizes, joining)]:
+            return False
+        # The layer estimate prices a decode cohort. Opening another token
+        # early while prompts are waiting or in flight can fragment CORE.
+        return not any(
+            state.request.num_computed_tokens < state.request.num_prompt_tokens
+            for state in self._states.values()
+            if not state.request.is_finished()
+        )
+
+    def _prefer_prompt_only_prelude(self, work):
+        if not self._prefill_graph_sizes or not self._decode_graph_sizes:
+            return False
+        prompt_tokens = sum(item.rows for item in work if item.prefill)
+        if not prompt_tokens:
+            return False
+        decode = [item for item in work if not item.prefill]
+        if not decode or any(item.rows != 1 or item.state.entry_skips for item in decode):
+            return False
+        if any(item.progress is not None or item.rank[0] == 0 for item in work):
+            return False
+        if self._priority_policy and any(item.rank[1] > work[0].rank[1] for item in work):
+            return False
+
+        prefill_sizes, decode_sizes = self._prefill_graph_sizes, self._decode_graph_sizes
+        mixed = bisect_left(prefill_sizes, prompt_tokens + len(decode))
+        decode_size = bisect_left(decode_sizes, len(decode))
+        if mixed >= len(prefill_sizes) or decode_size >= len(decode_sizes):
+            return False
+        prompt = bisect_left(prefill_sizes, prompt_tokens)
+        return prefill_sizes[mixed] > prefill_sizes[prompt] + decode_sizes[decode_size]
+
     def _reserve_batch(self, batch, prefill_capacity, failed):
         selected = []
         budget = self.max_num_scheduled_tokens
-        for item in batch.entry_candidates or batch.work:
+        candidates = batch.entry_candidates or batch.work
+        split_prelude = batch.op is LoopOp.PRELUDE and self._prefer_prompt_only_prelude(batch.work)
+        if split_prelude:
+            candidates = [item for item in batch.work if item.prefill] + [
+                item for item in candidates if not item.prefill
+            ]
+        for item in candidates:
+            if split_prelude and not item.prefill and selected and selected[0][1].prefill:
+                break
             if not budget or len(selected) == self.max_num_seqs:
                 break
             state, work = item.state, item.progress
