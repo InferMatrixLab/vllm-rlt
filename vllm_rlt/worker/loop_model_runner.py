@@ -317,7 +317,10 @@ class LoopModelRunner(GPUModelRunner):
             and (prepared.rows == rows and prepared.descriptor == batch_desc)
             and prepared.keep_model_state == (not explicit_positions)
         ):
-            order = {req_id: index for index, req_id in enumerate(prepared.inputs.req_ids)}
+            order = prepared.request_order
+            if order is None:
+                order = {req_id: index for index, req_id in enumerate(prepared.inputs.req_ids)}
+                prepared.request_order = order
             step.ordered = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
             step.prepared_batch = prepared
             return prepared.inputs

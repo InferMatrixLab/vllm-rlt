@@ -12,6 +12,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import CachedRequestData, IterationDetails, NewRequestData
 from vllm.v1.core.sched.utils import check_stop
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.request import RequestStatus
@@ -57,6 +58,8 @@ class _RequestState:
     known_to_worker: bool = False
     in_flight: int = 0
     newly_allocated: tuple[list[int], ...] | None = None
+    allocated_until: int = 0
+    reclaim_at: int = 0
     next_chunk_id: int = 0
     entry_ready_since: int = 0
     entry_skips: int = 0
@@ -158,6 +161,21 @@ class LoopScheduler(SchedulerInterface):
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             log_stats=log_stats,
         )
+        self._kv_page_sizes, self._kv_retention = (), ()
+        if ordinary_tokens and not self.kv.enable_caching:
+            managers = self.kv.coordinator.single_type_managers
+            if all(
+                type(manager) in (FullAttentionManager, SlidingWindowManager)
+                for manager in managers
+            ):
+                self._kv_page_sizes = tuple(sorted({manager.block_size for manager in managers}))
+                self._kv_retention = tuple(
+                    sorted({
+                        (manager.block_size, manager.num_retained_tokens)
+                        for manager in managers
+                        if type(manager) is SlidingWindowManager
+                    })
+                )
         self._states: dict[str, _RequestState] = {}
         self._schedule_step = 0
         self._in_flight: dict[int, tuple[_Submission, ...]] = {}
@@ -736,39 +754,14 @@ class LoopScheduler(SchedulerInterface):
             count = min(count, self.prefill_chunk_size)
         if count < 1:
             return None
-        reserve = start + count - request.num_computed_tokens - hit_count
-        blocks = self.kv.allocate_slots(
-            request,
-            reserve,
-            num_new_computed_tokens=hit_count,
-            new_computed_blocks=hit_blocks,
-            delay_cache_blocks=True,
-        )
-        if (
-            blocks is None
-            and allow_preemption
-            and pending is None
-            and request.status == RequestStatus.RUNNING
-            and self._preempt_for(state, selected)
+        end = start + count
+        if not self._reserve_kv(
+            state, end, hit_count, hit_blocks, selected,
+            allow_preemption=allow_preemption and pending is None,
         ):
-            blocks = self.kv.allocate_slots(
-                request,
-                reserve,
-                num_new_computed_tokens=hit_count,
-                new_computed_blocks=hit_blocks,
-                delay_cache_blocks=True,
-            )
-        if blocks is None:
             return None
-
         request.num_computed_tokens += hit_count
         request.status = RequestStatus.RUNNING
-        new_blocks = blocks.get_block_ids()
-        if state.newly_allocated is not None:
-            new_blocks = tuple(
-                old + new for old, new in zip(state.newly_allocated, new_blocks, strict=True)
-            )
-        state.newly_allocated = new_blocks
         prefill = start < request.num_prompt_tokens or not state.known_to_worker
         params = request.loop_params
         depth_limit = self.layout.num_loops
@@ -793,6 +786,56 @@ class LoopScheduler(SchedulerInterface):
         state.entry_ready_since = 0
         state.entry_skips = 0
         return state.spans[start]
+
+    def _reserve_kv(self, state, end, hit_count, hit_blocks, selected, *, allow_preemption):
+        request = state.request
+        processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
+        if end > state.allocated_until:
+            reserve = end - request.num_computed_tokens - hit_count
+            blocks = self.kv.allocate_slots(
+                request,
+                reserve,
+                num_new_computed_tokens=hit_count,
+                new_computed_blocks=hit_blocks,
+                delay_cache_blocks=True,
+            )
+            if (
+                blocks is None
+                and allow_preemption
+                and request.status == RequestStatus.RUNNING
+                and self._preempt_for(state, selected)
+            ):
+                blocks = self.kv.allocate_slots(
+                    request,
+                    reserve,
+                    num_new_computed_tokens=hit_count,
+                    new_computed_blocks=hit_blocks,
+                    delay_cache_blocks=True,
+                )
+            if blocks is None:
+                return False
+            if self._kv_page_sizes:
+                state.allocated_until = min(end + (-end % size) for size in self._kv_page_sizes)
+            new_blocks = blocks.get_block_ids(allow_none=True)
+            if new_blocks is not None:
+                if state.newly_allocated is not None:
+                    new_blocks = tuple(
+                        old + new
+                        for old, new in zip(state.newly_allocated, new_blocks, strict=True)
+                    )
+                state.newly_allocated = new_blocks
+        elif processed >= state.reclaim_at:
+            # Already allocated pages still cross sliding-window eviction boundaries.
+            self.kv.remove_skipped_blocks(request.request_id, processed, request.num_prompt_tokens)
+        if self._kv_page_sizes and processed >= state.reclaim_at:
+            state.reclaim_at = min(
+                (
+                    reach + (max(0, processed - reach) // size + 1) * size
+                    for size, reach in self._kv_retention
+                ),
+                default=self.max_model_len + 1,
+            )
+        return True
 
     def _preempt_for(self, waiting, selected) -> bool:
         selected_ids = {span.request_id for _, span in selected}
@@ -821,6 +864,9 @@ class LoopScheduler(SchedulerInterface):
             self._finished.add(request.request_id)
         state.known_to_worker = False
         state.spans.clear()
+        state.newly_allocated = None
+        state.allocated_until = 0
+        state.reclaim_at = 0
         state.next_chunk_id = 0
         request.num_computed_tokens = 0
         request.status = RequestStatus.PREEMPTED

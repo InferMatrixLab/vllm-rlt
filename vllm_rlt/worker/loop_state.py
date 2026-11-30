@@ -35,6 +35,7 @@ class PreparedBatch:
     packed_state: PackedLoopState | None = None
     decode_slots_prepared: bool = False
     keep_model_state: bool = True
+    request_order: dict[str, int] | None = field(init=False, default=None)
 
     def unpack_state(self) -> None:
         if self.packed_state is not None:

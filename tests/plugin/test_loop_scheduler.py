@@ -34,6 +34,7 @@ def scheduler_factory():
         max_num_seqs=4,
         max_num_batched_tokens=16,
         additional_config=None,
+        kv_cache_config=None,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True},
@@ -77,10 +78,12 @@ def scheduler_factory():
                 **(additional_config or {}),
             },
         )
-        spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+        if kv_cache_config is None:
+            spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+            group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+            kv_cache_config = KVCacheConfig(64, [], [group])
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
+        return scheduler_cls(config, kv_cache_config, None, 4, 4)
 
     return make
 
@@ -157,6 +160,58 @@ def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(sche
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CORE and plan.spans[0].last_core
     assert not plan.spans[0].prefill
+
+
+def test_page_reservation_reuses_slots_and_preserves_sliding_window_evictions(scheduler_factory):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    groups = [
+        KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)}),
+        KVCacheGroup.from_layers(
+            {"swa": SlidingWindowManager.layer_config(spec, sliding_window=3)}
+        ),
+    ]
+
+    def run(reuse):
+        scheduler = scheduler_factory(
+            async_scheduling=True, kv_cache_config=KVCacheConfig(64, [], groups)
+        )
+        if not reuse:
+            scheduler._kv_page_sizes = ()
+        req = request("decode", loops=1, max_tokens=14)
+        scheduler.add_request(req)
+        attempts = 0
+        allocate = scheduler.kv.allocate_slots
+
+        def count_allocations(*args, **kwargs):
+            nonlocal attempts
+            attempts += 1
+            return allocate(*args, **kwargs)
+
+        scheduler.kv.allocate_slots = count_allocations
+        trace = []
+        for _ in range(64):
+            plan = scheduler.schedule()
+            assert plan.spans
+            trace.append(
+                (
+                    plan.op,
+                    scheduler.kv.get_block_ids(req.request_id),
+                    scheduler.kv.block_pool.get_num_free_blocks(),
+                )
+            )
+            complete(scheduler, plan)
+            if req.is_finished():
+                break
+        assert req.num_output_tokens == 14
+        return attempts, trace
+
+    fast_attempts, fast_trace = run(True)
+    native_attempts, native_trace = run(False)
+    assert fast_trace == native_trace
+    assert fast_attempts < native_attempts
 
 
 def test_a_core_batch_can_include_multiple_depths(scheduler_factory):
