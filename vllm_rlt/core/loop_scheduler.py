@@ -161,6 +161,7 @@ class LoopScheduler(SchedulerInterface):
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             log_stats=log_stats,
         )
+        self._needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         self._kv_page_sizes, self._kv_retention = (), ()
         if ordinary_tokens and not self.kv.enable_caching:
             managers = self.kv.coordinator.single_type_managers
@@ -239,13 +240,38 @@ class LoopScheduler(SchedulerInterface):
         capacity = self._prefill_capacity()
         ready = self._ready_work(throttle_prefills, capacity)
         selected, selected_op = [], None
-        failed = set()
+        failed: dict[str, _RequestState] = {}
         for batch in self._batches(ready, capacity):
             selected = self._reserve_batch(batch, capacity, failed)
             if selected:
                 selected_op = batch.op
                 self._remember_skips(ready, selected, failed)
                 break
+
+        if not selected and failed and not self._in_flight:
+            # All eligible batches failed. Prefer a running request because
+            # freeing its pages may let the remaining requests advance.
+            blocked = next(
+                (
+                    state for state in failed.values()
+                    if state.request.status == RequestStatus.RUNNING
+                ),
+                next(iter(failed.values())),
+            )
+            request = blocked.request
+            request.status = RequestStatus.FINISHED_ERROR
+            self._rejected_by_client[request.client_index].append(
+                EngineCoreOutput(
+                    request.request_id,
+                    [],
+                    finish_reason=FinishReason.ERROR,
+                    error=RequestError(
+                        code="kv_cache_exhausted",
+                        message="Insufficient KV cache to advance the request.",
+                    ),
+                )
+            )
+            self._release_finished(blocked)
 
         output = (
             LoopSchedulerOutput.for_step(selected_op, (span for _, span in selected))
@@ -291,6 +317,8 @@ class LoopScheduler(SchedulerInterface):
             submissions.append(_Submission(state, work, span, advanced))
         if submissions:
             self._in_flight[id(output)] = tuple(submissions)
+            if self._needs_kv_cache_zeroing:
+                output.new_block_ids_to_zero = self.kv.take_new_block_ids() or None
         output.iteration_details = IterationDetails(
             num_prefill_requests=context_requests,
             num_prefill_tokens=context_tokens,
@@ -374,7 +402,7 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         last = next(reversed(state.spans.values()), None)
         start = request.num_computed_tokens if last is None else last.start + last.count
-        prefill = start < request.num_prompt_tokens or not state.known_to_worker
+        prefill = start < request.num_prompt_tokens
         available = request.num_tokens - start
         pipeline_entry = (
             not prefill and self.decode_pipeline and len(state.spans) == 1
@@ -383,9 +411,13 @@ class LoopScheduler(SchedulerInterface):
         )
         if not prefill and (self._pending_coda(state) is not None or pipeline_entry):
             available = 1
-        rows = min(available, self.max_num_scheduled_tokens)
-        if prefill:
-            rows = min(rows, self.prefill_chunk_size, prefill_capacity)
+        rows = (
+            min(
+                available, self.prefill_chunk_size, prefill_capacity,
+                request.num_prompt_tokens - start,
+            )
+            if prefill else min(available, 1)
+        )
         if rows <= 0:
             return None
         if not state.entry_ready_since:
@@ -554,7 +586,7 @@ class LoopScheduler(SchedulerInterface):
                     state, rows, selected, allow_preemption=not (item.prefill and state.spans),
                 )
                 if work is None:
-                    failed.add(state.request.request_id)
+                    failed[state.request.request_id] = state
                     continue
                 if work.prefill:
                     prefill_capacity -= work.count
@@ -678,6 +710,7 @@ class LoopScheduler(SchedulerInterface):
             propose_draft=(
                 self.self_speculation
                 and not work.prefill
+                and work.produces_token
                 and op is LoopOp.CORE
                 and work.next_depth == 0
                 and not work.tentative
@@ -740,7 +773,11 @@ class LoopScheduler(SchedulerInterface):
             last = next(reversed(state.spans.values()))
             start = last.start + last.count
         elif not state.known_to_worker and start == 0:
-            hit_blocks, hit_count, _ = self.kv.get_computed_blocks(request)
+            # A donor may have cached our saved decode IDs at prompt depth.
+            limit = request.num_prompt_tokens if request.num_output_tokens else None
+            hit_blocks, hit_count, _ = self.kv.get_computed_blocks(
+                request, max_cache_hit_length=limit
+            )
         start += hit_count
         input_token = (
             self._lookahead_token(state)
@@ -750,8 +787,12 @@ class LoopScheduler(SchedulerInterface):
         pending = self._pending_coda(state)
         produces_token = input_token is not None or (pending is not None and not pending.prefill)
         count = 1 if produces_token else min(budget, request.num_tokens - start)
-        if start < request.num_prompt_tokens:
-            count = min(count, self.prefill_chunk_size)
+        prefill = start < request.num_prompt_tokens
+        if prefill:
+            count = min(count, self.prefill_chunk_size, request.num_prompt_tokens - start)
+        else:
+            # Saved generated positions must rebuild KV at their decode depth.
+            count = min(count, 1)
         if count < 1:
             return None
         end = start + count
@@ -762,13 +803,16 @@ class LoopScheduler(SchedulerInterface):
             return None
         request.num_computed_tokens += hit_count
         request.status = RequestStatus.RUNNING
-        prefill = start < request.num_prompt_tokens or not state.known_to_worker
         params = request.loop_params
         depth_limit = self.layout.num_loops
         adaptive = False
         if not prefill:
             depth_limit = params.target_loops or params.max_loops or depth_limit
             adaptive = params.exit_threshold is not None and params.exit_threshold < 1.0
+            if adaptive and not produces_token and end < request.num_tokens:
+                depth_limit = self._deterministic_decode_depth(request)
+                assert depth_limit is not None
+                adaptive = False
         state.spans[start] = _SpanProgress(
             start,
             count,
@@ -792,19 +836,7 @@ class LoopScheduler(SchedulerInterface):
         processed = max(0, request.num_computed_tokens - request.num_in_flight_tokens)
         if end > state.allocated_until:
             reserve = end - request.num_computed_tokens - hit_count
-            blocks = self.kv.allocate_slots(
-                request,
-                reserve,
-                num_new_computed_tokens=hit_count,
-                new_computed_blocks=hit_blocks,
-                delay_cache_blocks=True,
-            )
-            if (
-                blocks is None
-                and allow_preemption
-                and request.status == RequestStatus.RUNNING
-                and self._preempt_for(state, selected)
-            ):
+            while True:
                 blocks = self.kv.allocate_slots(
                     request,
                     reserve,
@@ -812,8 +844,14 @@ class LoopScheduler(SchedulerInterface):
                     new_computed_blocks=hit_blocks,
                     delay_cache_blocks=True,
                 )
-            if blocks is None:
-                return False
+                if blocks is not None:
+                    break
+                if (
+                    not allow_preemption
+                    or request.status != RequestStatus.RUNNING
+                    or not self._preempt_for(state, selected)
+                ):
+                    return False
             if self._kv_page_sizes:
                 state.allocated_until = min(end + (-end % size) for size in self._kv_page_sizes)
             new_blocks = blocks.get_block_ids(allow_none=True)
@@ -845,6 +883,7 @@ class LoopScheduler(SchedulerInterface):
                 victim is waiting
                 or request.status != RequestStatus.RUNNING
                 or victim.in_flight
+                or victim.spans
                 or request.request_id in selected_ids
                 or not self._can_replay(request)
             ):
@@ -853,9 +892,21 @@ class LoopScheduler(SchedulerInterface):
             return True
         return False
 
-    @staticmethod
-    def _can_replay(request: LoopRequest) -> bool:
-        return not request.num_output_tokens or request.loop_params == type(request.loop_params)()
+    def _deterministic_decode_depth(self, request: LoopRequest) -> int | None:
+        params = request.loop_params
+        limit = params.target_loops or params.max_loops or self.layout.num_loops
+        minimum = params.min_loops or 1
+        threshold = params.exit_threshold
+        if threshold is None or threshold >= 1.0 or minimum == limit:
+            return limit
+        return minimum if threshold == 0.0 else None
+
+    def _can_replay(self, request: LoopRequest) -> bool:
+        # The first output is sampled from prompt KV. Later outputs need
+        # the original exit depth for each saved decode position.
+        return (
+            request.num_output_tokens <= 1 or self._deterministic_decode_depth(request) is not None
+        )
 
     def _preempt(self, state):
         request = state.request

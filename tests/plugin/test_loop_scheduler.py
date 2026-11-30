@@ -214,6 +214,118 @@ def test_page_reservation_reuses_slots_and_preserves_sliding_window_evictions(sc
     assert fast_attempts < native_attempts
 
 
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_preemption_replays_saved_positions_at_fixed_decode_depth(
+    scheduler_factory, async_scheduling,
+):
+    scheduler = scheduler_factory(async_scheduling)
+    req = request("replay", loops=2, prompt=[1, 2, 3, 4], max_tokens=4)
+    scheduler.add_request(req)
+    while req.num_output_tokens < 3:
+        plan = scheduler.schedule()
+        assert plan.spans
+        complete(scheduler, plan, token=11 + req.num_output_tokens)
+
+    saved = list(req.all_token_ids)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert req.num_computed_tokens == 0
+
+    steps = []
+    for step_index in range(20):
+        plan = scheduler.schedule()
+        assert plan.spans
+        if step_index == 0:
+            assert plan.scheduled_new_reqs[0].prefill_token_ids == saved
+        (span,) = plan.spans
+        if plan.op is LoopOp.CORE:
+            steps.append((span.token_start, span.token_count, span.depth))
+        if span.sample:
+            assert plan.op is LoopOp.CODA and span.token_start == len(saved) - 1
+        complete(scheduler, plan, token=14)
+        if req.is_finished():
+            break
+    assert steps == (
+        [(0, 4, depth) for depth in range(3)]
+        + [(position, 1, depth) for position in range(4, 7) for depth in range(2)]
+    )
+    assert list(req.output_token_ids) == [11, 12, 13, 14]
+
+
+def test_kv_growth_does_not_preempt_already_reserved_core(scheduler_factory):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)})
+    scheduler = scheduler_factory(kv_cache_config=KVCacheConfig(3, [], [group]))
+    grow = request("grow", loops=1, prompt=[1, 2, 3, 4])
+    ready = request("ready", loops=1)
+    scheduler.add_request(grow)
+    scheduler.add_request(ready)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    assert scheduler.kv.block_pool.get_num_free_blocks() == 0
+
+    # Start the peer's one-row decode while the other request needs a new page.
+    state = scheduler._states[ready.request_id]
+    work = scheduler._reserve_span(state, 1, [])
+    scheduler._advance(work, LoopOp.PRELUDE, None, exited=False)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE
+    assert plan.num_scheduled_tokens == {ready.request_id: 1}
+    assert ready.num_preemptions == 0
+
+
+def test_irrecoverable_kv_stall_releases_one_request_and_lets_its_peer_finish(scheduler_factory):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.engine import FinishReason
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    group = KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(spec)})
+    scheduler = scheduler_factory(ouro=True, kv_cache_config=KVCacheConfig(3, [], [group]))
+    a = request("a", threshold=0.5)
+    b = request("b", threshold=0.5)
+    scheduler.add_request(a)
+    scheduler.add_request(b)
+    for _ in range(8):
+        plan = scheduler.schedule()
+        assert plan.spans
+        complete(scheduler, plan)
+    assert a.num_output_tokens == b.num_output_tokens == 2
+    blocked = scheduler.schedule()
+    assert not blocked.spans
+    assert scheduler.has_finished_requests()
+    (error,) = complete(scheduler, blocked)[0].outputs
+    assert error.request_id == a.request_id
+    assert error.finish_reason is FinishReason.ERROR
+    assert error.error.code == "kv_cache_exhausted"
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    assert b.num_output_tokens == 3
+    assert scheduler.get_num_unfinished_requests() == 0
+    assert scheduler.kv.block_pool.get_num_free_blocks() == 2
+
+
+def test_plan_drains_mixed_precision_kv_zeroing_ids_once(scheduler_factory):
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    groups = []
+    for name, dtype in (("bf16", torch.bfloat16), ("fp8", torch.float8_e4m3fn)):
+        spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=dtype)
+        groups.append(KVCacheGroup.from_layers({name: FullAttentionManager.layer_config(spec)}))
+    scheduler = scheduler_factory(kv_cache_config=KVCacheConfig(16, [], groups))
+    scheduler.add_request(request("r"))
+    plan = scheduler.schedule()
+    assert sorted(plan.new_block_ids_to_zero) == sorted(
+        block_id for group in scheduler.kv.get_block_ids("r") for block_id in group
+    )
+    complete(scheduler, plan)
+    assert scheduler.schedule().new_block_ids_to_zero is None
+    assert not scheduler.kv.take_new_block_ids()
+
+
 def test_a_core_batch_can_include_multiple_depths(scheduler_factory):
     scheduler = scheduler_factory()
     scheduler.add_request(request("a"))
