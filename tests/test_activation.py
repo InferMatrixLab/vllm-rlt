@@ -121,8 +121,7 @@ def test_silu_mul_and_justnorm_reference_contract(shape, dtype):
     up = torch.randn(shape, dtype=dtype, generator=generator)
     mixed = (torch.nn.functional.silu(gate.float()) * up.float()).to(dtype)
     expected = (
-        mixed.float()
-        * torch.rsqrt(mixed.float().square().sum(dim=-1, keepdim=True) + 1e-6)
+        mixed.float() * torch.rsqrt(mixed.float().square().sum(dim=-1, keepdim=True) + 1e-6)
     ).to(dtype)
 
     out = silu_mul_and_justnorm_reference(gate, up)

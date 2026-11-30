@@ -63,9 +63,7 @@ def _source_hashes() -> dict[str, str]:
         "vllm_rlt/kernels/dory_triton.py",
         "benchmarks/kernels/silu_mul_and_justnorm.py",
     )
-    return {
-        path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths
-    }
+    return {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths}
 
 
 def main() -> None:
@@ -102,9 +100,7 @@ def main() -> None:
                 for rows in _parse_ints(args.rows):
                     for layout in args.layouts.split(","):
                         if layout == "packed":
-                            projection = torch.randn(
-                                (rows, 2 * width), device=device, dtype=dtype
-                            )
+                            projection = torch.randn((rows, 2 * width), device=device, dtype=dtype)
                             gate, up = projection.chunk(2, dim=-1)
                         elif layout == "separate":
                             gate = torch.randn((rows, width), device=device, dtype=dtype)
@@ -118,11 +114,7 @@ def main() -> None:
                             actual_triton = silu_mul_and_justnorm_triton(
                                 gate, up, num_warps=args.triton_num_warps
                             )
-                            tolerance = (
-                                (2e-5, 2e-6)
-                                if dtype == torch.float32
-                                else (2e-3, 2e-4)
-                            )
+                            tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
                             torch.testing.assert_close(
                                 actual, expected, rtol=tolerance[0], atol=tolerance[1]
                             )
@@ -134,9 +126,7 @@ def main() -> None:
                             )
 
                         backends = {
-                            "torch_eager": lambda: silu_mul_and_justnorm_reference(
-                                gate, up
-                            ),
+                            "torch_eager": lambda: silu_mul_and_justnorm_reference(gate, up),
                             "cuda_native": lambda: silu_mul_and_justnorm(gate, up),
                             "triton": lambda: silu_mul_and_justnorm_triton(
                                 gate, up, num_warps=args.triton_num_warps
@@ -154,8 +144,7 @@ def main() -> None:
                                 )
 
                         medians = {
-                            name: statistics.median(values)
-                            for name, values in samples.items()
+                            name: statistics.median(values) for name, values in samples.items()
                         }
                         results.append(
                             {
@@ -165,11 +154,8 @@ def main() -> None:
                                 "layout": layout,
                                 "median_us": medians,
                                 "samples_us": samples,
-                                "speedup_vs_torch": medians["torch_eager"]
-                                / medians["cuda_native"],
-                                "triton_speedup_vs_cuda_native": medians[
-                                    "cuda_native"
-                                ]
+                                "speedup_vs_torch": medians["torch_eager"] / medians["cuda_native"],
+                                "triton_speedup_vs_cuda_native": medians["cuda_native"]
                                 / medians["triton"],
                             }
                         )

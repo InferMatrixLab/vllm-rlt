@@ -35,9 +35,7 @@ def silu_mul_and_justnorm_reference(gate: torch.Tensor, up: torch.Tensor) -> tor
         raise ValueError("silu_mul_and_justnorm expects at least one dimension")
     mixed = (F.silu(gate.float()) * up.float()).to(gate.dtype)
     value = mixed.float()
-    return (value * torch.rsqrt(value.square().sum(dim=-1, keepdim=True) + 1e-6)).to(
-        mixed.dtype
-    )
+    return (value * torch.rsqrt(value.square().sum(dim=-1, keepdim=True) + 1e-6)).to(mixed.dtype)
 
 
 # Keep the library alive: Python registrations are removed when it is destroyed.

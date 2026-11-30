@@ -26,9 +26,7 @@ def silu_mul_and_justnorm_kernel(
     product = (gate / (1.0 + tl.exp(-gate)) * up).to(Gate.dtype.element_ty)
     product_fp32 = product.to(tl.float32)
     norm_squared = tl.sum(tl.where(mask, product_fp32 * product_fp32, 0.0), axis=0)
-    normalized = (product_fp32 * tl.rsqrt(norm_squared + 1.0e-6)).to(
-        Gate.dtype.element_ty
-    )
+    normalized = (product_fp32 * tl.rsqrt(norm_squared + 1.0e-6)).to(Gate.dtype.element_ty)
     tl.store(Out + row * HIDDEN + col, normalized, mask)
 
 
