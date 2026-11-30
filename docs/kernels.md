@@ -110,31 +110,23 @@ This keeps per-thread storage bounded. It supports FP32, FP16 and BF16, plus
 packed projection chunk views whose last-dimension stride is one and whose
 preceding dimensions collapse to rows. The output is contiguous.
 
-`silu_mul_and_justnorm_triton(gate, up)` is the contiguous-inner-dimension
-Triton implementation. One program handles a full row, reduces its rounded
-products, then writes the normalized output. It supports the same dtypes and
-row-strided packed views when the final-dimension stride is one; its row width
-is rounded up to the next power of two. It does not write an intermediate
-tensor to global memory.
-
-`silu_mul_and_justnorm_strided_triton(gate, up)` uses explicit row and column
-strides for both inputs. It accepts non-contiguous split views with a positive
-final-dimension stride, including row- and column-split projection views, while
-keeping the output contiguous. DoryMLP uses this stride-aware path for CUDA
-inference so views from a joint projection can be passed without a materializing
-copy; the original kernel remains available for an A/B performance comparison.
+`silu_mul_and_justnorm_triton(gate, up)` is the Triton implementation. One
+program handles a full row, reduces its rounded products, then writes the
+normalized output. It uses each input's explicit row and column strides, so it
+accepts row- and column-split joint projection views while keeping the output
+contiguous. The row width is rounded up to the next power of two, and no
+intermediate tensor is written to global memory. This is the only Triton
+implementation, and DoryMLP calls it during CUDA inference.
 
 The Python reference runs on CPU and is also registered as the fallback when
 the optional native extension is unavailable. During CUDA inference, `DoryMLP`
-uses the stride-aware Triton path; the CPU and autograd paths retain the
-reference expression. The native CUDA op remains available as an independent
-comparison. These
-one-block-per-row kernels are intended for correctness and initial latency
+uses the Triton path; the CPU and autograd paths retain the reference
+expression. The native CUDA op remains available as an independent comparison.
+This one-block-per-row kernel is intended for correctness and initial latency
 measurements, not as a claim of optimal throughput for small row counts. With
 the native extension built, the focused benchmark compares CUDA Graph latency
-for Torch eager, the native kernel, the original Triton kernel and the
-stride-aware Triton kernel over separate inputs and joint projections split
-along rows or columns:
+for Torch eager, the native kernel and Triton over separate inputs and joint
+projections split along rows or columns:
 
 ```bash
 CUDA_VISIBLE_DEVICES=<allocated_gpu> python -m benchmarks.kernels.silu_mul_and_justnorm \
@@ -144,23 +136,28 @@ CUDA_VISIBLE_DEVICES=<allocated_gpu> python -m benchmarks.kernels.silu_mul_and_j
 ```
 
 On an NVIDIA A100 80GB PCIe (PyTorch 2.14.0+cu130, Triton 3.8.0, CUDA 13.0),
-the stride-aware kernel matched the original Triton kernel within normal
-measurement variation for separate tensors, row-split views, and column-split
-views. The benchmark used width 7168, 1/16/128/512/1024 rows, BF16 and FP16,
-five timing samples, 20 calls per CUDA Graph and 20 graph replays. Row splits
-give gate and up separate contiguous row blocks. Column splits use
+the benchmark used width 7168, 1/16/128/512/1024 rows, BF16 and FP16, five
+timing samples, 20 calls per CUDA Graph and 20 graph replays. Row splits give
+gate and up separate contiguous row blocks. Column splits use
 `projection.chunk(2, dim=-1)`, producing views with inner stride one and a row
-stride spanning both projection halves.
+stride spanning both projection halves. The table reports median latency in
+microseconds from the unified Triton implementation.
 
-| input layout | BF16 stride-aware vs original | FP16 stride-aware vs original |
-| --- | ---: | ---: |
-| Separate tensors | -0.22% to +0.13% | -0.11% to +0.07% |
-| Row split | -0.09% to +0.10% | -0.24% to +0.09% |
-| Column split | -0.21% to +0.10% | -0.10% to +0.22% |
+| dtype | rows | Torch eager | Native CUDA | Triton, separate | Triton, row split | Triton, column split |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 25.05 | 9.50 | 3.44 | 3.48 | 3.44 |
+| BF16 | 16 | 41.66 | 10.22 | 3.68 | 3.66 | 3.63 |
+| BF16 | 128 | 60.70 | 10.99 | 5.37 | 5.38 | 5.34 |
+| BF16 | 512 | 157.96 | 17.29 | 10.01 | 10.06 | 10.03 |
+| BF16 | 1024 | 392.11 | 54.95 | 33.17 | 33.22 | 33.14 |
+| FP16 | 1 | 25.15 | 9.32 | 3.25 | 3.23 | 3.22 |
+| FP16 | 16 | 41.50 | 10.09 | 3.41 | 3.41 | 3.38 |
+| FP16 | 128 | 60.27 | 10.89 | 4.93 | 4.93 | 4.92 |
+| FP16 | 512 | 159.32 | 15.83 | 9.40 | 9.55 | 9.35 |
+| FP16 | 1024 | 391.01 | 54.87 | 33.12 | 33.11 | 33.19 |
 
-Across both plausible split layouts, the generic stride arithmetic had no
-measurable cost. These are operator-only measurements; correctness was checked
-before timing, and the benchmark does not claim an end-to-end Dory speedup.
+This operator-only benchmark checks correctness before timing and does not
+claim an end-to-end Dory speedup.
 
 The report includes every timing repetition and hashes the sources used for the
 measurement. Correctness is checked before timing unless

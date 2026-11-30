@@ -16,10 +16,7 @@ from vllm_rlt.kernels.activation import (
     silu_mul_and_justnorm,
     silu_mul_and_justnorm_reference,
 )
-from vllm_rlt.kernels.dory_triton import (
-    silu_mul_and_justnorm_strided_triton,
-    silu_mul_and_justnorm_triton,
-)
+from vllm_rlt.kernels.dory_triton import silu_mul_and_justnorm_triton
 
 DTYPES = {
     "float32": torch.float32,
@@ -117,28 +114,19 @@ def main() -> None:
 
                         if not args.skip_correctness:
                             expected = silu_mul_and_justnorm_reference(gate, up)
-                            actual_triton_strided = silu_mul_and_justnorm_strided_triton(
+                            actual_triton = silu_mul_and_justnorm_triton(
                                 gate, up, num_warps=args.triton_num_warps
                             )
                             tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
                             torch.testing.assert_close(
-                                actual_triton_strided,
+                                actual_triton,
                                 expected,
                                 rtol=tolerance[0],
                                 atol=tolerance[1],
                             )
                             actual = silu_mul_and_justnorm(gate, up)
-                            actual_triton = silu_mul_and_justnorm_triton(
-                                gate, up, num_warps=args.triton_num_warps
-                            )
                             torch.testing.assert_close(
                                 actual,
-                                expected,
-                                rtol=tolerance[0],
-                                atol=tolerance[1],
-                            )
-                            torch.testing.assert_close(
-                                actual_triton,
                                 expected,
                                 rtol=tolerance[0],
                                 atol=tolerance[1],
@@ -146,14 +134,11 @@ def main() -> None:
 
                         backends = {
                             "torch_eager": lambda: silu_mul_and_justnorm_reference(gate, up),
-                            "triton_strided": lambda: silu_mul_and_justnorm_strided_triton(
+                            "triton": lambda: silu_mul_and_justnorm_triton(
                                 gate, up, num_warps=args.triton_num_warps
                             ),
                         }
                         backends["cuda_native"] = lambda: silu_mul_and_justnorm(gate, up)
-                        backends["triton"] = lambda: silu_mul_and_justnorm_triton(
-                            gate, up, num_warps=args.triton_num_warps
-                        )
                         samples = {name: [] for name in backends}
                         for _ in range(args.repeats):
                             order = list(backends)
@@ -175,15 +160,14 @@ def main() -> None:
                             "layout": layout,
                             "median_us": medians,
                             "samples_us": samples,
-                            "strided_speedup_vs_torch": medians["torch_eager"]
-                            / medians["triton_strided"],
                         }
                         result.update(
                             {
-                                "speedup_vs_torch": medians["torch_eager"] / medians["cuda_native"],
-                                "triton_speedup_vs_cuda_native": medians["cuda_native"]
+                                "triton_speedup_vs_torch": medians["torch_eager"]
                                 / medians["triton"],
-                                "triton_strided_slowdown_vs_triton": medians["triton_strided"]
+                                "cuda_speedup_vs_torch": medians["torch_eager"]
+                                / medians["cuda_native"],
+                                "triton_speedup_vs_cuda_native": medians["cuda_native"]
                                 / medians["triton"],
                             }
                         )
