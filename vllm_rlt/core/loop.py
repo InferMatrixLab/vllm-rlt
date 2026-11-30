@@ -52,6 +52,7 @@ class LoopSpan:
     coda_remainder: int = 0
     chunk_id: int = 0
     explicit_position: bool = False
+    block_start: int | None = None
 
     def __post_init__(self) -> None:
         if self.token_start < 0 or self.token_count < 1 or self.depth < 0:
@@ -66,3 +67,7 @@ class LoopSpan:
     @property
     def check_exit(self) -> bool:
         return self.exit_threshold is not None
+
+    @property
+    def verifies_block(self) -> bool:
+        return self.block_start is not None and self.token_count > 1

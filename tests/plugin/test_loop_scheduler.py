@@ -14,7 +14,7 @@ def scheduler_factory():
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
-    from vllm_rlt.core.loop_scheduler import LoopScheduler
+    from vllm_rlt.core.scheduler import LoopScheduler
 
     def make(
         async_scheduling=False,
@@ -274,7 +274,7 @@ def test_kv_growth_does_not_preempt_already_reserved_core(scheduler_factory):
     # Start the peer's one-row decode while the other request needs a new page.
     state = scheduler._states[ready.request_id]
     work = scheduler._reserve_span(state, 1, [])
-    scheduler._advance(work, LoopOp.PRELUDE, None, exited=False)
+    scheduler._advance(state, work, LoopOp.PRELUDE, None, exited=False)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CORE
     assert plan.num_scheduled_tokens == {ready.request_id: 1}
@@ -358,6 +358,52 @@ def test_long_prefill_threshold_leaves_batch_capacity_for_other_requests(schedul
     assert plan.op is LoopOp.PRELUDE
     assert plan.num_scheduled_tokens == {"a": 6, "b": 6, "c": 4}
     assert all(span.prefill for span in plan.spans)
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+@pytest.mark.parametrize("decode_depth", (None, 0, 1))
+def test_promoted_prefill_shares_first_core_capacity(
+    scheduler_factory,
+    async_scheduling,
+    decode_depth,
+):
+    scheduler = scheduler_factory(
+        async_scheduling,
+        additional_config={"rlt_mixed_core": True},
+    )
+    for request_id in ("decode-a", "decode-b"):
+        scheduler.add_request(request(request_id, max_tokens=8))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    if decode_depth is not None:
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.PRELUDE
+        complete(scheduler, plan)
+        for _ in range(decode_depth):
+            plan = scheduler.schedule()
+            assert plan.op is LoopOp.CORE
+            complete(scheduler, plan)
+
+    scheduler.add_request(request("prompt", prompt=[2] * 17))
+    state = scheduler._states["prompt"]
+    state.entry_skips = 2
+    state.entry_ready_since = 1
+
+    prelude = scheduler.schedule()
+    assert prelude.op is LoopOp.PRELUDE
+    assert prelude.spans[0].request_id == "prompt"
+    expected = {"prompt": 14, "decode-a": 1, "decode-b": 1}
+    if decode_depth == 1:
+        assert prelude.num_scheduled_tokens == {"prompt": 16}
+        return
+    assert prelude.num_scheduled_tokens == (expected if decode_depth is None else {"prompt": 14})
+    complete(scheduler, prelude)
+
+    core = scheduler.schedule()
+    assert core.op is LoopOp.CORE
+    assert {span.depth for span in core.spans} == {0}
+    assert core.num_scheduled_tokens == expected
+    assert state.spans[0].count == 14
 
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
@@ -531,6 +577,52 @@ def test_coda_batches_rows_from_each_final_depth(scheduler_factory):
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CODA
     assert {(span.request_id, span.depth) for span in plan.spans} == {("a", 0), ("b", 1), ("c", 2)}
+
+
+@pytest.mark.parametrize("op", (LoopOp.CORE, LoopOp.CODA))
+@pytest.mark.parametrize("first", ("ordinary-shallow", "verify-shallow", "draft"))
+def test_block_speculation_batches_by_execution_path(scheduler_factory, op, first):
+    scheduler = scheduler_factory(
+        speculate=True,
+        max_num_seqs=6,
+        max_num_batched_tokens=64,
+        additional_config={"rlt_mixed_core": True, "rlt_speculative_tokens": 8},
+    )
+    requests = {
+        "ordinary-shallow": (1, 2),
+        "ordinary-deep": (3, 2),
+        "verify-shallow": (2, 16),
+        "verify-deep": (3, 16),
+        "verify-short": (2, 8),
+        "draft": (3, 16),
+    }
+    for name in (first, *(name for name in requests if name != first)):
+        loops, max_tokens = requests[name]
+        scheduler.add_request(request(name, loops=loops, max_tokens=max_tokens))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    for name in requests:
+        state = scheduler._states[name]
+        work = scheduler._reserve_span(state, 1, [])
+        work.next_op = op
+        work.next_depth = work.depth_limit - 1
+        if name == "draft":
+            work.next_depth = 0
+            work.draft_coda = op is LoopOp.CODA
+        elif work.block is not None:
+            work.count = work.block.width
+            if op is LoopOp.CORE:
+                work.next_depth = 1
+
+    plan = scheduler.schedule()
+    assert plan.op is op
+    expected = {first}
+    if first == "ordinary-shallow":
+        expected.add("ordinary-deep")
+    elif op is LoopOp.CODA and first == "verify-shallow":
+        expected.add("verify-deep")
+    assert set(plan.num_scheduled_tokens) == expected
 
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
@@ -807,6 +899,80 @@ def test_pure_decode_core_packs_ready_rows_from_multiple_depths(scheduler_factor
     assert {(span.request_id, span.depth) for span in plan.spans} == {("a", 0), ("b", 1), ("c", 2)}
 
 
+@pytest.mark.parametrize(
+    ("depth", "priority", "expected"),
+    [
+        (1, 0, "final"),
+        (0, 0, "middle"),
+        (1, 1, "middle"),
+    ],
+)
+def test_core_packing_prefers_completion_within_service_priority_and_depth(
+    scheduler_factory,
+    depth,
+    priority,
+    expected,
+):
+    scheduler = scheduler_factory(
+        policy="priority",
+        additional_config={"rlt_mixed_core": True},
+    )
+    scheduler.add_request(request("decode"))
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    decoder = scheduler._reserve_span(scheduler._states["decode"], 1, [])
+    decoder.next_op = LoopOp.CORE
+    for name, rows, next_depth, level in (
+        ("middle", 16, depth, 0),
+        ("final", 8, 1, priority),
+    ):
+        scheduler.add_request(request(name, prompt=[2] * rows, priority=level))
+        work = scheduler._reserve_span(scheduler._states[name], 8, [])
+        work.next_op = LoopOp.CORE
+        work.next_depth = next_depth
+        work.completed_depth = next_depth - 1
+
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE
+    assert plan.num_scheduled_tokens == {"decode": 1, expected: 8}
+
+
+def test_core_completion_order_preserves_promoted_and_decode_positions():
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    def work(name, rank, depth, *, prefill=True, final=False):
+        return SimpleNamespace(
+            name=name,
+            rank=rank,
+            depth=depth,
+            prefill=prefill,
+            progress=SimpleNamespace(start=0, count=8, depth_limit=3, next_depth=depth),
+            state=SimpleNamespace(request=SimpleNamespace(num_prompt_tokens=8 if final else 16)),
+        )
+
+    queue = [
+        work("aged-middle", (0, 1), 2),
+        work("aged-final", (0, 1), 0, final=True),
+        work("decode", (3, 0), 0, prefill=False),
+        work("cross-final-more-loops", (6, 0), 1, final=True),
+        work("cross-final", (6, 0), 2, final=True),
+        work("same-middle", (6, 0), 0),
+        work("same-final", (6, 0), 0, final=True),
+        work("last", (6, 1), 0, final=True),
+    ]
+    ordered = LoopScheduler._order_core_prefills(queue, 0)
+    assert [item.name for item in ordered] == [
+        "aged-middle",
+        "aged-final",
+        "decode",
+        "same-final",
+        "same-middle",
+        "cross-final",
+        "cross-final-more-loops",
+        "last",
+    ]
+
+
 @pytest.mark.parametrize("async_scheduling", (False, True))
 @pytest.mark.parametrize("cancel_in_flight", (False, True))
 def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
@@ -979,10 +1145,19 @@ def test_async_prior_result_does_not_enqueue_coda_twice(scheduler_factory):
 
 
 @pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
-def test_async_decode_uses_coda_device_token_before_cpu_output(scheduler_factory, outcome):
+@pytest.mark.parametrize("speculate", (False, True))
+def test_async_decode_uses_coda_device_token_before_cpu_output(
+    scheduler_factory,
+    outcome,
+    speculate,
+):
     from vllm.v1.request import RequestStatus
 
-    scheduler = scheduler_factory(async_scheduling=True)
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        speculate=speculate,
+        additional_config={"rlt_speculative_tokens": 8} if speculate else None,
+    )
     requested = request(
         "a",
         loops=1,
@@ -1262,3 +1437,122 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
     else:
         assert following.discarded_states == {"a": (4,)}
         assert following.op is LoopOp.PRELUDE and following.spans[0].input_token is None
+
+
+@pytest.mark.parametrize(
+    ("target_tokens", "replay_after_verify"),
+    (
+        ([43], False),
+        ([7, 43], False),
+        ([7, 8, 43], False),
+        pytest.param([7, 8, 43], True, id="replay-verified-history"),
+    ),
+)
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_block_speculation_commits_only_verified_positions(
+    scheduler_factory,
+    target_tokens,
+    replay_after_verify,
+    async_scheduling,
+):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(
+        async_scheduling=async_scheduling,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 2},
+    )
+    decoder = request("a", max_tokens=8)
+    scheduler.add_request(decoder)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    start = decoder.num_computed_tokens
+    pending = []
+
+    def receive_or_queue(plan):
+        if async_scheduling:
+            pending.append(plan)
+        else:
+            assert not complete(scheduler, plan)
+
+    for offset in range(3):
+        prelude = scheduler.schedule()
+        assert prelude.op is LoopOp.PRELUDE
+        (span,) = prelude.spans
+        assert span.token_start == start + offset
+        assert span.block_start == start and span.input_token is None
+        receive_or_queue(prelude)
+        shallow = scheduler.schedule()
+        assert shallow.op is LoopOp.CORE and shallow.spans[0].depth == 0
+        assert shallow.spans[0].propose_draft == (offset < 2)
+        receive_or_queue(shallow)
+        if offset < 2:
+            draft = scheduler.schedule()
+            assert draft.op is LoopOp.CODA and draft.spans[0].draft_coda
+            receive_or_queue(draft)
+        assert decoder.num_computed_tokens == start
+
+    for depth in (1, 2):
+        verify = scheduler.schedule()
+        assert verify.op is LoopOp.CORE
+        (span,) = verify.spans
+        assert (span.token_start, span.token_count, span.depth) == (start, 3, depth)
+        receive_or_queue(verify)
+    verify = scheduler.schedule()
+    assert verify.op is LoopOp.CODA and verify.spans[0].verifies_block
+    assert not scheduler.schedule().spans
+    for plan in pending:
+        assert not complete(scheduler, plan)
+    result = scheduler.update_from_output(
+        verify,
+        LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[target_tokens]),
+    )
+    assert result[0].outputs[0].new_token_ids == target_tokens
+    resume_at = start + len(target_tokens)
+    assert decoder.num_computed_tokens == resume_at
+    if replay_after_verify:
+        saved_output = list(decoder.output_token_ids)
+        assert scheduler.reset_prefix_cache(reset_running_requests=True)
+        for _ in range(resume_at * (scheduler.layout.num_loops + 2)):
+            if decoder.num_computed_tokens == resume_at:
+                break
+            replay = scheduler.schedule()
+            assert replay.spans
+            assert all(span.block_start is None and not span.sample for span in replay.spans)
+            assert not complete(scheduler, replay)
+        assert decoder.num_computed_tokens == resume_at
+        assert list(decoder.output_token_ids) == saved_output
+
+    following = scheduler.schedule()
+    assert following.spans[0].token_start == decoder.num_computed_tokens
+    assert following.spans[0].block_start == resume_at
+    assert following.spans[0].input_token is None
+
+
+def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
+    scheduler_factory,
+    monkeypatch,
+):
+    scheduler = scheduler_factory(
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 8},
+    )
+    decoder = request("a", max_tokens=16)
+    scheduler.add_request(decoder)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    allocate = scheduler.kv.allocate_slots
+    reservations = []
+
+    def limit_reservation(req, count, **kwargs):
+        reservations.append(count)
+        return allocate(req, count, **kwargs) if count == 1 else None
+
+    monkeypatch.setattr(scheduler.kv, "allocate_slots", limit_reservation)
+    decode = scheduler.schedule()
+    assert reservations == [9, 1]
+    assert decode.op is LoopOp.PRELUDE
+    (span,) = decode.spans
+    assert span.token_count == 1
+    assert span.block_start is None

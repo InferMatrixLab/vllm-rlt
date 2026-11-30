@@ -10,6 +10,7 @@ class LoopRuntimeConfig:
     prefill_chunk_size: int | None = None
     prefill_window: int | None = None
     self_speculation: bool = False
+    speculative_tokens: int = 1
     mixed_core: bool = False
     compact_mixed_core: bool = False
     packed_prefill: bool = False
@@ -33,13 +34,18 @@ class LoopRuntimeConfig:
             name = names.get(key)
             if name is None:
                 raise ValueError(f"Unknown RLT runtime option {key!r}")
-            if name in ("prefill_chunk_size", "prefill_window"):
+            if name in ("prefill_chunk_size", "prefill_window", "speculative_tokens"):
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
             elif type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")
             values[name] = value
-        return cls(**values)
+        options = cls(**values)
+        if options.speculative_tokens > 1 and (
+            not options.self_speculation or options.decode_pipeline
+        ):
+            raise ValueError("rlt_speculative_tokens > 1 requires self-speculation in block mode")
+        return options
 
 
 def supports_prefill_pipeline(config, options):
@@ -49,7 +55,8 @@ def supports_prefill_pipeline(config, options):
     return (
         hasattr(text, "num_loop_passes")
         and not getattr(text, "loop_share_cache", False)
-        and not (options.self_speculation or options.decode_pipeline)
+        and not options.decode_pipeline
+        and (not options.self_speculation or options.speculative_tokens > 1)
         and config.kv_transfer_config is None
         and config.lora_config is None
         and config.speculative_config is None

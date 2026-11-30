@@ -16,7 +16,7 @@ from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_rlt.models.inkling_core_routes import pack_core_inputs
+from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
 
 
 @dataclass

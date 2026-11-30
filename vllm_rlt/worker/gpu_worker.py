@@ -9,7 +9,7 @@ from vllm.v1.worker.gpu_worker import Worker
 
 class LoopWorker(Worker):
     def _make_model_runner(self):
-        from vllm_rlt.worker.loop_model_runner import LoopModelRunner
+        from vllm_rlt.worker.model_runner import LoopModelRunner
 
         parallel = self.parallel_config
         if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
