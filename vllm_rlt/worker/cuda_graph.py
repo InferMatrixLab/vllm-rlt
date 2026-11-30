@@ -8,11 +8,7 @@ from functools import partial
 import torch
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
-from vllm.config.compilation import (
-    CUDAGraphMode,
-    decode_cudagraph_capture_max_tokens,
-    decode_cudagraph_capture_shapes,
-)
+from vllm.config.compilation import CUDAGraphMode, decode_cudagraph_capture_max_tokens
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
@@ -23,7 +19,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import LoopRuntimeConfig, loop_capture_sizes
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -327,44 +323,25 @@ class LoopCudaGraphs:
     def __init__(self, config, mode):
         self.config = config
         self.mode = mode
-        compilation = config.compilation_config
-        scheduler = config.scheduler_config
-        prefill_limit = min(
-            scheduler.max_num_batched_tokens,
-            scheduler.max_num_seqs * config.model_config.max_model_len,
-        )
-        prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
-        self.prefill_sizes = tuple(
-            size
-            for size in prefill_sizes
-            if mode.mixed_mode() is CUDAGraphMode.PIECEWISE and 0 < size <= prefill_limit
-        )
-        decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
-        if mode.decode_mode() is CUDAGraphMode.FULL:
-            self.decode_sizes = tuple(
-                requests
-                for requests, _ in decode_cudagraph_capture_shapes(
-                    compilation.decode_cudagraph_capture_request_sizes or (),
-                    {1: decode_limit},
-                    decode_cudagraph_capture_max_tokens(compilation),
-                )
-            )
-        elif mode.decode_mode() is CUDAGraphMode.PIECEWISE:
-            self.decode_sizes = tuple(size for size in prefill_sizes if 0 < size <= decode_limit)
-        else:
-            self.decode_sizes = ()
+        self.prefill_sizes, self.decode_sizes = loop_capture_sizes(config, mode)
         options = LoopRuntimeConfig.from_additional_config(
             getattr(config, "additional_config", None)
         )
         self.verify_width = options.speculative_tokens + 1
-        verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
+        scheduler = config.scheduler_config
+        verify_limit = min(
+            scheduler.max_num_batched_tokens,
+            scheduler.max_num_seqs * config.model_config.max_model_len,
+            decode_cudagraph_capture_max_tokens(config.compilation_config),
+        )
         self.verify_sizes = (
             tuple(size for size in self.decode_sizes if size * self.verify_width <= verify_limit)
             if options.speculative_tokens > 1 and mode.decode_mode() is CUDAGraphMode.FULL
             else ()
         )
         self.sizes = frozenset(
-            self.prefill_sizes + self.decode_sizes
+            self.prefill_sizes
+            + self.decode_sizes
             + tuple(size * self.verify_width for size in self.verify_sizes)
         )
         self.entries = {}
@@ -436,22 +413,37 @@ class LoopCudaGraphs:
             verify_sizes = []
             if self.verify_sizes and depth > 1:
                 from vllm.models.inkling2.nvidia.ops.attention import plan_decode_attention
+
                 layers = runner.get_model().model.layers
                 verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
                 verify_steps = graphs_per_size + len(verify_targets) - 1
                 for size in self.verify_sizes:
-                    if all(plan_decode_attention(
-                        layer.attn.is_local, size, self.verify_width, layer.attn.num_heads,
-                        layer.attn.num_kv_heads, layer.attn.rel_extent,
-                    ) for layer in layers):
+                    if all(
+                        plan_decode_attention(
+                            layer.attn.is_local,
+                            size,
+                            self.verify_width,
+                            layer.attn.num_heads,
+                            layer.attn.num_kv_heads,
+                            layer.attn.rel_extent,
+                        )
+                        for layer in layers
+                    ):
                         count = len(self.entries)
                         self._warm_shape(
-                            runner, size, size * self.verify_width, False, verify_targets,
+                            runner,
+                            size,
+                            size * self.verify_width,
+                            False,
+                            verify_targets,
                         )
                         if len(self.entries) - count == verify_steps:
                             verify_sizes.append(size)
-                logger.info("RLT FULL verify query width=%d request sizes=%s",
-                            self.verify_width, verify_sizes)
+                logger.info(
+                    "RLT FULL verify query width=%d request sizes=%s",
+                    self.verify_width,
+                    verify_sizes,
+                )
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
@@ -492,8 +484,12 @@ class LoopCudaGraphs:
     def padded_compact_size(self, tokens, packed):
         index = bisect_left(self.prefill_sizes, tokens)
         return next(
-            (width for width in self.prefill_sizes[index:]
-             if width in self.compact_core_graphs or (packed and width in self.packed_core_graphs)),
+            (
+                width
+                for width in self.prefill_sizes[index:]
+                if width in self.compact_core_graphs
+                or (packed and width in self.packed_core_graphs)
+            ),
             None,
         )
 
@@ -537,7 +533,10 @@ class LoopCudaGraphs:
         padding = runner.input_buffers.is_padding[:tokens]
         padding.fill_(False)
         with set_forward_context(
-            {}, self.config, num_tokens=tokens, is_padding=padding,
+            {},
+            self.config,
+            num_tokens=tokens,
+            is_padding=padding,
             batch_descriptor=BatchDescriptor(num_tokens=tokens),
         ):
             entry(*workspaces)

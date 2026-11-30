@@ -70,6 +70,46 @@ def supports_prefill_pipeline(config, options):
 
 def supports_cross_depth_decode(config, options):
     return (
-        options.cross_depth_decode and options.mixed_core
+        options.cross_depth_decode
+        and options.mixed_core
         and supports_prefill_pipeline(config, options)
     )
+
+
+def loop_capture_sizes(config, mode):
+    """Use the same graph bucket grid for capture and scheduling estimates."""
+    from vllm.config.compilation import (
+        CUDAGraphMode,
+        decode_cudagraph_capture_max_tokens,
+        decode_cudagraph_capture_shapes,
+    )
+
+    if mode is None:
+        return (), ()
+    compilation = config.compilation_config
+    scheduler = config.scheduler_config
+    prefill_limit = min(
+        scheduler.max_num_batched_tokens,
+        scheduler.max_num_seqs * config.model_config.max_model_len,
+    )
+    configured_prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
+    prefill_sizes = tuple(
+        size
+        for size in configured_prefill_sizes
+        if mode.mixed_mode() is CUDAGraphMode.PIECEWISE and 0 < size <= prefill_limit
+    )
+    decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
+    if mode.decode_mode() is CUDAGraphMode.FULL:
+        decode_sizes = tuple(
+            requests
+            for requests, _ in decode_cudagraph_capture_shapes(
+                compilation.decode_cudagraph_capture_request_sizes or (),
+                {1: decode_limit},
+                decode_cudagraph_capture_max_tokens(compilation),
+            )
+        )
+    elif mode.decode_mode() is CUDAGraphMode.PIECEWISE:
+        decode_sizes = tuple(size for size in configured_prefill_sizes if 0 < size <= decode_limit)
+    else:
+        decode_sizes = ()
+    return prefill_sizes, decode_sizes

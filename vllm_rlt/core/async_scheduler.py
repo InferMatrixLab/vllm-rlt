@@ -12,8 +12,10 @@ class LoopAsyncScheduler(LoopScheduler):
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
             return None
-        if self.self_speculation and not work.prefill and (
-            self.speculative_tokens == 1 or work.depth_limit > 1
+        if (
+            self.self_speculation
+            and not work.prefill
+            and (self.speculative_tokens == 1 or work.depth_limit > 1)
         ):
             return None
         if work.prefill:
