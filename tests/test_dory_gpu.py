@@ -29,6 +29,29 @@ def make_gpu_model(**overrides):
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_dory_mlp_triton_activation_matches_torch(dtype):
+    from torch.nn import functional as F
+
+    from vllm_rlt.models.dory import justnorm
+
+    torch.manual_seed(63)
+    model = DoryForCausalLM(tiny_dory_config()).to(device=DEVICE, dtype=dtype).eval()
+    mlp = model.backbone.layers[1].mixer
+    hidden = torch.randn(5, mlp.gate_proj.in_features, device=DEVICE, dtype=dtype)
+    with torch.inference_mode():
+        gate = mlp.gate_proj(hidden)
+        up = mlp.up_proj(hidden)
+        gate = (gate.float() * (mlp.suv_gate.float() * mlp.suv_factor)).to(dtype)
+        up = (up.float() * (mlp.suv_up.float() * mlp.suv_factor)).to(dtype)
+        mixed = (F.silu(gate.float()) * up.float()).to(dtype)
+        expected = mlp.down_proj(justnorm(mixed))
+        actual = mlp(hidden)
+
+    tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
+    torch.testing.assert_close(actual, expected, rtol=tolerance[0], atol=tolerance[1])
+
+
 def make_gpu_cache(model, backend="triton", block_size=2, num_blocks=256):
     config = model.config
     return KVCacheManager(

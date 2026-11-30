@@ -172,6 +172,29 @@ def test_silu_mul_and_justnorm_cuda_matches_reference(dtype, width, packed):
     assert actual.is_contiguous()
 
 
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_silu_mul_and_justnorm_strided_triton_accepts_nonunit_inner_stride(dtype):
+    from vllm_rlt.kernels.dory_triton import (
+        silu_mul_and_justnorm_strided_triton,
+        silu_mul_and_justnorm_triton,
+    )
+
+    width = 128
+    projection = torch.randn(3, 2 * width, device="cuda", dtype=dtype)
+    gate, up = projection[..., ::2], projection[..., 1::2]
+    assert gate.stride(-1) == 2
+    assert up.stride(-1) == 2
+
+    with torch.inference_mode():
+        actual = silu_mul_and_justnorm_strided_triton(gate, up)
+    expected = silu_mul_and_justnorm_reference(gate, up)
+    tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
+    torch.testing.assert_close(actual, expected, rtol=tolerance[0], atol=tolerance[1])
+    with pytest.raises(ValueError, match="unit inner stride"):
+        silu_mul_and_justnorm_triton(gate, up)
+
+
 @pytest.mark.parametrize("missing_extension", [False, True])
 def test_kernel_initialization_and_cpu_fallback_do_not_initialize_cuda(missing_extension):
     script = textwrap.dedent(f"""

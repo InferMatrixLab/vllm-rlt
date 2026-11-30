@@ -110,25 +110,64 @@ This keeps per-thread storage bounded. It supports FP32, FP16 and BF16, plus
 packed projection chunk views whose last-dimension stride is one and whose
 preceding dimensions collapse to rows. The output is contiguous.
 
-`silu_mul_and_justnorm_triton(gate, up)` is the initial Triton implementation.
-One program handles a full row, reduces its rounded products, then writes the
-normalized output. It supports the same dtypes and row-strided packed views; its
-row width is rounded up to the next power of two. It does not write an
-intermediate tensor to global memory.
+`silu_mul_and_justnorm_triton(gate, up)` is the contiguous-inner-dimension
+Triton implementation. One program handles a full row, reduces its rounded
+products, then writes the normalized output. It supports the same dtypes and
+row-strided packed views when the final-dimension stride is one; its row width
+is rounded up to the next power of two. It does not write an intermediate
+tensor to global memory.
 
-The Python reference runs on CPU and is also used when the optional native
-extension is unavailable. This is an initial operator prototype; it is not yet
-connected to `DoryMLP`. Its one-block-per-row reduction is intended for
-correctness and initial latency measurements, not a claim of optimal throughput
-for small row counts. With the native extension built, the focused benchmark
-compares CUDA Graph latency for Torch eager, the native kernel and the Triton
-kernel over separate or packed inputs and several row counts:
+`silu_mul_and_justnorm_strided_triton(gate, up)` uses explicit row and column
+strides for both inputs. It accepts non-contiguous split views with a positive
+final-dimension stride, including interleaved projection views, while keeping
+the output contiguous. DoryMLP uses this stride-aware path for CUDA inference
+so views from a joint projection can be passed without a materializing copy;
+the original kernel remains available for an A/B performance comparison.
+
+The Python reference runs on CPU and is also registered as the fallback when
+the optional native extension is unavailable. During CUDA inference, `DoryMLP`
+uses the stride-aware Triton path; the CPU and autograd paths retain the
+reference expression. The native CUDA op remains available as an independent
+comparison. These
+one-block-per-row kernels are intended for correctness and initial latency
+measurements, not as a claim of optimal throughput for small row counts. With
+the native extension built, the focused benchmark compares CUDA Graph latency
+for Torch eager, the native kernel, the original Triton kernel and the
+stride-aware Triton kernel over separate, packed and interleaved inputs and
+several row counts:
 
 ```bash
 CUDA_VISIBLE_DEVICES=<allocated_gpu> python -m benchmarks.kernels.silu_mul_and_justnorm \
-  --rows 1,16,128 --widths 7168 --dtypes bfloat16 --layouts separate,packed \
+  --rows 1,16,128 --widths 7168 --dtypes bfloat16 --layouts separate,packed,interleaved \
   --output artifacts/silu-mul-and-justnorm/results.json
 ```
+
+On an NVIDIA A100 80GB PCIe (PyTorch 2.14.0+cu130, Triton 3.8.0, CUDA 13.0),
+the stride-aware kernel matched the unit-stride Triton kernel within normal
+measurement variation for separate tensors and packed chunk views. The table
+shows median CUDA Graph latency in microseconds at width 7168; each result is
+the median of five timing samples, with 20 calls per graph and 20 graph
+replays. Interleaved views use an inner stride of two.
+
+| dtype | rows | Triton, unit stride | Triton, stride-aware | Triton, interleaved | interleaved / unit |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 3.438 | 3.436 | 5.074 | 1.48x |
+| BF16 | 16 | 3.648 | 3.643 | 5.217 | 1.43x |
+| BF16 | 128 | 5.379 | 5.384 | 8.253 | 1.53x |
+| BF16 | 512 | 10.094 | 10.097 | 17.590 | 1.74x |
+| BF16 | 1024 | 31.332 | 31.314 | 35.697 | 1.14x |
+| FP16 | 1 | 3.241 | 3.233 | 4.652 | 1.44x |
+| FP16 | 16 | 3.405 | 3.405 | 4.810 | 1.41x |
+| FP16 | 128 | 4.908 | 4.908 | 7.944 | 1.62x |
+| FP16 | 512 | 9.405 | 9.413 | 17.239 | 1.83x |
+| FP16 | 1024 | 31.281 | 31.304 | 35.430 | 1.13x |
+
+The generic stride arithmetic had no measurable cost when the final-dimension
+stride was one, including packed chunk views whose row stride spans both
+projection halves. Inner stride two was 1.13x–1.83x slower than unit stride.
+This is an operator-only measurement; the benchmark checked correctness before
+timing and did not use a profiler, so it does not attribute the slowdown to a
+specific hardware effect.
 
 The report includes every timing repetition and hashes the sources used for the
 measurement. Correctness is checked before timing unless

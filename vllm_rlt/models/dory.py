@@ -425,8 +425,14 @@ class DoryMLP(nn.Module):
         up = self.up_proj(hidden)
         gate = (gate.float() * (self.suv_gate.float() * self.suv_factor)).to(gate.dtype)
         up = (up.float() * (self.suv_up.float() * self.suv_factor)).to(up.dtype)
-        mixed = (F.silu(gate.float()) * up.float()).to(gate.dtype)
-        return self.down_proj(justnorm(mixed))
+        if gate.is_cuda and not torch.is_grad_enabled():
+            from vllm_rlt.kernels.dory_triton import silu_mul_and_justnorm_strided_triton
+
+            normalized = silu_mul_and_justnorm_strided_triton(gate, up)
+        else:
+            mixed = (F.silu(gate.float()) * up.float()).to(gate.dtype)
+            normalized = justnorm(mixed)
+        return self.down_proj(normalized)
 
 
 class DorySublayer(nn.Module):

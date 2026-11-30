@@ -16,7 +16,10 @@ from vllm_rlt.kernels.activation import (
     silu_mul_and_justnorm,
     silu_mul_and_justnorm_reference,
 )
-from vllm_rlt.kernels.dory_triton import silu_mul_and_justnorm_triton
+from vllm_rlt.kernels.dory_triton import (
+    silu_mul_and_justnorm_strided_triton,
+    silu_mul_and_justnorm_triton,
+)
 
 DTYPES = {
     "float32": torch.float32,
@@ -61,6 +64,7 @@ def _source_hashes() -> dict[str, str]:
         "setup.py",
         "vllm_rlt/kernels/activation.py",
         "vllm_rlt/kernels/dory_triton.py",
+        "vllm_rlt/models/dory.py",
         "benchmarks/kernels/silu_mul_and_justnorm.py",
     )
     return {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths}
@@ -102,6 +106,9 @@ def main() -> None:
                         if layout == "packed":
                             projection = torch.randn((rows, 2 * width), device=device, dtype=dtype)
                             gate, up = projection.chunk(2, dim=-1)
+                        elif layout == "interleaved":
+                            projection = torch.randn((rows, 2 * width), device=device, dtype=dtype)
+                            gate, up = projection[..., ::2], projection[..., 1::2]
                         elif layout == "separate":
                             gate = torch.randn((rows, width), device=device, dtype=dtype)
                             up = torch.randn_like(gate)
@@ -110,28 +117,45 @@ def main() -> None:
 
                         if not args.skip_correctness:
                             expected = silu_mul_and_justnorm_reference(gate, up)
-                            actual = silu_mul_and_justnorm(gate, up)
-                            actual_triton = silu_mul_and_justnorm_triton(
+                            actual_triton_strided = silu_mul_and_justnorm_strided_triton(
                                 gate, up, num_warps=args.triton_num_warps
                             )
                             tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
                             torch.testing.assert_close(
-                                actual, expected, rtol=tolerance[0], atol=tolerance[1]
-                            )
-                            torch.testing.assert_close(
-                                actual_triton,
+                                actual_triton_strided,
                                 expected,
                                 rtol=tolerance[0],
                                 atol=tolerance[1],
                             )
+                            if layout != "interleaved":
+                                actual = silu_mul_and_justnorm(gate, up)
+                                actual_triton = silu_mul_and_justnorm_triton(
+                                    gate, up, num_warps=args.triton_num_warps
+                                )
+                                torch.testing.assert_close(
+                                    actual,
+                                    expected,
+                                    rtol=tolerance[0],
+                                    atol=tolerance[1],
+                                )
+                                torch.testing.assert_close(
+                                    actual_triton,
+                                    expected,
+                                    rtol=tolerance[0],
+                                    atol=tolerance[1],
+                                )
 
                         backends = {
                             "torch_eager": lambda: silu_mul_and_justnorm_reference(gate, up),
-                            "cuda_native": lambda: silu_mul_and_justnorm(gate, up),
-                            "triton": lambda: silu_mul_and_justnorm_triton(
+                            "triton_strided": lambda: silu_mul_and_justnorm_strided_triton(
                                 gate, up, num_warps=args.triton_num_warps
                             ),
                         }
+                        if layout != "interleaved":
+                            backends["cuda_native"] = lambda: silu_mul_and_justnorm(gate, up)
+                            backends["triton"] = lambda: silu_mul_and_justnorm_triton(
+                                gate, up, num_warps=args.triton_num_warps
+                            )
                         samples = {name: [] for name in backends}
                         for _ in range(args.repeats):
                             order = list(backends)
@@ -146,19 +170,28 @@ def main() -> None:
                         medians = {
                             name: statistics.median(values) for name, values in samples.items()
                         }
-                        results.append(
-                            {
-                                "dtype": dtype_name,
-                                "rows": rows,
-                                "width": width,
-                                "layout": layout,
-                                "median_us": medians,
-                                "samples_us": samples,
-                                "speedup_vs_torch": medians["torch_eager"] / medians["cuda_native"],
-                                "triton_speedup_vs_cuda_native": medians["cuda_native"]
-                                / medians["triton"],
-                            }
-                        )
+                        result = {
+                            "dtype": dtype_name,
+                            "rows": rows,
+                            "width": width,
+                            "layout": layout,
+                            "median_us": medians,
+                            "samples_us": samples,
+                            "strided_speedup_vs_torch": medians["torch_eager"]
+                            / medians["triton_strided"],
+                        }
+                        if layout != "interleaved":
+                            result.update(
+                                {
+                                    "speedup_vs_torch": medians["torch_eager"]
+                                    / medians["cuda_native"],
+                                    "triton_speedup_vs_cuda_native": medians["cuda_native"]
+                                    / medians["triton"],
+                                    "triton_strided_slowdown_vs_triton": medians["triton_strided"]
+                                    / medians["triton"],
+                                }
+                            )
+                        results.append(result)
 
     report = {
         "gpu": torch.cuda.get_device_name(device),
