@@ -147,9 +147,9 @@ These fail fast rather than degrade silently:
 - Self-speculation combined with CUDA Graphs, asynchronous scheduling,
   preemption or `last_loop` KV, and sampled token-pipeline speculation. The
   synchronous eager form is supported; see below.
-- Request loop counts below the configured full depth with ordinary atomic
-  prefill. Dory has no trained exit gate; its supported staged request target
-  is fixed rather than inferred from `exit_threshold`.
+- Adaptive exit thresholds. Dory has no trained exit gate; each request target
+  is fixed rather than inferred from `exit_threshold`. Atomic prefill supports
+  mixed targets by shrinking the active recurrent rows at each target depth.
 
 Preemption and snapshots are **not qualified** rather than enforced: the
 generic KV snapshot mechanism copies every plane, so it may well work, but no

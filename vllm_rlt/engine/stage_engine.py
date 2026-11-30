@@ -368,6 +368,7 @@ class StageEngine:
             produces_tokens=self.stage_config.produces_tokens,
             total_ut_steps=config.total_ut_steps,
             requires_prefill_coda=getattr(model, "requires_prefill_coda", False),
+            fixed_loop_count=getattr(model, "fixed_loop_count", False),
             eos_token_id=config.eos_token_id,
             exit_mode=self.exit_config.mode,
             mixed_speculative=mixed_speculative,
@@ -537,9 +538,8 @@ class StageEngine:
                     "min_loops and max_loops must match the fixed target_loops when specified, "
                     "except the min_loops default"
                 )
-            if target_loops != model_depth and not (
-                self.scheduler.staged_prefill
-                and getattr(self.model, "requires_prefill_coda", False)
+            if target_loops != model_depth and not getattr(
+                self.model, "requires_prefill_coda", False
             ):
                 raise ValueError(
                     "target_loops below total_ut_steps requires per-request prefill support"
@@ -632,7 +632,6 @@ class StageEngine:
                     len(prompt_token_ids),
                     target_loops
                     if fixed_loop_count
-                    and self.scheduler.staged_prefill
                     and target_loops is not None
                     else config.total_ut_steps,
                 ),

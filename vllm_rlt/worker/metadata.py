@@ -472,6 +472,7 @@ class MetadataBuilder:
         spans,
         positions,
         *,
+        base_indices=None,
         position_ids,
         write_blocks,
         write_offsets,
@@ -480,17 +481,37 @@ class MetadataBuilder:
     ):
         """Reuse one shared-plane table across token groups and loop assignments."""
         count = len(spans)
+        if base_indices is None:
+            base_indices = tuple(range(count))
+        if len(base_indices) != count:
+            raise ValueError("base_indices must match shared-row spans")
+        selected_tables = base.block_tables[list(base_indices)]
+        if len(selected_tables) < len(position_ids):
+            selected_tables = torch.cat(
+                (
+                    selected_tables,
+                    selected_tables.new_zeros(
+                        (len(position_ids) - len(selected_tables), selected_tables.shape[1])
+                    ),
+                )
+            )
+        allocations = dict(base.allocations)
+        selected_allocations = tuple(
+            (span.request.request_id, allocations[span.request.request_id])
+            for span in spans
+        )
         rows = tuple(
-            (base.rows[row][0], span.depth, positions[row]) for row, span in enumerate(spans)
+            (base.rows[base_row][0], span.depth, positions[row])
+            for row, (span, base_row) in enumerate(zip(spans, base_indices))
         )
         metadata = replace(
             base,
             rows=rows,
-            allocations=base.allocations[:count],
+            allocations=selected_allocations,
             position_ids=position_ids,
             write_blocks=write_blocks,
             write_offsets=write_offsets,
-            block_tables=base.block_tables[: len(position_ids)],
+            block_tables=selected_tables,
             context_lengths=context_lengths,
         )
         return tuple(

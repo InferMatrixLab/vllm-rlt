@@ -160,6 +160,45 @@ def test_dory_engine_greedy_matches_cpu_oracle_on_gpu():
     assert result.token_ids == greedy_reference(reference, prompt, 3)
 
 
+@pytest.mark.parametrize("kv_mode", ["per_loop", "last_loop"])
+def test_atomic_ragged_fixed_depths_match_independent_cuda(kv_mode):
+    prompts = [[4, 7, 9, 3, 12], [8, 2, 10, 11, 4, 3, 9]]
+    targets = [1, 2]
+    torch.manual_seed(42)
+    base = make_gpu_model(recurrent_kv_cache_mode=kv_mode)
+    state = {name: value.detach().clone() for name, value in base.state_dict().items()}
+
+    def run(selected):
+        model = make_gpu_model(recurrent_kv_cache_mode=kv_mode)
+        model.load_state_dict(state)
+        engine = LLMEngine(
+            model,
+            attention_backend="triton",
+            cache_config=CacheConfig(
+                num_blocks=256, block_size=2, layout=model.kv_cache_layout
+            ),
+            scheduler_config=SchedulerConfig(
+                mode="refill", max_num_seqs=2, max_num_batched_tokens=16
+            ),
+        )
+        for index in selected:
+            engine.add_request(
+                str(index),
+                prompts[index],
+                SamplingParams(max_tokens=2, target_loops=targets[index], ignore_eos=True),
+            )
+        try:
+            return drain(engine)
+        finally:
+            engine.close()
+
+    combined = run([0, 1])
+    for index in range(len(prompts)):
+        independent = run([index])
+        assert combined[str(index)].token_ids == independent[str(index)].token_ids
+        assert combined[str(index)].exit_depths == independent[str(index)].exit_depths
+
+
 def test_plan_cache_profiles_dory_on_cuda():
     model = make_gpu_model()
     cache = CacheConfig(block_size=2, memory_reserve_bytes=0)

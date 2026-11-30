@@ -115,8 +115,11 @@ The full operation names replace the earlier P/R/C abbreviations:
 The arrows inside D show model operation order and recurrent repetition. They do
 not require every submit to execute all three operations. A recurrent batch can
 execute only RECURRENT; atomic prefill can combine PRELUDE with consecutive loops.
-Huginn's prelude/coda also have their own attention/KV work, so these names are
-more general than “embedding” and “LM head.”
+For fixed-loop boundary models, an atomic batch is ordered by request target
+depth. Each recurrent visit slices the active prefix after shallower requests
+finish, while the original hidden tensor and request-local CODA rows remain
+owned by the submission. Huginn's prelude/coda also have their own attention/KV
+work, so these names are more general than “embedding” and “LM head.”
 
 ### E — Track completion: what is still using device state or buffers?
 

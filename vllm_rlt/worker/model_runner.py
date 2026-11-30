@@ -706,8 +706,16 @@ class ModelRunner:
 
     def _prepare_shared_loop_inputs(self, batch):
         cache = self.cache_manager
-        spans = sorted(batch.spans, key=lambda span: span.token_count, reverse=True)
+        spans = sorted(
+            batch.spans,
+            key=lambda span: (
+                span.request.target_loops or self.model.config.total_ut_steps,
+                span.token_count,
+            ),
+            reverse=True,
+        )
         ids = [span.request.request_id for span in spans]
+        base_indices = {request_id: index for index, request_id in enumerate(ids)}
         base = self._stage_metadata(
             ids,
             [[span.depth for span in spans]],
@@ -715,13 +723,16 @@ class ModelRunner:
             padded_rows=self._size(len(spans)),
         )[0]
         groups, positions, blocks, tokens, contexts = [], [], [], [], []
-        for offset in range(spans[0].token_count):
+        for offset in range(max(span.token_count for span in spans)):
             active = [span for span in spans if offset < span.token_count]
             start = len(positions)
             for row, span in enumerate(active):
                 position = span.token_start + offset
+                base_row = base_indices[span.request.request_id]
                 positions.append(position)
-                blocks.append(base.rows[row][0].block_tables[0][position // cache.block_size])
+                blocks.append(
+                    base.rows[base_row][0].block_tables[0][position // cache.block_size]
+                )
                 tokens.append(span.input_tokens[offset])
                 contexts.append(position + 1)
             size = self._size(len(active))
@@ -745,27 +756,38 @@ class ModelRunner:
         inputs = []
         for start, size, active, outputs in groups:
             count, end = len(active), start + size
+            loop_count = max(
+                span.request.target_loops or self.model.config.total_ut_steps for span in active
+            )
             metadata = self.metadata.prepare_shared_rows(
                 base,
                 active,
                 positions[start : start + count],
+                base_indices=tuple(base_indices[span.request.request_id] for span in active),
                 position_ids=wide[start:end],
                 write_blocks=wide[n + start : n + start + count],
                 write_offsets=wide[2 * n + start : 2 * n + start + count],
                 context_lengths=lengths[start:end],
-                loop_count=batch.loop_count,
+                loop_count=loop_count,
             )
             kv = metadata[0]
             requests = tuple(span.request for span in active)
             coda, coda_rows = self._prepare_prefill_coda(
-                ids[:count],
+                [span.request.request_id for span in active],
                 positions[start : start + count],
                 requests,
                 kv=kv,
             )
             inputs.append(
                 PreparedForward(
-                    ForwardBatch(Operation.PRELUDE, tokens=token_ids[start:end], metadata=metadata),
+                    ForwardBatch(
+                        Operation.PRELUDE,
+                        tokens=token_ids[start:end],
+                        metadata=metadata,
+                        loop_active_rows=self._atomic_loop_rows(
+                            active, loop_count, row_counts=(1,) * len(active)
+                        ),
+                    ),
                     outputs=outputs,
                     requests=requests,
                 )
@@ -774,8 +796,27 @@ class ModelRunner:
                 inputs.append(PreparedForward(coda, outputs=(), hidden_rows=coda_rows))
         return tuple(inputs)
 
+    def _atomic_loop_rows(self, spans, loop_count, *, row_counts=None):
+        """Return active row counts for sorted atomic fixed-loop spans."""
+        targets = [span.request.target_loops or self.model.config.total_ut_steps for span in spans]
+        if row_counts is None:
+            row_counts = tuple(span.token_count for span in spans)
+        if len(row_counts) != len(spans):
+            raise ValueError("atomic prefill row counts must match spans")
+        if len(set(targets)) <= 1:
+            return ()
+        if targets != sorted(targets, reverse=True):
+            raise ValueError("atomic prefill spans must be sorted by target_loops")
+        return tuple(
+            sum(rows for rows, target in zip(row_counts, targets) if target > depth)
+            for depth in range(loop_count)
+        )
+
     def _uses_packed_loop_inputs(self, batch):
         capabilities = self.cache_manager.attention_capabilities
+        targets = {
+            span.request.target_loops or self.model.config.total_ut_steps for span in batch.spans
+        }
         return (
             # PackedMetadataBuffer expands write addresses with a CUDA kernel.
             self.device.type == "cuda"
@@ -786,13 +827,20 @@ class ModelRunner:
             # Sliding-window batches share staging for packed and per-row metadata.
             and not capabilities.packed_sliding_window
             and self.execution_config.packed_prefill
+            and len(targets) <= 1
         )
 
     def _prepare_loop_inputs(self, batch, packed_metadata=None):
         cache = self.cache_manager
+        ragged = len(
+            {
+                span.request.target_loops or self.model.config.total_ut_steps
+                for span in batch.spans
+            }
+        ) > 1
         if cache.layout == "shared":
             return self._prepare_shared_loop_inputs(batch)
-        packed = cache.attention_capabilities.packed_prefill and (
+        packed = not ragged and cache.attention_capabilities.packed_prefill and (
             not cache.attention_capabilities.packed_sliding_window
             or all(len(span.request.prompt_token_ids) > 64 for span in batch.spans)
         )
@@ -825,7 +873,14 @@ class ModelRunner:
             coda, coda_rows = self._prepare_prefill_coda(ids, positions, requests, packed=False)
         forwards = [
             PreparedForward(
-                ForwardBatch(Operation.PRELUDE, tokens=tensor, metadata=metadata),
+                ForwardBatch(
+                    Operation.PRELUDE,
+                    tokens=tensor,
+                    metadata=metadata,
+                    loop_active_rows=self._atomic_loop_rows(batch.spans, batch.loop_count)
+                    if ragged
+                    else (),
+                ),
                 outputs=tuple(outputs),
                 requests=tuple(requests),
             )

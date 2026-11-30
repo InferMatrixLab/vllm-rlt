@@ -141,6 +141,7 @@ class Scheduler:
         produces_tokens: bool = True,
         total_ut_steps: int | None = None,
         requires_prefill_coda: bool = False,
+        fixed_loop_count: bool = False,
         eos_token_id=(),
         exit_mode: str = "ouro",
         mixed_speculative: bool = False,
@@ -150,6 +151,7 @@ class Scheduler:
         self.cache_manager = cache_manager
         self.speculative_config = speculative_config
         self.requires_prefill_coda = requires_prefill_coda
+        self.fixed_loop_count = fixed_loop_count
         self.total_ut_steps = (
             total_ut_steps if total_ut_steps is not None else getattr(cache_manager, "max_loops", 1)
         )
@@ -906,6 +908,21 @@ class Scheduler:
                 available -= scheduled_request.token_count
         if not scheduled_requests:
             return None
+        if (
+            phases == (RequestPhase.PREFILL,)
+            and self.fixed_loop_count
+            and not self.staged_prefill
+        ):
+            targets = [
+                item.request.target_loops or self.total_ut_steps for item in scheduled_requests
+            ]
+            if len(set(targets)) > 1:
+                # Keep larger K rows first so the runner can shrink a contiguous
+                # active prefix as shallow requests finish their recurrent work.
+                scheduled_requests.sort(
+                    key=lambda item: item.request.target_loops or self.total_ut_steps,
+                    reverse=True,
+                )
         # Fairness follows the requests actually selected, including a mixed attempt
         # whose other queue could not reserve capacity.
         selected_phases = {scheduled_request.phase for scheduled_request in scheduled_requests}
@@ -942,6 +959,13 @@ class Scheduler:
     def _planned_loop_count(self, scheduled_requests):
         phases = {item.phase for item in scheduled_requests}
         if phases == {RequestPhase.PREFILL}:
+            if self.requires_prefill_coda and self.fixed_loop_count and not self.staged_prefill:
+                # Atomic boundary models may carry different fixed depths in one
+                # prefill batch; the runner shrinks the recurrent row set per loop.
+                return max(
+                    item.request.target_loops or self.total_ut_steps
+                    for item in scheduled_requests
+                )
             return self.total_ut_steps
         if phases == {RequestPhase.SPECULATIVE, RequestPhase.PREFILLING_RECURRENT}:
             return 1
@@ -1315,7 +1339,7 @@ class Scheduler:
             request.request_id, request.prompt_token_ids, request.num_prefilled_tokens, event
         )
         if final:
-            request.loops_done = self.total_ut_steps
+            request.loops_done = request.target_loops or self.total_ut_steps
         self.enqueue(request, self._prompt_destination(request) if final else RequestPhase.PREFILL)
         return PrefillProgress(True, final)
 

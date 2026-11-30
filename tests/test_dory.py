@@ -15,6 +15,8 @@ from vllm_rlt.core.kv_cache_manager import KVCacheManager
 from vllm_rlt.engine.llm_engine import LLMEngine
 from vllm_rlt.kernels.paged_attention import torch_paged_attention
 from vllm_rlt.models import AutoModelForCausalLM, DoryConfig, DoryForCausalLM
+from vllm_rlt.request import Operation, RequestPhase
+from vllm_rlt.worker.executor import ModelRuntime
 
 ARTIFACT_PAIRS = 36
 
@@ -609,6 +611,78 @@ def test_engine_accepts_request_target_loops(model):
     assert finished["request"].exit_depths == [target_loops, target_loops]
 
 
+@pytest.mark.parametrize("kv_mode", ["per_loop", "last_loop"])
+@pytest.mark.parametrize("padded", [False, True])
+def test_atomic_prefill_ragged_targets_match_independent_requests(kv_mode, padded, monkeypatch):
+    prompts = [[4, 7, 9, 3, 12], [8, 2, 10, 11, 4, 3, 9]]
+    targets = [1, 2]
+    active_rows = []
+    original_forward = ModelRuntime.forward
+
+    def record_active_rows(runtime, batch):
+        if batch.operation == Operation.PRELUDE and batch.loop_active_rows:
+            active_rows.append(batch.loop_active_rows)
+        return original_forward(runtime, batch)
+
+    monkeypatch.setattr(ModelRuntime, "forward", record_active_rows)
+
+    def run(selected, *, max_num_seqs):
+        torch.manual_seed(42)
+        model = DoryForCausalLM(
+            tiny_dory_config(recurrent_kv_cache_mode=kv_mode)
+        ).eval()
+        engine = LLMEngine(
+            model,
+            cache_config=CacheConfig(
+                num_blocks=128, block_size=2, layout=model.kv_cache_layout
+            ),
+            scheduler_config=SchedulerConfig(
+                mode="refill",
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=16,
+            ),
+            execution_config=ExecutionConfig(static_buffers=padded, pad_to_power_of_two=padded),
+        )
+        batches = []
+
+        if max_num_seqs > 1:
+            schedule = engine.scheduler.schedule
+
+            def record_schedule(**kwargs):
+                batch = schedule(**kwargs)
+                if batch is not None and batch.phase == RequestPhase.PREFILL:
+                    batches.append(
+                        [
+                            item.request.target_loops or model.config.total_ut_steps
+                            for item in batch.requests
+                        ]
+                    )
+                return batch
+
+            engine.scheduler.schedule = record_schedule
+        for index in selected:
+            engine.add_request(
+                str(index),
+                prompts[index],
+                SamplingParams(max_tokens=2, target_loops=targets[index], ignore_eos=True),
+            )
+        outputs = {}
+        while engine.has_unfinished_requests():
+            for output in engine.step():
+                if output.finished:
+                    outputs[output.request_id] = output
+        return outputs, batches
+
+    combined, batches = run([0, 1], max_num_seqs=2)
+    assert [2, 1] in batches
+    assert any(rows[0] > rows[-1] for rows in active_rows)
+    for index in range(len(prompts)):
+        independent, _ = run([index], max_num_seqs=1)
+        assert combined[str(index)].token_ids == independent[str(index)].token_ids
+        assert combined[str(index)].exit_depths == independent[str(index)].exit_depths
+        assert combined[str(index)].exit_depths == [targets[index]] * 2
+
+
 @pytest.mark.parametrize("mode", ["ouro", "ouro_delayed", "random_lookahead"])
 @pytest.mark.parametrize("asynchronous", [False, True])
 def test_fixed_request_ignores_adaptive_exit_threshold(model, mode, asynchronous):
@@ -687,8 +761,8 @@ def test_llm_passes_request_target_across_stage_process(model):
             [[4, 7, 3]], SamplingParams(max_tokens=2, target_loops=2, ignore_eos=True)
         )
         assert result[0].exit_depths == [2, 2]
-        with pytest.raises(ValueError, match="per-request prefill support"):
-            llm.generate([[4, 7, 3]], SamplingParams(max_tokens=1, target_loops=1))
+        result = llm.generate([[4, 7, 3]], SamplingParams(max_tokens=1, target_loops=1))
+        assert result[0].exit_depths == [1]
 
 
 def test_engine_accepts_legacy_fixed_loop_bounds(model):
@@ -725,12 +799,14 @@ def test_engine_rejects_invalid_request_target_loops(model):
             [4, 7, 3],
             SamplingParams(max_tokens=1, target_loops=model.config.total_ut_steps + 1),
         )
-    with pytest.raises(ValueError, match="per-request prefill support"):
-        LLMEngine(
-            model,
-            cache_config=CacheConfig(num_blocks=256, block_size=2),
-            scheduler_config=SchedulerConfig(max_num_seqs=1, max_num_batched_tokens=4),
-        ).add_request("request", [4, 7, 3], SamplingParams(max_tokens=1, target_loops=1))
+    engine = LLMEngine(
+        model,
+        cache_config=CacheConfig(num_blocks=256, block_size=2),
+        scheduler_config=SchedulerConfig(max_num_seqs=1, max_num_batched_tokens=4),
+    )
+    engine.add_request("request", [4, 7, 3], SamplingParams(max_tokens=1, target_loops=1))
+    while engine.has_unfinished_requests():
+        engine.step()
     with pytest.raises(ValueError, match="max_loops"):
         LLMEngine(
             model,

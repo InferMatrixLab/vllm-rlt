@@ -77,7 +77,7 @@ curl http://127.0.0.1:8000/v1/completions \
 | `temperature`, `top_p`, `top_k` | 0, 1, -1; passed to `SamplingParams` |
 | `seed`, `ignore_eos` | 0, false; request-local RNG and EOS policy |
 | `min_loops`, `max_loops`, `exit_threshold` | 2, model depth, 1; Ouro extensions |
-| `target_loops` | null; fixed-loop models default to model depth; trace replay takes precedence when enabled; otherwise shallower targets are rejected pending prefill support, and `max_loops` must match when supplied |
+| `target_loops` | null; fixed-loop models default to model depth; trace replay takes precedence when enabled; models with per-request prefill support accept shallower targets, and `max_loops` must match when supplied |
 | `stream` | false; true enables SSE |
 | `stream_options.include_usage` | false; valid with streaming |
 | `n`, `best_of`, `echo` | only 1, 1, false |

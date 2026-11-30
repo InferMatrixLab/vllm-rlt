@@ -160,6 +160,9 @@ class ForwardBatch:
     graphs: object = None
     graph_calls: tuple = ()
     compute_logits: bool | torch.Tensor = True
+    # Atomic fixed-loop prefill can drop completed request rows after each
+    # recurrent depth while retaining one stable hidden buffer.
+    loop_active_rows: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -177,6 +180,16 @@ class ModelRuntime:
 
     def _has_packed_graphs(self, metadata):
         return self.packed_graphs is not None and metadata.cu_seqlens_q is not None
+
+    def _active_loop_metadata(self, metadata, rows):
+        """Select the contiguous active prefix for one ragged atomic loop."""
+        metadata = self.cache.metadata_builder.without_padding(metadata)
+        if rows == len(metadata.rows):
+            return metadata
+        if metadata.cu_seqlens_q is not None:
+            raise ValueError("ragged atomic prefill requires unpacked loop metadata")
+        builder = self.cache.metadata_builder
+        return builder.slice_rows(metadata, 0, rows)
 
     def prepare(self, batch: ForwardBatch) -> ForwardBatch:
         """Choose graph/fallback for every call before execution.
@@ -263,7 +276,17 @@ class ModelRuntime:
                 raise ValueError(f"unsupported operation {batch.operation}")
             if hidden is None:
                 raise ValueError("RECURRENT requires hidden state")
+            active_rows = batch.loop_active_rows
+            if active_rows and len(active_rows) != len(batch.metadata):
+                raise ValueError("loop_active_rows must match recurrent metadata depth")
+            output_hidden = hidden
             for index, kv in enumerate(batch.metadata):
+                rows = active_rows[index] if active_rows else len(hidden)
+                if rows <= 0 or rows > len(output_hidden):
+                    raise ValueError("atomic prefill active rows must form a nonempty prefix")
+                if active_rows:
+                    kv = self._active_loop_metadata(kv, rows)
+                    hidden = output_hidden[:rows]
                 if batch.graphs is not None:
                     call = batch.graph_calls[index]
                     if not call.inputs_ready:
@@ -277,7 +300,9 @@ class ModelRuntime:
                     hidden, gate = self.model.recurrent_prepared(
                         hidden, kv, self.cache, compute_gate=batch.compute_gate
                     )
-            return ForwardResult(hidden, gate)
+                if active_rows:
+                    output_hidden[:rows].copy_(hidden)
+            return ForwardResult(output_hidden if active_rows else hidden, gate)
         finally:
             if isinstance(batch.metadata, Generator):
                 batch.metadata.close()
