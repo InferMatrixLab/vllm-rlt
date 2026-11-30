@@ -212,9 +212,19 @@ class MixedPolicy(SplitPrefillPolicy):
             )
         if prefer_recurrent and scheduler.has_ready(RequestPhase.RECURRENT):
             return scheduler._take(RequestPhase.RECURRENT)
+        # Prompt CODA consumes staged hidden rows without producing a token for
+        # most rows. Pair it with ordinary decode CODA so one boundary call can
+        # carry both sources and keep the token budget available for admission.
         if (
-            scheduler.wavefront_chunked_prefill
-            and scheduler.has_ready(RequestPhase.PRELUDE)
+            RequestPhase.PREFILLING_CODA in self.PREFILL_PHASES
+            and scheduler.has_ready(RequestPhase.CODA)
+            and scheduler.has_ready(RequestPhase.PREFILLING_CODA)
+        ):
+            batch = scheduler.take_phases((RequestPhase.CODA, RequestPhase.PREFILLING_CODA))
+            if batch is not None:
+                return batch
+        if (
+            scheduler.has_ready(RequestPhase.PRELUDE)
             and scheduler.has_ready(RequestPhase.PREFILLING_PRELUDE)
         ):
             return scheduler.take_phases((RequestPhase.PRELUDE, RequestPhase.PREFILLING_PRELUDE))

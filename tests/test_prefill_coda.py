@@ -8,11 +8,84 @@ from tests.reference.dory import dense_dory_reference
 from tests.test_dory import tiny_dory_config
 from tests.test_huginn import tiny_huginn_config
 from vllm_rlt import CacheConfig, ExecutionConfig, SamplingParams, SchedulerConfig
+from vllm_rlt.core.scheduling_policy import MixedPolicy
 from vllm_rlt.engine.llm_engine import LLMEngine
 from vllm_rlt.models import DoryForCausalLM, HuginnForCausalLM
 from vllm_rlt.request import Operation, RequestPhase
 from vllm_rlt.worker.executor import ForwardBatch, ModelRuntime
 from vllm_rlt.worker.model_runner import ModelRunner
+
+
+def test_mixed_policy_pairs_prompt_and_decode_coda():
+    class FakeScheduler:
+        wavefront_chunked_prefill = False
+
+        def __init__(self):
+            self.ready = {RequestPhase.CODA, RequestPhase.PREFILLING_CODA}
+            self.calls = []
+
+        def has_ready(self, phase):
+            return phase in self.ready
+
+        def take_phases(self, phases, **kwargs):
+            self.calls.append(tuple(phases))
+            return "mixed-coda"
+
+        def _take(self, phase):
+            raise AssertionError(f"unexpected single-phase selection: {phase}")
+
+    policy = MixedPolicy(SchedulerConfig(mode="mixed"))
+    policy.PREFILL_PHASES += (RequestPhase.PREFILLING_CODA,)
+    scheduler = FakeScheduler()
+
+    assert policy.schedule(scheduler) == "mixed-coda"
+    assert scheduler.calls == [(RequestPhase.CODA, RequestPhase.PREFILLING_CODA)]
+
+
+def test_mixed_policy_pairs_prompt_and_decode_prelude_without_wavefront():
+    class FakeScheduler:
+        wavefront_chunked_prefill = False
+
+        def __init__(self):
+            self.ready = {RequestPhase.PRELUDE, RequestPhase.PREFILLING_PRELUDE}
+            self.calls = []
+
+        def has_ready(self, phase):
+            return phase in self.ready
+
+        def take_phases(self, phases, **kwargs):
+            self.calls.append(tuple(phases))
+            return "mixed-prelude"
+
+        def _take(self, phase):
+            raise AssertionError(f"unexpected single-phase selection: {phase}")
+
+    policy = MixedPolicy(SchedulerConfig(mode="mixed"))
+    scheduler = FakeScheduler()
+
+    assert policy.schedule(scheduler) == "mixed-prelude"
+    assert scheduler.calls == [(RequestPhase.PRELUDE, RequestPhase.PREFILLING_PRELUDE)]
+
+
+@pytest.mark.parametrize("kind", ["dory", "huginn"])
+def test_mixed_policy_automatically_selects_coda_pair(kind):
+    _, _, phases = run_requests(
+        make_model(kind),
+        SchedulerConfig(
+            mode="mixed",
+            wavefront_chunked_prefill=True,
+            max_num_seqs=2,
+            max_num_batched_tokens=4,
+            prefill_chunk_size=2,
+        ),
+        [[4], [8, 2, 10, 11, 4, 3, 9]],
+    )
+
+    assert any(
+        {batch.phase_for(item) for item in batch.requests}
+        == {RequestPhase.CODA, RequestPhase.PREFILLING_CODA}
+        for batch in phases
+    )
 
 
 def make_model(kind, loops=None):

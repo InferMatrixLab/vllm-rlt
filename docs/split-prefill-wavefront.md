@@ -32,20 +32,21 @@ With `wavefront_chunked_prefill=True`, prompt work uses these phases:
 
 Huginn and Dory require the CODA phase to populate their output-attention KV.
 All prompt rows run the output layers; only the last prompt row projects logits
-and samples the first output. This phase is currently scheduled separately from
-ordinary decode CODA. Ouro does not require prompt CODA.
+and samples the first output. Mixed scheduling can pair this phase with ordinary
+decode CODA; prompt rows without a sample only update KV. Ouro does not require
+prompt CODA.
 
 Staged CODA passes a row-aligned boolean `ForwardBatch.compute_logits` mask:
 only a final prompt row or a mixed decode row is selected for projection and
 sampling. Sparse samples are mapped back to their request spans. Uniform boolean
-values remain supported for the existing atomic and CUDA Graph paths; automatic
-mixing of prompt and decode CODA is a separate scheduling change.
+values remain supported for the existing atomic and CUDA Graph paths; `MixedPolicy`
+selects prompt/decode CODA pairs when both queues are ready.
 
 The scheduler can include several ranges from different chunks, requests, and
 depths in one recurrent batch. It obeys the shared token budget, request-owner
 limit, KV capacity, and each depth's readiness frontier. In mixed mode,
-compatible decode and prompt work can share PRELUDE or RECURRENT batches. The
-batch still contains one operation type.
+compatible decode and prompt work can share PRELUDE, RECURRENT, or CODA batches.
+The batch still contains one operation type.
 
 WCPB is opt-in through `SchedulerConfig.wavefront_chunked_prefill` or the
 `--wavefront-chunked-prefill` CLI flag. `prefill_chunk_size` controls the prompt

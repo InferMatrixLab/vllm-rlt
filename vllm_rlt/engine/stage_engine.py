@@ -172,7 +172,8 @@ class StageEngine:
                     )
                     if not getattr(model, prefill_capability, False):
                         raise ValueError(
-                            "boundary-KV models do not support staged prefill required by this scheduler"
+                            "boundary-KV models do not support staged prefill required by "
+                            "this scheduler"
                         )
             if self.execution_config.async_scheduling and not getattr(
                 model, "supports_async_scheduling", False

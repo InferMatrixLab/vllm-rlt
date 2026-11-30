@@ -72,7 +72,8 @@ The ordinary-generation rows in C show currently supported combinations:
 full-depth prompt chunks with refill/no-refill, and scheduler-selected depth
 boundaries with refill/mixed. These are compatibility rules, not a claim that
 the two dimensions mean the same thing. `SplitPrefillPolicy` is selected when
-WCPB requires staged prompt phases; `MixedPolicy` adds recurrent co-batching.
+WCPB requires staged prompt phases; `MixedPolicy` adds recurrent and CODA
+co-batching.
 
 Prompt-only is a stage-role constraint. Speculation selects a local draft/verify
 controller; it currently requires refill, uses full-depth prompt chunks unless
@@ -620,11 +621,15 @@ exit decisions. The scheduler can then form a different batch. Prompt tokens
 still traverse the full model depth; mixing does not apply decode early exit to
 prompt rows.
 
-Without WCPB, PRELUDE and CODA are selected separately. With WCPB, MixedPolicy
-may combine decode PRELUDE rows with prompt-chunk PRELUDE rows because both use
-the same operation. Mixed recurrent batches combine `RECURRENT` and
+Without staged prefill, PRELUDE and CODA remain single-phase operations. With
+staged mixed scheduling, MixedPolicy may combine decode PRELUDE rows with
+prompt-chunk PRELUDE rows because both use the same operation. Mixed recurrent
+batches combine `RECURRENT` and
 `PREFILLING_RECURRENT` spans, including multiple depths from one prompt request;
-CODA and speculative verification remain separate operations.
+mixed CODA batches combine `CODA` with `PREFILLING_CODA` spans. Prompt CODA
+rows may update KV without sampling; only the final prompt row and decode rows
+produce logits and consume request RNG state. Speculative verification remains
+separate.
 
 ## Who owns each decision?
 
@@ -748,7 +753,7 @@ independent, peer configuration dimensions.
 | `RefillPolicy` | Prefer ready PRELUDE, eligible CODA and due recurrent work; admit and interleave prompt work |
 | `NoRefillPolicy` | Prepare a cohort, drain its recurrence, then process CODA before filling the next cohort |
 | `SplitPrefillPolicy` | Refill ordering with staged prompt phases for WCPB |
-| `MixedPolicy` | If both recurrent queues have ready work, select generation rows first and fill with prompt spans; otherwise use the batch's full-depth plan when no depth boundary is needed |
+| `MixedPolicy` | Pair compatible decode and prompt PRELUDE, RECURRENT, or CODA work; otherwise use the batch's full-depth plan when no depth boundary is needed |
 | `SpeculativePolicy` | Select CODA bootstrap, prompt work and local draft/verify rounds, with a prefill fairness bound |
 
 `create_scheduling_policy()` first handles prompt-only stages, then checks

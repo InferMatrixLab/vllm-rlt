@@ -159,8 +159,8 @@ execution_config = ExecutionConfig()
 
 `ExecutionConfig` controls execution resources; the scheduler derives the
 recurrent boundary from the selected batch. Mixed selects compatible recurrent
-work; WCPB can also combine prompt and decode PRELUDE rows, while CODA remains
-separate.
+work; WCPB can also combine prompt and decode PRELUDE rows, and mixed scheduling
+can combine prompt and decode CODA rows with sparse sampling.
 See [batch selection and feedback](scheduler.md#detail-mixed-loop-selection-and-feedback)
 for the selection order, shared budget and per-request progress.
 
