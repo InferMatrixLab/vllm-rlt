@@ -174,25 +174,30 @@ def test_silu_mul_and_justnorm_cuda_matches_reference(dtype, width, packed):
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_silu_mul_and_justnorm_strided_triton_accepts_nonunit_inner_stride(dtype):
+@pytest.mark.parametrize("split_dim", ["rows", "columns"])
+def test_silu_mul_and_justnorm_strided_triton_accepts_split_layouts(dtype, split_dim):
     from vllm_rlt.kernels.dory_triton import (
         silu_mul_and_justnorm_strided_triton,
         silu_mul_and_justnorm_triton,
     )
 
-    width = 128
-    projection = torch.randn(3, 2 * width, device="cuda", dtype=dtype)
-    gate, up = projection[..., ::2], projection[..., 1::2]
-    assert gate.stride(-1) == 2
-    assert up.stride(-1) == 2
+    rows, width = 3, 128
+    if split_dim == "rows":
+        projection = torch.randn(2 * rows, width, device="cuda", dtype=dtype)
+        gate, up = projection.chunk(2, dim=0)
+        assert gate.is_contiguous() and up.is_contiguous()
+    else:
+        projection = torch.randn(rows, 2 * width, device="cuda", dtype=dtype)
+        gate, up = projection.chunk(2, dim=-1)
+        assert gate.stride() == up.stride() == (2 * width, 1)
 
     with torch.inference_mode():
         actual = silu_mul_and_justnorm_strided_triton(gate, up)
+        actual_unit_stride = silu_mul_and_justnorm_triton(gate, up)
     expected = silu_mul_and_justnorm_reference(gate, up)
     tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
     torch.testing.assert_close(actual, expected, rtol=tolerance[0], atol=tolerance[1])
-    with pytest.raises(ValueError, match="unit inner stride"):
-        silu_mul_and_justnorm_triton(gate, up)
+    torch.testing.assert_close(actual_unit_stride, expected, rtol=tolerance[0], atol=tolerance[1])
 
 
 @pytest.mark.parametrize("missing_extension", [False, True])

@@ -119,10 +119,10 @@ tensor to global memory.
 
 `silu_mul_and_justnorm_strided_triton(gate, up)` uses explicit row and column
 strides for both inputs. It accepts non-contiguous split views with a positive
-final-dimension stride, including interleaved projection views, while keeping
-the output contiguous. DoryMLP uses this stride-aware path for CUDA inference
-so views from a joint projection can be passed without a materializing copy;
-the original kernel remains available for an A/B performance comparison.
+final-dimension stride, including row- and column-split projection views, while
+keeping the output contiguous. DoryMLP uses this stride-aware path for CUDA
+inference so views from a joint projection can be passed without a materializing
+copy; the original kernel remains available for an A/B performance comparison.
 
 The Python reference runs on CPU and is also registered as the fallback when
 the optional native extension is unavailable. During CUDA inference, `DoryMLP`
@@ -133,41 +133,34 @@ one-block-per-row kernels are intended for correctness and initial latency
 measurements, not as a claim of optimal throughput for small row counts. With
 the native extension built, the focused benchmark compares CUDA Graph latency
 for Torch eager, the native kernel, the original Triton kernel and the
-stride-aware Triton kernel over separate, packed and interleaved inputs and
-several row counts:
+stride-aware Triton kernel over separate inputs and joint projections split
+along rows or columns:
 
 ```bash
 CUDA_VISIBLE_DEVICES=<allocated_gpu> python -m benchmarks.kernels.silu_mul_and_justnorm \
-  --rows 1,16,128 --widths 7168 --dtypes bfloat16 --layouts separate,packed,interleaved \
+  --rows 1,16,128 --widths 7168 --dtypes bfloat16 \
+  --layouts separate,row_split,column_split \
   --output artifacts/silu-mul-and-justnorm/results.json
 ```
 
 On an NVIDIA A100 80GB PCIe (PyTorch 2.14.0+cu130, Triton 3.8.0, CUDA 13.0),
-the stride-aware kernel matched the unit-stride Triton kernel within normal
-measurement variation for separate tensors and packed chunk views. The table
-shows median CUDA Graph latency in microseconds at width 7168; each result is
-the median of five timing samples, with 20 calls per graph and 20 graph
-replays. Interleaved views use an inner stride of two.
+the stride-aware kernel matched the original Triton kernel within normal
+measurement variation for separate tensors, row-split views, and column-split
+views. The benchmark used width 7168, 1/16/128/512/1024 rows, BF16 and FP16,
+five timing samples, 20 calls per CUDA Graph and 20 graph replays. Row splits
+give gate and up separate contiguous row blocks. Column splits use
+`projection.chunk(2, dim=-1)`, producing views with inner stride one and a row
+stride spanning both projection halves.
 
-| dtype | rows | Triton, unit stride | Triton, stride-aware | Triton, interleaved | interleaved / unit |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| BF16 | 1 | 3.438 | 3.436 | 5.074 | 1.48x |
-| BF16 | 16 | 3.648 | 3.643 | 5.217 | 1.43x |
-| BF16 | 128 | 5.379 | 5.384 | 8.253 | 1.53x |
-| BF16 | 512 | 10.094 | 10.097 | 17.590 | 1.74x |
-| BF16 | 1024 | 31.332 | 31.314 | 35.697 | 1.14x |
-| FP16 | 1 | 3.241 | 3.233 | 4.652 | 1.44x |
-| FP16 | 16 | 3.405 | 3.405 | 4.810 | 1.41x |
-| FP16 | 128 | 4.908 | 4.908 | 7.944 | 1.62x |
-| FP16 | 512 | 9.405 | 9.413 | 17.239 | 1.83x |
-| FP16 | 1024 | 31.281 | 31.304 | 35.430 | 1.13x |
+| input layout | BF16 stride-aware vs original | FP16 stride-aware vs original |
+| --- | ---: | ---: |
+| Separate tensors | -0.22% to +0.13% | -0.11% to +0.07% |
+| Row split | -0.09% to +0.10% | -0.24% to +0.09% |
+| Column split | -0.21% to +0.10% | -0.10% to +0.22% |
 
-The generic stride arithmetic had no measurable cost when the final-dimension
-stride was one, including packed chunk views whose row stride spans both
-projection halves. Inner stride two was 1.13x–1.83x slower than unit stride.
-This is an operator-only measurement; the benchmark checked correctness before
-timing and did not use a profiler, so it does not attribute the slowdown to a
-specific hardware effect.
+Across both plausible split layouts, the generic stride arithmetic had no
+measurable cost. These are operator-only measurements; correctness was checked
+before timing, and the benchmark does not claim an end-to-end Dory speedup.
 
 The report includes every timing repetition and hashes the sources used for the
 measurement. Correctness is checked before timing unless

@@ -75,7 +75,7 @@ def main() -> None:
     parser.add_argument("--rows", default="1,16,128")
     parser.add_argument("--widths", default="7168")
     parser.add_argument("--dtypes", default="bfloat16,float16,float32")
-    parser.add_argument("--layouts", default="separate,packed")
+    parser.add_argument("--layouts", default="separate,row_split,column_split")
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--graph-calls", type=int, default=20)
     parser.add_argument("--graph-replays", type=int, default=20)
@@ -103,12 +103,12 @@ def main() -> None:
             for width in _parse_ints(args.widths):
                 for rows in _parse_ints(args.rows):
                     for layout in args.layouts.split(","):
-                        if layout == "packed":
+                        if layout == "row_split":
+                            projection = torch.randn((2 * rows, width), device=device, dtype=dtype)
+                            gate, up = projection.chunk(2, dim=0)
+                        elif layout == "column_split":
                             projection = torch.randn((rows, 2 * width), device=device, dtype=dtype)
                             gate, up = projection.chunk(2, dim=-1)
-                        elif layout == "interleaved":
-                            projection = torch.randn((rows, 2 * width), device=device, dtype=dtype)
-                            gate, up = projection[..., ::2], projection[..., 1::2]
                         elif layout == "separate":
                             gate = torch.randn((rows, width), device=device, dtype=dtype)
                             up = torch.randn_like(gate)
@@ -127,23 +127,22 @@ def main() -> None:
                                 rtol=tolerance[0],
                                 atol=tolerance[1],
                             )
-                            if layout != "interleaved":
-                                actual = silu_mul_and_justnorm(gate, up)
-                                actual_triton = silu_mul_and_justnorm_triton(
-                                    gate, up, num_warps=args.triton_num_warps
-                                )
-                                torch.testing.assert_close(
-                                    actual,
-                                    expected,
-                                    rtol=tolerance[0],
-                                    atol=tolerance[1],
-                                )
-                                torch.testing.assert_close(
-                                    actual_triton,
-                                    expected,
-                                    rtol=tolerance[0],
-                                    atol=tolerance[1],
-                                )
+                            actual = silu_mul_and_justnorm(gate, up)
+                            actual_triton = silu_mul_and_justnorm_triton(
+                                gate, up, num_warps=args.triton_num_warps
+                            )
+                            torch.testing.assert_close(
+                                actual,
+                                expected,
+                                rtol=tolerance[0],
+                                atol=tolerance[1],
+                            )
+                            torch.testing.assert_close(
+                                actual_triton,
+                                expected,
+                                rtol=tolerance[0],
+                                atol=tolerance[1],
+                            )
 
                         backends = {
                             "torch_eager": lambda: silu_mul_and_justnorm_reference(gate, up),
@@ -151,11 +150,10 @@ def main() -> None:
                                 gate, up, num_warps=args.triton_num_warps
                             ),
                         }
-                        if layout != "interleaved":
-                            backends["cuda_native"] = lambda: silu_mul_and_justnorm(gate, up)
-                            backends["triton"] = lambda: silu_mul_and_justnorm_triton(
-                                gate, up, num_warps=args.triton_num_warps
-                            )
+                        backends["cuda_native"] = lambda: silu_mul_and_justnorm(gate, up)
+                        backends["triton"] = lambda: silu_mul_and_justnorm_triton(
+                            gate, up, num_warps=args.triton_num_warps
+                        )
                         samples = {name: [] for name in backends}
                         for _ in range(args.repeats):
                             order = list(backends)
@@ -180,17 +178,15 @@ def main() -> None:
                             "strided_speedup_vs_torch": medians["torch_eager"]
                             / medians["triton_strided"],
                         }
-                        if layout != "interleaved":
-                            result.update(
-                                {
-                                    "speedup_vs_torch": medians["torch_eager"]
-                                    / medians["cuda_native"],
-                                    "triton_speedup_vs_cuda_native": medians["cuda_native"]
-                                    / medians["triton"],
-                                    "triton_strided_slowdown_vs_triton": medians["triton_strided"]
-                                    / medians["triton"],
-                                }
-                            )
+                        result.update(
+                            {
+                                "speedup_vs_torch": medians["torch_eager"] / medians["cuda_native"],
+                                "triton_speedup_vs_cuda_native": medians["cuda_native"]
+                                / medians["triton"],
+                                "triton_strided_slowdown_vs_triton": medians["triton_strided"]
+                                / medians["triton"],
+                            }
+                        )
                         results.append(result)
 
     report = {
