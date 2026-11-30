@@ -191,6 +191,62 @@ def test_full_graph_rejects_changed_positions_or_padding_address(monkeypatch):
     assert not entry.matches_borrowed_inputs(changed, padding)
 
 
+def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
+    pytest.importorskip("vllm")
+    import numpy as np
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.worker.loop_graph import LoopCudaGraphs
+    from vllm_rlt.worker.loop_model_runner import LoopModelRunner
+    from vllm_rlt.worker.loop_state import LoopExecution, loop_execution
+
+    runner = object.__new__(LoopModelRunner)
+    runner._prepared_batch = None
+    runner.model_state = SimpleNamespace(can_pack_core=lambda: True)
+    runner.decode_query_len = 1
+    runner.use_pp = False
+    runner.pcp_manager = None
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"prompt": 0, "decode": 1},
+        prefill_len=SimpleNamespace(np=np.array([64, 16])),
+        num_computed_prefill_tokens=np.array([24, 16]),
+    )
+    graphs = runner._loop_graphs = object.__new__(LoopCudaGraphs)
+    graphs.prefill_sizes = (8, 16, 32)
+    graphs.compact_core_graphs = {32: object()}
+    graphs.packed_core_graphs = {16: object()}
+    assert graphs.padded_compact_size(9, False) == 32
+    assert graphs.padded_compact_size(33, True) is None
+
+    prompt = LoopSpan("prompt", 24, 8, 1, prefill=True)
+    decode = LoopSpan("decode", 16, 1, 0)
+    spans = (prompt, decode)
+    step = LoopExecution(LoopOp.CORE, spans, {}, {})
+    step.compact_core = step.explicit_positions = True
+    output = LoopSchedulerOutput.for_step(step.op, spans)
+
+    def prepare(plan, batch, descriptor, *, positions):
+        assert plan is output and positions is None
+        assert batch.idx_mapping_np.tolist() == [1, 0]
+        assert batch.num_computed_prefill_tokens_np.tolist() == [16, 24]
+        assert descriptor == BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 16, None)
+        return batch
+
+    runner._ordinary_inputs = SimpleNamespace(prepare=prepare)
+    token = loop_execution.set(step)
+    try:
+        batch, uniform = runner.gather_batch_req_state(output, False)
+        assert step.ordered == (decode, prompt)
+        assert uniform is None and not batch.decode_graph_eligible
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 9, 2)
+        assert runner.prepare_inputs(output, batch, desc, 0) is batch
+        assert step.padded_tokens == 16 and step.padded_graph_mode is CUDAGraphMode.PIECEWISE
+    finally:
+        loop_execution.reset(token)
+
+
 @pytest.mark.parametrize("explicit_positions", (False, True))
 def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     monkeypatch, explicit_positions,
@@ -702,6 +758,38 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     )
     expected_req_ids = list(dict.fromkeys(span.request_id for span in spans))
     assert runner.sample_tokens(None).req_ids == expected_req_ids
+
+
+@pytest.mark.parametrize("compact", (False, True))
+def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch, compact):
+    pytest.importorskip("vllm")
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.worker.loop_model_runner import LoopModelRunner
+    from vllm_rlt.worker.loop_state import loop_execution
+
+    runner = object.__new__(LoopModelRunner)
+    runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_partition_core_variants=True)
+    runner.vllm_config = SimpleNamespace(kv_transfer_config=None, lora_config=None)
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
+    runner._draft_states, runner._loop_states = {}, {}
+    runner._loop_completion = runner._loop_graphs = runner.fast_prefill = None
+    runner._mixed_core = runner._packed_prefill = runner._prefill_pipeline = True
+    runner._merge_decode_core = runner._merge_prefill_core = True
+    runner._decode_state_slots = runner._trace_steps = False
+    runner._compact_mixed_core = compact
+    monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: True)
+    spans = (LoopSpan("decode", 24, 1, 1, last_core=True),
+             LoopSpan("prompt", 0, 8, 1, prefill=True))
+    submitted = []
+
+    def submit(output):
+        step = loop_execution.get()
+        assert step.merged_core and not step.compact_core
+        submitted.append(output.spans)
+
+    monkeypatch.setattr(runner, "_submit_forward", submit)
+    runner.execute_model(LoopSchedulerOutput.for_step(LoopOp.CORE, spans))
+    assert submitted == [spans]
 
 
 def test_packed_inkling_cache_pages_alias_original_pass_storage():

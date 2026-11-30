@@ -454,8 +454,13 @@ class LoopCudaGraphs:
             return None
         return self.piecewise_sizes[index]
 
-    def has_compact_core_graph(self, width, packed):
-        return width in self.compact_core_graphs or (packed and width in self.packed_core_graphs)
+    def padded_compact_size(self, tokens, packed):
+        index = bisect_left(self.prefill_sizes, tokens)
+        return next(
+            (width for width in self.prefill_sizes[index:]
+             if width in self.compact_core_graphs or (packed and width in self.packed_core_graphs)),
+            None,
+        )
 
     def _warm_packed_core(self, runner, tokens, cache):
         from vllm_rlt.models.inkling_packed_graph import PackedCoreGraphInputs

@@ -166,9 +166,18 @@ class LoopModelRunner(GPUModelRunner):
         model_state = getattr(self, "model_state", None)
         can_pack = getattr(model_state, "can_pack_core", None)
         step.packed_core = can_pack is not None and can_pack()
+        if step.packed_core and len(step.spans) == len(scheduler_output.num_scheduled_tokens):
+            # update_requests has already published each request's query start.
+            batch, _ = super().gather_batch_req_state(scheduler_output, dummy_run)
+            assert batch is not None
+            by_id = {span.request_id: span for span in step.spans}
+            step.ordered = tuple(by_id[req_id] for req_id in batch.req_ids)
+            # The native FULL graph has no per-row Loop routing.
+            return batch._replace(decode_graph_eligible=False), None
+
         if step.packed_core:
-            # Inkling's native metadata expects one-token and prefill queries
-            # in this order. Pass selection is independent of query ordering.
+            # Repeated requests have distinct query starts and cannot use the
+            # native one-row-per-request layout.
             step.ordered = tuple(sorted(step.spans, key=lambda span: span.token_count))
         else:
             step.ordered = tuple(sorted(step.spans, key=lambda span: (
@@ -210,18 +219,32 @@ class LoopModelRunner(GPUModelRunner):
         explicit_positions = step is not None and step.explicit_positions
         if step is not None and step.compact_core and explicit_positions:
             self._clear_prepared_batch()
-            positions = np.asarray([span.token_start for span in step.ordered], dtype=np.int32)
+            native_rows = step.packed_core and len(step.ordered) == len(
+                scheduler_output.num_scheduled_tokens
+            )
+            positions = None if native_rows else np.asarray(
+                [span.token_start for span in step.ordered], dtype=np.int32
+            )
             real_tokens = batch_req_state.num_tokens
             graphs = self._loop_graphs
-            width = graphs.padded_piecewise_size(real_tokens) if graphs is not None else None
-            if width is not None and graphs.has_compact_core_graph(width, step.packed_core):
-                if width > real_tokens:
-                    step.padded_tokens = width
-            else:
-                width = real_tokens
+            width = (
+                graphs.padded_compact_size(real_tokens, step.packed_core)
+                if graphs is not None else None
+            )
+            mode = CUDAGraphMode.NONE if width is None else CUDAGraphMode.PIECEWISE
+            if width is not None:
+                step.padded_tokens = width
+                step.padded_graph_mode = mode
             # The upstream descriptor counts unique request IDs. A packed
             # batch owns one query row per span, including repeated IDs.
-            batch_desc = replace(batch_desc, num_reqs=None, num_tokens=width)
+            batch_desc = replace(
+                batch_desc,
+                cg_mode=mode,
+                num_reqs=None,
+                num_tokens=real_tokens if width is None else width,
+                uniform_token_count=None,
+                max_query_len=None,
+            )
             inputs = self._input_builder().prepare(
                 scheduler_output, batch_req_state, batch_desc, positions=positions
             )
@@ -543,11 +566,11 @@ class LoopModelRunner(GPUModelRunner):
             )
             and len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
         )
-        variants = {
-            (span.depth, mixed_prefill and span.last_core) for span in scheduler_output.spans
-        }
+        # A single depth already shares one KV view, including Prefill/Decode
+        # batches. Only a cross-depth batch needs the packed layout.
         compact_core = (
             op is LoopOp.CORE
+            and mixed_depth
             and (mixed_prefill or mixed_decode or (
                 self._mixed_core and self._compact_mixed_core
             ))
@@ -561,7 +584,6 @@ class LoopModelRunner(GPUModelRunner):
             and self._supports_input_layout(scheduler_output.spans)
             and (mixed_prefill or len(scheduler_output.num_scheduled_tokens)
                  == len(scheduler_output.spans))
-            and len(variants) > 1
         )
         pack_core = self._mixed_core or (self._packed_prefill and contains_prefill)
         if (
