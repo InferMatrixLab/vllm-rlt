@@ -11,7 +11,12 @@ from itertools import product
 import pytest
 import torch
 
-from vllm_rlt.kernels.activation import silu_and_mul, silu_and_mul_reference
+from vllm_rlt.kernels.activation import (
+    silu_and_mul,
+    silu_and_mul_reference,
+    silu_mul_and_justnorm,
+    silu_mul_and_justnorm_reference,
+)
 
 
 def test_missing_native_extension_allows_optional_selection_but_not_explicit_load(monkeypatch):
@@ -106,6 +111,66 @@ def test_silu_and_mul_rejects_unsupported_dtypes(operator, dtype):
 def test_silu_and_mul_dispatches_cpu_to_torch_reference():
     gate, up = torch.randn(3, 7), torch.randn(3, 7)
     torch.testing.assert_close(silu_and_mul(gate, up), silu_and_mul_reference(gate, up))
+
+
+@pytest.mark.parametrize("shape", [(7,), (2, 7), (2, 3, 9), (0, 7), (2, 0)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_silu_mul_and_justnorm_reference_contract(shape, dtype):
+    generator = torch.Generator().manual_seed(43)
+    gate = torch.randn(shape, dtype=dtype, generator=generator)
+    up = torch.randn(shape, dtype=dtype, generator=generator)
+    mixed = (torch.nn.functional.silu(gate.float()) * up.float()).to(dtype)
+    expected = (
+        mixed.float()
+        * torch.rsqrt(mixed.float().square().sum(dim=-1, keepdim=True) + 1e-6)
+    ).to(dtype)
+
+    out = silu_mul_and_justnorm_reference(gate, up)
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)
+    assert out.shape == gate.shape
+    assert out.dtype == dtype
+    if gate.numel():
+        assert out.data_ptr() != gate.data_ptr()
+
+
+def test_silu_mul_and_justnorm_reference_accepts_packed_projection_views():
+    packed = torch.randn(3, 18)
+    gate, up = packed.chunk(2, dim=-1)
+    assert not gate.is_contiguous() and not up.is_contiguous()
+    actual = silu_mul_and_justnorm_reference(gate, up)
+    expected = silu_mul_and_justnorm_reference(gate.contiguous(), up.contiguous())
+    torch.testing.assert_close(actual, expected)
+
+
+def test_silu_mul_and_justnorm_dispatches_cpu_to_torch_reference():
+    gate, up = torch.randn(3, 7), torch.randn(3, 7)
+    torch.testing.assert_close(
+        silu_mul_and_justnorm(gate, up), silu_mul_and_justnorm_reference(gate, up)
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [7, 128, 7168])
+@pytest.mark.parametrize("packed", [False, True])
+def test_silu_mul_and_justnorm_cuda_matches_reference(dtype, width, packed):
+    rows = 3
+    if packed:
+        projection = torch.randn(rows, 2 * width, device="cuda", dtype=dtype)
+        gate, up = projection.chunk(2, dim=-1)
+    else:
+        gate = torch.randn(rows, width, device="cuda", dtype=dtype)
+        up = torch.randn(rows, width, device="cuda", dtype=dtype)
+
+    with torch.inference_mode():
+        actual = silu_mul_and_justnorm(gate, up)
+    expected = silu_mul_and_justnorm_reference(gate, up)
+    if dtype == torch.float32:
+        rtol, atol = 2e-5, 2e-6
+    else:
+        rtol, atol = 2e-3, 2e-4
+    torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
+    assert actual.is_contiguous()
 
 
 @pytest.mark.parametrize("missing_extension", [False, True])

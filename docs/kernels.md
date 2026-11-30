@@ -9,10 +9,12 @@ fallbacks. It neither compiles code nor creates a CUDA context.
 | Location | Responsibility |
 | --- | --- |
 | `vllm_rlt/kernels/activation.py` | Python activation entry and Torch reference |
+| `vllm_rlt/kernels/dory_triton.py` | Experimental Triton Dory activation and justnorm |
 | `vllm_rlt/kernels/_extension.py` | One-time loading and missing-library detection |
 | `csrc/ops.h` | Native operator declarations |
 | `csrc/torch_bindings.cpp` | Operator schemas and CUDA dispatch registration |
 | `csrc/activation/silu_and_mul.cu` | SiLU-and-Mul CUDA validation, launch and computation |
+| `csrc/activation/silu_mul_and_norm.cu` | SiLU product and row-wise justnorm CUDA operator |
 | `setup.py` | Optional build of `vllm_rlt._C` |
 | `tests/test_activation.py` | Reference, CUDA numerics, layouts, tails and graph replay |
 | `benchmarks/kernels/silu_and_mul.py` | Matched Torch/native/vLLM accuracy and latency comparison |
@@ -94,6 +96,44 @@ Autograd is unsupported: gradient-enabled inputs are rejected unless gradients
 are disabled, consistent with Ouro's inference-only model. `torch.compile` has
 no fake kernel registration. Tests cover the operator and Ouro MLP, including
 CUDA Graph capture/replay.
+
+## Dory SiLU product and justnorm prototype
+
+`silu_mul_and_justnorm(gate, up)` computes Dory's rounded FP32 SiLU product,
+casts it to the projection dtype, then applies FP32
+`x * rsqrt(sum(x * x) + 1e-6)` independently to each last-dimension row. The
+native prototype assigns one 256-thread block to each row and reduces per-thread
+squares within warps and then across the block. Its first pass writes the rounded
+products to the output buffer as staging storage; after the block reduction, a
+second pass reads those values, normalizes them and writes the final output.
+This keeps per-thread storage bounded. It supports FP32, FP16 and BF16, plus
+packed projection chunk views whose last-dimension stride is one and whose
+preceding dimensions collapse to rows. The output is contiguous.
+
+`silu_mul_and_justnorm_triton(gate, up)` is the initial Triton implementation.
+One program handles a full row, reduces its rounded products, then writes the
+normalized output. It supports the same dtypes and row-strided packed views; its
+row width is rounded up to the next power of two. It does not write an
+intermediate tensor to global memory.
+
+The Python reference runs on CPU and is also used when the optional native
+extension is unavailable. This is an initial operator prototype; it is not yet
+connected to `DoryMLP`. Its one-block-per-row reduction is intended for
+correctness and initial latency measurements, not a claim of optimal throughput
+for small row counts. With the native extension built, the focused benchmark
+compares CUDA Graph latency for Torch eager, the native kernel and the Triton
+kernel over separate or packed inputs and several row counts:
+
+```bash
+CUDA_VISIBLE_DEVICES=<allocated_gpu> python -m benchmarks.kernels.silu_mul_and_justnorm \
+  --rows 1,16,128 --widths 7168 --dtypes bfloat16 --layouts separate,packed \
+  --output artifacts/silu-mul-and-justnorm/results.json
+```
+
+The report includes every timing repetition and hashes the sources used for the
+measurement. Correctness is checked before timing unless
+`--skip-correctness` is passed. This measures the operator only, not projection
+fusion or full-model throughput.
 
 ## Build and reference checks
 
