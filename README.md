@@ -77,6 +77,22 @@ to cap uncompleted prefill CORE rows. The default window holds two full
 prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 `--scheduling-policy priority` to select request ordering.
 
+Use `--rlt-scheduler-policy v1` to select the operation-driven scheduler.
+The default is `legacy`. V1 considers work overdue after eight nonempty
+dispatches by default (`--rlt-v1-aging-steps`). Select the operation order
+with `--rlt-v1-policy-order` (`policy_a` by default, `policy_b`, `policy_c`,
+`policy_d`, or `policy_d_graph`). The graph variant protects a ready
+single-depth ordinary decode batch. It allows cross-depth decode when the
+additional depths supply at least as many decode rows as the best single
+depth, and lets a waiting CODA dispatch first after both CORE merge checks.
+
+For ablations, the `--rlt-v1-enable-merge`, `--rlt-v1-enable-full-core`,
+`--rlt-v1-enable-cross-depth`, `--rlt-v1-enable-coda-for-prelude-merge`, and
+`--rlt-v1-enable-decode-reservation` flags each have a `--no-rlt-…` form.
+All five default to enabled. With upstream `vllm serve`, pass the same
+settings in `--additional-config`, for example
+`'{"rlt_scheduler_policy":"v1","rlt_v1_policy_order":"policy_d_graph"}'`.
+
 `--rlt-self-speculation --rlt-decode-pipeline` allows Inkling to start one
 tentative token before verifying the prior proposal. These flags are opt-in.
 For greedy block self-speculation, use

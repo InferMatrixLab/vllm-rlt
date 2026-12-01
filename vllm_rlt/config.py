@@ -3,6 +3,9 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 
+POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d", "policy_d_graph")
+SCHEDULER_POLICIES = ("legacy", "v1")
+
 
 @dataclass(frozen=True, slots=True)
 class LoopRuntimeConfig:
@@ -23,6 +26,14 @@ class LoopRuntimeConfig:
     cross_depth_decode: bool = True
     split_prefill_coda: bool = False
     silu_and_mul: bool = False
+    scheduler_policy: str = "legacy"
+    v1_policy_order: str = "policy_a"
+    v1_enable_merge: bool = True
+    v1_enable_coda_for_prelude_merge: bool = True
+    v1_enable_full_core: bool = True
+    v1_enable_cross_depth: bool = True
+    v1_enable_decode_reservation: bool = True
+    v1_aging_steps: int = 8
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
@@ -34,7 +45,12 @@ class LoopRuntimeConfig:
             name = names.get(key)
             if name is None:
                 raise ValueError(f"Unknown RLT runtime option {key!r}")
-            if name in ("prefill_chunk_size", "prefill_window", "speculative_tokens"):
+            if name in ("scheduler_policy", "v1_policy_order"):
+                choices = SCHEDULER_POLICIES if name == "scheduler_policy" else POLICY_ORDERS
+                if not isinstance(value, str) or value not in choices:
+                    raise ValueError(f"{key} must be one of {choices}")
+            elif name in ("prefill_chunk_size", "prefill_window", "speculative_tokens",
+                          "v1_aging_steps"):
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
             elif type(value) is not bool:

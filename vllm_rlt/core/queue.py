@@ -1,0 +1,110 @@
+"""A dispatch-local P/D view over the scheduler's authoritative ready spans."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
+
+from vllm_rlt.core.loop import LoopOp
+
+if TYPE_CHECKING:
+    from vllm_rlt.core.scheduler import LoopScheduler, _RequestState, _SpanProgress
+
+
+@dataclass(slots=True)
+class ReadyWork:
+    state: _RequestState
+    progress: _SpanProgress | None
+    op: LoopOp
+    depth: int
+    rows: int
+    prefill: bool
+    rank: tuple[int, int]
+    since: int
+
+    @property
+    def request_id(self):
+        return self.state.request.request_id
+
+    def request_order(self):
+        chunk = self.state.next_chunk_id if self.progress is None else self.progress.chunk_id
+        return self.rank, self.state.request.arrival_time, chunk
+
+
+@dataclass(slots=True)
+class QueueStats:
+    ready_tokens: int = 0
+    ready_slots: int = 0
+    known_exit_tokens: int = 0
+    known_exit_slots: int = 0
+    oldest_ready_dispatch: int | None = None
+
+    def add(self, item: ReadyWork, known_exit: bool):
+        self.ready_tokens += item.rows
+        self.ready_slots += 1
+        if known_exit:
+            self.known_exit_tokens += item.rows
+            self.known_exit_slots += 1
+        if self.oldest_ready_dispatch is None or item.since < self.oldest_ready_dispatch:
+            self.oldest_ready_dispatch = item.since
+
+
+@dataclass(slots=True)
+class PDQueue:
+    prefill: list[ReadyWork] = field(default_factory=list)
+    decode: list[ReadyWork] = field(default_factory=list)
+    stats: QueueStats = field(default_factory=QueueStats)
+    prefill_stats: QueueStats = field(default_factory=QueueStats)
+    decode_stats: QueueStats = field(default_factory=QueueStats)
+    ordered: list[ReadyWork] = field(default_factory=list)
+
+    def add(self, item: ReadyWork, known_exit: bool):
+        items, stats = (
+            (self.prefill, self.prefill_stats) if item.prefill else (self.decode, self.decode_stats)
+        )
+        items.append(item)
+        self.ordered.append(item)
+        stats.add(item, known_exit)
+        self.stats.add(item, known_exit)
+
+
+class ReadyQueueView:
+    def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]):
+        self.prelude = PDQueue()
+        self.core = [PDQueue() for _ in range(scheduler.layout.num_loops)]
+        self.coda = PDQueue()
+        self.stats = QueueStats()
+        self.core_stats = QueueStats()
+        self.core_work: list[ReadyWork] = []
+        self.exits_by_coda = defaultdict(list)
+        self.coda_by_key = defaultdict(list)
+        self._overdue = None
+        cutoff = scheduler._dispatch_step - scheduler.options.v1_aging_steps
+        # Insertion order breaks exact FCFS ties. Aging never reorders a queue.
+        for item in sorted(ready, key=ReadyWork.request_order):
+            work = item.progress
+            known_exit = False
+            if item.op is LoopOp.CORE:
+                queue = self.core[item.depth]
+                self.core_work.append(item)
+                if work is not None:
+                    draft = scheduler._proposes_draft(work)
+                    known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
+                    if known_exit:
+                        key = scheduler._coda_key(item, draft)
+                        self.exits_by_coda[key].append(item)
+                self.core_stats.add(item, known_exit)
+            elif item.op is LoopOp.CODA:
+                queue = self.coda
+                key = scheduler._coda_key(item, work.draft_coda)
+                self.coda_by_key[key].append(item)
+            else:
+                queue = self.prelude
+            queue.add(item, known_exit)
+            self.stats.add(item, known_exit)
+            if item.since <= cutoff and (self._overdue is None or item.since < self._overdue.since):
+                self._overdue = item
+
+    def oldest_overdue_work(self) -> ReadyWork | None:
+        return self._overdue
