@@ -15,7 +15,7 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, PreparedRow, loop_execution
 
 if TYPE_CHECKING:

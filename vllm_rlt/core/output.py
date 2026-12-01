@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Self
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 
 @dataclass

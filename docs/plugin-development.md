@@ -245,7 +245,7 @@ W1 C1 固定三轮复跑使用一条 128-token prompt 并强制生成 128 枚 to
 | 安装、插件启用和原生对照 | `pyproject.toml` 注册入口，使用锁定的 vLLM revision。Python wheel 和 CUDA wheel 均已构建。原生对照用 `VLLM_PLUGINS=`，启用时 API 进程、EngineCore 和独立 Worker 均可加载。 | CI 已切换到固定的上游源码，远端 workflow 尚未运行。 |
 | CLI 和进程级配置 | `entrypoints/cli.py` 使用上游 serve parser、校验和启动逻辑。`entrypoints/runtime_args.py` 将 RLT flags 合入 `additional_config`。类型、拼写和正数约束收口到 `config.py`。同步、异步类和 Worker 由 CLI 选默认值。 | 每个新增启动选项需同时覆盖项目 CLI 与 `vllm serve --additional-config` 两条入口。 |
 | 请求级参数与线上 API | `core/request.py` 校验 `vllm_xargs`，completions、流式 chat 和离线 `vllm.LLM` 已通过真实请求。线上及离线生成 logprobs 已透传。线上验了停止字符串、流式断连和错误请求后的恢复。 | prompt logprobs 和结构化输出在当前功能边界明确拒绝。待扩展批量输出字段和参数组合用例。 |
-| 新模型 | 在 `models/` 添加 adapter、在 `plugin.py` 注册，再补全 `core/loop.py` 的布局声明、每轮 KV 注册和对应模型用例。需要定制 batch 输入时可使用上游 MRv2 的 `get_model_state_cls`。Inkling 和 Ouro 已有真实运行证据。 | 第三个模型加入前补一份 adapter 合约用例，覆盖缺少 KV 层或模型配置不匹配时的启动错误。 |
+| 新模型 | 在 `models/` 添加 adapter、在 `plugin.py` 注册，再补全 `core/loop_types.py` 的布局声明、每轮 KV 注册和对应模型用例。需要定制 batch 输入时可使用上游 MRv2 的 `get_model_state_cls`。Inkling 和 Ouro 已有真实运行证据。 | 第三个模型加入前补一份 adapter 合约用例，覆盖缺少 KV 层或模型配置不匹配时的启动错误。 |
 | 自有算子 | `ops/` 放 Python 包装和 Torch reference，`csrc/` 放 CUDA 算子。SwiGLU 的投影和权重加载沿用 vLLM；Ouro 选用 `--rlt-silu-and-mul` 时替换 MLP 中的 activation。 | 与 vLLM packed kernel 的性能和数值差异要在相同输入上配对检查。 |
 | 请求与 KV 生命周期 | CPU 覆盖在途取消、Coda 结算、前缀提交、早退状态和 cache reset。独立 Worker 的 WCPB 已验证前缀命中。实际回归验证 Ouro 早退后继续生成。 | 流式断连后运行请求数归零，后续请求成功。待补低 KV 容量下抢占恢复、固定与自适应请求并发的端到端覆盖。 |
 | 排障和回归 | 复用 vLLM 的健康检查和进程日志。可打开 `rlt_trace_steps` 查看请求 ID、op、span、depth、Ouro 提交和 draft 判定。CPU 接口测试及 GSM8K-87 评分脚本已迁入插件路径。 | W1 和请求级轮数已固化为两条 GPU 服务烟测。还需度量和报告按请求实际深度、前缀命中和投机接受率。 |

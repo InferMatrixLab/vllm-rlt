@@ -29,7 +29,7 @@ from vllm_rlt.config import (
     supports_cross_depth_decode,
     supports_prefill_pipeline,
 )
-from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
 from vllm_rlt.worker.input_batch import LoopInputBuilder

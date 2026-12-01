@@ -5,7 +5,7 @@ import pytest
 import torch
 
 from tests.plugin._runner_helpers import _make_runner
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 
 def test_full_op_graphs_refresh_shared_metadata_once(monkeypatch):

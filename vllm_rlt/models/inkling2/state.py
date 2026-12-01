@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_rlt.core.loop import LoopSpan
+from vllm_rlt.core.loop_types import LoopSpan
 from vllm_rlt.models.inkling_state_io import gather_state_rows, store_state_rows
 from vllm_rlt.worker.loop_execution import LoopStateStore
 

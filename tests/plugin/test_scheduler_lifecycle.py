@@ -1,7 +1,7 @@
 import pytest
 
 from tests.plugin._scheduler_helpers import complete, request
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop_types import LoopOp
 
 
 def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(scheduler_factory):
@@ -12,12 +12,12 @@ def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(sche
     plan = scheduler.schedule()
     assert plan.op is LoopOp.PRELUDE and plan.spans[0].prefill
     assert plan.scheduled_new_reqs[0].req_id == "a"
-    blocks = scheduler.kv.get_block_ids("a")
+    blocks = scheduler._kv_cache_manager.get_block_ids("a")
     complete(scheduler, plan)
     for depth in range(3):
         plan = scheduler.schedule()
         assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
-        assert scheduler.kv.get_block_ids("a") == blocks
+        assert scheduler._kv_cache_manager.get_block_ids("a") == blocks
         assert not complete(scheduler, plan)
         assert requested.num_computed_tokens == 0
 
@@ -44,22 +44,22 @@ def test_waiting_prefill_cannot_preempt_running_request(scheduler_factory, monke
     assert pending_prelude.op is LoopOp.PRELUDE
     complete(scheduler, pending_coda)
     complete(scheduler, pending_prelude)
-    b_blocks = scheduler.kv.get_block_ids("b")
+    b_blocks = scheduler._kv_cache_manager.get_block_ids("b")
 
-    allocate_slots = scheduler.kv.allocate_slots
+    allocate_slots = scheduler._kv_cache_manager.allocate_slots
 
     def allocate_unless_waiting(req, *args, **kwargs):
         if req.request_id == "c":
             return None
         return allocate_slots(req, *args, **kwargs)
 
-    monkeypatch.setattr(scheduler.kv, "allocate_slots", allocate_unless_waiting)
+    monkeypatch.setattr(scheduler._kv_cache_manager, "allocate_slots", allocate_unless_waiting)
     scheduler.add_request(request("c"))
     decode = scheduler.schedule()
     assert decode.op is LoopOp.PRELUDE
     assert [span.request_id for span in decode.spans] == ["a"]
     assert scheduler.get_request_counts() == (2, 1)
-    assert scheduler.kv.get_block_ids("b") == b_blocks
+    assert scheduler._kv_cache_manager.get_block_ids("b") == b_blocks
     assert not decode.finished_req_ids
 
 
@@ -77,12 +77,12 @@ def test_prefix_hit_requires_the_final_op(scheduler_factory):
         plan = scheduler.schedule()
         assert plan.op is not LoopOp.CODA
         complete(scheduler, plan)
-        assert scheduler.kv.get_computed_blocks(other)[1] == 0
+        assert scheduler._kv_cache_manager.get_computed_blocks(other)[1] == 0
 
     coda = scheduler.schedule()
     assert coda.op is LoopOp.CODA
     complete(scheduler, coda)
-    assert scheduler.kv.get_computed_blocks(other)[1] == 4
+    assert scheduler._kv_cache_manager.get_computed_blocks(other)[1] == 4
 
 
 def test_adaptive_decode_does_not_issue_a_deeper_step_before_exit(scheduler_factory):
@@ -102,9 +102,9 @@ def test_adaptive_decode_does_not_issue_a_deeper_step_before_exit(scheduler_fact
     result = LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[43]], exit_depths=(0,))
     assert scheduler.update_from_output(plan, result)[0].outputs[0].new_token_ids == [43]
     assert requested.num_computed_tokens == 4
-    allocated = scheduler.kv.get_block_ids("a")
+    allocated = scheduler._kv_cache_manager.get_block_ids("a")
     assert not scheduler.reset_prefix_cache(reset_running_requests=True)
-    assert scheduler.kv.get_block_ids("a") == allocated
+    assert scheduler._kv_cache_manager.get_block_ids("a") == allocated
     assert scheduler.schedule().spans[0].depth == 0
 
 

@@ -1,6 +1,6 @@
 """Create test requests and acknowledge scheduler output without a GPU worker."""
 
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.ready_queue import ReadyQueueView
 
 PRE, CORE, CODA = LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA
@@ -58,9 +58,9 @@ def seed(s, name, op, rows=1, *, depth=0, decode=False, prompt=None, **kwargs):
     from vllm.v1.request import RequestStatus
 
     req = request(name, prompt=prompt or [1] * (1 if decode else rows), **kwargs)
-    req.arrival_time = len(s._states)
+    req.arrival_time = len(s._request_states)
     s.add_request(req)
-    state = s._states[name]
+    state = s._request_states[name]
     if decode:
         req.append_output_token_ids(11)
         req.num_computed_tokens = req.num_prompt_tokens
@@ -77,7 +77,7 @@ def seed(s, name, op, rows=1, *, depth=0, decode=False, prompt=None, **kwargs):
 
 
 def view(s):
-    return ReadyQueueView(s, s._ready_work(False, s._prefill_capacity()))
+    return ReadyQueueView(s, s._collect_ready_work(False, s._prefill_capacity()))
 
 
 def dispatch(s, expected):

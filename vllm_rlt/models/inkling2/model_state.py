@@ -14,7 +14,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchSlice, _slice_input_batch
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
-from vllm_rlt.core.loop import LoopLayout
+from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
 from vllm_rlt.models.inkling2.metadata import configure_metadata_builders, sconv_sequence_metadata
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution

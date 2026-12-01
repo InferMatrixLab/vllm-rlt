@@ -10,7 +10,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution
 
 if TYPE_CHECKING:

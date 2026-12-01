@@ -1,7 +1,7 @@
 import pytest
 
 from tests.plugin._scheduler_helpers import complete, request
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop_types import LoopOp
 
 
 def test_a_core_batch_can_include_multiple_depths(scheduler_factory):
@@ -71,30 +71,32 @@ def test_prelude_uses_other_candidates_after_a_kv_allocation_fails(
     scheduler = scheduler_factory()
     scheduler.add_request(request("blocked", prompt=[1] * 16))
     scheduler.add_request(request("available", prompt=[2] * 4))
-    allocate = scheduler.kv.allocate_slots
+    allocate = scheduler._kv_cache_manager.allocate_slots
 
     def allocate_available(req, *args, **kwargs):
         if req.request_id == "blocked":
             return None
         return allocate(req, *args, **kwargs)
 
-    monkeypatch.setattr(scheduler.kv, "allocate_slots", allocate_available)
+    monkeypatch.setattr(scheduler._kv_cache_manager, "allocate_slots", allocate_available)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.PRELUDE and plan.num_scheduled_tokens == {"available": 4}
-    blocked = scheduler._states["blocked"]
-    assert blocked.ready_dispatch == 0
+    blocked = scheduler._request_states["blocked"]
+    assert blocked.ready_since_dispatch == 0
 
 
 def test_prefill_lookahead_cannot_preempt_to_extend_a_batch(scheduler_factory, monkeypatch):
     scheduler = scheduler_factory(long_prefill_token_threshold=4)
     scheduler.add_request(request("a", prompt=[1] * 20))
-    allocate = scheduler.kv.allocate_slots
+    allocate = scheduler._kv_cache_manager.allocate_slots
 
     def fit_first_chunk(req, reserve, **kwargs):
         return allocate(req, reserve, **kwargs) if reserve <= 4 else None
 
-    monkeypatch.setattr(scheduler.kv, "allocate_slots", fit_first_chunk)
-    monkeypatch.setattr(scheduler, "_preempt_for", lambda *_: pytest.fail("lookahead preempted"))
+    monkeypatch.setattr(scheduler._kv_cache_manager, "allocate_slots", fit_first_chunk)
+    monkeypatch.setattr(
+        scheduler, "_try_preempt_for_kv", lambda *_: pytest.fail("lookahead preempted")
+    )
     plan = scheduler.schedule()
     assert plan.num_scheduled_tokens == {"a": 4}
     complete(scheduler, plan)
@@ -107,7 +109,7 @@ def test_core_fills_a_real_gap_and_preserves_an_existing_full_batch(scheduler_fa
     for req_id, rows, depth in (("shallow", head_rows, 0), ("deep", 4, 2)):
         req = request(req_id, prompt=[1] * rows)
         scheduler.add_request(req)
-        work = scheduler._reserve_span(scheduler._states[req_id], rows, [])
+        work = scheduler._reserve_span(scheduler._request_states[req_id], rows, [])
         work.next_op = LoopOp.CORE
         work.next_depth, work.completed_depth = depth, depth - 1
 
@@ -137,8 +139,8 @@ def test_prefill_window_charges_inflight_and_pauses_admission_age(
     for depth in range(3):
         plan = scheduler.schedule()
         assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
-        waiting = scheduler._states["waiting"]
-        assert waiting.ready_dispatch is None
+        waiting = scheduler._request_states["waiting"]
+        assert waiting.ready_since_dispatch is None
         complete(scheduler, plan)
     assert scheduler._prefill_capacity() == 16
     coda = scheduler.schedule()
@@ -166,7 +168,7 @@ def test_decode_coda_precedes_ready_core_and_prefill_first_token(
         complete(scheduler, scheduler.schedule())
     scheduler.add_request(request("prompt", prompt=list(range(16))))
     for request_id in ("decode", "prompt"):
-        work = scheduler._reserve_span(scheduler._states[request_id], 16, [])
+        work = scheduler._reserve_span(scheduler._request_states[request_id], 16, [])
         work.next_op = LoopOp.CODA
         work.next_depth = work.completed_depth = work.depth_limit - 1
 
@@ -184,7 +186,7 @@ def test_coda_batches_rows_from_each_final_depth(scheduler_factory):
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     for name in "abc":
-        work = scheduler._reserve_span(scheduler._states[name], 1, [])
+        work = scheduler._reserve_span(scheduler._request_states[name], 1, [])
         work.next_op = LoopOp.CODA
         work.next_depth = work.completed_depth = work.depth_limit - 1
 
@@ -225,11 +227,11 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
         "sequence_limit": "ab",
     }.get(case, "a")
     for name in "abcd":
-        work = scheduler._reserve_span(scheduler._states[name], 1, [])
+        work = scheduler._reserve_span(scheduler._request_states[name], 1, [])
         work.next_op = LoopOp.CODA if name in waiting else LoopOp.CORE
         work.next_depth = work.depth_limit - 1
         if name in waiting and case == "aged":
-            work.ready_dispatch = scheduler._dispatch_step - scheduler.options.v1_aging_steps
+            work.ready_since_dispatch = scheduler._num_dispatches - scheduler.options.v1_aging_steps
     if case == "token_limit":
         scheduler.max_num_scheduled_tokens = 3
     if case == "sequence_limit":
@@ -256,7 +258,7 @@ def test_ready_decode_prelude_can_refill_partial_core(scheduler_factory):
         scheduler.add_request(request(name))
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
-    work = scheduler._reserve_span(scheduler._states["a"], 1, [])
+    work = scheduler._reserve_span(scheduler._request_states["a"], 1, [])
     work.next_op = LoopOp.CORE
 
     plan = scheduler.schedule()
@@ -274,10 +276,10 @@ def test_next_core_batch_can_use_newly_ready_rows(scheduler_factory, async_sched
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     for name in "abc":
-        work = scheduler._reserve_span(scheduler._states[name], 1, [])
+        work = scheduler._reserve_span(scheduler._request_states[name], 1, [])
         work.next_op = LoopOp.CODA if name == "a" else LoopOp.CORE
         work.next_depth = 0 if name == "a" else 1
-    newcomer = scheduler._reserve_span(scheduler._states["d"], 1, [])
+    newcomer = scheduler._reserve_span(scheduler._request_states["d"], 1, [])
     newcomer.next_op = None
 
     plan = scheduler.schedule()
@@ -301,7 +303,7 @@ def test_coda_never_waits_for_an_outstanding_core(scheduler_factory):
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     for name in "ab":
-        work = scheduler._reserve_span(scheduler._states[name], 1, [])
+        work = scheduler._reserve_span(scheduler._request_states[name], 1, [])
         work.next_op = LoopOp.CODA if name == "a" else LoopOp.CORE
         work.next_depth = work.depth_limit - 1
 
@@ -320,7 +322,7 @@ def test_pure_decode_core_packs_ready_rows_from_multiple_depths(scheduler_factor
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     for depth, name in enumerate("abc"):
-        work = scheduler._reserve_span(scheduler._states[name], 1, [])
+        work = scheduler._reserve_span(scheduler._request_states[name], 1, [])
         work.next_op = LoopOp.CORE
         work.next_depth, work.completed_depth = depth, depth - 1
 
@@ -357,10 +359,10 @@ def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
         complete(scheduler, scheduler.schedule())
     scheduler.add_request(prompt)
     for req in (decoder, prompt):
-        work = scheduler._reserve_span(scheduler._states[req.request_id], 8, [])
+        work = scheduler._reserve_span(scheduler._request_states[req.request_id], 8, [])
         work.next_op = LoopOp.CODA
         work.next_depth = work.completed_depth = work.depth_limit - 1
-    blocks = scheduler.kv.get_block_ids("prompt")
+    blocks = scheduler._kv_cache_manager.get_block_ids("prompt")
 
     prefix = scheduler.schedule()
     assert prefix.op is LoopOp.CODA
@@ -370,8 +372,8 @@ def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
         for row in prefix.spans
     ] == [("decode", 3, 1, True, 0), ("prompt", 0, 7, False, 1)]
     assert not scheduler.schedule().spans
-    assert scheduler._states["prompt"].spans[7].ready_dispatch is None
-    _, hit_before_ack, _ = scheduler.kv.get_computed_blocks(probe)
+    assert scheduler._request_states["prompt"].spans[7].ready_since_dispatch is None
+    _, hit_before_ack, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
     assert hit_before_ack == 0
     if cancel_in_flight:
         scheduler.finish_requests("prompt", RequestStatus.FINISHED_ABORTED)
@@ -379,15 +381,15 @@ def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
         complete(scheduler, prefix)
         assert not scheduler.has_request("prompt")
         assert "prompt" in scheduler.schedule().finished_req_ids
-        _, hit_after_abort, _ = scheduler.kv.get_computed_blocks(probe)
+        _, hit_after_abort, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
         assert hit_after_abort == 0
         return
 
     complete(scheduler, prefix)
     assert prompt.num_computed_tokens == 7
     assert prompt.num_output_tokens == 0
-    assert scheduler.kv.get_block_ids("prompt") == blocks
-    _, hit_after_prefix, _ = scheduler.kv.get_computed_blocks(probe)
+    assert scheduler._kv_cache_manager.get_block_ids("prompt") == blocks
+    _, hit_after_prefix, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
     assert hit_after_prefix == 4
 
     suffix = scheduler.schedule()
@@ -400,7 +402,7 @@ def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
     complete(scheduler, suffix)
     assert prompt.num_computed_tokens == 8
     assert prompt.num_output_tokens == 1
-    _, hit_after_suffix, _ = scheduler.kv.get_computed_blocks(probe)
+    _, hit_after_suffix, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
     assert hit_after_suffix == 8
 
 

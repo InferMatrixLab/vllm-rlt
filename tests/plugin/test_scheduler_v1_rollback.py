@@ -19,9 +19,9 @@ def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, m
     state = seed(s, "live", CORE, 4, prompt=[1] * 8)
     blocked = seed(s, "witness", PRE, 4)
     original = next(iter(state.spans.values()))
-    initial_blocks = s.kv.get_block_ids("live")
-    initial_free = s.kv.block_pool.get_num_free_blocks()
-    allocate = s.kv.allocate_slots
+    initial_blocks = s._kv_cache_manager.get_block_ids("live")
+    initial_free = s._kv_cache_manager.block_pool.get_num_free_blocks()
+    allocate = s._kv_cache_manager.allocate_slots
     attempts = []
 
     def fail_witness(req, *args, **kwargs):
@@ -30,36 +30,36 @@ def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, m
             return allocate(req, *args, **kwargs)
         return None
 
-    monkeypatch.setattr(s.kv, "allocate_slots", fail_witness)
+    monkeypatch.setattr(s._kv_cache_manager, "allocate_slots", fail_witness)
     plan = dispatch(s, Op.CORE_BEST_EFFORT)
     assert attempts == ["live", "witness"]
     assert plan.num_scheduled_tokens == {"live": 4}
     assert list(state.spans.values()) == [original] and state.next_chunk_id == 1
-    assert s.kv.get_block_ids("live") == initial_blocks
+    assert s._kv_cache_manager.get_block_ids("live") == initial_blocks
     assert not blocked.spans and blocked.next_chunk_id == 0
-    assert s.kv.block_pool.get_num_free_blocks() == initial_free
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == initial_free
 
 
 def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(make_v1, monkeypatch):
     s = make_v1(ouro=True, slots=2)
     for name in ("good", "blocked"):
         seed(s, name, PRE, 3)
-    alloc = s.kv.allocate_slots
+    alloc = s._kv_cache_manager.allocate_slots
     calls = []
 
     def limit(req, *args, **kwargs):
         calls.append(req.request_id)
         return None if req.request_id == "blocked" else alloc(req, *args, **kwargs)
 
-    monkeypatch.setattr(s.kv, "allocate_slots", limit)
-    free = s.kv.block_pool.get_num_free_blocks()
+    monkeypatch.setattr(s._kv_cache_manager, "allocate_slots", limit)
+    free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     step = dispatch(s, Op.CORE_BEST_EFFORT)
     assert calls == ["good", "blocked", "good"]
     assert step.num_scheduled_tokens == {"good": 3} and step.spans[0].chunk_id == 0
-    assert s.kv.block_pool.get_num_free_blocks() == free - 1
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free - 1
     s.finish_requests(None, aborted())
     complete(s, step)
-    assert s.kv.block_pool.get_num_free_blocks() == free
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
 def test_c16_all_kv_blocked_or_alternate_same_stage_entry(make_v1, monkeypatch):
@@ -67,25 +67,25 @@ def test_c16_all_kv_blocked_or_alternate_same_stage_entry(make_v1, monkeypatch):
     s.max_num_active_seqs = 1
     seed(s, "large", PRE, 8)
     seed(s, "small", PRE, 3)
-    alloc = s.kv.allocate_slots
+    alloc = s._kv_cache_manager.allocate_slots
     with monkeypatch.context() as patch:
-        patch.setattr(s.kv, "allocate_slots", lambda *a, **kw: None)
+        patch.setattr(s._kv_cache_manager, "allocate_slots", lambda *a, **kw: None)
         for _ in range(2):
-            assert not dispatch(s, None).spans and s._dispatch_step == 0
+            assert not dispatch(s, None).spans and s._num_dispatches == 0
     monkeypatch.setattr(
-        s.kv,
+        s._kv_cache_manager,
         "allocate_slots",
         lambda req, *a, **kw: alloc(req, *a, **kw) if req.request_id == "small" else None,
     )
     assert dispatch(s, Op.PRELUDE_SUBMIT).num_scheduled_tokens == {"small": 3}
-    assert s._states["large"].ready_dispatch == 0
+    assert s._request_states["large"].ready_since_dispatch == 0
 
 
 def test_c16_real_exhaustion_allows_running_decode_to_preempt(make_v1):
     from vllm.v1.request import RequestStatus
 
     s = make_v1(tokens=8, slots=2)
-    pool = s.kv.block_pool
+    pool = s._kv_cache_manager.block_pool
     initial_free = pool.get_num_free_blocks()
     for name in ("a", "b"):
         seed(s, name, CODA, 4, depth=2, max_tokens=4)
@@ -96,10 +96,10 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(make_v1):
     try:
         step = dispatch(s, Op.PRELUDE_SUBMIT)
         assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
-        victim = s._states["b"]
+        victim = s._request_states["b"]
         assert victim.request.status == RequestStatus.PREEMPTED
         assert victim.request.num_preemptions == 1 and not victim.spans
-        assert not any(s.kv.get_block_ids("b"))
+        assert not any(s._kv_cache_manager.get_block_ids("b"))
         complete(s, step)
         s.finish_requests(None, aborted())
     finally:
@@ -114,7 +114,7 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(make_v1):
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
     s = make_v1(ouro=True, prefix=True, tokens=8)
-    free = s.kv.block_pool.get_num_free_blocks()
+    free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     for name in ("warm", "repeat"):
         req = request(name, prompt=list(range(8)), max_tokens=1, block_hasher=hasher)
         s.add_request(req)
@@ -126,13 +126,13 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(make_v1):
             )
             complete(s, step)
         assert not s.has_request(name)
-        assert s.kv.block_pool.get_num_free_blocks() == free
+        assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
 def test_c16_one_available_page_can_advance_a_larger_entry(make_v1):
     s = make_v1(tokens=8)
     seed(s, "prompt", PRE, 8)
-    pool = s.kv.block_pool
+    pool = s._kv_cache_manager.block_pool
     free = pool.get_num_free_blocks()
     held = pool.get_new_blocks(free - 1)
     try:

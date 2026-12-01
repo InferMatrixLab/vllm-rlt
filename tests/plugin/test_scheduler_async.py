@@ -1,7 +1,7 @@
 import pytest
 
 from tests.plugin._scheduler_helpers import complete, request
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop_types import LoopOp
 
 
 def test_async_cancel_waits_for_every_inflight_core_step(scheduler_factory):
@@ -133,8 +133,8 @@ def test_async_prefill_stages_next_chunk_without_committing_pending_kv(
         pytest.fail("a prefill lookahead must not preempt another request")
 
     with monkeypatch.context() as patch:
-        patch.setattr(scheduler.kv, "allocate_slots", lambda *args, **kwargs: None)
-        patch.setattr(scheduler, "_preempt_for", unexpected_preemption)
+        patch.setattr(scheduler._kv_cache_manager, "allocate_slots", lambda *args, **kwargs: None)
+        patch.setattr(scheduler, "_try_preempt_for_kv", unexpected_preemption)
         assert scheduler.schedule().op is None
 
     prelude = scheduler.schedule()
@@ -143,25 +143,25 @@ def test_async_prefill_stages_next_chunk_without_committing_pending_kv(
     assert prelude.scheduled_cached_reqs.num_computed_tokens == [16]
     assert prelude.scheduled_cached_reqs.new_block_ids[0][0]
     assert requested.num_computed_tokens == 0
-    assert scheduler.kv.get_computed_blocks(probe)[1] == 0
+    assert scheduler._kv_cache_manager.get_computed_blocks(probe)[1] == 0
     assert scheduler.schedule().op is None  # The next CORE waits for CODA's receipt.
 
-    allocated = scheduler.kv.get_block_ids("a")
+    allocated = scheduler._kv_cache_manager.get_block_ids("a")
     if abort:
         scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
     assert not complete(scheduler, coda)
     assert scheduler.has_request("a")  # The submitted Prelude still owns KV.
     if abort:
-        assert scheduler.kv.get_block_ids("a") == allocated
-        assert scheduler.kv.get_computed_blocks(probe)[1] == 0
+        assert scheduler._kv_cache_manager.get_block_ids("a") == allocated
+        assert scheduler._kv_cache_manager.get_computed_blocks(probe)[1] == 0
         assert not complete(scheduler, prelude)
         assert not scheduler.has_request("a")
-        assert not any(scheduler.kv.get_block_ids("a"))
+        assert not any(scheduler._kv_cache_manager.get_block_ids("a"))
         assert scheduler.schedule().finished_req_ids == {"a"}
         return
 
     assert requested.num_computed_tokens == 16
-    assert scheduler.kv.get_computed_blocks(probe)[1] == 16
+    assert scheduler._kv_cache_manager.get_computed_blocks(probe)[1] == 16
     assert not complete(scheduler, prelude)
     for depth in range(3):
         plan = scheduler.schedule()

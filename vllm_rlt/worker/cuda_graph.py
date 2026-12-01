@@ -24,7 +24,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.config import LoopRuntimeConfig
-from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.loop_graph")

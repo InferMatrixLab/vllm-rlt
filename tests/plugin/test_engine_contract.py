@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 
 def test_loop_plan_keeps_same_request_spans_after_serialization():

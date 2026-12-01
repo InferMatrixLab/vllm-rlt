@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from tests.plugin._runner_helpers import _make_runner
-from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 
 
 def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):

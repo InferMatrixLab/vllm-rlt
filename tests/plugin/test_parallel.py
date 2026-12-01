@@ -1,4 +1,4 @@
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.parallel import DummyLoopStep, choose_op, dummy_for_idle_rank
 
 

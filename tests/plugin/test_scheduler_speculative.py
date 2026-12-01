@@ -1,7 +1,7 @@
 import pytest
 
 from tests.plugin._scheduler_helpers import complete, request
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop_types import LoopOp
 
 
 @pytest.mark.parametrize("candidate", [42, 99], ids=["accept", "reject"])
@@ -154,14 +154,14 @@ def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
 
-    allocate = scheduler.kv.allocate_slots
+    allocate = scheduler._kv_cache_manager.allocate_slots
     reservations = []
 
     def limit_reservation(req, count, **kwargs):
         reservations.append(count)
         return allocate(req, count, **kwargs) if count == 1 else None
 
-    monkeypatch.setattr(scheduler.kv, "allocate_slots", limit_reservation)
+    monkeypatch.setattr(scheduler._kv_cache_manager, "allocate_slots", limit_reservation)
     decode = scheduler.schedule()
     assert reservations == [9, 1]
     assert decode.op is LoopOp.PRELUDE

@@ -17,7 +17,7 @@ def test_c10_prelude_decode_reservation_and_aging(make_v1, aged, reserve):
     seed(s, "d1", PRE, decode=True)
     seed(s, "d2", PRE, decode=True)
     if aged:
-        s._dispatch_step, prompt.ready_dispatch = 8, 0
+        s._num_dispatches, prompt.ready_since_dispatch = 8, 0
     plan = dispatch(s, Op.AGING_SUBMIT if aged else Op.PRELUDE_SUBMIT)
     expected = {"prompt": 62, "d1": 1, "d2": 1} if reserve else {"prompt": 64}
     assert plan.num_scheduled_tokens == expected
@@ -34,12 +34,12 @@ def test_c11_aging_under_sustained_full_core_counts_only_dispatches(make_v1):
     s.set_pause_state(PauseState.PAUSED_ALL)
     for _ in range(4):
         assert not dispatch(s, None).spans
-    assert s._dispatch_step == 1
+    assert s._num_dispatches == 1
     s.set_pause_state(PauseState.UNPAUSED)
     complete(s, dispatch(s, Op.SAME_DEPTH_CORE_FULL))
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"old-coda": 1}
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"old-entry": 1}
-    assert s._dispatch_step == 4
+    assert s._num_dispatches == 4
 
 
 def test_aging_core_entry_shares_with_same_stage_decode(make_v1):
@@ -47,7 +47,7 @@ def test_aging_core_entry_shares_with_same_stage_decode(make_v1):
     prompt = seed(s, "prompt", PRE, 8)  # An unreserved Ouro entry starts at CORE.
     seed(s, "d1", CORE, decode=True)
     seed(s, "d2", CORE, decode=True)
-    s._dispatch_step, prompt.ready_dispatch = 8, 0
+    s._num_dispatches, prompt.ready_since_dispatch = 8, 0
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"prompt": 6, "d1": 1, "d2": 1}
 
 
@@ -58,12 +58,12 @@ def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens
     s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens})
     state = seed(s, "waiting", CODA, depth=2, decode=not prefill, max_tokens=12)
     work = next(iter(state.spans.values()))
-    if work.block:
-        work.token_count = work.block.width
-    work.ready_dispatch = 0
-    s._dispatch_step = age - 1
+    if work.speculative_block:
+        work.token_count = work.speculative_block.token_count
+    work.ready_since_dispatch = 0
+    s._num_dispatches = age - 1
     assert view(s).oldest_overdue_work() is None
-    s._dispatch_step = age
+    s._num_dispatches = age
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.token_count}
 
 
@@ -74,17 +74,17 @@ def test_pd_queues_stats_request_order_and_aging_are_independent(make_v1, policy
     b = seed(s, "higher-priority", CORE, 2, depth=2, priority=1)
     c = seed(s, "decode", CORE, decode=True, depth=1, loops=2)
     seed(s, "prelude", PRE, 4)
-    s._dispatch_step = 9
-    next(iter(a.spans.values())).ready_dispatch = 3
-    next(iter(b.spans.values())).ready_dispatch = 0
-    next(iter(c.spans.values())).ready_dispatch = 2
+    s._num_dispatches = 9
+    next(iter(a.spans.values())).ready_since_dispatch = 3
+    next(iter(b.spans.values())).ready_since_dispatch = 0
+    next(iter(c.spans.values())).ready_since_dispatch = 2
     q = view(s)
     assert q.stats == QueueStats(10, 4, 6, 3, 0)
     assert q.core_stats == QueueStats(6, 3, 6, 3, 0)
-    assert q.core[2].prefill_stats == QueueStats(5, 2, 5, 2, 0)
-    assert q.core[1].decode_stats == QueueStats(1, 1, 1, 1, 2)
+    assert q.core_by_depth[2].prefill_stats == QueueStats(5, 2, 5, 2, 0)
+    assert q.core_by_depth[1].decode_stats == QueueStats(1, 1, 1, 1, 2)
     assert q.prelude.stats == QueueStats(4, 1, 0, 0, 9)
-    names = [i.request_id for i in q.core[2].prefill]
+    names = [i.request_id for i in q.core_by_depth[2].prefill]
     assert names == (
         ["higher-priority", "older"] if policy == "priority" else ["older", "higher-priority"]
     )
@@ -96,13 +96,13 @@ def test_throttled_waiter_does_not_age_while_other_dispatches_run(make_v1):
     waiting = seed(s, "waiting", PRE)
     seed(s, "busy", CORE, 4, max_tokens=1)
     complete(s, dispatch(s, Op.SAME_DEPTH_CORE_FULL))
-    assert waiting.ready_dispatch == 0
+    assert waiting.ready_since_dispatch == 0
     for _ in range(2):
         plan = s.schedule(throttle_prefills=True)
         assert s.last_selected_op is Op.SAME_DEPTH_CORE_FULL
         complete(s, plan)
     assert dispatch(s, Op.CODA_SUBMIT).op is CODA
-    assert waiting.ready_dispatch == 3
+    assert waiting.ready_since_dispatch == 3
 
 
 def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(make_v1):
@@ -110,8 +110,8 @@ def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(make_
     aged = seed(s, "aged", CODA, 2, depth=2)
     other = seed(s, "prefill", CODA, 6, depth=2)
     seed(s, "decode", CODA, depth=0, decode=True, loops=1)
-    s._dispatch_step = 8
-    next(iter(aged.spans.values())).ready_dispatch = 0
+    s._num_dispatches = 8
+    next(iter(aged.spans.values())).ready_since_dispatch = 0
     step = dispatch(s, Op.AGING_SUBMIT)
     assert step.num_scheduled_tokens == {"aged": 2, "decode": 1}
     assert next(iter(other.spans.values())).token_count == 6

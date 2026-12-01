@@ -6,7 +6,12 @@ import pytest
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
-from vllm_rlt.core.scheduling_policy import dispatch_saving, estimate_batches, is_full, policy_order
+from vllm_rlt.core.scheduling_policy import (
+    estimate_batches,
+    estimate_dispatches_saved,
+    is_full,
+    policy_order,
+)
 from vllm_rlt.entrypoints.runtime_args import add_runtime_args, apply_runtime_args
 
 
@@ -15,9 +20,9 @@ def test_integer_metrics_and_slot_limit():
     assert not is_full(63, 2, 64, 3)
     assert estimate_batches(0, 0, 64, 3) == 0
     assert estimate_batches(4, 4, 64, 3) == 2
-    assert dispatch_saving(40, 1, 40, 1, 64, 8) == 0
-    assert dispatch_saving(16, 1, 48, 1, 64, 8) == 1
-    assert dispatch_saving(2, 2, 2, 2, 64, 3) == 0
+    assert estimate_dispatches_saved(40, 1, 40, 1, 64, 8) == 0
+    assert estimate_dispatches_saved(16, 1, 48, 1, 64, 8) == 1
+    assert estimate_dispatches_saved(2, 2, 2, 2, 64, 3) == 0
 
 
 @pytest.mark.parametrize(

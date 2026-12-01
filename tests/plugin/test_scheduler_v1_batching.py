@@ -52,7 +52,7 @@ def test_c9_mixed_core_full_and_indivisible_gap(make_v1):
     seed(s, "b", CORE, decode=True)
     step = dispatch(s, Op.SAME_DEPTH_CORE_FULL)
     assert step.num_scheduled_tokens == {"large": 62, "a": 1, "b": 1}
-    assert next(iter(s._states["cannot-fit"].spans.values())).token_count == 4
+    assert next(iter(s._request_states["cannot-fit"].spans.values())).token_count == 4
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -104,8 +104,8 @@ def test_best_effort_core_wave_size_depth_and_request_priority(
     s = make_v1(policy="priority", additional_config={"rlt_cross_depth_decode": False})
     for i in range(shallow):
         state = seed(s, f"shallow-{i}", CORE, decode=True, priority=priority)
-        next(iter(state.spans.values())).ready_dispatch = 0
-    s._dispatch_step = 1
+        next(iter(state.spans.values())).ready_since_dispatch = 0
+    s._num_dispatches = 1
     for i in range(deep):
         seed(s, f"deep-{i}", CORE, decode=True, depth=1)
     plan = dispatch(s, Op.CORE_BEST_EFFORT)
@@ -120,7 +120,7 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(make_v1,
     for name, limit, priority in cohorts:
         state = seed(s, name, CODA, depth=2, decode=True, max_tokens=limit, priority=priority)
         verify = next(iter(state.spans.values()))
-        verify.token_count = verify.block.width
+        verify.token_count = verify.speculative_block.token_count
     for index in range(2):
         seed(s, f"core-{index}", CORE, decode=True, max_tokens=6)
     plan = dispatch(s, Op.CODA_SUBMIT)
@@ -167,10 +167,10 @@ def test_c14_ouro_adaptive_receipt_controls_exit(make_v1):
         ),
     )
     assert out[0].outputs[0].new_token_ids == [43] and req.num_computed_tokens == 4
-    state = s._states["adaptive"]
+    state = s._request_states["adaptive"]
     work = s._reserve_span(state, 1, [])
     work.next_depth = work.depth_limit - 1
-    assert view(s).core_stats.known_exit_slots == 0
+    assert view(s).core_stats.num_known_exit_spans == 0
 
 
 def test_c17_async_submit_and_receipt_do_not_duplicate_work(make_v1):
@@ -179,30 +179,32 @@ def test_c17_async_submit_and_receipt_do_not_duplicate_work(make_v1):
     pre = s.schedule()
     assert view(s).core_stats == QueueStats(3, 1, 0, 0, 1)
     first = s.schedule()
-    before = view(s).core[1].stats
+    before = view(s).core_by_depth[1].stats
     assert before == QueueStats(3, 1, 0, 0, 2)
     complete(s, pre)
-    assert view(s).core[1].stats == before
+    assert view(s).core_by_depth[1].stats == before
     second, third = s.schedule(), s.schedule()
     assert view(s).coda.stats == QueueStats(3, 1, 0, 0, 4)
     coda = s.schedule()
     assert not s.schedule().spans
     for plan in (first, second, third, coda):
         complete(s, plan)
-    assert list(req.output_token_ids) == [42] and not s._in_flight
+    assert list(req.output_token_ids) == [42] and not s._submissions_by_output_id
 
 
 def test_c18_async_cancellation_removes_ready_work_and_waits_to_free_kv(make_v1):
     s = make_v1(async_scheduling=True)
     seed(s, "cancel", PRE)
-    free = s.kv.block_pool.get_num_free_blocks()
+    free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     pre, core = s.schedule(), s.schedule()
     s.finish_requests("cancel", aborted())
     assert view(s).stats == QueueStats() and not s.schedule().spans
     complete(s, pre)
-    assert s.has_request("cancel") and s.kv.block_pool.get_num_free_blocks() < free
+    assert s.has_request("cancel") and s._kv_cache_manager.block_pool.get_num_free_blocks() < free
     complete(s, core)
-    assert not s.has_request("cancel") and s.kv.block_pool.get_num_free_blocks() == free
+    assert (
+        not s.has_request("cancel") and s._kv_cache_manager.block_pool.get_num_free_blocks() == free
+    )
 
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)

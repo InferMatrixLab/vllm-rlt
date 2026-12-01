@@ -17,14 +17,14 @@ class EntryCheckpoint:
 
     state: _RequestState
     status: RequestStatus
-    computed: int
-    chunk: int
-    ready_dispatch: int | None
-    newly_allocated: tuple[list[int], ...] | None
+    num_computed_tokens: int
+    next_chunk_id: int
+    ready_since_dispatch: int | None
+    new_block_ids: tuple[list[int], ...] | None
     group_lengths: list[tuple[int, int, int]]
 
     @classmethod
-    def before(cls, kv: KVCacheManager, state: _RequestState) -> EntryCheckpoint:
+    def capture(cls, kv_cache_manager: KVCacheManager, state: _RequestState) -> EntryCheckpoint:
         req = state.request
         lengths = [
             (
@@ -32,52 +32,55 @@ class EntryCheckpoint:
                 len(m.new_block_ids),
                 len(m._pending_cow_copies),
             )
-            for m in kv.coordinator.single_type_managers
+            for m in kv_cache_manager.coordinator.single_type_managers
         ]
         return cls(
             state,
             req.status,
             req.num_computed_tokens,
             state.next_chunk_id,
-            state.ready_dispatch,
-            state.newly_allocated,
+            state.ready_since_dispatch,
+            state.new_block_ids,
             lengths,
         )
 
-    def rollback(self, kv: KVCacheManager, work: _SpanProgress) -> None:
+    def rollback(self, kv_cache_manager: KVCacheManager, work: _SpanProgress) -> None:
         state = self.state
         req = state.request
         # Inkling/Ouro use full and sliding attention tables. Extending a live
         # request appends pages; an admission can also take shared prefix refs.
         # Delayed caching keeps unwritten pages out of the prefix cache.
         if self.status != RequestStatus.RUNNING:
-            kv.free(req)
+            kv_cache_manager.free(req)
         for manager, (size, zeros, copies) in zip(
-            kv.coordinator.single_type_managers, self.group_lengths, strict=True
+            kv_cache_manager.coordinator.single_type_managers, self.group_lengths, strict=True
         ):
             if self.status == RequestStatus.RUNNING:
                 table = manager.req_to_blocks[req.request_id]
-                kv.block_pool.free_blocks(reversed(table[size:]))
+                kv_cache_manager.block_pool.free_blocks(reversed(table[size:]))
                 del table[size:]
             del manager.new_block_ids[zeros:]
             for endpoints in manager._pending_cow_copies[copies:]:
-                kv.block_pool.free_blocks(endpoints)
+                kv_cache_manager.block_pool.free_blocks(endpoints)
             del manager._pending_cow_copies[copies:]
-        del state.spans[work.start]
-        req.status, req.num_computed_tokens = self.status, self.computed
-        state.next_chunk_id, state.ready_dispatch = self.chunk, self.ready_dispatch
-        state.newly_allocated = self.newly_allocated
+        del state.spans[work.token_start]
+        req.status, req.num_computed_tokens = self.status, self.num_computed_tokens
+        state.next_chunk_id, state.ready_since_dispatch = (
+            self.next_chunk_id,
+            self.ready_since_dispatch,
+        )
+        state.new_block_ids = self.new_block_ids
 
 
 def reserve_slots(
-    kv: KVCacheManager,
+    kv_cache_manager: KVCacheManager,
     request: LoopRequest,
     num_tokens: int,
     hit_blocks: KVCacheBlocks,
     hit_count: int,
 ) -> KVCacheBlocks | None:
     # Publish prefix blocks only after the terminal operation completes.
-    return kv.allocate_slots(
+    return kv_cache_manager.allocate_slots(
         request,
         num_tokens,
         num_new_computed_tokens=hit_count,
@@ -93,27 +96,27 @@ def commit_reservation(
     request.num_computed_tokens += hit_count
     request.status = RequestStatus.RUNNING
     new_blocks = blocks.get_block_ids()
-    if state.newly_allocated is not None:
+    if state.new_block_ids is not None:
         new_blocks = tuple(
-            old + new for old, new in zip(state.newly_allocated, new_blocks, strict=True)
+            old + new for old, new in zip(state.new_block_ids, new_blocks, strict=True)
         )
-    state.newly_allocated = new_blocks
-    state.spans[work.start] = work
-    state.ready_dispatch = None
+    state.new_block_ids = new_blocks
+    state.spans[work.token_start] = work
+    state.ready_since_dispatch = None
     state.next_chunk_id += 1
 
 
-def discard_failed_entry(kv: KVCacheManager, state: _RequestState) -> None:
+def discard_failed_entry(kv_cache_manager: KVCacheManager, state: _RequestState) -> None:
     """Drop empty admission tables while retaining the KV of running requests."""
     if state.request.status != RequestStatus.RUNNING:
-        kv.free(state.request)
+        kv_cache_manager.free(state.request)
 
 
 def reset_preempted_request(state: _RequestState) -> None:
     """Reset progress for KV recomputation after the victim's blocks are freed."""
     request = state.request
     state.known_to_worker = False
-    state.ready_dispatch = None
+    state.ready_since_dispatch = None
     state.spans.clear()
     state.next_chunk_id = 0
     request.num_computed_tokens = 0

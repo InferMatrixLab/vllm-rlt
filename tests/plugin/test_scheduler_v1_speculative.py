@@ -26,7 +26,7 @@ def test_block_fallback_chooses_largest_decode_batch_at_same_priority(
     s = make_v1(speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4})
     coda = seed(s, "coda", CODA, depth=2, decode=True, max_tokens=12)
     verify = next(iter(coda.spans.values()))
-    verify.token_count = verify.block.width
+    verify.token_count = verify.speculative_block.token_count
     for i in range(size):
         seed(
             s,
@@ -75,8 +75,8 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
         additional_config={"rlt_speculative_tokens": 4},
     )
     scheduler.max_model_len = 256
-    scheduler.kv = KVCacheManager(
-        replace(scheduler.kv.kv_cache_config, num_blocks=1024),
+    scheduler._kv_cache_manager = KVCacheManager(
+        replace(scheduler._kv_cache_manager.kv_cache_config, num_blocks=1024),
         scheduler.max_model_len,
         4,
         4,
@@ -116,10 +116,10 @@ def test_c15_draft_coda_saving_and_sampler_isolation(make_v1, spec_tokens):
     wd = next(iter(draft.spans.values()))
     wd.draft_coda = True
     wt = next(iter(target.spans.values()))
-    if wt.block:
-        wt.token_count = wt.block.width
+    if wt.speculative_block:
+        wt.token_count = wt.speculative_block.token_count
     q = view(s)
-    assert q.core[0].decode_stats.known_exit_slots == 1
+    assert q.core_by_depth[0].decode_stats.num_known_exit_spans == 1
     assert len(q.coda_by_key) == 2
     plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
     assert plan.spans[0].propose_draft and plan.spans[0].request_id == source.request.request_id
@@ -182,7 +182,7 @@ def test_spec4_verdict_only_commits_verified_prefix(make_v1, async_scheduling, v
         ops = (PRE, CORE, CODA) if offset < 4 else (PRE, CORE)
         for op in ops:
             if op is CORE:
-                assert view(s).core_stats.known_exit_slots == int(offset < 4)
+                assert view(s).core_stats.num_known_exit_spans == int(offset < 4)
             plan = s.schedule()
             assert plan.op is op
             (span,) = plan.spans
@@ -213,7 +213,7 @@ def test_spec4_verdict_only_commits_verified_prefix(make_v1, async_scheduling, v
         ),
     )
     assert result[0].outputs[0].new_token_ids == verified
-    assert len(view(s).prelude.ordered) == 1 and not view(s).core_work
+    assert len(view(s).prelude.ordered_work) == 1 and not view(s).ready_core_work
     assert s.schedule().spans[0].token_start == start + len(verified)
 
 
@@ -230,7 +230,7 @@ def test_spec4_width_and_core_terminal_variant_isolation(make_v1, op):
         depth = 1 if op is CORE else loops - 1
         state = seed(s, name, op, depth=depth, decode=True, loops=loops, max_tokens=max_tokens)
         w = next(iter(state.spans.values()))
-        w.token_count = w.block.width
+        w.token_count = w.speculative_block.token_count
     if op is CORE:
         # A full class behind the head wins. Both width-five CORE rows continue.
         step = dispatch(s, Op.SAME_DEPTH_CORE_FULL)

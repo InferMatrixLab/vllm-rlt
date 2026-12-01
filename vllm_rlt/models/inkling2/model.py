@@ -15,7 +15,7 @@ from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.sconv import conv_metadata
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.inkling2.compact_core import execute_compact_core
 from vllm_rlt.models.inkling2.metadata import bind_uniform_decode_plan
 from vllm_rlt.models.inkling2.mixed_core import execute_mixed_core

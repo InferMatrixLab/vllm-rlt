@@ -20,7 +20,7 @@ from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
 if TYPE_CHECKING:
     from vllm.models.inkling2.nvidia.loop import Inkling2LoopModel
 
-    from vllm_rlt.core.loop import LoopSpan
+    from vllm_rlt.core.loop_types import LoopSpan
     from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
     from vllm_rlt.models.inkling2.state import _InklingState
     from vllm_rlt.worker.loop_execution import LoopExecution

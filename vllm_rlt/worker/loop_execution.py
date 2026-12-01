@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
 
-from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 PreparedRow: TypeAlias = tuple[str, int, int, int, bool]
 """Request ID, request slot, absolute token start, token count, and prefill flag."""

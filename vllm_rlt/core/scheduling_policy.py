@@ -28,7 +28,7 @@ def estimate_batches(tokens: int, slots: int, max_tokens: int, max_slots: int) -
     return max((tokens + max_tokens - 1) // max_tokens, (slots + max_slots - 1) // max_slots)
 
 
-def dispatch_saving(
+def estimate_dispatches_saved(
     ready_tok: int, ready_slots: int, inc_tok: int, inc_slots: int, max_tokens: int, max_slots: int
 ) -> int:
     return (
