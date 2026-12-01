@@ -1,4 +1,4 @@
-"""Capture and replay loop operations with vLLM CUDA Graph wrappers."""
+"""Capture and replay loop operations and uniform decode tokens with vLLM CUDA graphs."""
 
 from bisect import bisect_left
 from collections.abc import Callable
@@ -223,27 +223,36 @@ class _GraphEntry:
         persistent_inputs,
         shared_stack=None,
     ):
-        positions = inputs[_POSITIONS_INPUT]
-        self.borrowed_positions = persistent_inputs is not None and same_tensor_view(
-            positions, persistent_inputs.positions[: positions.numel()]
-        )
-        self.borrowed_padding = (
-            persistent_inputs is not None
-            and padding is not None
-            and same_tensor_view(padding, persistent_inputs.is_padding[: padding.numel()])
-        )
-        self.inputs = (
-            shared_stack if shared_stack is not None else inputs[0].clone(),
-            *(
-                tensor
-                if tensor is None or (i == _POSITIONS_INPUT and self.borrowed_positions)
-                else tensor.clone()
-                for i, tensor in enumerate(inputs[1:], 1)
-            ),
-        )
-        self.metadata = metadata
         self.stack_input_blocks = stack_input_blocks
-        self.padding = padding if self.borrowed_padding else None
+        if stack_input_blocks:
+            positions = inputs[_POSITIONS_INPUT]
+            self.borrowed_positions = persistent_inputs is not None and same_tensor_view(
+                positions, persistent_inputs.positions[: positions.numel()]
+            )
+            self.inputs = (
+                shared_stack if shared_stack is not None else inputs[0].clone(),
+                *(
+                    tensor
+                    if tensor is None or (i == _POSITIONS_INPUT and self.borrowed_positions)
+                    else tensor.clone()
+                    for i, tensor in enumerate(inputs[1:], 1)
+                ),
+            )
+            self.borrowed_padding = (
+                persistent_inputs is not None
+                and padding is not None
+                and same_tensor_view(padding, persistent_inputs.is_padding[: padding.numel()])
+            )
+            self.padding = padding if self.borrowed_padding else None
+        else:
+            assert persistent_inputs is not None and padding is not None
+            ids = persistent_inputs.input_ids[: inputs[0].numel()]
+            positions = persistent_inputs.positions[: inputs[1].numel()]
+            self.inputs = ids, positions
+            self.input_ids_view = _view_signature(ids)
+            self.padding = persistent_inputs.is_padding[: padding.numel()]
+            self.borrowed_positions = self.borrowed_padding = True
+        self.metadata = metadata
         self.positions_view = _view_signature(positions) if self.borrowed_positions else None
         self.padding_view = _view_signature(self.padding)
         if mode is CUDAGraphMode.FULL:
@@ -255,6 +264,8 @@ class _GraphEntry:
 
     @cached_property
     def copy_targets(self):
+        if not self.stack_input_blocks:
+            return ()
         return tuple(
             (index, buffer)
             for index, buffer in enumerate(self.inputs[1:], 1)
@@ -263,7 +274,7 @@ class _GraphEntry:
 
     def stage_inputs(self, inputs):
         copies = []
-        if self.inputs[0] is not inputs[0]:
+        if self.stack_input_blocks and self.inputs[0] is not inputs[0]:
             blocks = self.stack_input_blocks
             copies.append((self.inputs[0][:blocks], inputs[0][:blocks]))
         for index, buffer in self.copy_targets:
@@ -286,10 +297,34 @@ class _GraphEntry:
                 target.copy_(source)
 
     def matches_borrowed_inputs(self, inputs, padding):
+        if not self.stack_input_blocks:
+            return (
+                _matches_view(inputs[0], self.input_ids_view)
+                and _matches_view(inputs[1], self.positions_view)
+                and _matches_view(padding, self.padding_view)
+            )
         return (
             not self.borrowed_positions
             or _matches_view(inputs[_POSITIONS_INPUT], self.positions_view)
         ) and (not self.borrowed_padding or _matches_view(padding, self.padding_view))
+
+    def replay_with_alternate_views(self, positions, padding):
+        """Stage alternate per-op inputs on the replay stream, then restore MRv2's values."""
+        saved = []
+        try:
+            for borrowed, target, source in (
+                (self.borrowed_positions, self.inputs[_POSITIONS_INPUT], positions),
+                (self.borrowed_padding, self.padding, padding),
+            ):
+                if borrowed and not same_tensor_view(target, source):
+                    saved.append((target, target.clone()))
+                    if target.untyped_storage().data_ptr() == source.untyped_storage().data_ptr():
+                        source = source.clone()
+                    target.copy_(source)
+            return self.forward(*self.inputs)
+        finally:
+            for target, original in saved:
+                target.copy_(original)
 
 
 @dataclass(slots=True)
@@ -385,6 +420,9 @@ class LoopCudaGraphManager:
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
+        fused_depths = ()
+        if layout.has_prelude and layout.has_coda and not layout.early_exit:
+            fused_depths = range(1, depth + 1) if layout.variable_depth else (depth,)
         # Each CORE graph serves both continuing and terminal rows.
         graphs_per_size = depth + 2
         self.warming_up = True
@@ -396,10 +434,10 @@ class LoopCudaGraphManager:
                 runner, has_prefill_shapes=bool(self.prefill_sizes)
             )
             for tokens in reversed(self.decode_sizes):
-                before = len(self.entries)
-                self._warm_shape(runner, capture, tokens, tokens, False, (depth,))
+                captured = self._warm_shape(
+                    runner, capture, tokens, tokens, False, (depth,), fused_depths
+                )
                 if full_decode:
-                    captured = len(self.entries) - before
                     if captured == graphs_per_size:
                         captured_decode_sizes.append(tokens)
                     else:
@@ -448,12 +486,14 @@ class LoopCudaGraphManager:
                     self.verify_query_len,
                     verify_sizes,
                 )
+            fused_count = sum(entry.stack_input_blocks == 0 for entry in self.entries.values())
             logger.info(
-                "RLT CUDA Graph %s complete: %d per-op graphs, "
-                "FULL decode batches=%s with %d graphs per batch, "
+                "RLT CUDA Graph %s complete: %d per-op graphs, %d whole-token graphs, "
+                "FULL decode batches=%s with %d per-op graphs per batch, "
                 "PIECEWISE prefill capture sizes=%s",
                 "memory estimate capture" if profile_only else "startup warmup",
-                len(self.entries),
+                len(self.entries) - fused_count,
+                fused_count,
                 sorted(captured_decode_sizes),
                 graphs_per_size,
                 sorted(captured_piecewise_sizes),
@@ -555,7 +595,9 @@ class LoopCudaGraphManager:
         finally:
             context.cudagraph_runtime_mode, context.batch_descriptor = previous
 
-    def _warm_shape(self, runner, capture: LoopGraphCapture, requests, tokens, prefill, targets):
+    def _warm_shape(
+        self, runner, capture: LoopGraphCapture, requests, tokens, prefill, targets, fused_depths=()
+    ):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -601,9 +643,21 @@ class LoopCudaGraphManager:
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
-                tail_moe = getattr(runner, "_coda_tail_moe", False)
+
+                def warm(step):
+                    step.max_model_len = self.config.model_config.max_model_len
+                    step.coda_tail_moe = getattr(runner, "_coda_tail_moe", False)
+                    step.ordered_spans = step.spans
+                    context = loop_execution.set(step)
+                    try:
+                        model(
+                            input_ids=inputs.input_ids[:tokens], positions=inputs.positions[:tokens]
+                        )
+                    finally:
+                        loop_execution.reset(context)
+
+                before = len(self.entries)
                 for num_loops in targets:
-                    coda_tail_moe = tail_moe
                     states = {}
                     plan = (
                         [(LoopOp.PRELUDE, 0)]
@@ -620,19 +674,25 @@ class LoopCudaGraphManager:
                             for row in rows
                         )
                         step = LoopExecution(op, spans, states, {}, self)
-                        step.max_model_len = self.config.model_config.max_model_len
                         if not prefill and query_len > 1 and mode is CUDAGraphMode.FULL:
                             step.is_uniform_decode = True
-                        step.coda_tail_moe = coda_tail_moe
-                        step.ordered_spans = spans
-                        context = loop_execution.set(step)
-                        try:
-                            model(
-                                input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
-                            )
-                        finally:
-                            loop_execution.reset(context)
+                        warm(step)
+                per_op = len(self.entries) - before
+                if (
+                    fused_depths
+                    and not prefill
+                    and tokens == requests
+                    and mode is CUDAGraphMode.FULL
+                    and self._capture_inputs is not None
+                    and getattr(model, "rlt_chained_core", False)
+                ):
+                    spans = tuple(replace(row, last_core=True, sample=True) for row in rows)
+                    for depth_limit in fused_depths:
+                        step = LoopExecution(LoopOp.CODA, spans, {}, {}, self)
+                        step.fused_token = step.is_uniform_decode = True
+                        step.core_end_depth = depth_limit - 1
+                        warm(step)
+                return per_op
         finally:
             self._capture_metadata = None
             self._capture_inputs = None
@@ -678,10 +738,12 @@ class LoopCudaGraphManager:
 
     def _new_entry(self, mode, function, inputs, padding, tokens, stack_input_blocks):
         assert self._capture_metadata is not None
-        stack_layout = _tensor_layout(inputs[0])
-        stack = self._capture_stacks.get(stack_layout)
-        if stack is None:
-            stack = self._capture_stacks[stack_layout] = torch.empty_like(inputs[0])
+        stack = None
+        if stack_input_blocks:
+            stack_layout = _tensor_layout(inputs[0])
+            stack = self._capture_stacks.get(stack_layout)
+            if stack is None:
+                stack = self._capture_stacks[stack_layout] = torch.empty_like(inputs[0])
         entry = _GraphEntry(
             self.config,
             mode,
@@ -696,21 +758,37 @@ class LoopCudaGraphManager:
         entry.batch_descriptor = BatchDescriptor(num_tokens=tokens)
         return entry
 
-    def run(self, variant, step, function, *inputs, mode, stack_input_blocks, stack_output_blocks):
+    def run(
+        self,
+        variant,
+        step,
+        function,
+        *inputs,
+        mode,
+        stack_input_blocks,
+        stack_output_blocks,
+        fallback=None,
+    ):
+        """Capture or replay; on a miss use the caller's staged path, or the op itself."""
+        on_miss = function if fallback is None else fallback
         context = get_forward_context()
         metadata = context.attn_metadata
         prepared = step.prepared_batch
-        tokens = step.num_tokens_after_padding or (
-            prepared.input_batch.num_tokens
-            if prepared is not None
-            else sum(span.token_count for span in step.ordered_spans)
-        )
+        if stack_input_blocks:
+            tokens = step.num_tokens_after_padding or (
+                prepared.input_batch.num_tokens
+                if prepared is not None
+                else sum(span.token_count for span in step.ordered_spans)
+            )
+        else:
+            tokens = inputs[0].numel()
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
-            return function(*inputs)
+            return on_miss(*inputs)
 
         padding = context.is_padding
         cache = entry = variant_key = None
         is_new = False
+        alternate_views = False
         owner = prepared if prepared is not None and prepared.attn_metadata is metadata else None
         if owner is None and step.fused_token:
             owner = step
@@ -728,19 +806,22 @@ class LoopCudaGraphManager:
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:
-                    return function(*inputs)
+                    return on_miss(*inputs)
                 is_new = True
                 entry = self._new_entry(mode, function, inputs, padding, tokens, stack_input_blocks)
             if not entry.matches_borrowed_inputs(inputs, padding):
-                return function(*inputs)
+                if not (step.fused_token and stack_input_blocks and not self.warming_up):
+                    return on_miss(*inputs)
+                alternate_views = True
         # Even a cached entry can share metadata buffers with an intervening forward.
         # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
-            return function(*inputs)
+            return on_miss(*inputs)
         if cache_miss and variant_key is not None:
             cache.remember(variant_key, entry, inputs, padding)
-        entry.stage_inputs(inputs)
+        if stack_input_blocks:
+            entry.stage_inputs(inputs)
         previous = context.cudagraph_runtime_mode, context.batch_descriptor
         if padding is not None and not entry.borrowed_padding:
             if entry.padding is None:
@@ -754,7 +835,8 @@ class LoopCudaGraphManager:
             if is_new:
                 context.cudagraph_runtime_mode = CUDAGraphMode.NONE
                 entry.forward(*entry.inputs)
-                entry.stage_inputs(inputs)
+                if stack_input_blocks:
+                    entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 current = torch.cuda.current_stream()
                 self.capture_stream.wait_stream(current)
@@ -772,7 +854,11 @@ class LoopCudaGraphManager:
                     span.last_core,
                 )
             context.cudagraph_runtime_mode = mode
-            output = entry.forward(*entry.inputs)
+            output = (
+                entry.replay_with_alternate_views(inputs[_POSITIONS_INPUT], padding)
+                if alternate_views
+                else entry.forward(*entry.inputs)
+            )
             if stack_output_blocks:
                 if step.fused_token or (prepared is not None and prepared.keep_model_state):
                     # A fused token consumes the shared stack within this forward.

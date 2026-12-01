@@ -71,8 +71,13 @@ vllm-rlt serve /path/to/inkling-varloop \
 ```
 
 The vLLM worker warmup captures the selected Inkling shapes before serving.
-`FULL` captures uniform decode operations. `PIECEWISE` captures the stable
-parts of prefill and compatible mixed CORE operations with dynamic attention.
+`FULL` captures uniform decode operations. For fused Inkling2 decode, warmup
+also captures one whole-token graph per decode batch size and supported loop
+depth. Fixed-depth models capture only their configured depth. Each replay
+reads MRv2's persistent token IDs, positions, and padding. If the whole-token
+graph misses, the worker can replay the captured stages individually.
+`PIECEWISE` captures the stable parts of prefill and compatible mixed CORE
+operations with dynamic attention.
 Use vLLM's `--scheduling-policy fcfs` or `--scheduling-policy priority`
 to select request ordering. FCFS is the default.
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -67,7 +68,6 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             self._rlt_uniform_decode_plan = True
         if step.fused_token:
             try:
-                step.op = LoopOp.PRELUDE
                 return self._forward_step(step, input_ids, positions, inputs_embeds)
             finally:
                 step.op = LoopOp.CODA
@@ -100,13 +100,100 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         if workspace is not None and conv_metadata(model.layers[0].conv_state) is not None:
             plan = workspace.plan(positions.numel())
 
+        graphs = step.cudagraph_manager
+        if (
+            step.fused_token
+            and graphs is not None
+            and inputs_embeds is None
+            and input_ids is not None
+            and not step.merged_core
+            and graphs.mode_for(step) is CUDAGraphMode.FULL
+        ):
+            end_depth = step.core_end_depth
+            assert end_depth is not None
+            return graphs.run(
+                ("fused_token", end_depth, tuple(plan), scale_tau),
+                step,
+                partial(self._run_fused_token, end_depth=end_depth, plan=plan, scale_tau=scale_tau),
+                input_ids,
+                positions,
+                mode=CUDAGraphMode.FULL,
+                stack_input_blocks=0,
+                stack_output_blocks=0,
+                fallback=lambda ids, pos: self._forward_stages(
+                    step, ids, pos, None, scale_tau, plan
+                ),
+            )
+        return self._forward_stages(step, input_ids, positions, inputs_embeds, scale_tau, plan)
+
+    def _new_token_stack(
+        self, input_ids: torch.Tensor | None, inputs_embeds: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        if inputs_embeds is None:
+            assert input_ids is not None
+            inputs_embeds = self.model.embed_input_ids(input_ids)
+        stack = inputs_embeds.new_empty((self.model._max_loop_blocks() + 1, *inputs_embeds.shape))
+        stack[0].copy_(inputs_embeds)
+        return stack
+
+    def _run_fused_token(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        *,
+        end_depth: int,
+        plan: AllReducePlan,
+        scale_tau: bool,
+    ) -> torch.Tensor:
+        model = self.model
+        core = model.loop_core
+        tau = model._log_scaling_tau(positions) if scale_tau else None
+        stack = self._new_token_stack(input_ids)
+
+        def run(
+            layers: range,
+            depth: int,
+            blocks: int,
+            inputs: torch.Tensor | None,
+            bank: torch.Tensor | None,
+            next_layer: int,
+        ) -> tuple[int, torch.Tensor]:
+            return self._run_layers(
+                layers, depth, stack, blocks, inputs, bank, next_layer, 0, positions, tau, plan
+            )
+
+        blocks, inputs = run(range(core.start), 0, 0, None, None, core.start)
+        state = _InklingState(stack, stack[blocks].clone(), inputs, None, blocks, blocks)
+        for depth in range(end_depth + 1):
+            prelude_dests = state.inputs if state.bank is not None else None
+            state.num_blocks, state.inputs = run(
+                core, depth, state.num_blocks, state.inputs, state.bank, core.stop
+            )
+            if depth < end_depth:
+                self._prepare_next_core_state(state, prelude_dests)
+        state.bank = None
+        stop = len(model.layers)
+        _, inputs = run(range(core.stop, stop), 0, state.num_blocks, state.inputs, None, stop)
+        return inputs[0]
+
+    def _forward_stages(
+        self,
+        step: LoopExecution,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        scale_tau: bool,
+        plan: AllReducePlan,
+    ) -> torch.Tensor:
+        if step.fused_token:
+            step.op = LoopOp.PRELUDE
         prepared = step.prepared_batch
         if prepared is not None and not prepared.keep_model_state:
             prepared = None
         if step.op is LoopOp.PRELUDE:
-            if inputs_embeds is None:
-                inputs_embeds = model.embed_input_ids(input_ids)
-            return self._forward_prelude(step, positions, inputs_embeds, scale_tau, plan, prepared)
+            return self._forward_prelude(
+                step, input_ids, positions, inputs_embeds, scale_tau, plan, prepared
+            )
 
         pending = prepared.packed_state if prepared is not None else None
         if pending is not None:
@@ -123,8 +210,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     def _forward_prelude(
         self,
         step: LoopExecution,
+        input_ids: torch.Tensor | None,
         positions: torch.Tensor,
-        inputs_embeds: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
         scale_tau: bool,
         plan: AllReducePlan,
         prepared: PreparedBatch | None,
@@ -134,8 +222,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         if prepared is not None and not step.fused_token:
             prepared.unpack_state()
         step.graph_stack = None
-        stack = inputs_embeds.new_empty((model._max_loop_blocks() + 1, *inputs_embeds.shape))
-        stack[0].copy_(inputs_embeds)
+        stack = self._new_token_stack(input_ids, inputs_embeds)
         blocks, inputs = self._execute_layers(
             step,
             range(core.start),
