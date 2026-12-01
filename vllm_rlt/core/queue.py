@@ -96,7 +96,17 @@ class ReadyQueueView:
         self.coda_by_key = defaultdict(list)
         self.coda_may_continue = False
         self._overdue = None
-        cutoff = scheduler._dispatch_step - scheduler.options.v1_aging_steps
+        base_age = scheduler.options.v1_aging_steps
+        base_cutoff = scheduler._dispatch_step - base_age
+        block_cutoff = base_cutoff
+        if scheduler.speculative_tokens > 1:
+            draft_stages = int(scheduler.layout.has_prelude) + 1 + int(scheduler.layout.has_coda)
+            block_age = (
+                base_age
+                + draft_stages * (scheduler.speculative_tokens - 1)
+                + (scheduler.layout.num_loops - 1)
+            )
+            block_cutoff = scheduler._dispatch_step - block_age
         # Insertion order breaks exact FCFS ties. Aging never reorders a queue.
         for item in sorted(ready, key=ReadyWork.request_order):
             work = item.progress
@@ -122,6 +132,7 @@ class ReadyQueueView:
             else:
                 queue = self.prelude
             queue.add(item, known_exit)
+            cutoff = base_cutoff if item.prefill else block_cutoff
             if item.since <= cutoff and (self._overdue is None or item.since < self._overdue.since):
                 self._overdue = item
 

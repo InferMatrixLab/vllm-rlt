@@ -1,11 +1,14 @@
 """Stage 1 decision fixtures, with real KV reservations and scheduler receipts."""
 
 from argparse import ArgumentParser
+from collections import deque
+from dataclasses import replace
 
 import pytest
 
 from tests.plugin.test_loop_scheduler import complete, request
 from vllm_rlt.config import POLICY_ORDERS, LoopRuntimeConfig
+from vllm_rlt.core.batch_builder import BatchBuilder
 from vllm_rlt.core.loop import LoopOp
 from vllm_rlt.core.policy import ScheduleOp as Op
 from vllm_rlt.core.policy import dispatch_saving, estimate_batches, is_full, policy_order
@@ -347,17 +350,113 @@ def test_block_fallback_chooses_largest_decode_batch_at_same_priority(
     assert len(plan.spans) == (1 if winner is Op.CODA_SUBMIT else size)
 
 
-def test_block_fallback_yields_to_coda_at_default_aging_threshold(make_v1):
+@pytest.mark.parametrize("wide_priority", [0, -1])
+def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(make_v1, wide_priority):
+    s = make_v1(speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4})
+    cohorts = (("wide", 6, wide_priority), ("narrow-0", 3, 0), ("narrow-1", 3, 0))
+    for name, limit, priority in cohorts:
+        state = seed(s, name, CODA, depth=2, decode=True, max_tokens=limit, priority=priority)
+        verify = next(iter(state.spans.values()))
+        verify.count = verify.block.width
+    for index in range(2):
+        seed(s, f"core-{index}", CORE, decode=True, max_tokens=6)
+    plan = dispatch(s, Op.CODA_SUBMIT)
+    assert plan.num_scheduled_tokens == (
+        {"wide": 5} if wide_priority < 0 else {"narrow-0": 2, "narrow-1": 2}
+    )
+
+
+def test_coda_for_prelude_merge_uses_its_own_producer_group(make_v1):
     s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": 4})
-    coda = seed(s, "coda", CODA, depth=2, decode=True, max_tokens=12)
-    verify = next(iter(coda.spans.values()))
-    verify.count, verify.ready_dispatch = verify.block.width, 0
-    s._dispatch_step = 3
-    for i in range(3):
-        seed(s, f"peer-{i}", CORE, depth=1, decode=True, max_tokens=12)
+    seed(s, "continuing", CODA, decode=True, loops=1, max_tokens=6)
+    for name in ("draft-0", "draft-1"):
+        draft = seed(s, name, CODA, decode=True, max_tokens=6)
+        next(iter(draft.spans.values())).draft_coda = True
+    seed(s, "prompt", PRE, 2)
+    assert dispatch(s, Op.CODA_FOR_PRELUDE_MERGE).num_scheduled_tokens == {"continuing": 1}
+
+
+@pytest.mark.parametrize(
+    ("prelude_rows", "core_rows", "core_priority", "coda_ready", "second"),
+    [
+        (8, 6, 0, False, Op.PRELUDE_SUBMIT),
+        (7, 6, 0, False, Op.CORE_BEST_EFFORT),
+        (8, 8, 0, False, Op.CORE_BEST_EFFORT),
+        (8, 6, 0, True, Op.CORE_BEST_EFFORT),
+        (8, 6, -1, False, Op.CORE_BEST_EFFORT),
+    ],
+)
+def test_block_prefill_fallback_order(
+    make_v1, prelude_rows, core_rows, core_priority, coda_ready, second
+):
+    s = make_v1(
+        tokens=8, speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4}
+    )
+    seed(s, "prompt", PRE, prelude_rows)
+    seed(s, "core", CORE, core_rows, depth=1, priority=core_priority)
+    if coda_ready:
+        seed(s, "coda", CODA, depth=2)
+    order = BatchBuilder(s, view(s), s._prefill_capacity()).fallback_order()
+    assert order[:2] == (Op.CODA_SUBMIT, second)
+
+
+@pytest.mark.parametrize(
+    ("spec_tokens", "prefill", "age"), [(4, False, 15), (4, True, 4), (1, False, 4), (1, True, 4)]
+)
+def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens, prefill, age):
+    s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens})
+    state = seed(s, "waiting", CODA, depth=2, decode=not prefill, max_tokens=12)
+    work = next(iter(state.spans.values()))
+    if work.block:
+        work.count = work.block.width
+    work.ready_dispatch = 0
+    s._dispatch_step = age - 1
     assert view(s).oldest_overdue_work() is None
-    s._dispatch_step = 4
-    assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"coda": verify.block.width}
+    s._dispatch_step = age
+    assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.count}
+
+
+def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+    def replay(policy):
+        scheduler = make_v1(
+            tokens=1024, speculate=True, async_scheduling=True,
+            additional_config={"rlt_scheduler_policy": policy, "rlt_speculative_tokens": 4},
+        )
+        scheduler.max_model_len = 256
+        scheduler.kv = KVCacheManager(
+            replace(scheduler.kv.kv_cache_config, num_blocks=1024), scheduler.max_model_len,
+            4, 4, enable_caching=False, log_stats=False,
+        )
+        requests = [request(str(index), prompt=[1] * 128, max_tokens=64) for index in range(16)]
+        for index, req in enumerate(requests):
+            req.arrival_time = float(index)
+        waves = (requests[:6], requests[6:11], requests[11:])
+        pending = deque()
+        forwards, verify_batches = 0, set()
+        for tick in range(2048):
+            if tick < len(waves):
+                for req in waves[tick]:
+                    scheduler.add_request(req)
+            if scheduler.has_requests():
+                plan = scheduler.schedule()
+                pending.append(plan)
+                forwards += bool(plan.spans)
+                if plan.op is CODA and plan.spans[0].verifies_block:
+                    verify_batches.add((plan.spans[0].token_count, len(plan.spans)))
+            if pending and (len(pending) == 2 or not scheduler.has_requests()):
+                complete(scheduler, pending.popleft())
+            if not pending and not scheduler.has_requests():
+                break
+        assert not pending and not scheduler.has_requests()
+        assert all(list(req.output_token_ids) == [42] * 64 for req in requests)
+        return forwards, verify_batches
+
+    legacy, _ = replay("legacy")
+    policy_a, verified = replay("v1")
+    assert policy_a < legacy
+    assert verified == {(width, 16) for width in (5, 4, 3, 2)}
 
 
 @pytest.mark.parametrize(
@@ -427,11 +526,11 @@ def test_c15_draft_coda_saving_and_sampler_isolation(make_v1, spec_tokens):
     plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
     assert plan.spans[0].propose_draft and plan.spans[0].request_id == source.request.request_id
     complete(s, plan)
-    step = dispatch(s, Op.CODA_SUBMIT)
-    assert {i.request_id for i in step.spans} == {"target"}
     pair = dispatch(s, Op.CODA_SUBMIT)
     assert {i.request_id for i in pair.spans} == {"proposal", "draft"}
     assert all(i.draft_coda and not i.sample for i in pair.spans)
+    step = dispatch(s, Op.CODA_SUBMIT)
+    assert {i.request_id for i in step.spans} == {"target"}
 
 
 def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, monkeypatch):
@@ -826,10 +925,10 @@ def test_spec4_width_and_core_terminal_variant_isolation(make_v1, op):
         assert set(step.num_scheduled_tokens) == {"wide-a", "wide-b"}
         assert all(i.token_count == 5 and not i.last_core for i in step.spans)
     else:
-        narrow = dispatch(s, Op.CODA_SUBMIT)
-        assert narrow.num_scheduled_tokens == {"short": 3}
         wide = dispatch(s, Op.CODA_SUBMIT)
-        assert len(wide.spans) == 2 and all(i.token_count == 5 for i in wide.spans)
+        assert wide.num_scheduled_tokens == {"terminal": 5, "wide-a": 5}
+        assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"wide-b": 5}
+        assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"short": 3}
 
 
 def test_compatible_exits_are_found_beyond_the_first_coda_class(make_v1):

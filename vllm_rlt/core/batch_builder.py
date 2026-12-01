@@ -81,7 +81,20 @@ class BatchBuilder:
 
     @cached_property
     def coda_pack(self):
-        return self.pack(self.queues.coda.ordered)
+        groups = self.queues.coda_by_key
+        if len(groups) <= 1:
+            return self.pack(self.queues.coda.ordered)
+        group = min(
+            groups.values(),
+            key=lambda group: (
+                group[0].rank,
+                -min(len(group), self.slots),
+                -min(rows(group), self.tokens),
+                group[0].since,
+                group[0].request_order(),
+            ),
+        )
+        return self.pack(group)
 
     def _decode_room(self, candidates, required):
         """Reserve both dimensions before slicing the first prefill entry."""
@@ -377,6 +390,21 @@ class BatchBuilder:
                     ScheduleOp.CORE_BEST_EFFORT,
                 )
         elif self.scheduler.speculative_tokens > 1:
+            if (
+                not q.coda.ordered
+                and q.prelude.prefill
+                and self.full(self.prelude_pack)
+                and any(item.prefill for item in self.prelude_pack)
+                and (
+                    not (core := self.best_core_pack)
+                    or not self.full(core) and self.prelude_pack[0].rank <= core[0].rank
+                )
+            ):
+                return (
+                    ScheduleOp.CODA_SUBMIT,
+                    ScheduleOp.PRELUDE_SUBMIT,
+                    ScheduleOp.CORE_BEST_EFFORT,
+                )
             if sum(map(bool, (q.coda.ordered, q.core_work, q.prelude.ordered))) > 1:
                 packs = (self.coda_pack, self.best_core_pack, self.prelude_pack)
                 rank = min(work[0].rank for work in packs if work)
@@ -646,7 +674,11 @@ class BatchBuilder:
                 if not producers:
                     continue
                 if len(producers) == len(group):
-                    work = self.coda_pack if group[0] is q.coda.ordered[0] else self.pack(group)
+                    work = (
+                        self.coda_pack
+                        if self.coda_pack and group[0] is self.coda_pack[0]
+                        else self.pack(group)
+                    )
                 else:
                     ids = {id(i) for i in producers}
                     work = self.pack(chain(producers, (i for i in group if id(i) not in ids)))
