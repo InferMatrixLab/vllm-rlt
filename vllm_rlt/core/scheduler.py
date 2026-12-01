@@ -260,7 +260,7 @@ class LoopScheduler(SchedulerInterface):
             state.in_flight += 1
             assert selected_op is not None
             work.ready_dispatch = None
-            advanced = self._on_submit(state, work, selected_op, span)
+            advanced = self._update_span_after_schedule(state, work, selected_op, span)
             submissions.append(_Submission(state, work, span, advanced))
         if submissions:
             self._in_flight[id(output)] = tuple(submissions)
@@ -842,9 +842,10 @@ class LoopScheduler(SchedulerInterface):
         )
         cached.num_output_tokens.append(request.num_output_tokens)
 
-    def _on_submit(
+    def _update_span_after_schedule(
         self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
     ) -> bool:
+        """Update a scheduled span and report whether it advanced before its receipt."""
         work.next_op = None
         return False
 

@@ -39,16 +39,16 @@ class LoopAsyncScheduler(LoopScheduler):
             return work
         return None
 
-    def _on_submit(
+    def _update_span_after_schedule(
         self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
     ) -> bool:
         if span.sample:
             state.request.num_output_placeholders += 1
         if self.decode_pipeline:
-            return super()._on_submit(state, work, op, span)
+            return super()._update_span_after_schedule(state, work, op, span)
         if span.block_start is not None:
             if op is LoopOp.CODA and not span.draft_coda:
-                return super()._on_submit(state, work, op, span)
+                return super()._update_span_after_schedule(state, work, op, span)
             self._advance(state, work, op, span, exited=False)
             return True
         if op is LoopOp.PRELUDE or (
@@ -62,7 +62,7 @@ class LoopAsyncScheduler(LoopScheduler):
         if op is LoopOp.CORE and span.last_core and not span.check_exit and self.layout.has_coda:
             self._advance(state, work, op, span, exited=False)
             return True
-        return super()._on_submit(state, work, op, span)
+        return super()._update_span_after_schedule(state, work, op, span)
 
     def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         if request.num_output_placeholders:

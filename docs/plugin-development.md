@@ -442,7 +442,7 @@ RLT 相邻 graph 区间的中位间隔为 Prelude → CORE **1.02 ms**、CORE �
 的普通 span，因而回执位于下一 Prelude 的提交路径上。
 [Host / Device 时间轴](../artifacts/plugin2-perf.9pulvo/timeline/host-device.html)
 
-当前 `LoopAsyncScheduler._on_submit` 已能在提交后立即推进已知的后继 op。
+当前 `LoopAsyncScheduler._update_span_after_schedule` 已能在提交后立即推进已知的后继 op。
 固定三轮可以把下一 CORE 排进上游队列。Ouro 的 gate 决定是否排下一轮，草稿
 Coda 的 token 也有独立的回读依赖。`LoopModelRunner` 仍为每个 op 调用完整的
 MRv2 `execute_model`，重复输入准备、块表 gather 和 slot mapping。普通 Coda
