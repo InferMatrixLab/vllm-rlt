@@ -67,6 +67,9 @@ def slerp_norm(residual: torch.Tensor, update: torch.Tensor, weight: torch.Tenso
 
 
 def slerp_alpha(residual, update, alpha, alpha_scale):
+    if not residual.is_cuda:
+        return slerp_norm(residual, update, (alpha.float() * alpha_scale).abs())
+
     from vllm_rlt.kernels.dory_triton import slerp_alpha_triton
 
     return slerp_alpha_triton(residual, update, alpha, alpha_scale)
