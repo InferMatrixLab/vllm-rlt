@@ -33,7 +33,7 @@ class LoopRuntimeConfig:
     v1_enable_full_core: bool = True
     v1_enable_cross_depth: bool = True
     v1_enable_decode_reservation: bool = True
-    v1_aging_steps: int = 4
+    v1_aging_steps: int = 16
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
@@ -60,6 +60,8 @@ class LoopRuntimeConfig:
             elif type(value) is not bool:
                 raise ValueError(f"{key} must be a boolean")
             values[name] = value
+        if values.get("self_speculation"):
+            values.setdefault("v1_aging_steps", 4)
         options = cls(**values)
         if options.speculative_tokens > 1 and (
             not options.self_speculation or options.decode_pipeline

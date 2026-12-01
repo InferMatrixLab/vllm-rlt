@@ -80,7 +80,8 @@ prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 `--rlt-scheduler-policy {v1,legacy}` defaults to `v1`, the operation-driven
 scheduler.
 `--rlt-v1-aging-steps` sets the base aging threshold in nonempty dispatches
-and takes a positive integer (default `4`).
+and takes a positive integer. The default is `16`, or `4` when self-speculation
+is enabled.
 
 PRELUDE can refill a partial CORE batch at depth zero. Best-effort CORE
 prefers the largest ready group in slots, then the deeper group, within a

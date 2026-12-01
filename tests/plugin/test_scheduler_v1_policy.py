@@ -99,9 +99,11 @@ def test_config_validation(key, value):
 @pytest.mark.parametrize(
     ("flags", "policy", "aging"),
     [
-        ([], "v1", 4),
-        (["--rlt-scheduler-policy", "legacy"], "legacy", 4),
-        (["--rlt-scheduler-policy", "v1", "--rlt-v1-aging-steps", "3"], "v1", 3),
+        ([], "v1", 16),
+        (["--rlt-scheduler-policy", "legacy"], "legacy", 16),
+        (["--rlt-scheduler-policy", "v1", "--rlt-v1-aging-steps", "4"], "v1", 4),
+        (["--rlt-self-speculation"], "v1", 4),
+        (["--rlt-self-speculation", "--rlt-v1-aging-steps", "16"], "v1", 16),
     ],
 )
 def test_cli_scheduler_options(flags, policy, aging):
