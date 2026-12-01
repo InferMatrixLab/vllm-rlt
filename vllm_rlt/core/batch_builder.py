@@ -15,7 +15,6 @@ from vllm_rlt.core.policy import (
     ScheduleOp,
     dispatch_saving,
     estimate_batches,
-    graph_decode_gain,
     is_full,
 )
 from vllm_rlt.core.queue import ReadyQueueView, ReadyWork
@@ -330,43 +329,7 @@ class BatchBuilder:
                 yield work
 
     @cached_property
-    def graph_decode(self):
-        if self.config.v1_policy_order != "policy_d_graph":
-            return []
-        groups = (
-            self.scheduler._take_work(
-                (i for i in group if self.scheduler._ordinary_decode(i)), self.prefill_capacity
-            )[0]
-            for group in self.core_groups
-        )
-        return max(groups, key=len, default=[])
-
-    @cached_property
-    def graph_pack(self):
-        same = self.graph_decode
-        if (
-            self.best_cross
-            and self.scheduler._cross_depth_decode
-            and graph_decode_gain(
-                min(len(self.queues.core_work), self.slots, self.tokens), len(same)
-            )
-        ):
-            other = (
-                i
-                for i in self.queues.core_work
-                if i.depth != same[0].depth and self.scheduler._ordinary_decode(i)
-            )
-            combined = self.pack(chain(same, other), cross=True)
-            # Pay the mixed-depth layout cost only if the other depths contribute
-            # at least as many decode rows as the best single depth already has.
-            if graph_decode_gain(len(combined), len(same)):
-                return combined
-        return same
-
-    @cached_property
     def best_core_pack(self):
-        if self.graph_decode:
-            return self.graph_pack
         return next(self._core_packs(cross=self.best_cross), [])
 
     def fallback_order(self):
@@ -561,13 +524,6 @@ class BatchBuilder:
         if op is ScheduleOp.CODA_FOR_PRELUDE_MERGE:
             tokens, slots, _ = self.reservation_room(combined)
             return target_rows + incoming_rows <= tokens and target_slots + len(incoming) <= slots
-        if (
-            op is ScheduleOp.PRELUDE_FOR_CORE_REFILL
-            and self.config.v1_policy_order == "policy_d_graph"
-        ):
-            if not (self.config.v1_enable_full_core and self.full(packed)):
-                ordinary = sum(self.scheduler._ordinary_decode(i) for i in packed)
-                return ordinary == 0 or ordinary == len(packed)
         return True
 
     def candidates(self, op: ScheduleOp):
@@ -602,14 +558,8 @@ class BatchBuilder:
                 or len(q.active_core_depths) < 2
             ):
                 return
-            if self.graph_decode:
-                # D has already tried both profitable CORE/refill merges. Let a
-                # ready CODA retire before paying for a cross-depth decode.
-                if not q.coda.ordered:
-                    yield Candidate(self.graph_pack)
-            else:
-                for work in self._core_packs(cross=True, full_only=True):
-                    yield Candidate(work)
+            for work in self._core_packs(cross=True, full_only=True):
+                yield Candidate(work)
         elif op is ScheduleOp.CORE_FOR_CODA_MERGE:
             stats = q.coda.stats
             if not stats.ready_slots or not q.core_stats.known_exit_slots:

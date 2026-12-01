@@ -82,7 +82,7 @@ def test_integer_metrics_and_slot_limit():
     [
         ("scheduler_policy", "v2"),
         ("scheduler_policy", True),
-        ("v1_policy_order", "graph"),
+        ("v1_policy_order", "policy_d_graph"),
         ("v1_policy_order", []),
         ("v1_aging_steps", False),
         ("v1_aging_steps", 0),
@@ -97,15 +97,14 @@ def test_config_validation(key, value):
 
 
 @pytest.mark.parametrize(
-    ("flags", "policy", "order", "aging"),
+    ("flags", "policy", "aging"),
     [
-        ([], "v1", "policy_a", 4),
-        (["--rlt-scheduler-policy", "legacy"], "legacy", "policy_a", 4),
-        (["--rlt-scheduler-policy", "v1", "--rlt-v1-policy-order", "policy_d_graph",
-          "--rlt-v1-aging-steps", "3"], "v1", "policy_d_graph", 3),
+        ([], "v1", 4),
+        (["--rlt-scheduler-policy", "legacy"], "legacy", 4),
+        (["--rlt-scheduler-policy", "v1", "--rlt-v1-aging-steps", "3"], "v1", 3),
     ],
 )
-def test_cli_scheduler_options(flags, policy, order, aging):
+def test_cli_scheduler_options(flags, policy, aging):
     parser = ArgumentParser()
     parser.set_defaults(
         additional_config={},
@@ -117,9 +116,19 @@ def test_cli_scheduler_options(flags, policy, order, aging):
     args = parser.parse_args(flags)
     apply_runtime_args(args)
     config = LoopRuntimeConfig.from_additional_config(args.additional_config)
-    assert (config.scheduler_policy, config.v1_policy_order, config.v1_aging_steps) == (
-        policy, order, aging,
-    )
+    assert (config.scheduler_policy, config.v1_aging_steps) == (policy, aging)
+
+
+def test_policy_order_is_additional_config_only():
+    parser = ArgumentParser()
+    add_runtime_args(parser)
+    flags = ["--rlt-v1-policy-order", "policy_d"]
+    _, unrecognized = parser.parse_known_args(flags)
+    assert unrecognized == flags
+
+    for order in ("policy_a", "policy_b", "policy_c", "policy_d"):
+        config = LoopRuntimeConfig.from_additional_config({"rlt_v1_policy_order": order})
+        assert config.v1_policy_order == order
 
 
 @pytest.mark.parametrize("field", [
@@ -722,43 +731,6 @@ def test_policy_cross_depth_full_vs_coda_continuation(make_v1, order):
         assert dispatch(s, Op.CROSS_DEPTH_CORE_FULL).total_num_scheduled_tokens == 8
 
 
-@pytest.mark.parametrize(
-    ("other_prefill", "anchor", "other", "expect_cross"),
-    [
-        (True, 3, 1, False),
-        (False, 3, 1, False),
-        (False, 2, 2, True),
-        (True, 2, 1, False),
-        (False, 1, 1, True),
-    ],
-)
-def test_graph_preserves_decode_unless_other_decode_pays_for_crossing(
-    make_v1,
-    other_prefill,
-    anchor,
-    other,
-    expect_cross,
-):
-    s = make_v1(tokens=4, additional_config={"rlt_v1_policy_order": "policy_d_graph"})
-    for i in range(anchor):
-        seed(s, f"anchor-{i}", CORE, decode=True)
-    for i in range(other):
-        seed(s, f"other-{i}", CORE, depth=1, decode=not other_prefill)
-    op = Op.CROSS_DEPTH_CORE_FULL if expect_cross and anchor + other == 4 else Op.CORE_BEST_EFFORT
-    step = dispatch(s, op)
-    assert all(not i.prefill for i in step.spans)
-    assert {i.depth for i in step.spans} == ({0, 1} if expect_cross else {0})
-    assert len(step.spans) == (anchor + other if expect_cross else anchor)
-
-
-def test_graph_retires_coda_before_unprofitable_cross_depth(make_v1):
-    s = make_v1(tokens=2, additional_config={"rlt_v1_policy_order": "policy_d_graph"})
-    seed(s, "d0", CORE, decode=True)
-    seed(s, "d1", CORE, depth=1, decode=True)
-    seed(s, "coda", CODA, depth=2, max_tokens=1)
-    assert dispatch(s, Op.CODA_SUBMIT).op is CODA
-
-
 @pytest.mark.parametrize("enabled", [True, False])
 def test_op5_dispatch_then_actually_merge_successor_with_waiting_entry(make_v1, enabled):
     s = make_v1(tokens=8, additional_config={"rlt_v1_enable_coda_for_prelude_merge": enabled})
@@ -1035,20 +1007,6 @@ def test_c16_one_available_page_can_advance_a_larger_entry(make_v1):
     finally:
         pool.free_blocks(held)
     assert pool.get_num_free_blocks() == free
-
-
-@pytest.mark.parametrize("incoming_prefill", [False, True])
-def test_graph_refill_requires_a_successor_the_graph_policy_can_dispatch(make_v1, incoming_prefill):
-    s = make_v1(tokens=8, additional_config={"rlt_v1_policy_order": "policy_d_graph"})
-    # A partial same-depth refill must preserve the ordinary decode layout.
-    for i in range(3):
-        seed(s, f"decode-{i}", CORE, decode=True)
-    seed(s, "entry", PRE, decode=not incoming_prefill)
-    if not incoming_prefill:
-        complete(s, dispatch(s, Op.PRELUDE_FOR_CORE_REFILL))
-    step = dispatch(s, Op.CORE_BEST_EFFORT)
-    assert len(step.spans) == (3 if incoming_prefill else 4)
-    assert all(i.depth == 0 and not i.prefill for i in step.spans)
 
 
 def test_op5_checks_successor_reservation_as_well_as_raw_capacity(make_v1):

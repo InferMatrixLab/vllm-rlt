@@ -77,24 +77,18 @@ to cap uncompleted prefill CORE rows. The default window holds two full
 prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 `--scheduling-policy priority` to select request ordering.
 
-The operation-driven V1 scheduler is the default (`--rlt-scheduler-policy v1`).
-Use `--rlt-scheduler-policy legacy` to select the legacy scheduler.
-`--rlt-v1-policy-order` selects the V1 operation order from `policy_a` (default),
-`policy_b`, `policy_c`, `policy_d`, and `policy_d_graph`.
+`--rlt-scheduler-policy {v1,legacy}` defaults to `v1`, the operation-driven
+scheduler.
 `--rlt-v1-aging-steps` sets the base aging threshold in nonempty dispatches
 and takes a positive integer (default `4`).
 
-The `policy_d_graph` variant protects a ready
-single-depth ordinary decode batch. It allows cross-depth decode when the
-additional depths supply at least as many decode rows as the best single
-depth, and lets a waiting CODA dispatch first after both CORE merge checks.
 PRELUDE can refill a partial CORE batch at depth zero. Best-effort CORE
 prefers the largest ready group in slots, then the deeper group, within a
 request priority. Under block self-speculation the fallback stages favor
 the largest ready decode batch at the same service priority.
 
-With upstream `vllm serve`, pass scheduler settings through
-`--additional-config`, for example `'{"rlt_v1_policy_order":"policy_d_graph"}'`.
+With upstream `vllm serve`, pass scheduler settings as JSON, for example
+`--additional-config '{"rlt_scheduler_policy":"v1","rlt_v1_aging_steps":8}'`.
 Internal ablation switches are also available through `additional_config`.
 
 `--rlt-self-speculation --rlt-decode-pipeline` allows Inkling to start one

@@ -38,11 +38,6 @@ def dispatch_saving(
     )
 
 
-def graph_decode_gain(total_rows: int, best_depth_rows: int) -> bool:
-    """Other depths must contribute at least the best single depth's row count."""
-    return total_rows - best_depth_rows >= best_depth_rows
-
-
 def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
     op = ScheduleOp
     same = (op.SAME_DEPTH_CORE_FULL,) if config.v1_enable_full_core else ()
@@ -59,7 +54,7 @@ def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
             middle = same + merge + cross
         case "policy_c":
             middle = merge + same + cross
-        case "policy_d" | "policy_d_graph":
+        case "policy_d":
             middle = same + refill + cross + continuation
         case _:
             raise ValueError(f"Unknown V1 policy order {config.v1_policy_order!r}")
