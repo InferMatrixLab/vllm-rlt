@@ -6,18 +6,7 @@ from vllm_rlt.config import LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
-    "packed-prefill": "Pack mixed Inkling prefill CORE rows into one ragged batch.",
-    "decode-pipeline": "Start the next Inkling token before draft validation.",
-    "mixed-core": "Share Inkling CORE projections and MoE across pass depths.",
-    "compact-mixed-core": "Test shared Inkling CORE with compact MRv2 attention groups.",
     "self-speculation": "Enable Inkling greedy self-speculation.",
-    "merge-decode-core": "Run terminal and continuing Inkling decode rows together at each depth.",
-    "merge-prefill-core": "Share each CORE with terminal rows and rows that continue past it.",
-    "decode-state-slots": "Keep Inkling decode state in GPU buffers indexed by MRv2 request slot.",
-    "unified-coda": "Batch Inkling CODA rows after different final CORE passes.",
-    "cross-depth-decode": "Batch compatible Inkling decode CORE rows across pass depths.",
-    "split-prefill-coda": "Use spare CODA capacity for part of a ready Inkling prompt chunk.",
-    "silu-and-mul": "Use the compiled RLT SiLU-and-Mul kernel in Ouro.",
 }
 
 
@@ -26,30 +15,15 @@ def add_runtime_args(parser: ArgumentParser) -> None:
     for option, help_text in _BOOL_OPTIONS.items():
         group.add_argument(f"--rlt-{option}", action=BooleanOptionalAction, help=help_text)
     group.add_argument(
-        "--rlt-prefill-chunk-size", type=int, help="Maximum prompt tokens in one chunk."
-    )
-    group.add_argument(
-        "--rlt-prefill-window", type=int, help="Maximum uncompleted prefill CORE rows."
-    )
-    group.add_argument(
         "--rlt-speculative-tokens",
         type=int,
         help="Maximum drafts per block. Default: one candidate.",
-    )
-    group.add_argument(
-        "--rlt-scheduler-aging-steps", type=int, help="Nonempty dispatches before aging."
     )
 
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
-    for flag in (
-        *_BOOL_OPTIONS,
-        "prefill-chunk-size",
-        "prefill-window",
-        "speculative-tokens",
-        "scheduler-aging-steps",
-    ):
+    for flag in (*_BOOL_OPTIONS, "speculative-tokens"):
         key = "rlt_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:

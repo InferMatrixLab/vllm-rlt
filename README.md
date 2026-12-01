@@ -70,31 +70,22 @@ vllm-rlt serve /path/to/inkling-varloop \
 The vLLM worker warmup captures the selected Inkling shapes before serving.
 `FULL` captures uniform decode operations. `PIECEWISE` captures the stable
 parts of prefill and compatible mixed CORE operations with dynamic attention.
-The scheduler can prepare multiple chunks from a request and fill spare CORE
-capacity with ready work at other depths when the worker supports it. Use
-`--rlt-prefill-chunk-size` to cap one prompt chunk and `--rlt-prefill-window`
-to cap uncompleted prefill CORE rows. The default window holds two full
-prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
-`--scheduling-policy priority` to select request ordering.
+Use vLLM's `--scheduling-policy fcfs` or `--scheduling-policy priority`
+to select request ordering. FCFS is the default.
 
-`--rlt-scheduler-aging-steps` sets the base aging threshold in nonempty dispatches
-and takes a positive integer. The default is `16`, or `4` when self-speculation
-is enabled.
+The scheduler derives prompt chunk limits from vLLM's token budget and
+`--long-prefill-token-threshold`. It can prepare multiple chunks from a request
+and fill spare CORE capacity with ready work at other depths when the worker
+supports it. Grouped execution handles batches that cannot use a packed layout.
 
 PRELUDE can refill a partial CORE batch at depth zero. Best-effort CORE
 prefers the largest ready group in slots, then the deeper group, within a
 request priority. Under block self-speculation the fallback stages favor
 the largest ready decode batch at the same service priority.
 
-With upstream `vllm serve`, pass scheduler settings as JSON, for example
-`--additional-config '{"rlt_scheduler_aging_steps":8}'`.
-Internal ablation switches are also available through `additional_config`.
-
-`--rlt-self-speculation --rlt-decode-pipeline` allows Inkling to start one
-tentative token before verifying the prior proposal. These flags are opt-in.
-For greedy block self-speculation, use
-`--rlt-self-speculation --rlt-speculative-tokens 8` with the decode pipeline
-disabled. Requests targeting one decode loop generate directly.
+Enable greedy self-speculation with `--rlt-self-speculation`. For block
+self-speculation, also pass `--rlt-speculative-tokens 8`. Requests targeting
+one decode loop generate directly.
 The [development log](docs/plugin-development.md) records output comparisons,
 including concurrent cases with token differences.
 

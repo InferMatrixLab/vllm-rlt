@@ -8,7 +8,7 @@ from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
 def test_c4_exit_first_despite_prelude_and_earlier_nonexit(batch_scheduler_factory):
-    s = batch_scheduler_factory(additional_config={"rlt_scheduler_policy_order": "policy_c"})
+    s = batch_scheduler_factory(runtime_overrides={"scheduler_policy_order": "policy_c"})
     seed(s, "busy", CORE, 48, depth=0)
     seed(s, "target", CODA, 16, depth=2)
     seed(s, "exit", CORE, 48, depth=2)
@@ -49,7 +49,7 @@ def test_coda_for_prelude_merge_uses_its_own_producer_group(batch_scheduler_fact
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
 def test_policy_same_depth_full_vs_exit_merge(batch_scheduler_factory, order):
-    s = batch_scheduler_factory(tokens=8, additional_config={"rlt_scheduler_policy_order": order})
+    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": order})
     seed(s, "full", CORE, 8)
     seed(s, "exit", CORE, 3, depth=2)
     seed(s, "coda", CODA, 5, depth=2)
@@ -61,7 +61,7 @@ def test_policy_same_depth_full_vs_exit_merge(batch_scheduler_factory, order):
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
 def test_policy_cross_depth_full_vs_exit_merge(batch_scheduler_factory, order):
-    s = batch_scheduler_factory(tokens=8, additional_config={"rlt_scheduler_policy_order": order})
+    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": order})
     seed(s, "d0", CORE, 4)
     seed(s, "d1", CORE, 4, depth=1)
     seed(s, "exit", CORE, 3, depth=2)
@@ -78,7 +78,7 @@ def test_op5_dispatch_then_actually_merge_successor_with_waiting_entry(
     batch_scheduler_factory, enabled
 ):
     s = batch_scheduler_factory(
-        tokens=8, additional_config={"rlt_scheduler_enable_coda_for_prelude_merge": enabled}
+        tokens=8, runtime_overrides={"scheduler_enable_coda_for_prelude_merge": enabled}
     )
     seed(s, "entry", PRE, 7)
     seed(s, "emits", CODA, depth=2, decode=True, max_tokens=4)
@@ -110,7 +110,7 @@ def test_op5_requires_known_continuation(batch_scheduler_factory, stop):
 
 @pytest.mark.parametrize("unified", [True, False])
 def test_variable_depth_coda_merge_requires_matching_worker_class(batch_scheduler_factory, unified):
-    s = batch_scheduler_factory(additional_config={"rlt_unified_coda": unified})
+    s = batch_scheduler_factory(runtime_overrides={"unified_coda": unified})
     seed(s, "coda", CODA, decode=True, depth=0, loops=1)
     seed(s, "ending", CORE, decode=True, depth=1, loops=2)
     if unified:
@@ -142,9 +142,7 @@ def test_prelude_does_not_refill_a_full_core0_queue_of_indivisible_spans(batch_s
 
 
 def test_refill_needs_room_in_core0_even_with_a_smaller_deeper_group(batch_scheduler_factory):
-    s = batch_scheduler_factory(
-        tokens=8, additional_config={"rlt_scheduler_policy_order": "policy_c"}
-    )
+    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": "policy_c"})
     seed(s, "core0", CORE, 7)
     seed(s, "deep", CORE, 1, depth=1)
     seed(s, "entry", PRE, 2)
@@ -152,7 +150,7 @@ def test_refill_needs_room_in_core0_even_with_a_smaller_deeper_group(batch_sched
 
 
 def test_compatible_exits_are_found_beyond_the_first_coda_class(batch_scheduler_factory):
-    s = batch_scheduler_factory(additional_config={"rlt_unified_coda": False})
+    s = batch_scheduler_factory(runtime_overrides={"unified_coda": False})
     seed(s, "unrelated", CODA, depth=0, decode=True, loops=1)
     seed(s, "target", CODA, depth=1, decode=True, loops=2)
     seed(s, "exit", CORE, depth=1, decode=True, loops=2)

@@ -19,12 +19,9 @@ python -m pip install --no-deps --no-build-isolation -e .
 GPU. Verify the built operator with
 `python -c 'from vllm_rlt.ops._extension import load_extension; load_extension()'`.
 
-Use `--rlt-silu-and-mul` with `vllm-rlt serve`, or pass
-`--additional-config '{"rlt_silu_and_mul":true}'` to the
-[upstream Ouro serving command](accuracy.md#serve-ouro). To collect exit traces in the
-same run, put `rlt_trace_steps` in the same JSON object. This option selects
-the RLT activation in the unquantized Ouro MLP and requires the compiled
-extension. With the option omitted, Ouro uses vLLM's default activation.
+Ouro selects the RLT activation automatically for unquantized CUDA models
+in FP16, BF16, or FP32 when the native extension is installed. Other
+configurations retain vLLM's activation.
 
 vLLM's gate/up projection produces one packed tensor. Unpacking it into
 contiguous tensors may copy data for multiple rows. Run

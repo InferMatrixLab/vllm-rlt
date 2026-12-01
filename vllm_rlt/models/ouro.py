@@ -9,8 +9,9 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.platforms import current_platform
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.ops._extension import try_load_extension
 from vllm_rlt.worker.kv_cache_updates import backfill_kv, mask_slot_mapping
 from vllm_rlt.worker.loop_execution import loop_execution
 
@@ -19,8 +20,13 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
     def __init__(self, vllm_config, prefix):
         super().__init__(vllm_config, prefix)
         config = vllm_config.model_config.hf_config
-        options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
-        if options.silu_and_mul:
+        if (
+            vllm_config.quant_config is None
+            and current_platform.is_cuda()
+            and vllm_config.device_config.device_type == "cuda"
+            and vllm_config.model_config.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and try_load_extension()
+        ):
             from vllm_rlt.ops.silu_and_mul import RltSiluAndMul
 
             self.mlp.act_fn = RltSiluAndMul()
@@ -95,9 +101,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
 
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config
-        options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
-        if options.silu_and_mul and vllm_config.quant_config is not None:
-            raise ValueError("rlt_silu_and_mul requires an unquantized Ouro model")
         if getattr(config, "rope_parameters", None) is None:
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)

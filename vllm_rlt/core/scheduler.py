@@ -98,7 +98,6 @@ class LoopScheduler(SchedulerInterface):
         self._last_selected_op: ScheduleOp | None = None
         self.prefill_chunk_size = min(
             self.max_num_scheduled_tokens,
-            options.prefill_chunk_size or self.max_num_scheduled_tokens,
             getattr(config, "long_prefill_token_threshold", 0) or self.max_num_scheduled_tokens,
         )
         self.prefill_window = options.prefill_window or (
@@ -122,10 +121,13 @@ class LoopScheduler(SchedulerInterface):
         self._unified_coda = options.unified_coda and self._mixed_prefill_core
         if self.decode_pipeline and (
             not self.self_speculation
+            or self.speculative_tokens > 1
             or not config.async_scheduling
             or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
-            raise ValueError("rlt_decode_pipeline requires async self-speculation and per-pass KV")
+            raise ValueError(
+                "Decode pipelining requires async single-draft speculation and per-pass KV"
+            )
         if self.self_speculation and not self.layout.has_coda:
             raise ValueError("rlt self-speculation requires Inkling's Coda")
         if self.speculative_tokens > 1 and (
@@ -142,8 +144,6 @@ class LoopScheduler(SchedulerInterface):
             or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
             raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
-        if options.silu_and_mul and not self.layout.early_exit:
-            raise ValueError("rlt_silu_and_mul requires an Ouro model")
         self.log_stats = log_stats
         self._kv_cache_manager = KVCacheManager(
             kv_cache_config,

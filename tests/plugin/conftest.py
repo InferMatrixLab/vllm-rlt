@@ -1,6 +1,8 @@
 """Fixtures shared by the plugin scheduler tests."""
 
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -13,6 +15,7 @@ def scheduler_factory():
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
+    from vllm_rlt.config import LoopRuntimeConfig
     from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
     from vllm_rlt.core.scheduler import LoopScheduler
 
@@ -34,6 +37,7 @@ def scheduler_factory():
         max_num_seqs=4,
         max_num_batched_tokens=16,
         additional_config=None,
+        runtime_overrides=None,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -70,19 +74,26 @@ def scheduler_factory():
                 max_decode_cudagraph_capture_tokens=None,
             ),
             additional_config={
-                **({"rlt_prefill_window": prefill_window} if prefill_window else {}),
                 "rlt_self_speculation": speculate,
-                "rlt_decode_pipeline": pipeline,
-                "rlt_async_prefill_lookahead": prefill_lookahead,
-                "rlt_merge_decode_core": merge_decode_core,
-                "rlt_split_prefill_coda": split_prefill_coda,
                 **(additional_config or {}),
             },
         )
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
         group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
+        overrides = {
+            "prefill_window": prefill_window,
+            "decode_pipeline": pipeline,
+            "async_prefill_lookahead": prefill_lookahead,
+            "merge_decode_core": merge_decode_core,
+            "split_prefill_coda": split_prefill_coda,
+            **(runtime_overrides or {}),
+        }
+        options = replace(
+            LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
+        )
+        with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
+            return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
 
     return make
 
@@ -90,12 +101,6 @@ def scheduler_factory():
 @pytest.fixture
 def batch_scheduler_factory(scheduler_factory):
     def make(*, tokens=64, slots=64, **kwargs):
-        options = {
-            "rlt_mixed_core": True,
-            **kwargs.pop("additional_config", {}),
-        }
-        return scheduler_factory(
-            max_num_seqs=slots, max_num_batched_tokens=tokens, additional_config=options, **kwargs
-        )
+        return scheduler_factory(max_num_seqs=slots, max_num_batched_tokens=tokens, **kwargs)
 
     return make

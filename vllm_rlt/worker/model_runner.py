@@ -85,12 +85,12 @@ class LoopModelRunner(GPUModelRunner):
             and not options.decode_pipeline
         )
         self._trace_steps = options.trace_steps
-        self._mixed_core = options.mixed_core
+        self._cross_depth_decode = supports_cross_depth_decode(vllm_config, options)
+        self._mixed_core = self._cross_depth_decode
         self._compact_mixed_core = options.compact_mixed_core
         self._packed_prefill = options.packed_prefill
         self._decode_pipeline = options.decode_pipeline
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
-        self._cross_depth_decode = supports_cross_depth_decode(vllm_config, options)
         if options.speculative_tokens > 1:
             draft_slots = min(
                 options.speculative_tokens,

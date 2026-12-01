@@ -1,19 +1,22 @@
-"""Validate RLT settings carried in vLLM's additional_config."""
+"""Resolve public RLT settings and internal execution defaults."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 
 POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 
 
 @dataclass(frozen=True, slots=True)
 class LoopRuntimeConfig:
+    """RLT runtime settings shared by the scheduler and worker."""
+
     trace_steps: bool = False
-    prefill_chunk_size: int | None = None
-    prefill_window: int | None = None
     self_speculation: bool = False
     speculative_tokens: int = 1
-    mixed_core: bool = False
+
+    # Internal execution choices. The public parser accepts only the settings above.
+    prefill_window: int | None = None
+    mixed_core: bool = True
     compact_mixed_core: bool = False
     packed_prefill: bool = False
     decode_pipeline: bool = False
@@ -24,7 +27,6 @@ class LoopRuntimeConfig:
     unified_coda: bool = True
     cross_depth_decode: bool = True
     split_prefill_coda: bool = False
-    silu_and_mul: bool = False
     scheduler_policy_order: str = "policy_a"
     scheduler_enable_merge: bool = True
     scheduler_enable_coda_for_prelude_merge: bool = True
@@ -35,36 +37,32 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        values = {}
-        names = {f"rlt_{field.name}": field.name for field in fields(cls)}
+        trace_steps = self_speculation = False
+        speculative_tokens = 1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
                 continue
-            name = names.get(key)
-            if name is None:
-                raise ValueError(f"Unknown RLT runtime option {key!r}")
-            if name == "scheduler_policy_order":
-                if not isinstance(value, str) or value not in POLICY_ORDERS:
-                    raise ValueError(f"{key} must be one of {POLICY_ORDERS}")
-            elif name in (
-                "prefill_chunk_size",
-                "prefill_window",
-                "speculative_tokens",
-                "scheduler_aging_steps",
-            ):
+            if key == "rlt_speculative_tokens":
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
-            elif type(value) is not bool:
-                raise ValueError(f"{key} must be a boolean")
-            values[name] = value
-        if values.get("self_speculation"):
-            values.setdefault("scheduler_aging_steps", 4)
-        options = cls(**values)
-        if options.speculative_tokens > 1 and (
-            not options.self_speculation or options.decode_pipeline
-        ):
+                speculative_tokens = value
+            elif key in ("rlt_trace_steps", "rlt_self_speculation"):
+                if type(value) is not bool:
+                    raise ValueError(f"{key} must be a boolean")
+                if key == "rlt_trace_steps":
+                    trace_steps = value
+                else:
+                    self_speculation = value
+            else:
+                raise ValueError(f"Unknown RLT runtime option {key!r}")
+        if speculative_tokens > 1 and not self_speculation:
             raise ValueError("rlt_speculative_tokens > 1 requires self-speculation in block mode")
-        return options
+        return cls(
+            trace_steps=trace_steps,
+            self_speculation=self_speculation,
+            speculative_tokens=speculative_tokens,
+            scheduler_aging_steps=4 if self_speculation else 16,
+        )
 
 
 def supports_prefill_pipeline(config, options):
