@@ -31,7 +31,7 @@ from vllm_rlt.config import (
     supports_cross_depth_decode,
     supports_prefill_pipeline,
 )
-from vllm_rlt.core.batch_builder import BatchCandidate, V1BatchBuilder
+from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
 from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
     commit_reservation,
@@ -285,7 +285,7 @@ class LoopScheduler(SchedulerInterface):
         if not ready:
             return [], None
         failed: dict[str, ReadyWork] = {}
-        builder = V1BatchBuilder(self, ReadyQueueView(self, ready), capacity)
+        builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
         for op in self._schedule_ops:
             if op is ScheduleOp.CODA_SUBMIT and (
@@ -310,7 +310,7 @@ class LoopScheduler(SchedulerInterface):
                 # A failed admission leaves an active-request slot available
                 # for the next waiter, even if the first view had only one slot.
                 available = self._collect_ready_work(throttle_prefills, capacity, failed)
-                builder = V1BatchBuilder(self, ReadyQueueView(self, available), capacity)
+                builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
                 if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
@@ -343,7 +343,7 @@ class LoopScheduler(SchedulerInterface):
 
     def _reserve_batch(
         self,
-        builder: V1BatchBuilder,
+        builder: LoopBatchBuilder,
         op: ScheduleOp,
         candidate: BatchCandidate,
         failed: dict[str, ReadyWork],

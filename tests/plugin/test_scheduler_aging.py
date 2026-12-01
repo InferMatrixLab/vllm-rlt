@@ -9,9 +9,12 @@ from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 @pytest.mark.parametrize("aged", [False, True])
 @pytest.mark.parametrize("reserve", [False, True])
-def test_c10_prelude_decode_reservation_and_aging(make_v1, aged, reserve):
-    s = make_v1(
-        additional_config={"rlt_v1_enable_decode_reservation": reserve, "rlt_v1_aging_steps": 8}
+def test_c10_prelude_decode_reservation_and_aging(batch_scheduler_factory, aged, reserve):
+    s = batch_scheduler_factory(
+        additional_config={
+            "rlt_scheduler_enable_decode_reservation": reserve,
+            "rlt_scheduler_aging_steps": 8,
+        }
     )
     prompt = seed(s, "prompt", PRE, 64)
     seed(s, "d1", PRE, decode=True)
@@ -23,10 +26,10 @@ def test_c10_prelude_decode_reservation_and_aging(make_v1, aged, reserve):
     assert plan.num_scheduled_tokens == expected
 
 
-def test_c11_aging_under_sustained_full_core_counts_only_dispatches(make_v1):
+def test_c11_aging_under_sustained_full_core_counts_only_dispatches(batch_scheduler_factory):
     from vllm.v1.core.sched.interface import PauseState
 
-    s = make_v1(tokens=8, additional_config={"rlt_v1_aging_steps": 2})
+    s = batch_scheduler_factory(tokens=8, additional_config={"rlt_scheduler_aging_steps": 2})
     seed(s, "old-coda", CODA, 1, depth=2, max_tokens=1)
     seed(s, "old-entry", PRE, 1)
     seed(s, "full", CORE, 8)
@@ -42,8 +45,10 @@ def test_c11_aging_under_sustained_full_core_counts_only_dispatches(make_v1):
     assert s._num_dispatches == 4
 
 
-def test_aging_core_entry_shares_with_same_stage_decode(make_v1):
-    s = make_v1(ouro=True, tokens=8, additional_config={"rlt_v1_aging_steps": 8})
+def test_aging_core_entry_shares_with_same_stage_decode(batch_scheduler_factory):
+    s = batch_scheduler_factory(
+        ouro=True, tokens=8, additional_config={"rlt_scheduler_aging_steps": 8}
+    )
     prompt = seed(s, "prompt", PRE, 8)  # An unreserved Ouro entry starts at CORE.
     seed(s, "d1", CORE, decode=True)
     seed(s, "d2", CORE, decode=True)
@@ -54,8 +59,12 @@ def test_aging_core_entry_shares_with_same_stage_decode(make_v1):
 @pytest.mark.parametrize(
     ("spec_tokens", "prefill", "age"), [(4, False, 15), (4, True, 4), (1, False, 4), (1, True, 4)]
 )
-def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens, prefill, age):
-    s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens})
+def test_aging_threshold_for_prefill_and_speculative_decode(
+    batch_scheduler_factory, spec_tokens, prefill, age
+):
+    s = batch_scheduler_factory(
+        speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens}
+    )
     state = seed(s, "waiting", CODA, depth=2, decode=not prefill, max_tokens=12)
     work = next(iter(state.spans.values()))
     if work.speculative_block:
@@ -68,8 +77,8 @@ def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
-def test_pd_queues_stats_request_order_and_aging_are_independent(make_v1, policy):
-    s = make_v1(policy=policy, additional_config={"rlt_v1_aging_steps": 8})
+def test_pd_queues_stats_request_order_and_aging_are_independent(batch_scheduler_factory, policy):
+    s = batch_scheduler_factory(policy=policy, additional_config={"rlt_scheduler_aging_steps": 8})
     a = seed(s, "older", CORE, 3, depth=2, priority=5)
     b = seed(s, "higher-priority", CORE, 2, depth=2, priority=1)
     c = seed(s, "decode", CORE, decode=True, depth=1, loops=2)
@@ -91,8 +100,8 @@ def test_pd_queues_stats_request_order_and_aging_are_independent(make_v1, policy
     assert q.oldest_overdue_work().request_id == "higher-priority"
 
 
-def test_throttled_waiter_does_not_age_while_other_dispatches_run(make_v1):
-    s = make_v1(tokens=4, additional_config={"rlt_v1_aging_steps": 2})
+def test_throttled_waiter_does_not_age_while_other_dispatches_run(batch_scheduler_factory):
+    s = batch_scheduler_factory(tokens=4, additional_config={"rlt_scheduler_aging_steps": 2})
     waiting = seed(s, "waiting", PRE)
     seed(s, "busy", CORE, 4, max_tokens=1)
     complete(s, dispatch(s, Op.SAME_DEPTH_CORE_FULL))
@@ -105,8 +114,8 @@ def test_throttled_waiter_does_not_age_while_other_dispatches_run(make_v1):
     assert waiting.ready_since_dispatch == 3
 
 
-def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(make_v1):
-    s = make_v1(tokens=8, additional_config={"rlt_v1_aging_steps": 8})
+def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(batch_scheduler_factory):
+    s = batch_scheduler_factory(tokens=8, additional_config={"rlt_scheduler_aging_steps": 8})
     aged = seed(s, "aged", CODA, 2, depth=2)
     other = seed(s, "prefill", CODA, 6, depth=2)
     seed(s, "decode", CODA, depth=0, decode=True, loops=1)

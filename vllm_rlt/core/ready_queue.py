@@ -141,7 +141,7 @@ class ReadyQueueView:
         self.coda_by_key = defaultdict(list)
         self.coda_may_continue = False
         self._overdue = None
-        base_age = scheduler.options.v1_aging_steps
+        base_age = scheduler.options.scheduler_aging_steps
         base_cutoff = scheduler._num_dispatches - base_age
         block_cutoff = base_cutoff
         if scheduler.speculative_tokens > 1:

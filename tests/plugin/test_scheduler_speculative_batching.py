@@ -6,7 +6,7 @@ from dataclasses import replace
 import pytest
 
 from tests.plugin._scheduler_helpers import CODA, CORE, PRE, complete, dispatch, request, seed, view
-from vllm_rlt.core.batch_builder import V1BatchBuilder
+from vllm_rlt.core.batch_builder import LoopBatchBuilder
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
@@ -21,9 +21,11 @@ from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
     ],
 )
 def test_block_fallback_chooses_largest_decode_batch_at_same_priority(
-    make_v1, stage, size, priority, prefill, winner
+    batch_scheduler_factory, stage, size, priority, prefill, winner
 ):
-    s = make_v1(speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4})
+    s = batch_scheduler_factory(
+        speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4}
+    )
     coda = seed(s, "coda", CODA, depth=2, decode=True, max_tokens=12)
     verify = next(iter(coda.spans.values()))
     verify.token_count = verify.speculative_block.token_count
@@ -52,23 +54,23 @@ def test_block_fallback_chooses_largest_decode_batch_at_same_priority(
     ],
 )
 def test_block_prefill_fallback_order(
-    make_v1, prelude_rows, core_rows, core_priority, coda_ready, second
+    batch_scheduler_factory, prelude_rows, core_rows, core_priority, coda_ready, second
 ):
-    s = make_v1(
+    s = batch_scheduler_factory(
         tokens=8, speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4}
     )
     seed(s, "prompt", PRE, prelude_rows)
     seed(s, "core", CORE, core_rows, depth=1, priority=core_priority)
     if coda_ready:
         seed(s, "coda", CODA, depth=2)
-    order = V1BatchBuilder(s, view(s), s._prefill_capacity()).fallback_order()
+    order = LoopBatchBuilder(s, view(s), s._prefill_capacity()).fallback_order()
     assert order[:2] == (Op.CODA_SUBMIT, second)
 
 
-def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
+def test_staggered_spec4_c16_verifies_as_one_cohort(batch_scheduler_factory):
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-    scheduler = make_v1(
+    scheduler = batch_scheduler_factory(
         tokens=1024,
         speculate=True,
         async_scheduling=True,
@@ -108,8 +110,10 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
 
 
 @pytest.mark.parametrize("spec_tokens", [1, 4])
-def test_c15_draft_coda_saving_and_sampler_isolation(make_v1, spec_tokens):
-    s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens})
+def test_c15_draft_coda_saving_and_sampler_isolation(batch_scheduler_factory, spec_tokens):
+    s = batch_scheduler_factory(
+        speculate=True, additional_config={"rlt_speculative_tokens": spec_tokens}
+    )
     target = seed(s, "target", CODA, decode=True, depth=2, max_tokens=12)
     draft = seed(s, "draft", CODA, decode=True, max_tokens=12)
     source = seed(s, "proposal", CORE, decode=True, max_tokens=12)
@@ -132,10 +136,10 @@ def test_c15_draft_coda_saving_and_sampler_isolation(make_v1, spec_tokens):
 
 
 @pytest.mark.parametrize("token", [42, 99], ids=["retain", "rollback"])
-def test_c18_pipeline_only_packs_its_own_tentative_successor(make_v1, token):
+def test_c18_pipeline_only_packs_its_own_tentative_successor(batch_scheduler_factory, token):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
-    s = make_v1(async_scheduling=True, speculate=True, pipeline=True)
+    s = batch_scheduler_factory(async_scheduling=True, speculate=True, pipeline=True)
     s.add_request(request("a", max_tokens=5))
     for _ in range(7):
         complete(s, s.schedule())
@@ -165,10 +169,12 @@ def test_c18_pipeline_only_packs_its_own_tentative_successor(make_v1, token):
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("verified", [[10], [10, 11, 12, 13, 14]])
-def test_spec4_verdict_only_commits_verified_prefix(make_v1, async_scheduling, verified):
+def test_spec4_verdict_only_commits_verified_prefix(
+    batch_scheduler_factory, async_scheduling, verified
+):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
-    s = make_v1(
+    s = batch_scheduler_factory(
         async_scheduling=async_scheduling,
         speculate=True,
         additional_config={"rlt_speculative_tokens": 4},
@@ -218,8 +224,10 @@ def test_spec4_verdict_only_commits_verified_prefix(make_v1, async_scheduling, v
 
 
 @pytest.mark.parametrize("op", [CORE, CODA])
-def test_spec4_width_and_core_terminal_variant_isolation(make_v1, op):
-    s = make_v1(slots=2, speculate=True, additional_config={"rlt_speculative_tokens": 4})
+def test_spec4_width_and_core_terminal_variant_isolation(batch_scheduler_factory, op):
+    s = batch_scheduler_factory(
+        slots=2, speculate=True, additional_config={"rlt_speculative_tokens": 4}
+    )
     s.max_num_active_seqs = 5
     for name, loops, max_tokens in [
         ("short", 3, 4),

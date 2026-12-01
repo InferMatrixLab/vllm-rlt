@@ -27,8 +27,8 @@ from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
         (16, 8, Op.CORE_BEST_EFFORT, 24),  # C8
     ],
 )
-def test_core_decisions(make_v1, a, b, expected, count):
-    s = make_v1()
+def test_core_decisions(batch_scheduler_factory, a, b, expected, count):
+    s = batch_scheduler_factory()
     if b:  # Put the competing depth first to exercise anchor selection.
         seed(s, "d1", CORE, b, depth=1)
     seed(s, "d0", CORE, a)
@@ -37,15 +37,15 @@ def test_core_decisions(make_v1, a, b, expected, count):
     assert {i.depth for i in plan.spans} == ({0, 1} if 0 < a < 64 else {0})
 
 
-def test_c7_indivisible_exits_cannot_save_a_dispatch(make_v1):
-    s = make_v1()
+def test_c7_indivisible_exits_cannot_save_a_dispatch(batch_scheduler_factory):
+    s = batch_scheduler_factory()
     seed(s, "core", CORE, 40, depth=2)
     seed(s, "coda", CODA, 40, depth=2)
     assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 40}
 
 
-def test_c9_mixed_core_full_and_indivisible_gap(make_v1):
-    s = make_v1()
+def test_c9_mixed_core_full_and_indivisible_gap(batch_scheduler_factory):
+    s = batch_scheduler_factory()
     seed(s, "large", CORE, 62)
     seed(s, "cannot-fit", CORE, 4)
     seed(s, "a", CORE, decode=True)
@@ -56,8 +56,10 @@ def test_c9_mixed_core_full_and_indivisible_gap(make_v1):
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
-def test_reserve_for_decode_prelude_and_already_ready_core0(make_v1, async_scheduling):
-    s = make_v1(tokens=8, slots=4, async_scheduling=async_scheduling)
+def test_reserve_for_decode_prelude_and_already_ready_core0(
+    batch_scheduler_factory, async_scheduling
+):
+    s = batch_scheduler_factory(tokens=8, slots=4, async_scheduling=async_scheduling)
     seed(s, "prompt", PRE, 8)
     seed(s, "entry", PRE, decode=True)
     seed(s, "core", CORE, decode=True)
@@ -71,13 +73,13 @@ def test_reserve_for_decode_prelude_and_already_ready_core0(make_v1, async_sched
     }
 
 
-def test_c12_basic_fallback_order_and_slot_full(make_v1):
-    s = make_v1(
+def test_c12_basic_fallback_order_and_slot_full(batch_scheduler_factory):
+    s = batch_scheduler_factory(
         tokens=64,
         slots=4,
         additional_config={
-            "rlt_v1_enable_full_core": False,
-            "rlt_v1_enable_merge": False,
+            "rlt_scheduler_enable_full_core": False,
+            "rlt_scheduler_enable_merge": False,
         },
     )
     seed(s, "core", CORE, decode=True)
@@ -87,7 +89,7 @@ def test_c12_basic_fallback_order_and_slot_full(make_v1):
     assert dispatch(s, Op.CORE_BEST_EFFORT).op is CORE
     assert dispatch(s, Op.PRELUDE_SUBMIT).op is PRE
     assert not dispatch(s, None).spans
-    s = make_v1(tokens=64, slots=2)
+    s = batch_scheduler_factory(tokens=64, slots=2)
     for name in "ab":
         seed(s, name, CORE, decode=True)
     step = dispatch(s, Op.SAME_DEPTH_CORE_FULL)
@@ -99,9 +101,11 @@ def test_c12_basic_fallback_order_and_slot_full(make_v1):
     [(1, 3, 0, 1), (3, 1, 0, 0), (2, 2, 0, 1), (1, 3, -1, 0)],
 )
 def test_best_effort_core_wave_size_depth_and_request_priority(
-    make_v1, shallow, deep, priority, expected_depth
+    batch_scheduler_factory, shallow, deep, priority, expected_depth
 ):
-    s = make_v1(policy="priority", additional_config={"rlt_cross_depth_decode": False})
+    s = batch_scheduler_factory(
+        policy="priority", additional_config={"rlt_cross_depth_decode": False}
+    )
     for i in range(shallow):
         state = seed(s, f"shallow-{i}", CORE, decode=True, priority=priority)
         next(iter(state.spans.values())).ready_since_dispatch = 0
@@ -114,8 +118,12 @@ def test_best_effort_core_wave_size_depth_and_request_priority(
 
 
 @pytest.mark.parametrize("wide_priority", [0, -1])
-def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(make_v1, wide_priority):
-    s = make_v1(speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4})
+def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(
+    batch_scheduler_factory, wide_priority
+):
+    s = batch_scheduler_factory(
+        speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4}
+    )
     cohorts = (("wide", 6, wide_priority), ("narrow-0", 3, 0), ("narrow-1", 3, 0))
     for name, limit, priority in cohorts:
         state = seed(s, name, CODA, depth=2, decode=True, max_tokens=limit, priority=priority)
@@ -134,22 +142,22 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(make_v1,
     [
         {"rlt_mixed_core": False},
         {"rlt_cross_depth_decode": False},
-        {"rlt_v1_enable_cross_depth": False},
-        {"rlt_v1_enable_full_core": False},
+        {"rlt_scheduler_enable_cross_depth": False},
+        {"rlt_scheduler_enable_full_core": False},
     ],
 )
-def test_c13_no_unsupported_or_disabled_cross_depth(make_v1, settings):
-    s = make_v1(tokens=2, additional_config=settings)
+def test_c13_no_unsupported_or_disabled_cross_depth(batch_scheduler_factory, settings):
+    s = batch_scheduler_factory(tokens=2, additional_config=settings)
     seed(s, "a", CORE, decode=True)
     seed(s, "b", CORE, depth=1, decode=True)
     step = dispatch(s, Op.CORE_BEST_EFFORT)
     assert len(step.spans) == 1
 
 
-def test_c14_ouro_adaptive_receipt_controls_exit(make_v1):
+def test_c14_ouro_adaptive_receipt_controls_exit(batch_scheduler_factory):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
-    s = make_v1(ouro=True, async_scheduling=True)
+    s = batch_scheduler_factory(ouro=True, async_scheduling=True)
     s.add_request(req := request("adaptive", threshold=0.5))
     for depth in range(s.layout.num_loops):
         plan = s.schedule()
@@ -173,8 +181,8 @@ def test_c14_ouro_adaptive_receipt_controls_exit(make_v1):
     assert view(s).core_stats.num_known_exit_spans == 0
 
 
-def test_c17_async_submit_and_receipt_do_not_duplicate_work(make_v1):
-    s = make_v1(async_scheduling=True)
+def test_c17_async_submit_and_receipt_do_not_duplicate_work(batch_scheduler_factory):
+    s = batch_scheduler_factory(async_scheduling=True)
     req = seed(s, "one", PRE, 3).request
     pre = s.schedule()
     assert view(s).core_stats == QueueStats(3, 1, 0, 0, 1)
@@ -192,8 +200,8 @@ def test_c17_async_submit_and_receipt_do_not_duplicate_work(make_v1):
     assert list(req.output_token_ids) == [42] and not s._submissions_by_output_id
 
 
-def test_c18_async_cancellation_removes_ready_work_and_waits_to_free_kv(make_v1):
-    s = make_v1(async_scheduling=True)
+def test_c18_async_cancellation_removes_ready_work_and_waits_to_free_kv(batch_scheduler_factory):
+    s = batch_scheduler_factory(async_scheduling=True)
     seed(s, "cancel", PRE)
     free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     pre, core = s.schedule(), s.schedule()
@@ -208,8 +216,8 @@ def test_c18_async_cancellation_removes_ready_work_and_waits_to_free_kv(make_v1)
 
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
-def test_policy_cross_depth_full_vs_coda_continuation(make_v1, order):
-    s = make_v1(tokens=8, additional_config={"rlt_v1_policy_order": order})
+def test_policy_cross_depth_full_vs_coda_continuation(batch_scheduler_factory, order):
+    s = batch_scheduler_factory(tokens=8, additional_config={"rlt_scheduler_policy_order": order})
     seed(s, "d0", CORE, 4)
     seed(s, "d1", CORE, 4, depth=1)
     seed(s, "coda", CODA, decode=True, depth=2, max_tokens=5)
@@ -234,8 +242,8 @@ def test_split_prefill_coda_respects_worker_depth(scheduler_factory):
     assert prompt.spans[0].token_count == 8
 
 
-def test_same_owner_dependency_and_contiguous_preludes(make_v1):
-    s = make_v1(tokens=12, slots=3, long_prefill_token_threshold=4)
+def test_same_owner_dependency_and_contiguous_preludes(batch_scheduler_factory):
+    s = batch_scheduler_factory(tokens=12, slots=3, long_prefill_token_threshold=4)
     seed(s, "request", PRE, 12)
     pre = dispatch(s, Op.PRELUDE_SUBMIT)
     assert [(i.token_start, i.token_count) for i in pre.spans] == [(0, 4), (4, 4), (8, 4)]

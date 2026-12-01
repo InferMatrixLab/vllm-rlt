@@ -28,16 +28,13 @@ def test_integer_metrics_and_slot_limit():
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("scheduler_policy", "v2"),
-        ("scheduler_policy", "legacy"),
-        ("scheduler_policy", True),
-        ("v1_policy_order", "policy_d_graph"),
-        ("v1_policy_order", []),
-        ("v1_aging_steps", False),
-        ("v1_aging_steps", 0),
-        ("v1_aging_steps", 2.0),
-        ("v1_enable_merge", 1),
-        ("v1_enable_decode_reservation", "true"),
+        ("scheduler_policy_order", "policy_d_graph"),
+        ("scheduler_policy_order", []),
+        ("scheduler_aging_steps", False),
+        ("scheduler_aging_steps", 0),
+        ("scheduler_aging_steps", 2.0),
+        ("scheduler_enable_merge", 1),
+        ("scheduler_enable_decode_reservation", "true"),
     ],
 )
 def test_config_validation(key, value):
@@ -46,15 +43,15 @@ def test_config_validation(key, value):
 
 
 @pytest.mark.parametrize(
-    ("flags", "policy", "aging"),
+    ("flags", "aging"),
     [
-        ([], "v1", 16),
-        (["--rlt-scheduler-policy", "v1", "--rlt-v1-aging-steps", "4"], "v1", 4),
-        (["--rlt-self-speculation"], "v1", 4),
-        (["--rlt-self-speculation", "--rlt-v1-aging-steps", "16"], "v1", 16),
+        ([], 16),
+        (["--rlt-scheduler-aging-steps", "4"], 4),
+        (["--rlt-self-speculation"], 4),
+        (["--rlt-self-speculation", "--rlt-scheduler-aging-steps", "16"], 16),
     ],
 )
-def test_cli_scheduler_options(flags, policy, aging):
+def test_cli_scheduler_options(flags, aging):
     parser = ArgumentParser()
     parser.set_defaults(
         additional_config={},
@@ -66,44 +63,46 @@ def test_cli_scheduler_options(flags, policy, aging):
     args = parser.parse_args(flags)
     apply_runtime_args(args)
     config = LoopRuntimeConfig.from_additional_config(args.additional_config)
-    assert (config.scheduler_policy, config.v1_aging_steps) == (policy, aging)
+    assert config.scheduler_aging_steps == aging
 
 
-def test_cli_rejects_removed_legacy_scheduler():
+def test_removed_scheduler_selector_is_unrecognized():
     parser = ArgumentParser()
     add_runtime_args(parser)
-    with pytest.raises(SystemExit) as exc_info:
-        parser.parse_args(["--rlt-scheduler-policy", "legacy"])
-    assert exc_info.value.code == 2
+    flags = ["--rlt-scheduler-policy", "removed"]
+    _, unrecognized = parser.parse_known_args(flags)
+    assert unrecognized == flags
+    with pytest.raises(ValueError, match="Unknown RLT runtime option 'rlt_scheduler_policy'"):
+        LoopRuntimeConfig.from_additional_config({"rlt_scheduler_policy": "removed"})
 
 
 def test_policy_order_is_additional_config_only():
     parser = ArgumentParser()
     add_runtime_args(parser)
-    flags = ["--rlt-v1-policy-order", "policy_d"]
+    flags = ["--rlt-scheduler-policy-order", "policy_d"]
     _, unrecognized = parser.parse_known_args(flags)
     assert unrecognized == flags
 
     for order in ("policy_a", "policy_b", "policy_c", "policy_d"):
-        config = LoopRuntimeConfig.from_additional_config({"rlt_v1_policy_order": order})
-        assert config.v1_policy_order == order
+        config = LoopRuntimeConfig.from_additional_config({"rlt_scheduler_policy_order": order})
+        assert config.scheduler_policy_order == order
 
 
 @pytest.mark.parametrize(
     "field",
     [
-        "v1_enable_merge",
-        "v1_enable_coda_for_prelude_merge",
-        "v1_enable_full_core",
-        "v1_enable_cross_depth",
-        "v1_enable_decode_reservation",
+        "scheduler_enable_merge",
+        "scheduler_enable_coda_for_prelude_merge",
+        "scheduler_enable_full_core",
+        "scheduler_enable_cross_depth",
+        "scheduler_enable_decode_reservation",
     ],
 )
 def test_ablation_options_are_additional_config_only(field):
     parser = ArgumentParser()
     key = f"rlt_{field}"
     parser.set_defaults(
-        additional_config={key: False, "rlt_scheduler_policy": "v1"},
+        additional_config={key: False},
         async_scheduling=True,
         scheduler_cls=None,
         worker_cls="auto",
@@ -115,7 +114,6 @@ def test_ablation_options_are_additional_config_only(field):
     assert unrecognized == flags
     apply_runtime_args(args)
     config = LoopRuntimeConfig.from_additional_config(args.additional_config)
-    assert config.scheduler_policy == "v1"
     assert getattr(config, field) is False
 
 
@@ -131,7 +129,9 @@ def test_ablation_options_are_additional_config_only(field):
 )
 def test_ablation_switches(merge, full, reservation):
     config = LoopRuntimeConfig(
-        v1_enable_merge=merge, v1_enable_full_core=full, v1_enable_decode_reservation=reservation
+        scheduler_enable_merge=merge,
+        scheduler_enable_full_core=full,
+        scheduler_enable_decode_reservation=reservation,
     )
     order = policy_order(config)
     assert order[0] is Op.AGING_SUBMIT

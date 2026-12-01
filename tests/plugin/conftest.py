@@ -88,10 +88,9 @@ def scheduler_factory():
 
 
 @pytest.fixture
-def make_v1(scheduler_factory):
+def batch_scheduler_factory(scheduler_factory):
     def make(*, tokens=64, slots=64, **kwargs):
         options = {
-            "rlt_scheduler_policy": "v1",
             "rlt_mixed_core": True,
             **kwargs.pop("additional_config", {}),
         }

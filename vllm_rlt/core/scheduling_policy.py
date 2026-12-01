@@ -40,14 +40,20 @@ def estimate_dispatches_saved(
 
 def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
     op = ScheduleOp
-    same = (op.SAME_DEPTH_CORE_FULL,) if config.v1_enable_full_core else ()
-    cross = (op.CROSS_DEPTH_CORE_FULL,) if same and config.v1_enable_cross_depth else ()
-    refill = (op.CORE_FOR_CODA_MERGE, op.PRELUDE_FOR_CORE_REFILL) if config.v1_enable_merge else ()
+    same = (op.SAME_DEPTH_CORE_FULL,) if config.scheduler_enable_full_core else ()
+    cross = (op.CROSS_DEPTH_CORE_FULL,) if same and config.scheduler_enable_cross_depth else ()
+    refill = (
+        (op.CORE_FOR_CODA_MERGE, op.PRELUDE_FOR_CORE_REFILL)
+        if config.scheduler_enable_merge
+        else ()
+    )
     continuation = (
-        (op.CODA_FOR_PRELUDE_MERGE,) if (refill and config.v1_enable_coda_for_prelude_merge) else ()
+        (op.CODA_FOR_PRELUDE_MERGE,)
+        if (refill and config.scheduler_enable_coda_for_prelude_merge)
+        else ()
     )
     merge = refill + continuation
-    match config.v1_policy_order:
+    match config.scheduler_policy_order:
         case "policy_a":
             middle = same + cross + merge
         case "policy_b":
@@ -57,5 +63,5 @@ def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
         case "policy_d":
             middle = same + refill + cross + continuation
         case _:
-            raise ValueError(f"Unknown V1 policy order {config.v1_policy_order!r}")
+            raise ValueError(f"Unknown scheduler policy order {config.scheduler_policy_order!r}")
     return (op.AGING_SUBMIT, *middle, *FALLBACK_OPS)

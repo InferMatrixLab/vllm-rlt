@@ -231,7 +231,9 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
         work.next_op = LoopOp.CODA if name in waiting else LoopOp.CORE
         work.next_depth = work.depth_limit - 1
         if name in waiting and case == "aged":
-            work.ready_since_dispatch = scheduler._num_dispatches - scheduler.options.v1_aging_steps
+            work.ready_since_dispatch = (
+                scheduler._num_dispatches - scheduler.options.scheduler_aging_steps
+            )
     if case == "token_limit":
         scheduler.max_num_scheduled_tokens = 3
     if case == "sequence_limit":

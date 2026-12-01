@@ -13,8 +13,10 @@ from tests.plugin._scheduler_helpers import (
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
-def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, monkeypatch):
-    s = make_v1(tokens=16, long_prefill_token_threshold=4)
+def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(
+    batch_scheduler_factory, monkeypatch
+):
+    s = batch_scheduler_factory(tokens=16, long_prefill_token_threshold=4)
     # The second chunk cannot enter CORE[0] before the first chunk completes CORE[0].
     state = seed(s, "live", CORE, 4, prompt=[1] * 8)
     blocked = seed(s, "witness", PRE, 4)
@@ -40,8 +42,10 @@ def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(make_v1, m
     assert s._kv_cache_manager.block_pool.get_num_free_blocks() == initial_free
 
 
-def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(make_v1, monkeypatch):
-    s = make_v1(ouro=True, slots=2)
+def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(
+    batch_scheduler_factory, monkeypatch
+):
+    s = batch_scheduler_factory(ouro=True, slots=2)
     for name in ("good", "blocked"):
         seed(s, name, PRE, 3)
     alloc = s._kv_cache_manager.allocate_slots
@@ -62,8 +66,8 @@ def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(mak
     assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
-def test_c16_all_kv_blocked_or_alternate_same_stage_entry(make_v1, monkeypatch):
-    s = make_v1(tokens=8)
+def test_c16_all_kv_blocked_or_alternate_same_stage_entry(batch_scheduler_factory, monkeypatch):
+    s = batch_scheduler_factory(tokens=8)
     s.max_num_active_seqs = 1
     seed(s, "large", PRE, 8)
     seed(s, "small", PRE, 3)
@@ -81,10 +85,10 @@ def test_c16_all_kv_blocked_or_alternate_same_stage_entry(make_v1, monkeypatch):
     assert s._request_states["large"].ready_since_dispatch == 0
 
 
-def test_c16_real_exhaustion_allows_running_decode_to_preempt(make_v1):
+def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_factory):
     from vllm.v1.request import RequestStatus
 
-    s = make_v1(tokens=8, slots=2)
+    s = batch_scheduler_factory(tokens=8, slots=2)
     pool = s._kv_cache_manager.block_pool
     initial_free = pool.get_num_free_blocks()
     for name in ("a", "b"):
@@ -107,13 +111,13 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(make_v1):
     assert pool.get_num_free_blocks() == initial_free
 
 
-def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(make_v1):
+def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_scheduler_factory):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
-    s = make_v1(ouro=True, prefix=True, tokens=8)
+    s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8)
     free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     for name in ("warm", "repeat"):
         req = request(name, prompt=list(range(8)), max_tokens=1, block_hasher=hasher)
@@ -129,8 +133,8 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(make_v1):
         assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
 
 
-def test_c16_one_available_page_can_advance_a_larger_entry(make_v1):
-    s = make_v1(tokens=8)
+def test_c16_one_available_page_can_advance_a_larger_entry(batch_scheduler_factory):
+    s = batch_scheduler_factory(tokens=8)
     seed(s, "prompt", PRE, 8)
     pool = s._kv_cache_manager.block_pool
     free = pool.get_num_free_blocks()

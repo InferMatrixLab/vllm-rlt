@@ -1,4 +1,4 @@
-"""Build and validate V1 batches without consuming work or reserving KV."""
+"""Build and validate loop batches without consuming work or reserving KV."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ def total_tokens(items: Iterable[ReadyWork]) -> int:
     return sum(item.token_count for item in items)
 
 
-class V1BatchBuilder:
+class LoopBatchBuilder:
     """Propose ordered dispatches against one view of the ready queues."""
 
     def __init__(
@@ -55,11 +55,11 @@ class V1BatchBuilder:
         self.max_num_tokens = scheduler.max_num_scheduled_tokens
         self.max_num_spans = scheduler.max_num_seqs
         self.prefill_capacity = prefill_capacity
-        self.allow_cross_depth = self.config.v1_enable_cross_depth and (
+        self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
             scheduler._mixed_prefill_core or scheduler.decode_pipeline
         )
         self.allow_cross_depth_best_effort = (
-            self.allow_cross_depth and self.config.v1_enable_full_core
+            self.allow_cross_depth and self.config.scheduler_enable_full_core
         )
 
     def is_batch_full(self, work: Sequence[ReadyWork]) -> bool:
@@ -163,7 +163,7 @@ class V1BatchBuilder:
                     block_batch_key(i) == block_batch_key(first)
                     and (
                         i.depth == first.depth
-                        or (self.config.v1_enable_cross_depth and s._mixed_prefill_core)
+                        or (self.config.scheduler_enable_cross_depth and s._mixed_prefill_core)
                     )
                 )
             )
@@ -182,7 +182,7 @@ class V1BatchBuilder:
         self, work: list[ReadyWork], required_work: ReadyWork | None = None
     ) -> tuple[int, int, int]:
         local = downstream = 0
-        if self.config.v1_enable_decode_reservation and any(i.prefill for i in work):
+        if self.config.scheduler_enable_decode_reservation and any(i.prefill for i in work):
             local, downstream = self._count_reserved_decode_slots(work, required_work)
         return self.max_num_tokens - downstream, self.max_num_spans - downstream, local
 

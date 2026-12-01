@@ -77,9 +77,7 @@ to cap uncompleted prefill CORE rows. The default window holds two full
 prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 `--scheduling-policy priority` to select request ordering.
 
-RLT uses the operation-driven V1 scheduler. `--rlt-scheduler-policy v1`
-is accepted explicitly.
-`--rlt-v1-aging-steps` sets the base aging threshold in nonempty dispatches
+`--rlt-scheduler-aging-steps` sets the base aging threshold in nonempty dispatches
 and takes a positive integer. The default is `16`, or `4` when self-speculation
 is enabled.
 
@@ -89,7 +87,7 @@ request priority. Under block self-speculation the fallback stages favor
 the largest ready decode batch at the same service priority.
 
 With upstream `vllm serve`, pass scheduler settings as JSON, for example
-`--additional-config '{"rlt_scheduler_policy":"v1","rlt_v1_aging_steps":8}'`.
+`--additional-config '{"rlt_scheduler_aging_steps":8}'`.
 Internal ablation switches are also available through `additional_config`.
 
 `--rlt-self-speculation --rlt-decode-pipeline` allows Inkling to start one
