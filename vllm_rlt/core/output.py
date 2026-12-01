@@ -2,6 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Self
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
@@ -14,6 +15,11 @@ class LoopSchedulerOutput(SchedulerOutput):
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
+
+    if TYPE_CHECKING:
+        # vLLM constructs using cls even though its return type names the base class.
+        @classmethod
+        def make_empty(cls) -> Self: ...
 
     @classmethod
     def for_step(cls, op: LoopOp, spans: Iterable[LoopSpan]) -> "LoopSchedulerOutput":

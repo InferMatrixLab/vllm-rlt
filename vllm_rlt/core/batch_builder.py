@@ -46,7 +46,9 @@ def total_tokens(items: Iterable[ReadyWork]) -> int:
 class V1BatchBuilder:
     """Propose ordered dispatches against one view of the ready queues."""
 
-    def __init__(self, scheduler: LoopScheduler, queues: ReadyQueueView, prefill_capacity: int):
+    def __init__(
+        self, scheduler: LoopScheduler, queues: ReadyQueueView, prefill_capacity: int
+    ) -> None:
         self.scheduler = scheduler
         self.queues = queues
         self.config = scheduler.options
@@ -63,10 +65,13 @@ class V1BatchBuilder:
 
     @cached_property
     def core_groups(self) -> list[list[ReadyWork]]:
+        groups: Iterable[list[ReadyWork]]
         if self.scheduler.speculative_tokens == 1:
             groups = [d.ordered for d in self.queues.active_core_depths]
         else:
-            by_key = defaultdict(list)
+            by_key: defaultdict[tuple[int, tuple[int, bool] | None], list[ReadyWork]] = defaultdict(
+                list
+            )
             for item in self.queues.core_work:
                 by_key[item.depth, block_batch_key(item)].append(item)
             groups = by_key.values()
@@ -89,7 +94,7 @@ class V1BatchBuilder:
         return self.pack(queue.ordered, reserve=True)
 
     def _take_work(self, candidates: Iterable[ReadyWork]) -> tuple[list[ReadyWork], bool]:
-        chosen = []
+        chosen: list[ReadyWork] = []
         prefill_capacity = self.prefill_capacity
         budget = self.tokens
         keys: set[tuple[str, int]] = set()
@@ -230,20 +235,19 @@ class V1BatchBuilder:
         )
         prefill_tokens, prefill_slots = budget - local, slots - local
         entry_capacity = self.prefill_capacity
-        chosen = []
-        owners = {}
+        chosen: list[ReadyWork] = []
+        owners: dict[str, ReadyWork] = {}
         keys = set()
         anchor = items[0]
         stage = anchor.op
         block = block_batch_key(anchor)
-        coda = (
-            coda_key(anchor, anchor.progress.draft_coda, unified=s._unified_coda)
-            if stage is LoopOp.CODA
-            else None
-        )
+        coda = None
+        if stage is LoopOp.CODA:
+            assert anchor.progress is not None
+            coda = coda_key(anchor, anchor.progress.draft_coda, unified=s._unified_coda)
         mixed_depth = contains_prefill = False
         ordinary = True
-        deferred = []
+        deferred: list[ReadyWork] = []
         # A prefill admitted later in the first pass can legalize cross-depth
         # decode rows even when the worker has no pure cross-depth decode path.
         for source in (items, deferred):
@@ -272,12 +276,13 @@ class V1BatchBuilder:
                         if not cross or block is not None:
                             continue
                         if s.decode_pipeline:
+                            # Pipeline CORE candidates have reserved progress.
                             parent = owners.get(owner)
                             if (
                                 parent is None
-                                or parent.progress.tentative
-                                or not item.progress.tentative
-                                or parent.progress.start >= item.progress.start
+                                or parent.progress.tentative  # type: ignore[union-attr]
+                                or not item.progress.tentative  # type: ignore[union-attr]
+                                or parent.progress.start >= item.progress.start  # type: ignore[union-attr]
                             ):
                                 continue
                         elif (
@@ -312,7 +317,7 @@ class V1BatchBuilder:
                         continue
                 elif owner in owners or (
                     stage is LoopOp.CODA
-                    and coda_key(item, item.progress.draft_coda, unified=s._unified_coda) != coda
+                    and coda_key(item, item.progress.draft_coda, unified=s._unified_coda) != coda  # type: ignore[union-attr]
                 ):
                     continue
                 taken = item if count == item.token_count else replace(item, token_count=count)
@@ -484,6 +489,7 @@ class V1BatchBuilder:
     def _continues_to_prelude(self, item: ReadyWork) -> bool:
         w, req = item.progress, item.state.request
         params = req.sampling_params
+        assert w is not None and params is not None
         next_depth = req.loop_params.target_loops or self.scheduler.layout.num_loops
         return not (
             not w.produces_token
@@ -506,12 +512,12 @@ class V1BatchBuilder:
         if not work:
             return False
         if op is ScheduleOp.AGING_SUBMIT:
+            required = candidate.required
+            assert required is not None
             return any(
-                i.state is candidate.required.state
-                and i.depth == candidate.required.depth
-                and (
-                    candidate.required.progress is None or i.progress is candidate.required.progress
-                )
+                i.state is required.state
+                and i.depth == required.depth
+                and (required.progress is None or i.progress is required.progress)
                 for i in work
             )
         if op in (ScheduleOp.SAME_DEPTH_CORE_FULL, ScheduleOp.CROSS_DEPTH_CORE_FULL):
@@ -523,8 +529,9 @@ class V1BatchBuilder:
             return True
         head = target[0]
         if op is ScheduleOp.CORE_FOR_CODA_MERGE:
-            key = coda_key(head, head.progress.draft_coda, unified=self.scheduler._unified_coda)
-            incoming = [i for i in work if self._exits_to_coda(i, key)]
+            assert head.progress is not None
+            coda = coda_key(head, head.progress.draft_coda, unified=self.scheduler._unified_coda)
+            incoming = [i for i in work if self._exits_to_coda(i, coda)]
         elif op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
             key = block_batch_key(head)
             incoming = [
@@ -600,7 +607,9 @@ class V1BatchBuilder:
                     if aged.op is LoopOp.PRELUDE
                     else q.coda_by_key[
                         coda_key(
-                            aged, aged.progress.draft_coda, unified=self.scheduler._unified_coda
+                            aged,
+                            aged.progress.draft_coda,  # type: ignore[union-attr]
+                            unified=self.scheduler._unified_coda,
                         )
                     ]
                 )
@@ -659,11 +668,11 @@ class V1BatchBuilder:
                 yield Candidate(self.prelude_pack, target)
                 # A blocked later chunk or a different verification width at
                 # the head need not hide a ready producer.
-                key = block_batch_key(target[0])
+                block = block_batch_key(target[0])
                 eligible = [
                     i
                     for i in q.prelude.ordered
-                    if (succ := self._core0(i)) is not None and block_batch_key(succ) == key
+                    if (succ := self._core0(i)) is not None and block_batch_key(succ) == block
                 ]
                 if eligible and len(eligible) != len(q.prelude.ordered):
                     ids = {id(i) for i in eligible}

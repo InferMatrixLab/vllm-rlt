@@ -98,7 +98,8 @@ class QueueStats:
             self.ready_slots + other.ready_slots,
             self.known_exit_tokens + other.known_exit_tokens,
             self.known_exit_slots + other.known_exit_slots,
-            min(self.oldest_ready_dispatch, other.oldest_ready_dispatch),
+            # Nonempty queues have a recorded dispatch age.
+            min(self.oldest_ready_dispatch, other.oldest_ready_dispatch),  # type: ignore[type-var]
         )
 
 
@@ -166,6 +167,7 @@ class ReadyQueueView:
                 self.core_stats.add(item, known_exit)
             elif item.op is LoopOp.CODA:
                 queue = self.coda
+                assert work is not None
                 key = coda_key(item, work.draft_coda, unified=scheduler._unified_coda)
                 self.coda_by_key[key].append(item)
                 if work.produces_token and work.block is None and not work.draft_coda:

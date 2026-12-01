@@ -105,6 +105,7 @@ class _InklingState:
                 shape = list(prototype.shape)
                 shape[dim] = padding
                 size = prototype.numel() // prototype.shape[dim] * padding
+                assert zero_storage is not None
                 zeros = zero_storage.get(prototype.dtype)
                 if zeros is None or zeros.numel() < size:
                     capacity = 1 << (size - 1).bit_length()
@@ -121,7 +122,8 @@ class _InklingState:
             stack,
             join([state.prelude for state in states], 0),
             join([state.inputs for state in states], 1),
-            None if first.bank is None else join([state.bank for state in states], 1),
+            # One batch shares a single layout, including whether the bank is present.
+            None if first.bank is None else join([state.bank for state in states], 1),  # type: ignore[misc]
             first.prelude_blocks,
             first.num_blocks,
         )
@@ -136,12 +138,16 @@ class _InklingStateSlot:
         return self.state.rows(self.index, self.index + 1, copy=copy)
 
 
+DecodeStateLayout = tuple[int, int, int, torch.dtype, tuple[int, torch.dtype] | None]
+SlotOwners = dict[int, tuple[str, int]]
+
+
 class _InklingDecodeStatePool:
     """Own decode rows at MRv2 request slots for each intermediate state layout."""
 
     def __init__(self, capacity: int) -> None:
         self.capacity = capacity
-        self.layouts = {}
+        self.layouts: dict[DecodeStateLayout, tuple[_InklingState, SlotOwners]] = {}
 
     def store(
         self,
@@ -176,7 +182,8 @@ class _InklingDecodeStatePool:
                 source.prelude_blocks,
                 source.num_blocks,
             )
-            entry = target, {}
+            owners: SlotOwners = {}
+            entry = target, owners
             self.layouts[layout] = entry
         target, owners = entry
         for span, slot in zip(spans, slots, strict=True):

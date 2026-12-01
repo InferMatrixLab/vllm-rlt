@@ -24,7 +24,7 @@ def store_block_drafts(runner: LoopModelRunner, spans: tuple[LoopSpan, ...]) -> 
     batch = execution.input_batch
     tokens = _greedy_block_tokens(runner, execution.hidden_states[: batch.num_tokens])
     columns = async_tensor_h2d(
-        [span.token_start - span.block_start for span in spans],
+        [span.token_start - span.block_start for span in spans],  # type: ignore[operator]
         dtype=torch.long,
         device=tokens.device,
     )

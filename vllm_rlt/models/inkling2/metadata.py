@@ -60,8 +60,8 @@ def _share_sconv_sequence_metadata(builder: AttentionMetadataBuilder) -> None:
         cache[key] = result
         return result
 
-    builder.build = build
-    builder._rlt_shared_sequence = True
+    builder.build = build  # type: ignore[method-assign]
+    builder._rlt_shared_sequence = True  # type: ignore[attr-defined]
 
 
 def configure_metadata_builders(group: AttentionGroup) -> None:
@@ -101,7 +101,7 @@ def bind_uniform_decode_plan(layer: Inkling2Attention) -> None:
         return requests, decode_tokens, splits
 
     if not layer.is_local:
-        layer._plan_decode = MethodType(plan, layer)
+        layer._plan_decode = MethodType(plan, layer)  # type: ignore[method-assign]
 
 
 @contextmanager

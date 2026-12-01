@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator, Sequence
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
+from typing import TYPE_CHECKING, cast
 
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -13,12 +14,17 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.output import CachedRequestData, IterationDetails, NewRequestData
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    IterationDetails,
+    NewRequestData,
+    SchedulerOutput,
+)
 from vllm.v1.core.sched.utils import check_stop
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.stats import SchedulerStats
-from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
-from vllm.v1.request import RequestStatus
+from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
@@ -30,7 +36,6 @@ from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
     commit_reservation,
     discard_failed_entry,
-    entry_start,
     reserve_slots,
     reset_preempted_request,
 )
@@ -47,6 +52,12 @@ from vllm_rlt.core.state import (
     _Submission,
 )
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.multimodal import MultiModalRegistry
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.structured_output import StructuredOutputManager
+
 logger = init_logger("vllm.rlt.loop_scheduler")
 
 
@@ -58,18 +69,20 @@ class LoopScheduler(SchedulerInterface):
 
     def __init__(
         self,
-        vllm_config,
-        kv_cache_config,
-        structured_output_manager,
-        block_size,
-        hash_block_size,
-        mm_registry=MULTIMODAL_REGISTRY,
-        include_finished_set=False,
-        log_stats=False,
-    ):
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
+        structured_output_manager: StructuredOutputManager,
+        block_size: int,
+        hash_block_size: int | None,
+        mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
+        include_finished_set: bool = False,
+        log_stats: bool = False,
+    ) -> None:
         config = vllm_config.scheduler_config
-        self.layout = LoopLayout.from_model_config(vllm_config.model_config)
-        self.max_model_len = vllm_config.model_config.max_model_len
+        model_config = vllm_config.model_config
+        assert model_config is not None
+        self.layout = LoopLayout.from_model_config(model_config)
+        self.max_model_len = model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
@@ -78,7 +91,7 @@ class LoopScheduler(SchedulerInterface):
             self.max_num_batched_tokens,
         )
         self.options = options = LoopRuntimeConfig.from_additional_config(
-            vllm_config.additional_config
+            cast(Mapping[str, object], vllm_config.additional_config)
         )
         self._v1_ops = policy_order(options)
         self._dispatch_step = 0
@@ -110,7 +123,7 @@ class LoopScheduler(SchedulerInterface):
         if self.decode_pipeline and (
             not self.self_speculation
             or not config.async_scheduling
-            or getattr(vllm_config.model_config.hf_text_config, "loop_share_cache", False)
+            or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
             raise ValueError("rlt_decode_pipeline requires async self-speculation and per-pass KV")
         if self.self_speculation and not self.layout.has_coda:
@@ -125,8 +138,8 @@ class LoopScheduler(SchedulerInterface):
             or vllm_config.kv_transfer_config is not None
             or vllm_config.lora_config is not None
             or vllm_config.speculative_config is not None
-            or getattr(vllm_config.model_config, "logits_processors", None)
-            or getattr(vllm_config.model_config.hf_text_config, "loop_share_cache", False)
+            or getattr(model_config, "logits_processors", None)
+            or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
             raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
         if options.silu_and_mul and not self.layout.early_exit:
@@ -153,7 +166,9 @@ class LoopScheduler(SchedulerInterface):
     def last_selected_op(self) -> ScheduleOp | None:
         return self._last_selected_op
 
-    def add_request(self, request: LoopRequest) -> None:
+    def add_request(self, request: Request) -> None:
+        # The plugin request patch gives EngineCore a LoopRequest.
+        request = cast(LoopRequest, request)
         try:
             self._validate_request(request)
         except VLLMValidationError as error:
@@ -264,7 +279,7 @@ class LoopScheduler(SchedulerInterface):
         self._last_selected_op = None
         if not ready:
             return [], None
-        failed = {}
+        failed: dict[str, ReadyWork] = {}
         builder = V1BatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
         for op in self._v1_ops:
@@ -370,7 +385,11 @@ class LoopScheduler(SchedulerInterface):
             for checkpoint, work in reversed(undo):
                 checkpoint.rollback(self.kv, work)
             return []
-        selected = [(i.state, self._make_span(i.state.request, i.progress, i.op)) for i in actual]
+        # Entries without reservations were skipped or rolled back above.
+        selected = [
+            (i.state, self._make_span(i.state.request, i.progress, i.op))  # type: ignore[arg-type]
+            for i in actual
+        ]
         if actual[0].op is LoopOp.PRELUDE:
             # These contiguous chunks cannot reach CORE[0] before their
             # predecessor, so appending them preserves an immediate refill.
@@ -725,7 +744,14 @@ class LoopScheduler(SchedulerInterface):
         allow_preemption: bool = True,
     ) -> _SpanProgress | None:
         request = state.request
-        start, hit_blocks, hit_count = entry_start(self.kv, state)
+        start = request.num_computed_tokens
+        hit_blocks, hit_count = self.kv.empty_kv_cache_blocks, 0
+        if state.spans:
+            last = next(reversed(state.spans.values()))
+            start = last.start + last.token_count
+        elif not state.known_to_worker and start == 0:
+            hit_blocks, hit_count, _ = self.kv.get_computed_blocks(request)
+        start += hit_count
         pending = self._pending_coda(state)
         work = self._entry_progress(state, budget, start, pending)
         if work is None:
@@ -857,7 +883,9 @@ class LoopScheduler(SchedulerInterface):
                 work.next_op = LoopOp.CORE
 
     def update_from_output(
-        self, scheduler_output: LoopSchedulerOutput, model_runner_output: ModelRunnerOutput
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
         submissions = self._in_flight.pop(id(scheduler_output), ())
         grouped, self._rejected_by_client = self._rejected_by_client, defaultdict(list)
@@ -875,7 +903,8 @@ class LoopScheduler(SchedulerInterface):
         draft_tokens = getattr(model_runner_output, "draft_tokens", None) or {}
         if exit_depths and len(exit_depths) != len(submissions):
             raise RuntimeError("rlt exit results do not match the submitted spans")
-        op = scheduler_output.op
+        # EngineCore returns the plan issued by this scheduler.
+        op = scheduler_output.op  # type: ignore[attr-defined]
         for index, submission in enumerate(submissions):
             state, work, span = submission.state, submission.work, submission.span
             request = state.request
@@ -1026,12 +1055,12 @@ class LoopScheduler(SchedulerInterface):
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
-    ) -> list[LoopRequest]:
+    ) -> list[Request]:
         if request_ids is None:
             request_ids = tuple(self._states)
         elif isinstance(request_ids, str):
             request_ids = (request_ids,)
-        finished = []
+        finished: list[Request] = []
         for request_id in request_ids:
             state = self._states.get(request_id)
             if state is not None and not state.request.is_finished():
@@ -1093,13 +1122,15 @@ class LoopScheduler(SchedulerInterface):
             kv_cache_usage=self.kv.usage,
         )
 
-    def get_grammar_bitmask(self, scheduler_output):
+    def get_grammar_bitmask(self, scheduler_output: SchedulerOutput) -> None:
         return None
 
-    def update_draft_token_ids(self, draft_token_ids):
+    def update_draft_token_ids(self, draft_token_ids: DraftTokenIds) -> None:
         pass
 
-    def update_draft_token_ids_in_output(self, draft_token_ids, scheduler_output):
+    def update_draft_token_ids_in_output(
+        self, draft_token_ids: DraftTokenIds, scheduler_output: SchedulerOutput
+    ) -> None:
         pass
 
     def shutdown(self) -> None:

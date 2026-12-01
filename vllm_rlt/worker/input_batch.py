@@ -405,7 +405,8 @@ class LoopInputBuilder:
             allow_drafts=True,
         )
         block_rows = rows is not None and all(
-            span.block_start is not None and span.token_count == 1 for span in step.spans
+            span.block_start is not None and span.token_count == 1
+            for span in step.spans  # type: ignore[union-attr]
         )
         input_rows = rows
         if (
@@ -423,8 +424,9 @@ class LoopInputBuilder:
             and prepared is not None
             and (prepared.rows == rows and prepared.descriptor == batch_desc)
             and prepared.keep_model_state == keep_model_state
-            and (not block_state or step.op is not LoopOp.PRELUDE)
+            and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
         ):
+            assert step is not None
             order = {req_id: index for index, req_id in enumerate(prepared.inputs.req_ids)}
             step.ordered = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
             step.prepared_batch = prepared
@@ -441,8 +443,9 @@ class LoopInputBuilder:
             and runner.fast_prefill is None
             and runner.model_config.rswa_window is None
             and runner.model_state.num_new_sampled_tokens_per_step == 1
-            and self._ordinary_input_spans(input_rows, batch_req_state)
+            and self._ordinary_input_spans(input_rows, batch_req_state)  # type: ignore[arg-type]
         ):
+            assert step is not None
             prepare_decode_slots = (
                 rows is not None
                 and step.uniform_decode is True
@@ -453,7 +456,8 @@ class LoopInputBuilder:
             )
             if block_rows and step.op is LoopOp.PRELUDE:
                 drafted = {
-                    span.request_id: span.token_start - span.block_start - 1 for span in step.spans
+                    span.request_id: span.token_start - span.block_start - 1  # type: ignore[operator]
+                    for span in step.spans
                 }
                 columns = [drafted[req] for req in batch_req_state.req_ids]
                 if any(column >= 0 for column in columns):
@@ -696,7 +700,7 @@ class LoopInputBuilder:
         # MRv2 uses one input row for a contiguous prelude, when the
         # scheduler prepares several independently scheduled chunks.
         prelude = step.explicit_positions and step.op is LoopOp.PRELUDE
-        by_id = {}
+        by_id: dict[str, LoopSpan] = {}
         for span in step.spans:
             previous = by_id.get(span.request_id)
             if previous is not None:
@@ -717,14 +721,16 @@ class LoopInputBuilder:
             batch_req_state.is_prefilling_np,
             strict=True,
         ):
-            span = by_id.get(req_id)
+            matched = by_id.get(req_id)
             if (
-                span is None
-                or span.token_start != computed_tokens[slot]
-                or span.token_count != count
+                matched is None
+                or matched.token_start != computed_tokens[slot]
+                or matched.token_count != count
             ):
                 return None
-            rows.append((req_id, int(slot), span.token_start, span.token_count, bool(prefilling)))
+            rows.append(
+                (req_id, int(slot), matched.token_start, matched.token_count, bool(prefilling))
+            )
         return tuple(rows)
 
     def prepare_attn(

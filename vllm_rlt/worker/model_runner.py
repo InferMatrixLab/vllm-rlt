@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, cast
 
 import torch
 from vllm import envs
@@ -66,7 +67,9 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_pending: deque[torch.cuda.Event] = deque()
         self._uva_current: torch.cuda.Event | None = None
         self._uva_current_recorded = False
-        options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
+        options = LoopRuntimeConfig.from_additional_config(
+            cast(Mapping[str, object], vllm_config.additional_config)
+        )
         self._early_uva_release = (
             self.parallel_config.world_size == 1
             and vllm_config.kv_transfer_config is None
@@ -163,7 +166,7 @@ class LoopModelRunner(GPUModelRunner):
         if step is None or not (step.explicit_positions or self._decode_pipeline):
             return
         req_states = self.req_states
-        starts = {}
+        starts: dict[str, int] = {}
         for span in step.spans:
             # Gather shared block tables with the earliest live position for
             # each request. A packed CORE uses a separate start for every row.
@@ -392,15 +395,17 @@ class LoopModelRunner(GPUModelRunner):
                 context = loop_execution.set(step)
                 try:
                     if op is LoopOp.CODA and step.ordered[0].verifies_block:
-                        result = verify_speculative_block(self)
+                        sample_result = verify_speculative_block(self)
                         if len(groups) == 1:
-                            self._loop_completion = result
+                            self._loop_completion = sample_result
                             return None
                     else:
-                        result = super().sample_tokens(None)
+                        sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
-                self._collect_group_outputs(result, step, manual_coda, sampled, drafts, logprobs)
+                self._collect_group_outputs(
+                    sample_result, step, manual_coda, sampled, drafts, logprobs
+                )
                 exits.update(step.exit_depths)
                 if self._trace_steps:
                     for span in spans:

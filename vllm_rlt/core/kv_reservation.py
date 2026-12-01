@@ -69,19 +69,6 @@ class EntryCheckpoint:
         state.newly_allocated = self.newly_allocated
 
 
-def entry_start(kv: KVCacheManager, state: _RequestState) -> tuple[int, KVCacheBlocks, int]:
-    """Resolve the next absolute token position, including any reusable prefix."""
-    request = state.request
-    start = request.num_computed_tokens
-    hit_blocks, hit_count = kv.empty_kv_cache_blocks, 0
-    if state.spans:
-        last = next(reversed(state.spans.values()))
-        start = last.start + last.token_count
-    elif not state.known_to_worker and start == 0:
-        hit_blocks, hit_count, _ = kv.get_computed_blocks(request)
-    return start + hit_count, hit_blocks, hit_count
-
-
 def reserve_slots(
     kv: KVCacheManager,
     request: LoopRequest,

@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 from itertools import groupby
 from operator import attrgetter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -20,6 +20,7 @@ from vllm_rlt.models.inkling2.metadata import configure_metadata_builders, sconv
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 if TYPE_CHECKING:
+    from vllm.models.inkling2.nvidia.loop import Inkling2LoopDecoderLayer, Inkling2LoopModel
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
@@ -83,8 +84,8 @@ class LoopInklingModelState(DefaultModelState):
             and not ubatch_idx
             and model_specific_attn_metadata is None
         )
-        if eligible and prepared.metadata is not None:
-            return prepared.metadata
+        if eligible and prepared.metadata is not None:  # type: ignore[union-attr]
+            return prepared.metadata  # type: ignore[union-attr]
         if prepared is not None:
             prepared.metadata = None
             prepared.metadata_layout = None
@@ -117,7 +118,7 @@ class LoopInklingModelState(DefaultModelState):
                 step.ordered, metadata, input_batch
             )
         if eligible:
-            prepared.metadata = metadata
+            prepared.metadata = metadata  # type: ignore[union-attr]
         return metadata
 
     def _prepare_compact_core(
@@ -134,12 +135,12 @@ class LoopInklingModelState(DefaultModelState):
         groups_by_depth = getattr(self, "_compact_core_attn_groups", None)
         if groups_by_depth is None:
             layout = LoopLayout.from_model_config(self.model_config)
-            model = self.model.model
+            model = cast("Inkling2LoopModel", self.model.model)
             groups_by_depth = []
             for depth in range(layout.num_loops):
                 layer_names = set()
                 for index in model.loop_core:
-                    layer = model.layers[index]
+                    layer = cast("Inkling2LoopDecoderLayer", model.layers[index])
                     layer_names.add(layer.attn._pass_cache(depth)[0])
                     layer_names.add(layer.conv_states[depth].prefix)
                 groups = []
@@ -167,8 +168,10 @@ class LoopInklingModelState(DefaultModelState):
 
         req_start = token_start = 0
         metadata = []
-        for (depth, terminal), spans in groupby(step.ordered, attrgetter("depth", "last_core")):
-            spans = tuple(spans)
+        for (depth, terminal), variant_spans in groupby(
+            step.ordered, attrgetter("depth", "last_core")
+        ):
+            spans = tuple(variant_spans)
             req_end = req_start + len(spans)
             token_end = token_start + sum(span.token_count for span in spans)
             requests = slice(req_start, req_end)

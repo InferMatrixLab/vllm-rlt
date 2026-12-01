@@ -11,6 +11,17 @@ repos:
         entry: python -m ruff format --check
         language: system
         types: [python]
+      - id: mypy
+        name: Core runtime type checks
+        entry: python -m mypy
+        language: system
+        types: [python]
+        pass_filenames: false
+      - id: clang-format
+        name: C++ and CUDA format
+        entry: clang-format --dry-run --Werror
+        language: system
+        files: '^csrc/.*\.(cc|cpp|cu|cuh|h|hpp)$'
       - id: pytest
         name: CPU regression tests
         entry: env OMP_NUM_THREADS=1 python -m pytest -q

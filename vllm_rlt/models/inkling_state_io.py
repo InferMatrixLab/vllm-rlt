@@ -1,5 +1,7 @@
 """Move Inkling decode state between batch rows and persistent request slots."""
 
+from typing import TypeVar
+
 import torch
 from vllm.triton_utils import tl, triton
 
@@ -143,7 +145,18 @@ def _launch(source, target, indices, blocks, width, *, scatter):
     )
 
 
-def gather_state_rows(stack, prelude, inputs, bank, indices, blocks, padded_tokens=None):
+StateInputs = TypeVar("StateInputs", bound=torch.Tensor | None)
+
+
+def gather_state_rows(
+    stack: torch.Tensor,
+    prelude: torch.Tensor,
+    inputs: StateInputs,
+    bank: torch.Tensor | None,
+    indices: torch.Tensor,
+    blocks: int,
+    padded_tokens: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, StateInputs, torch.Tensor | None]:
     """Read the live state fields in physical batch order, zeroing padded rows."""
     live = indices.numel()
     width = padded_tokens or live
@@ -156,7 +169,7 @@ def gather_state_rows(stack, prelude, inputs, bank, indices, blocks, padded_toke
             for tensor in source
         )
         _launch(source, target, indices, blocks, width, scatter=False)
-        return target
+        return target  # type: ignore[return-value]
 
     def gather(tensor):
         if tensor is None:
@@ -164,7 +177,7 @@ def gather_state_rows(stack, prelude, inputs, bank, indices, blocks, padded_toke
         rows = tensor.index_select(tensor.ndim - 2, indices)
         return torch.nn.functional.pad(rows, (0, 0, 0, width - live)) if width > live else rows
 
-    return tuple(gather(tensor) for tensor in source)
+    return tuple(gather(tensor) for tensor in source)  # type: ignore[return-value]
 
 
 def store_state_rows(target, source, indices, blocks):
