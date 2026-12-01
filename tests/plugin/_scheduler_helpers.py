@@ -1,0 +1,92 @@
+"""Create test requests and acknowledge scheduler output without a GPU worker."""
+
+from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.ready_queue import ReadyQueueView
+
+PRE, CORE, CODA = LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA
+
+
+def request(
+    request_id,
+    loops=None,
+    *,
+    prompt=None,
+    block_hasher=None,
+    threshold=None,
+    max_tokens=3,
+    stop_token_ids=None,
+    priority=0,
+):
+    from vllm import SamplingParams
+
+    from vllm_rlt.core.request import LoopRequest
+
+    extra_args = {}
+    if loops is not None:
+        extra_args["rlt_target_loops"] = loops
+    if threshold is not None:
+        extra_args["rlt_exit_threshold"] = threshold
+    return LoopRequest(
+        request_id=request_id,
+        priority=priority,
+        prompt_token_ids=prompt or [1, 2, 3],
+        sampling_params=SamplingParams(
+            temperature=0,
+            max_tokens=max_tokens,
+            stop_token_ids=stop_token_ids,
+            extra_args=extra_args or None,
+        ),
+        pooling_params=None,
+        block_hasher=block_hasher,
+    )
+
+
+def complete(scheduler, plan, token=42):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    return scheduler.update_from_output(
+        plan,
+        ModelRunnerOutput(
+            req_ids=[span.request_id for span in plan.spans],
+            sampled_token_ids=[[token] if span.sample else [] for span in plan.spans],
+        ),
+    )
+
+
+def seed(s, name, op, rows=1, *, depth=0, decode=False, prompt=None, **kwargs):
+    """Prepare an entry or advance a real reserved span to the requested queue."""
+    from vllm.v1.request import RequestStatus
+
+    req = request(name, prompt=prompt or [1] * (1 if decode else rows), **kwargs)
+    req.arrival_time = len(s._states)
+    s.add_request(req)
+    state = s._states[name]
+    if decode:
+        req.append_output_token_ids(11)
+        req.num_computed_tokens = req.num_prompt_tokens
+        req.status = RequestStatus.RUNNING
+        state.known_to_worker = True
+    if op is PRE:
+        return state
+    work = s._reserve_span(state, rows, [], allow_preemption=False)
+    assert work is not None and work.token_count == rows
+    work.next_op = op
+    work.next_depth = depth
+    work.completed_depth = depth if op is CODA else depth - 1
+    return state
+
+
+def view(s):
+    return ReadyQueueView(s, s._ready_work(False, s._prefill_capacity()))
+
+
+def dispatch(s, expected):
+    plan = s.schedule()
+    assert s.last_selected_op == expected
+    return plan
+
+
+def aborted():
+    from vllm.v1.request import RequestStatus
+
+    return RequestStatus.FINISHED_ABORTED

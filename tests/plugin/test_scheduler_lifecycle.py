@@ -1,0 +1,134 @@
+import pytest
+
+from tests.plugin._scheduler_helpers import complete, request
+from vllm_rlt.core.loop import LoopOp
+
+
+def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(scheduler_factory):
+    scheduler = scheduler_factory()
+    requested = request("a", loops=1)
+    scheduler.add_request(requested)
+
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE and plan.spans[0].prefill
+    assert plan.scheduled_new_reqs[0].req_id == "a"
+    blocks = scheduler.kv.get_block_ids("a")
+    complete(scheduler, plan)
+    for depth in range(3):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        assert scheduler.kv.get_block_ids("a") == blocks
+        assert not complete(scheduler, plan)
+        assert requested.num_computed_tokens == 0
+
+    coda = scheduler.schedule()
+    assert coda.op is LoopOp.CODA and coda.spans[0].sample
+    assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
+    assert requested.num_computed_tokens == 3
+    complete(scheduler, scheduler.schedule())
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE and plan.spans[0].last_core
+    assert not plan.spans[0].prefill
+
+
+def test_waiting_prefill_cannot_preempt_running_request(scheduler_factory, monkeypatch):
+    scheduler = scheduler_factory()
+    scheduler.add_request(request("a"))
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    pending_coda = scheduler.schedule()
+    assert pending_coda.op is LoopOp.CODA
+
+    scheduler.add_request(request("b"))
+    pending_prelude = scheduler.schedule()
+    assert pending_prelude.op is LoopOp.PRELUDE
+    complete(scheduler, pending_coda)
+    complete(scheduler, pending_prelude)
+    b_blocks = scheduler.kv.get_block_ids("b")
+
+    allocate_slots = scheduler.kv.allocate_slots
+
+    def allocate_unless_waiting(req, *args, **kwargs):
+        if req.request_id == "c":
+            return None
+        return allocate_slots(req, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler.kv, "allocate_slots", allocate_unless_waiting)
+    scheduler.add_request(request("c"))
+    decode = scheduler.schedule()
+    assert decode.op is LoopOp.PRELUDE
+    assert [span.request_id for span in decode.spans] == ["a"]
+    assert scheduler.get_request_counts() == (2, 1)
+    assert scheduler.kv.get_block_ids("b") == b_blocks
+    assert not decode.finished_req_ids
+
+
+def test_prefix_hit_requires_the_final_op(scheduler_factory):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    prompt = list(range(8))
+    scheduler = scheduler_factory(prefix=True)
+    scheduler.add_request(request("a", prompt=prompt, block_hasher=hasher))
+    other = request("b", prompt=prompt, block_hasher=hasher)
+    for _ in range(4):
+        plan = scheduler.schedule()
+        assert plan.op is not LoopOp.CODA
+        complete(scheduler, plan)
+        assert scheduler.kv.get_computed_blocks(other)[1] == 0
+
+    coda = scheduler.schedule()
+    assert coda.op is LoopOp.CODA
+    complete(scheduler, coda)
+    assert scheduler.kv.get_computed_blocks(other)[1] == 4
+
+
+def test_adaptive_decode_does_not_issue_a_deeper_step_before_exit(scheduler_factory):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(async_scheduling=True, ouro=True)
+    requested = request("a", threshold=0.5)
+    scheduler.add_request(requested)
+    for depth in range(4):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        assert plan.spans[0].depth == depth and not plan.spans[0].check_exit
+        complete(scheduler, plan)
+    plan = scheduler.schedule()
+    assert plan.spans[0].check_exit
+    assert scheduler.schedule().op is None
+    result = LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[43]], exit_depths=(0,))
+    assert scheduler.update_from_output(plan, result)[0].outputs[0].new_token_ids == [43]
+    assert requested.num_computed_tokens == 4
+    allocated = scheduler.kv.get_block_ids("a")
+    assert not scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.kv.get_block_ids("a") == allocated
+    assert scheduler.schedule().spans[0].depth == 0
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["native-coda", "worker-group"])
+def test_final_op_preserves_generation_logprobs(scheduler_factory, grouped):
+    import numpy as np
+    from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
+
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory()
+    req = request("a")
+    req.sampling_params.logprobs = 0
+    scheduler.add_request(req)
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    coda = scheduler.schedule()
+    scores = LogprobsLists(np.array([[42]]), np.array([[-0.5]]), np.array([1]))
+    kwargs = dict(req_ids=["a"], sampled_token_ids=[[42]])
+    if grouped:
+        output = LoopModelRunnerOutput(**kwargs, logprobs_by_request={"a": scores})
+    else:
+        output = ModelRunnerOutput(**kwargs, logprobs=scores)
+    result = scheduler.update_from_output(coda, output)[0].outputs[0]
+    assert result.new_token_ids == [42]
+    assert result.new_logprobs is not None
+    assert result.new_logprobs.logprobs.tolist() == [[-0.5]]
