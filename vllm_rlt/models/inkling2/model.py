@@ -25,10 +25,10 @@ from vllm_rlt.models.inkling2.state import (
     _InklingDecodeStatePool,
     _InklingState,
     _InklingStateSlot,
+    gather_state_rows,
     prepare_routes,
     route_live_rows,
 )
-from vllm_rlt.models.inkling_state_io import gather_state_rows
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
 if TYPE_CHECKING:
