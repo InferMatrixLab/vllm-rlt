@@ -631,8 +631,7 @@ class StageEngine:
                 prefill_depth_ranges=Request.prefill_boundaries(
                     len(prompt_token_ids),
                     target_loops
-                    if fixed_loop_count
-                    and target_loops is not None
+                    if fixed_loop_count and target_loops is not None
                     else config.total_ut_steps,
                 ),
                 _target_loops=(

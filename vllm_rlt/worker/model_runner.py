@@ -730,9 +730,7 @@ class ModelRunner:
                 position = span.token_start + offset
                 base_row = base_indices[span.request.request_id]
                 positions.append(position)
-                blocks.append(
-                    base.rows[base_row][0].block_tables[0][position // cache.block_size]
-                )
+                blocks.append(base.rows[base_row][0].block_tables[0][position // cache.block_size])
                 tokens.append(span.input_tokens[offset])
                 contexts.append(position + 1)
             size = self._size(len(active))
@@ -832,17 +830,24 @@ class ModelRunner:
 
     def _prepare_loop_inputs(self, batch, packed_metadata=None):
         cache = self.cache_manager
-        ragged = len(
-            {
-                span.request.target_loops or self.model.config.total_ut_steps
-                for span in batch.spans
-            }
-        ) > 1
+        ragged = (
+            len(
+                {
+                    span.request.target_loops or self.model.config.total_ut_steps
+                    for span in batch.spans
+                }
+            )
+            > 1
+        )
         if cache.layout == "shared":
             return self._prepare_shared_loop_inputs(batch)
-        packed = not ragged and cache.attention_capabilities.packed_prefill and (
-            not cache.attention_capabilities.packed_sliding_window
-            or all(len(span.request.prompt_token_ids) > 64 for span in batch.spans)
+        packed = (
+            not ragged
+            and cache.attention_capabilities.packed_prefill
+            and (
+                not cache.attention_capabilities.packed_sliding_window
+                or all(len(span.request.prompt_token_ids) > 64 for span in batch.spans)
+            )
         )
         tokens, requests, outputs = [], [], []
         for span in batch.spans:

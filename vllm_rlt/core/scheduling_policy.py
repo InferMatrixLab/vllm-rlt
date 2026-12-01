@@ -223,9 +223,8 @@ class MixedPolicy(SplitPrefillPolicy):
             batch = scheduler.take_phases((RequestPhase.CODA, RequestPhase.PREFILLING_CODA))
             if batch is not None:
                 return batch
-        if (
-            scheduler.has_ready(RequestPhase.PRELUDE)
-            and scheduler.has_ready(RequestPhase.PREFILLING_PRELUDE)
+        if scheduler.has_ready(RequestPhase.PRELUDE) and scheduler.has_ready(
+            RequestPhase.PREFILLING_PRELUDE
         ):
             return scheduler.take_phases((RequestPhase.PRELUDE, RequestPhase.PREFILLING_PRELUDE))
         batch = super().schedule(scheduler, prefer_recurrent=prefer_recurrent)

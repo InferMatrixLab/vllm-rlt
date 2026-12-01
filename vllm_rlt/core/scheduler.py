@@ -908,11 +908,7 @@ class Scheduler:
                 available -= scheduled_request.token_count
         if not scheduled_requests:
             return None
-        if (
-            phases == (RequestPhase.PREFILL,)
-            and self.fixed_loop_count
-            and not self.staged_prefill
-        ):
+        if phases == (RequestPhase.PREFILL,) and self.fixed_loop_count and not self.staged_prefill:
             targets = [
                 item.request.target_loops or self.total_ut_steps for item in scheduled_requests
             ]
@@ -963,8 +959,7 @@ class Scheduler:
                 # Atomic boundary models may carry different fixed depths in one
                 # prefill batch; the runner shrinks the recurrent row set per loop.
                 return max(
-                    item.request.target_loops or self.total_ut_steps
-                    for item in scheduled_requests
+                    item.request.target_loops or self.total_ut_steps for item in scheduled_requests
                 )
             return self.total_ut_steps
         if phases == {RequestPhase.SPECULATIVE, RequestPhase.PREFILLING_RECURRENT}:

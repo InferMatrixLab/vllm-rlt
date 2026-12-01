@@ -628,14 +628,10 @@ def test_atomic_prefill_ragged_targets_match_independent_requests(kv_mode, padde
 
     def run(selected, *, max_num_seqs):
         torch.manual_seed(42)
-        model = DoryForCausalLM(
-            tiny_dory_config(recurrent_kv_cache_mode=kv_mode)
-        ).eval()
+        model = DoryForCausalLM(tiny_dory_config(recurrent_kv_cache_mode=kv_mode)).eval()
         engine = LLMEngine(
             model,
-            cache_config=CacheConfig(
-                num_blocks=128, block_size=2, layout=model.kv_cache_layout
-            ),
+            cache_config=CacheConfig(num_blocks=128, block_size=2, layout=model.kv_cache_layout),
             scheduler_config=SchedulerConfig(
                 mode="refill",
                 max_num_seqs=max_num_seqs,

@@ -174,9 +174,7 @@ def test_atomic_ragged_fixed_depths_match_independent_cuda(kv_mode):
         engine = LLMEngine(
             model,
             attention_backend="triton",
-            cache_config=CacheConfig(
-                num_blocks=256, block_size=2, layout=model.kv_cache_layout
-            ),
+            cache_config=CacheConfig(num_blocks=256, block_size=2, layout=model.kv_cache_layout),
             scheduler_config=SchedulerConfig(
                 mode="refill", max_num_seqs=2, max_num_batched_tokens=16
             ),

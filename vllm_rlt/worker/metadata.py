@@ -497,8 +497,7 @@ class MetadataBuilder:
             )
         allocations = dict(base.allocations)
         selected_allocations = tuple(
-            (span.request.request_id, allocations[span.request.request_id])
-            for span in spans
+            (span.request.request_id, allocations[span.request.request_id]) for span in spans
         )
         rows = tuple(
             (base.rows[base_row][0], span.depth, positions[row])
