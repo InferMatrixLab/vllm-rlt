@@ -360,7 +360,8 @@ class BatchBuilder:
                 and any(item.prefill for item in self.prelude_pack)
                 and (
                     not (core := self.best_core_pack)
-                    or not self.full(core) and self.prelude_pack[0].rank <= core[0].rank
+                    or not self.full(core)
+                    and self.prelude_pack[0].rank <= core[0].rank
                 )
             ):
                 return (
@@ -378,7 +379,8 @@ class BatchBuilder:
                 ]
                 if any(
                     i.progress is not None and i.progress.block is not None
-                    for _, work in peers for i in work
+                    for _, work in peers
+                    for i in work
                 ):
                     winner, _ = max(peers, key=lambda p: len(p[1]))
                     return (winner, *(op for op in FALLBACK_OPS if op is not winner))

@@ -131,10 +131,16 @@ def test_policy_order_is_additional_config_only():
         assert config.v1_policy_order == order
 
 
-@pytest.mark.parametrize("field", [
-    "v1_enable_merge", "v1_enable_coda_for_prelude_merge", "v1_enable_full_core",
-    "v1_enable_cross_depth", "v1_enable_decode_reservation",
-])
+@pytest.mark.parametrize(
+    "field",
+    [
+        "v1_enable_merge",
+        "v1_enable_coda_for_prelude_merge",
+        "v1_enable_full_core",
+        "v1_enable_cross_depth",
+        "v1_enable_decode_reservation",
+    ],
+)
 def test_ablation_options_are_additional_config_only(field):
     parser = ArgumentParser()
     key = f"rlt_{field}"
@@ -448,13 +454,19 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
 
     def replay(policy):
         scheduler = make_v1(
-            tokens=1024, speculate=True, async_scheduling=True,
+            tokens=1024,
+            speculate=True,
+            async_scheduling=True,
             additional_config={"rlt_scheduler_policy": policy, "rlt_speculative_tokens": 4},
         )
         scheduler.max_model_len = 256
         scheduler.kv = KVCacheManager(
-            replace(scheduler.kv.kv_cache_config, num_blocks=1024), scheduler.max_model_len,
-            4, 4, enable_caching=False, log_stats=False,
+            replace(scheduler.kv.kv_cache_config, num_blocks=1024),
+            scheduler.max_model_len,
+            4,
+            4,
+            enable_caching=False,
+            log_stats=False,
         )
         requests = [request(str(index), prompt=[1] * 128, max_tokens=64) for index in range(16)]
         for index, req in enumerate(requests):
@@ -802,7 +814,9 @@ def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unifi
 @pytest.mark.parametrize("policy", ["legacy", "v1"])
 def test_split_prefill_coda_respects_worker_depth(scheduler_factory, policy):
     s = scheduler_factory(
-        policy="priority", max_num_batched_tokens=8, split_prefill_coda=True,
+        policy="priority",
+        max_num_batched_tokens=8,
+        split_prefill_coda=True,
         additional_config={"rlt_scheduler_policy": policy, "rlt_unified_coda": False},
     )
     seed(s, "decode", CODA, decode=True, depth=0, loops=1, priority=-1)

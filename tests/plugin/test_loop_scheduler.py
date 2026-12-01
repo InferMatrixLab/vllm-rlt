@@ -36,7 +36,9 @@ def scheduler_factory():
         additional_config=None,
     ):
         text = SimpleNamespace(
-            model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True},
+            model_type="inkling2_model",
+            num_loop_passes=3,
+            loop_config={"is_varloop": True},
             loop_share_cache=shared_kv,
         )
         if ouro:
@@ -191,7 +193,9 @@ def test_long_prefill_threshold_leaves_batch_capacity_for_other_requests(schedul
 @pytest.mark.parametrize("async_scheduling", (False, True))
 @pytest.mark.parametrize("decode_depth", (None, 0, 1))
 def test_promoted_prefill_shares_first_core_capacity(
-    scheduler_factory, async_scheduling, decode_depth,
+    scheduler_factory,
+    async_scheduling,
+    decode_depth,
 ):
     scheduler = scheduler_factory(
         async_scheduling,
@@ -233,14 +237,25 @@ def test_promoted_prefill_shares_first_core_capacity(
 
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
-@pytest.mark.parametrize(("policy", "slots", "chunks_per_request"), [
-    ("legacy", 2, 2), ("v1", 2, 1), ("v1", 4, 2),
-])
+@pytest.mark.parametrize(
+    ("policy", "slots", "chunks_per_request"),
+    [
+        ("legacy", 2, 2),
+        ("v1", 2, 1),
+        ("v1", 4, 2),
+    ],
+)
 def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
-    scheduler_factory, async_scheduling, policy, slots, chunks_per_request,
+    scheduler_factory,
+    async_scheduling,
+    policy,
+    slots,
+    chunks_per_request,
 ):
     scheduler = scheduler_factory(
-        async_scheduling, long_prefill_token_threshold=4, max_num_seqs=slots,
+        async_scheduling,
+        long_prefill_token_threshold=4,
+        max_num_seqs=slots,
         additional_config={"rlt_scheduler_policy": policy},
     )
     for req_id in ("a", "b"):
@@ -257,7 +272,9 @@ def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
 
 @pytest.mark.parametrize("policy", ("legacy", "v1"))
 def test_prelude_uses_other_candidates_after_a_kv_allocation_fails(
-    scheduler_factory, monkeypatch, policy,
+    scheduler_factory,
+    monkeypatch,
+    policy,
 ):
     scheduler = scheduler_factory(additional_config={"rlt_scheduler_policy": policy})
     scheduler.add_request(request("blocked", prompt=[1] * 16))
@@ -316,10 +333,14 @@ def test_core_fills_a_real_gap_and_preserves_an_existing_full_batch(scheduler_fa
 @pytest.mark.parametrize("async_scheduling", (False, True))
 @pytest.mark.parametrize("policy", ("legacy", "v1"))
 def test_prefill_window_charges_inflight_and_pauses_admission_age(
-    scheduler_factory, async_scheduling, policy,
+    scheduler_factory,
+    async_scheduling,
+    policy,
 ):
     scheduler = scheduler_factory(
-        async_scheduling, prefill_window=48, additional_config={"rlt_scheduler_policy": policy},
+        async_scheduling,
+        prefill_window=48,
+        additional_config={"rlt_scheduler_policy": policy},
     )
     scheduler.add_request(request("first", prompt=[1] * 16))
     first = scheduler.schedule()
@@ -350,7 +371,9 @@ def test_request_policy_orders_candidates_in_the_same_stage(scheduler_factory, p
 
 def test_aged_admission_orders_by_wait_in_priority_mode(scheduler_factory):
     scheduler = scheduler_factory(
-        policy="priority", max_num_seqs=1, additional_config={"rlt_scheduler_policy": "legacy"},
+        policy="priority",
+        max_num_seqs=1,
+        additional_config={"rlt_scheduler_policy": "legacy"},
     )
     scheduler.add_request(request("older", priority=10))
     scheduler.add_request(request("higher", priority=0))
@@ -363,7 +386,8 @@ def test_aged_admission_orders_by_wait_in_priority_mode(scheduler_factory):
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_prefill_is_promoted_after_two_ready_skips(scheduler_factory, async_scheduling):
     scheduler = scheduler_factory(
-        async_scheduling, additional_config={"rlt_scheduler_policy": "legacy"},
+        async_scheduling,
+        additional_config={"rlt_scheduler_policy": "legacy"},
     )
     decoder = request("decode", max_tokens=8)
     scheduler.add_request(decoder)
@@ -385,7 +409,8 @@ def test_prefill_is_promoted_after_two_ready_skips(scheduler_factory, async_sche
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_decode_coda_precedes_ready_core_and_prefill_first_token(
-    scheduler_factory, async_scheduling,
+    scheduler_factory,
+    async_scheduling,
 ):
     scheduler = scheduler_factory(async_scheduling)
     scheduler.add_request(request("decode"))
@@ -424,9 +449,13 @@ def test_coda_batches_rows_from_each_final_depth(scheduler_factory):
 @pytest.mark.parametrize("first", ("ordinary-shallow", "verify-shallow", "draft"))
 def test_block_speculation_batches_by_execution_path(scheduler_factory, op, first):
     scheduler = scheduler_factory(
-        speculate=True, max_num_seqs=6, max_num_batched_tokens=64,
+        speculate=True,
+        max_num_seqs=6,
+        max_num_batched_tokens=64,
         additional_config={
-            "rlt_scheduler_policy": "legacy", "rlt_mixed_core": True, "rlt_speculative_tokens": 8,
+            "rlt_scheduler_policy": "legacy",
+            "rlt_mixed_core": True,
+            "rlt_speculative_tokens": 8,
         },
     )
     requests = {
@@ -469,7 +498,8 @@ def test_block_speculation_batches_by_execution_path(scheduler_factory, op, firs
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_aged_work_can_run_after_core_before_queued_coda(scheduler_factory, async_scheduling):
     scheduler = scheduler_factory(
-        async_scheduling, additional_config={"rlt_scheduler_policy": "legacy"},
+        async_scheduling,
+        additional_config={"rlt_scheduler_policy": "legacy"},
     )
     for name, loops in zip("abc", (1, 2, 1), strict=True):
         scheduler.add_request(request(name, loops=loops))
@@ -498,16 +528,27 @@ def test_aged_work_can_run_after_core_before_queued_coda(scheduler_factory, asyn
     assert set(plan.num_scheduled_tokens) == {"a", "b"}
 
 
-@pytest.mark.parametrize("case", (
-    "aged", "token_limit", "sequence_limit", "full_core", "lower_priority", "same_target",
-    "same_graph_width",
-))
+@pytest.mark.parametrize(
+    "case",
+    (
+        "aged",
+        "token_limit",
+        "sequence_limit",
+        "full_core",
+        "lower_priority",
+        "same_target",
+        "same_graph_width",
+    ),
+)
 @pytest.mark.parametrize("policy", ("legacy", "v1"))
 def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
-    scheduler_factory, case, policy,
+    scheduler_factory,
+    case,
+    policy,
 ):
     scheduler = scheduler_factory(
-        decode_graph_sizes=(1, 2, 4), policy="priority" if case == "lower_priority" else "fcfs",
+        decode_graph_sizes=(1, 2, 4),
+        policy="priority" if case == "lower_priority" else "fcfs",
         additional_config={"rlt_scheduler_policy": policy},
     )
     for name in "abcd":
@@ -517,7 +558,9 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
     waiting = {
-        "same_graph_width": "abc", "token_limit": "ab", "sequence_limit": "ab",
+        "same_graph_width": "abc",
+        "token_limit": "ab",
+        "sequence_limit": "ab",
     }.get(case, "a")
     for name in "abcd":
         work = scheduler._reserve_span(scheduler._states[name], 1, [])
@@ -627,13 +670,19 @@ def test_pure_decode_core_packs_ready_rows_from_multiple_depths(scheduler_factor
     assert {(span.request_id, span.depth) for span in plan.spans} == {("a", 0), ("b", 1), ("c", 2)}
 
 
-@pytest.mark.parametrize(("depth", "priority", "expected"), [
-    (1, 0, "final"),
-    (0, 0, "middle"),
-    (1, 1, "middle"),
-])
+@pytest.mark.parametrize(
+    ("depth", "priority", "expected"),
+    [
+        (1, 0, "final"),
+        (0, 0, "middle"),
+        (1, 1, "middle"),
+    ],
+)
 def test_core_packing_prefers_completion_within_service_priority_and_depth(
-    scheduler_factory, depth, priority, expected,
+    scheduler_factory,
+    depth,
+    priority,
+    expected,
 ):
     scheduler = scheduler_factory(
         policy="priority",
@@ -645,7 +694,8 @@ def test_core_packing_prefers_completion_within_service_priority_and_depth(
     decoder = scheduler._reserve_span(scheduler._states["decode"], 1, [])
     decoder.next_op = LoopOp.CORE
     for name, rows, next_depth, level in (
-        ("middle", 16, depth, 0), ("final", 8, 1, priority),
+        ("middle", 16, depth, 0),
+        ("final", 8, 1, priority),
     ):
         scheduler.add_request(request(name, prompt=[2] * rows, priority=level))
         work = scheduler._reserve_span(scheduler._states[name], 8, [])
@@ -663,7 +713,10 @@ def test_core_completion_order_preserves_promoted_and_decode_positions():
 
     def work(name, rank, depth, *, prefill=True, final=False):
         return SimpleNamespace(
-            name=name, rank=rank, depth=depth, prefill=prefill,
+            name=name,
+            rank=rank,
+            depth=depth,
+            prefill=prefill,
             progress=SimpleNamespace(start=0, count=8, depth_limit=3, next_depth=depth),
             state=SimpleNamespace(request=SimpleNamespace(num_prompt_tokens=8 if final else 16)),
         )
@@ -680,8 +733,14 @@ def test_core_completion_order_preserves_promoted_and_decode_positions():
     ]
     ordered = LoopScheduler._order_core_prefills(queue, 0)
     assert [item.name for item in ordered] == [
-        "aged-middle", "aged-final", "decode",
-        "same-final", "same-middle", "cross-final", "cross-final-more-loops", "last",
+        "aged-middle",
+        "aged-final",
+        "decode",
+        "same-final",
+        "same-middle",
+        "cross-final",
+        "cross-final-more-loops",
+        "last",
     ]
 
 
@@ -689,7 +748,10 @@ def test_core_completion_order_preserves_promoted_and_decode_positions():
 @pytest.mark.parametrize("cancel_in_flight", (False, True))
 @pytest.mark.parametrize("policy", ("legacy", "v1"))
 def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
-    scheduler_factory, async_scheduling, cancel_in_flight, policy,
+    scheduler_factory,
+    async_scheduling,
+    cancel_in_flight,
+    policy,
 ):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
@@ -763,10 +825,14 @@ def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
 @pytest.mark.parametrize(("policy", "preludes"), [("legacy", ("a", "b")), ("v1", ("a",))])
 def test_full_prelude_does_not_starve_ready_core(
-    scheduler_factory, async_scheduling, policy, preludes,
+    scheduler_factory,
+    async_scheduling,
+    policy,
+    preludes,
 ):
     scheduler = scheduler_factory(
-        async_scheduling, additional_config={"rlt_scheduler_policy": policy},
+        async_scheduling,
+        additional_config={"rlt_scheduler_policy": policy},
     )
     for name in ("a", "b", "c", "d"):
         scheduler.add_request(request(name, prompt=list(range(16))))
@@ -865,7 +931,9 @@ def test_async_prior_result_does_not_enqueue_coda_twice(scheduler_factory):
 @pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
 @pytest.mark.parametrize("speculate", (False, True))
 def test_async_decode_uses_coda_device_token_before_cpu_output(
-    scheduler_factory, outcome, speculate,
+    scheduler_factory,
+    outcome,
+    speculate,
 ):
     from vllm.v1.request import RequestStatus
 
@@ -958,7 +1026,10 @@ def test_async_prefill_stages_next_chunk_without_committing_pending_kv(
     hasher = get_request_block_hasher(4, sha256)
     prompt = list(range(24))
     scheduler = scheduler_factory(
-        async_scheduling=True, prefix=True, prefill_lookahead=True, shared_kv=True,
+        async_scheduling=True,
+        prefix=True,
+        prefill_lookahead=True,
+        shared_kv=True,
     )
     requested = request("a", prompt=prompt, block_hasher=hasher)
     probe = request("prefix_probe", prompt=prompt, block_hasher=hasher)
@@ -1155,12 +1226,15 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
 @pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_block_speculation_commits_only_verified_positions(
-    scheduler_factory, target_tokens, async_scheduling,
+    scheduler_factory,
+    target_tokens,
+    async_scheduling,
 ):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
     scheduler = scheduler_factory(
-        async_scheduling=async_scheduling, speculate=True,
+        async_scheduling=async_scheduling,
+        speculate=True,
         additional_config={"rlt_speculative_tokens": 2},
     )
     decoder = request("a", max_tokens=8)
@@ -1179,7 +1253,7 @@ def test_block_speculation_commits_only_verified_positions(
     for offset in range(3):
         prelude = scheduler.schedule()
         assert prelude.op is LoopOp.PRELUDE
-        span, = prelude.spans
+        (span,) = prelude.spans
         assert span.token_start == start + offset
         assert span.block_start == start and span.input_token is None
         receive_or_queue(prelude)
@@ -1196,7 +1270,7 @@ def test_block_speculation_commits_only_verified_positions(
     for depth in (1, 2):
         verify = scheduler.schedule()
         assert verify.op is LoopOp.CORE
-        span, = verify.spans
+        (span,) = verify.spans
         assert (span.token_start, span.token_count, span.depth) == (start, 3, depth)
         receive_or_queue(verify)
     verify = scheduler.schedule()
@@ -1205,7 +1279,8 @@ def test_block_speculation_commits_only_verified_positions(
     for plan in pending:
         assert not complete(scheduler, plan)
     result = scheduler.update_from_output(
-        verify, LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[target_tokens]),
+        verify,
+        LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[target_tokens]),
     )
     assert result[0].outputs[0].new_token_ids == target_tokens
     assert decoder.num_computed_tokens == start + len(target_tokens)
@@ -1215,10 +1290,12 @@ def test_block_speculation_commits_only_verified_positions(
 
 
 def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
-    scheduler_factory, monkeypatch,
+    scheduler_factory,
+    monkeypatch,
 ):
     scheduler = scheduler_factory(
-        speculate=True, additional_config={"rlt_speculative_tokens": 8},
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 8},
     )
     decoder = request("a", max_tokens=16)
     scheduler.add_request(decoder)
@@ -1236,6 +1313,6 @@ def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     decode = scheduler.schedule()
     assert reservations == [9, 1]
     assert decode.op is LoopOp.PRELUDE
-    span, = decode.spans
+    (span,) = decode.spans
     assert span.token_count == 1
     assert span.block_start is None

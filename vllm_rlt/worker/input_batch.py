@@ -115,8 +115,9 @@ def _prepare_rows(
         token = tl.load(LastSampled + slot).to(tl.int32)
         if draft_stride:
             column = tl.load(DraftColumns + row)
-            draft = tl.load(DraftTokens + slot.to(tl.int64) * draft_stride + column,
-                            column >= 0, other=0)
+            draft = tl.load(
+                DraftTokens + slot.to(tl.int64) * draft_stride + column, column >= 0, other=0
+            )
             token = tl.where(column >= 0, draft.to(tl.int32), token)
         tokens = tl.full((tile,), 0, tl.int32) + token
     tl.store(InputIds + start + local, tokens, valid)
@@ -135,8 +136,16 @@ class OrdinaryInputBuilder:
         self.local_pos = torch.zeros(size, device=device, dtype=torch.int32)
         self.cpu_counts = np.arange(size + 1, dtype=np.int32)
 
-    def prepare(self, output, state, descriptor, *, prepare_decode_slots=False,
-                positions=None, draft_inputs=None):
+    def prepare(
+        self,
+        output,
+        state,
+        descriptor,
+        *,
+        prepare_decode_slots=False,
+        positions=None,
+        draft_inputs=None,
+    ):
         num_reqs = len(state.req_ids)
         num_tokens = state.num_tokens
         padded = max(num_tokens, descriptor.num_tokens)
@@ -150,8 +159,10 @@ class OrdinaryInputBuilder:
         cpu_offsets[0] = 0
         np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
         cpu_offsets[num_reqs + 1 :] = num_tokens
-        pack = np.empty((2 + int(positions is not None) + int(draft_inputs is not None),
-                         buf.max_num_reqs + 1), dtype=np.int64)
+        pack = np.empty(
+            (2 + int(positions is not None) + int(draft_inputs is not None), buf.max_num_reqs + 1),
+            dtype=np.int64,
+        )
         pack[0, :num_reqs] = mapping
         pack[0, num_reqs:] = 0
         pack[1] = cpu_offsets

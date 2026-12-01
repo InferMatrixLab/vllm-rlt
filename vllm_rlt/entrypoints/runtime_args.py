@@ -42,8 +42,14 @@ def add_runtime_args(parser: ArgumentParser) -> None:
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
-    for flag in (*_BOOL_OPTIONS, "prefill-chunk-size", "prefill-window", "speculative-tokens",
-                 "scheduler-policy", "v1-aging-steps"):
+    for flag in (
+        *_BOOL_OPTIONS,
+        "prefill-chunk-size",
+        "prefill-window",
+        "speculative-tokens",
+        "scheduler-policy",
+        "v1-aging-steps",
+    ):
         key = "rlt_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:

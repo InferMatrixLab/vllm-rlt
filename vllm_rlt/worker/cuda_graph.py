@@ -364,7 +364,8 @@ class LoopCudaGraphs:
             else ()
         )
         self.sizes = frozenset(
-            self.prefill_sizes + self.decode_sizes
+            self.prefill_sizes
+            + self.decode_sizes
             + tuple(size * self.verify_width for size in self.verify_sizes)
         )
         self.entries = {}
@@ -436,22 +437,37 @@ class LoopCudaGraphs:
             verify_sizes = []
             if self.verify_sizes and depth > 1:
                 from vllm.models.inkling2.nvidia.ops.attention import plan_decode_attention
+
                 layers = runner.get_model().model.layers
                 verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
                 verify_steps = graphs_per_size + len(verify_targets) - 1
                 for size in self.verify_sizes:
-                    if all(plan_decode_attention(
-                        layer.attn.is_local, size, self.verify_width, layer.attn.num_heads,
-                        layer.attn.num_kv_heads, layer.attn.rel_extent,
-                    ) for layer in layers):
+                    if all(
+                        plan_decode_attention(
+                            layer.attn.is_local,
+                            size,
+                            self.verify_width,
+                            layer.attn.num_heads,
+                            layer.attn.num_kv_heads,
+                            layer.attn.rel_extent,
+                        )
+                        for layer in layers
+                    ):
                         count = len(self.entries)
                         self._warm_shape(
-                            runner, size, size * self.verify_width, False, verify_targets,
+                            runner,
+                            size,
+                            size * self.verify_width,
+                            False,
+                            verify_targets,
                         )
                         if len(self.entries) - count == verify_steps:
                             verify_sizes.append(size)
-                logger.info("RLT FULL verify query width=%d request sizes=%s",
-                            self.verify_width, verify_sizes)
+                logger.info(
+                    "RLT FULL verify query width=%d request sizes=%s",
+                    self.verify_width,
+                    verify_sizes,
+                )
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
@@ -492,8 +508,12 @@ class LoopCudaGraphs:
     def padded_compact_size(self, tokens, packed):
         index = bisect_left(self.prefill_sizes, tokens)
         return next(
-            (width for width in self.prefill_sizes[index:]
-             if width in self.compact_core_graphs or (packed and width in self.packed_core_graphs)),
+            (
+                width
+                for width in self.prefill_sizes[index:]
+                if width in self.compact_core_graphs
+                or (packed and width in self.packed_core_graphs)
+            ),
             None,
         )
 
@@ -537,7 +557,10 @@ class LoopCudaGraphs:
         padding = runner.input_buffers.is_padding[:tokens]
         padding.fill_(False)
         with set_forward_context(
-            {}, self.config, num_tokens=tokens, is_padding=padding,
+            {},
+            self.config,
+            num_tokens=tokens,
+            is_padding=padding,
             batch_descriptor=BatchDescriptor(num_tokens=tokens),
         ):
             entry(*workspaces)

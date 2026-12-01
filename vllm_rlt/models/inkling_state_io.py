@@ -14,10 +14,25 @@ def _move_field(Dst, Src, lane, src_row, dst_row, column, read, write, src_s, ds
 
 @triton.jit(do_not_specialize=["live_rows", "width", "src_strides", "dst_strides"])
 def _move_decode_state(
-    SrcStack, SrcPrelude, SrcInputs, SrcBank, DstStack, DstPrelude, DstInputs, DstBank,
-    Indices, live_rows, width, src_strides, dst_strides,
-    hidden: tl.constexpr, blocks: tl.constexpr, queries: tl.constexpr,
-    bank_blocks: tl.constexpr, scatter: tl.constexpr, tile: tl.constexpr,
+    SrcStack,
+    SrcPrelude,
+    SrcInputs,
+    SrcBank,
+    DstStack,
+    DstPrelude,
+    DstInputs,
+    DstBank,
+    Indices,
+    live_rows,
+    width,
+    src_strides,
+    dst_strides,
+    hidden: tl.constexpr,
+    blocks: tl.constexpr,
+    queries: tl.constexpr,
+    bank_blocks: tl.constexpr,
+    scatter: tl.constexpr,
+    tile: tl.constexpr,
 ):
     field = tl.program_id(1)
     offset = tl.program_id(0) * tile + tl.arange(0, tile)
@@ -33,22 +48,64 @@ def _move_decode_state(
         write = row < width
 
     if field < blocks:
-        _move_field(DstStack, SrcStack, field, src_row, dst_row, column, live, write,
-                    src_strides[0], dst_strides[0])
+        _move_field(
+            DstStack,
+            SrcStack,
+            field,
+            src_row,
+            dst_row,
+            column,
+            live,
+            write,
+            src_strides[0],
+            dst_strides[0],
+        )
     elif field == blocks:
-        _move_field(DstPrelude, SrcPrelude, 0, src_row, dst_row, column, live, write,
-                    src_strides[1], dst_strides[1])
+        _move_field(
+            DstPrelude,
+            SrcPrelude,
+            0,
+            src_row,
+            dst_row,
+            column,
+            live,
+            write,
+            src_strides[1],
+            dst_strides[1],
+        )
     elif field < blocks + 1 + queries:
-        _move_field(DstInputs, SrcInputs, field - blocks - 1, src_row, dst_row, column,
-                    live, write, src_strides[2], dst_strides[2])
+        _move_field(
+            DstInputs,
+            SrcInputs,
+            field - blocks - 1,
+            src_row,
+            dst_row,
+            column,
+            live,
+            write,
+            src_strides[2],
+            dst_strides[2],
+        )
     elif bank_blocks:
-        _move_field(DstBank, SrcBank, field - blocks - 1 - queries, src_row, dst_row, column,
-                    live, write, src_strides[3], dst_strides[3])
+        _move_field(
+            DstBank,
+            SrcBank,
+            field - blocks - 1 - queries,
+            src_row,
+            dst_row,
+            column,
+            live,
+            write,
+            src_strides[3],
+            dst_strides[3],
+        )
 
 
 def _can_fuse(fields, indices):
-    return indices.is_cuda and indices.is_contiguous() and all(
-        tensor is None or tensor.stride(-1) == 1 for tensor in fields
+    return (
+        indices.is_cuda
+        and indices.is_contiguous()
+        and all(tensor is None or tensor.stride(-1) == 1 for tensor in fields)
     )
 
 
@@ -70,9 +127,19 @@ def _launch(source, target, indices, blocks, width, *, scatter):
     sources = tuple(stack if tensor is None else tensor for tensor in source)
     targets = tuple(target[0] if tensor is None else tensor for tensor in target)
     _move_decode_state[(triton.cdiv(width * hidden, tile), blocks + 1 + queries + bank_blocks)](
-        *sources, *targets, indices, indices.numel(), width,
-        tuple(map(_strides, source)), tuple(map(_strides, target)),
-        hidden, blocks, queries, bank_blocks, scatter, tile,
+        *sources,
+        *targets,
+        indices,
+        indices.numel(),
+        width,
+        tuple(map(_strides, source)),
+        tuple(map(_strides, target)),
+        hidden,
+        blocks,
+        queries,
+        bank_blocks,
+        scatter,
+        tile,
     )
 
 
@@ -83,7 +150,8 @@ def gather_state_rows(stack, prelude, inputs, bank, indices, blocks, padded_toke
     source = stack, prelude, inputs, bank
     if live and _can_fuse(source, indices):
         target = tuple(
-            None if tensor is None
+            None
+            if tensor is None
             else tensor.new_empty((*tensor.shape[:-2], width, tensor.shape[-1]))
             for tensor in source
         )

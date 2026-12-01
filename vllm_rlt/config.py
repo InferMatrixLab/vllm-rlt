@@ -49,8 +49,12 @@ class LoopRuntimeConfig:
                 choices = SCHEDULER_POLICIES if name == "scheduler_policy" else POLICY_ORDERS
                 if not isinstance(value, str) or value not in choices:
                     raise ValueError(f"{key} must be one of {choices}")
-            elif name in ("prefill_chunk_size", "prefill_window", "speculative_tokens",
-                          "v1_aging_steps"):
+            elif name in (
+                "prefill_chunk_size",
+                "prefill_window",
+                "speculative_tokens",
+                "v1_aging_steps",
+            ):
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
             elif type(value) is not bool:
@@ -86,6 +90,7 @@ def supports_prefill_pipeline(config, options):
 
 def supports_cross_depth_decode(config, options):
     return (
-        options.cross_depth_decode and options.mixed_core
+        options.cross_depth_decode
+        and options.mixed_core
         and supports_prefill_pipeline(config, options)
     )

@@ -72,7 +72,8 @@ class LoopModelRunner(GPUModelRunner):
         self._cross_depth_decode = supports_cross_depth_decode(vllm_config, options)
         if options.speculative_tokens > 1:
             draft_slots = min(
-                options.speculative_tokens, self.max_model_len - 1,
+                options.speculative_tokens,
+                self.max_model_len - 1,
                 vllm_config.scheduler_config.max_num_batched_tokens - 1,
             )
             # Slots are overwritten in order on the model stream. Each live
@@ -87,9 +88,7 @@ class LoopModelRunner(GPUModelRunner):
             self._loop_position_slots = UvaBufferPool(
                 self.max_num_reqs, torch.int64, self._uva_capacity
             )
-            self._loop_positions = UvaBufferPool(
-                self.max_num_reqs, torch.int32, self._uva_capacity
-            )
+            self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
         self._merge_decode_core = options.merge_decode_core
         self._merge_prefill_core = options.merge_prefill_core or self._prefill_pipeline
         self._decode_state_slots = options.decode_state_slots
@@ -150,8 +149,9 @@ class LoopModelRunner(GPUModelRunner):
         for span in step.spans:
             # Gather shared block tables with the earliest live position for
             # each request. A packed CORE uses a separate start for every row.
-            starts[span.request_id] = min(starts.get(span.request_id, span.token_start),
-                                          span.token_start)
+            starts[span.request_id] = min(
+                starts.get(span.request_id, span.token_start), span.token_start
+            )
         slots = []
         positions = []
         for request_id, start in starts.items():
@@ -170,10 +170,7 @@ class LoopModelRunner(GPUModelRunner):
 
     def gather_batch_req_state(self, scheduler_output, dummy_run):
         step = loop_execution.get()
-        if (
-            dummy_run or step is None or not step.compact_core
-            or not step.explicit_positions
-        ):
+        if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
             return super().gather_batch_req_state(scheduler_output, dummy_run)
 
         model_state = getattr(self, "model_state", None)
@@ -193,10 +190,17 @@ class LoopModelRunner(GPUModelRunner):
             # native one-row-per-request layout.
             step.ordered = tuple(sorted(step.spans, key=lambda span: span.token_count))
         else:
-            step.ordered = tuple(sorted(step.spans, key=lambda span: (
-                span.depth, span.last_core, span.token_count != self.decode_query_len,
-                span.token_count,
-            )))
+            step.ordered = tuple(
+                sorted(
+                    step.spans,
+                    key=lambda span: (
+                        span.depth,
+                        span.last_core,
+                        span.token_count != self.decode_query_len,
+                        span.token_count,
+                    ),
+                )
+            )
         req_ids = [span.request_id for span in step.ordered]
         states = self.req_states
         mapping = np.asarray([states.req_id_to_index[req_id] for req_id in req_ids], dtype=np.intp)
@@ -235,14 +239,17 @@ class LoopModelRunner(GPUModelRunner):
             native_rows = step.packed_core and len(step.ordered) == len(
                 scheduler_output.num_scheduled_tokens
             )
-            positions = None if native_rows else np.asarray(
-                [span.token_start for span in step.ordered], dtype=np.int32
+            positions = (
+                None
+                if native_rows
+                else np.asarray([span.token_start for span in step.ordered], dtype=np.int32)
             )
             real_tokens = batch_req_state.num_tokens
             graphs = self._loop_graphs
             width = (
                 graphs.padded_compact_size(real_tokens, step.packed_core)
-                if graphs is not None else None
+                if graphs is not None
+                else None
             )
             mode = CUDAGraphMode.NONE if width is None else CUDAGraphMode.PIECEWISE
             if width is not None:
@@ -299,19 +306,28 @@ class LoopModelRunner(GPUModelRunner):
         # across target verification steps, the same prepared row geometry
         # can safely retain the model state for that execution path.
         block_state = step is not None and all(
-            span.verifies_block or (
-                span.block_start is not None and span.depth == 0
+            span.verifies_block
+            or (
+                span.block_start is not None
+                and span.depth == 0
                 and step.op in (LoopOp.PRELUDE, LoopOp.CORE)
             )
             for span in step.spans
         )
         keep_model_state = not explicit_positions or block_state
-        draft_batch = step is not None and not block_state and any(
-            span.propose_draft or span.draft_coda or span.block_start is not None
-            for span in step.spans
+        draft_batch = (
+            step is not None
+            and not block_state
+            and any(
+                span.propose_draft or span.draft_coda or span.block_start is not None
+                for span in step.spans
+            )
         )
         rows = self._input_rows(
-            step, batch_req_state, num_active_loras, allow_drafts=True,
+            step,
+            batch_req_state,
+            num_active_loras,
+            allow_drafts=True,
         )
         block_rows = rows is not None and all(
             span.block_start is not None and span.token_count == 1 for span in step.spans
@@ -386,15 +402,17 @@ class LoopModelRunner(GPUModelRunner):
             and self._ordinary_input_spans(input_rows, batch_req_state)
         ):
             prepare_decode_slots = (
-                rows is not None and step.uniform_decode is True
+                rows is not None
+                and step.uniform_decode is True
                 and not batch_req_state.has_prefill
                 and self.pcp_manager is None
                 and self.block_tables.cp_size == 1
                 and self.block_tables.num_kv_cache_groups > 0
             )
             if block_rows and step.op is LoopOp.PRELUDE:
-                drafted = {span.request_id: span.token_start - span.block_start - 1
-                           for span in step.spans}
+                drafted = {
+                    span.request_id: span.token_start - span.block_start - 1 for span in step.spans
+                }
                 columns = [drafted[req] for req in batch_req_state.req_ids]
                 if any(column >= 0 for column in columns):
                     built_draft_inputs = (self._block_tokens, columns)
@@ -437,18 +455,24 @@ class LoopModelRunner(GPUModelRunner):
                 if span.input_token is not None:
                     batch.input_ids[offset] = span.input_token
                 elif (
-                    built_draft_inputs is None and step.op is LoopOp.PRELUDE
+                    built_draft_inputs is None
+                    and step.op is LoopOp.PRELUDE
                     and span.block_start is not None
                     and span.token_start > span.block_start
                 ):
-                    draft_inputs.append((
-                        offset, self.req_states.req_id_to_index[span.request_id],
-                        span.token_start - span.block_start - 1,
-                    ))
+                    draft_inputs.append(
+                        (
+                            offset,
+                            self.req_states.req_id_to_index[span.request_id],
+                            span.token_start - span.block_start - 1,
+                        )
+                    )
                 offset += span.token_count
             if draft_inputs:
                 rows, slots, drafts = async_tensor_h2d(
-                    draft_inputs, dtype=torch.long, device=batch.input_ids.device,
+                    draft_inputs,
+                    dtype=torch.long,
+                    device=batch.input_ids.device,
                 ).unbind(1)
                 tokens = self._block_tokens[slots, drafts]
                 batch.input_ids.index_copy_(0, rows, tokens.to(batch.input_ids.dtype))
@@ -632,11 +656,12 @@ class LoopModelRunner(GPUModelRunner):
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
         mixed_prefill = (
-            op is LoopOp.CORE and contains_prefill and self._prefill_pipeline
-            and mixed_depth
+            op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth
         )
         mixed_decode = (
-            op is LoopOp.CORE and not contains_prefill and mixed_depth
+            op is LoopOp.CORE
+            and not contains_prefill
+            and mixed_depth
             and getattr(self, "_cross_depth_decode", False)
             and all(
                 span.token_count == 1 and not span.check_exit for span in scheduler_output.spans
@@ -648,9 +673,7 @@ class LoopModelRunner(GPUModelRunner):
         compact_core = (
             op is LoopOp.CORE
             and mixed_depth
-            and (mixed_prefill or mixed_decode or (
-                self._mixed_core and self._compact_mixed_core
-            ))
+            and (mixed_prefill or mixed_decode or (self._mixed_core and self._compact_mixed_core))
             and getattr(self.model, "rlt_partition_core_variants", False)
             and self.parallel_config.tensor_parallel_size == 1
             and self.vllm_config.kv_transfer_config is None
@@ -660,8 +683,10 @@ class LoopModelRunner(GPUModelRunner):
             and not scheduler_output.scheduled_spec_decode_tokens
             and not any(span.block_start is not None for span in scheduler_output.spans)
             and self._supports_input_layout(scheduler_output.spans)
-            and (mixed_prefill or len(scheduler_output.num_scheduled_tokens)
-                 == len(scheduler_output.spans))
+            and (
+                mixed_prefill
+                or len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
+            )
         )
         pack_core = self._mixed_core or (self._packed_prefill and contains_prefill)
         if (
@@ -694,9 +719,14 @@ class LoopModelRunner(GPUModelRunner):
             requests_by_depth = {(span.depth, span.request_id) for span in scheduler_output.spans}
             merge_core = len(requests_by_depth) == len(scheduler_output.spans)
         block_l1 = {
-            span for span in scheduler_output.spans
-            if op is LoopOp.CORE and not contains_prefill and span.depth == 0
-            and not span.last_core and span.block_start is not None and span.token_count == 1
+            span
+            for span in scheduler_output.spans
+            if op is LoopOp.CORE
+            and not contains_prefill
+            and span.depth == 0
+            and not span.last_core
+            and span.block_start is not None
+            and span.token_count == 1
         }
         merge_block_l1 = len({span.propose_draft for span in block_l1}) == 2
         for span in scheduler_output.spans:
@@ -764,8 +794,10 @@ class LoopModelRunner(GPUModelRunner):
             step = LoopExecution(
                 op, tuple(spans), self._loop_states, self._draft_states, self._loop_graphs
             )
-            step.explicit_positions = mixed_prefill or (compact_core and mixed_decode) or any(
-                span.explicit_position for span in spans
+            step.explicit_positions = (
+                mixed_prefill
+                or (compact_core and mixed_decode)
+                or any(span.explicit_position for span in spans)
             )
             step.context_limit = getattr(self, "max_model_len", None)
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
@@ -785,8 +817,10 @@ class LoopModelRunner(GPUModelRunner):
                 loop_execution.reset(context)
             if result is not None:
                 return result
-            if op is LoopOp.CODA and step.ordered[0].draft_coda and (
-                step.ordered[0].block_start is not None
+            if (
+                op is LoopOp.CODA
+                and step.ordered[0].draft_coda
+                and (step.ordered[0].block_start is not None)
             ):
                 self._store_block_drafts(step.ordered)
                 continue
@@ -806,7 +840,8 @@ class LoopModelRunner(GPUModelRunner):
                     loop_execution.reset(context)
                 draft_requests = (
                     {span.request_id for span in step.ordered if span.draft_coda}
-                    if manual_coda else set()
+                    if manual_coda
+                    else set()
                 )
                 raw_sampled_ids = None
                 if draft_requests:
@@ -861,10 +896,11 @@ class LoopModelRunner(GPUModelRunner):
     def _store_block_drafts(self, spans):
         execution, self.execute_model_state = self.execute_model_state, None
         batch = execution.input_batch
-        tokens = self._greedy_block_tokens(execution.hidden_states[:batch.num_tokens])
+        tokens = self._greedy_block_tokens(execution.hidden_states[: batch.num_tokens])
         columns = async_tensor_h2d(
             [span.token_start - span.block_start for span in spans],
-            dtype=torch.long, device=tokens.device,
+            dtype=torch.long,
+            device=tokens.device,
         )
         self._block_tokens[batch.idx_mapping.long(), columns] = tokens
 
@@ -878,25 +914,31 @@ class LoopModelRunner(GPUModelRunner):
     def _verify_speculative_block(self):
         execution, self.execute_model_state = self.execute_model_state, None
         batch = execution.input_batch
-        target = self._greedy_block_tokens(execution.hidden_states[:batch.num_tokens])
+        target = self._greedy_block_tokens(execution.hidden_states[: batch.num_tokens])
         width = int(batch.num_scheduled_tokens.max())
         columns = torch.arange(width, device=target.device)
-        offsets = batch.query_start_loc[:batch.num_reqs + 1]
+        offsets = batch.query_start_loc[: batch.num_reqs + 1]
         lengths = offsets.diff()
         rows = offsets[:-1, None] + columns
         target = target[rows.clamp_max(batch.num_tokens - 1)]
-        drafts = self._block_tokens[:, :width - 1].index_select(0, batch.idx_mapping)
+        drafts = self._block_tokens[:, : width - 1].index_select(0, batch.idx_mapping)
         # Keep the target prefix through the first mismatch, or the bonus row.
         matches = (target[:, :-1] == drafts) & (columns[:-1] < lengths[:, None] - 1)
         sampled = matches.cumprod(dim=1, dtype=torch.int32).sum(dim=1, dtype=torch.int32) + 1
         rejected = lengths - sampled
         result = ModelRunnerOutput(
-            req_ids=batch.req_ids, sampled_token_ids=[],
+            req_ids=batch.req_ids,
+            sampled_token_ids=[],
             cudagraph_stats=execution.cudagraph_stats,
         )
         output = AsyncOutput(
-            result, SamplerOutput(target, None, None, sampled, rejected), sampled,
-            self.main_stream, self.output_copy_stream, self.check_ep_fault, None,
+            result,
+            SamplerOutput(target, None, None, sampled, rejected),
+            sampled,
+            self.main_stream,
+            self.output_copy_stream,
+            self.check_ep_fault,
+            None,
         )
         self.postprocess_sampled(batch.idx_mapping, target, sampled, rejected, offsets)
         return output
