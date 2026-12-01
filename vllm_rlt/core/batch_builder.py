@@ -10,14 +10,14 @@ from itertools import chain
 from typing import TYPE_CHECKING
 
 from vllm_rlt.core.loop import LoopOp
-from vllm_rlt.core.policy import (
+from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork
+from vllm_rlt.core.scheduling_policy import (
     FALLBACK_OPS,
     ScheduleOp,
     dispatch_saving,
     estimate_batches,
     is_full,
 )
-from vllm_rlt.core.queue import ReadyQueueView, ReadyWork
 
 if TYPE_CHECKING:
     from vllm_rlt.core.scheduler import LoopScheduler

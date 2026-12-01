@@ -10,9 +10,9 @@ from tests.plugin.test_loop_scheduler import complete, request
 from vllm_rlt.config import POLICY_ORDERS, LoopRuntimeConfig
 from vllm_rlt.core.batch_builder import BatchBuilder
 from vllm_rlt.core.loop import LoopOp
-from vllm_rlt.core.policy import ScheduleOp as Op
-from vllm_rlt.core.policy import dispatch_saving, estimate_batches, is_full, policy_order
-from vllm_rlt.core.queue import QueueStats, ReadyQueueView
+from vllm_rlt.core.ready_queue import QueueStats, ReadyQueueView
+from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
+from vllm_rlt.core.scheduling_policy import dispatch_saving, estimate_batches, is_full, policy_order
 from vllm_rlt.entrypoints.runtime_args import add_runtime_args, apply_runtime_args
 
 PRE, CORE, CODA = LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA

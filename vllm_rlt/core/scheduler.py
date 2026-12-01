@@ -25,10 +25,10 @@ from vllm_rlt.config import (
 from vllm_rlt.core.batch_builder import BatchBuilder
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
-from vllm_rlt.core.policy import ScheduleOp, policy_order
-from vllm_rlt.core.queue import ReadyQueueView
-from vllm_rlt.core.queue import ReadyWork as _ReadyWork
+from vllm_rlt.core.ready_queue import ReadyQueueView
+from vllm_rlt.core.ready_queue import ReadyWork as _ReadyWork
 from vllm_rlt.core.request import LoopRequest
+from vllm_rlt.core.scheduling_policy import ScheduleOp, policy_order
 
 logger = init_logger("vllm.rlt.loop_scheduler")
 
