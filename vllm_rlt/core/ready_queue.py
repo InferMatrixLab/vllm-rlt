@@ -14,20 +14,22 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class ReadyWork:
+    """Candidate work before its entry KV has necessarily been reserved."""
+
     state: _RequestState
     progress: _SpanProgress | None
     op: LoopOp
     depth: int
-    rows: int
+    token_count: int
     prefill: bool
     rank: tuple[int, int]
     since: int
 
     @property
-    def request_id(self):
+    def request_id(self) -> str:
         return self.state.request.request_id
 
-    def request_order(self):
+    def request_order(self) -> tuple[tuple[int, int], float, int]:
         chunk = self.state.next_chunk_id if self.progress is None else self.progress.chunk_id
         return self.rank, self.state.request.arrival_time, chunk
 
@@ -40,11 +42,11 @@ class QueueStats:
     known_exit_slots: int = 0
     oldest_ready_dispatch: int | None = None
 
-    def add(self, item: ReadyWork, known_exit: bool):
-        self.ready_tokens += item.rows
+    def add(self, item: ReadyWork, known_exit: bool) -> None:
+        self.ready_tokens += item.token_count
         self.ready_slots += 1
         if known_exit:
-            self.known_exit_tokens += item.rows
+            self.known_exit_tokens += item.token_count
             self.known_exit_slots += 1
         if self.oldest_ready_dispatch is None or item.since < self.oldest_ready_dispatch:
             self.oldest_ready_dispatch = item.since
@@ -72,10 +74,10 @@ class PDQueue:
     ordered: list[ReadyWork] = field(default_factory=list)
 
     @property
-    def stats(self):
+    def stats(self) -> QueueStats:
         return self.prefill_stats.combined(self.decode_stats)
 
-    def add(self, item: ReadyWork, known_exit: bool):
+    def add(self, item: ReadyWork, known_exit: bool) -> None:
         items, stats = (
             (self.prefill, self.prefill_stats) if item.prefill else (self.decode, self.decode_stats)
         )
@@ -85,7 +87,9 @@ class PDQueue:
 
 
 class ReadyQueueView:
-    def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]):
+    """Ordered dispatch-local views for stage packing and aging."""
+
+    def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]) -> None:
         self.prelude = PDQueue()
         self.core = [PDQueue() for _ in range(scheduler.layout.num_loops)]
         self.active_core_depths: list[PDQueue] = []
@@ -140,5 +144,5 @@ class ReadyQueueView:
         return self._overdue
 
     @property
-    def stats(self):
+    def stats(self) -> QueueStats:
         return self.core_stats.combined(self.prelude.stats).combined(self.coda.stats)

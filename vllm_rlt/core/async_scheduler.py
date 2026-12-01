@@ -25,7 +25,7 @@ class LoopAsyncScheduler(LoopScheduler):
                 and not self.decode_pipeline
                 and not work.produces_token
                 and not request.num_output_tokens
-                and work.start + work.count < request.num_prompt_tokens
+                and work.start + work.token_count < request.num_prompt_tokens
             ):
                 return work
         elif (

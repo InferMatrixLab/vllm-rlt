@@ -8,7 +8,7 @@ import pytest
 
 from tests.plugin.test_loop_scheduler import complete, request
 from vllm_rlt.config import POLICY_ORDERS, LoopRuntimeConfig
-from vllm_rlt.core.batch_builder import BatchBuilder
+from vllm_rlt.core.batch_builder import V1BatchBuilder
 from vllm_rlt.core.loop import LoopOp
 from vllm_rlt.core.ready_queue import QueueStats, ReadyQueueView
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
@@ -50,7 +50,7 @@ def seed(s, name, op, rows=1, *, depth=0, decode=False, prompt=None, **kwargs):
     if op is PRE:
         return state
     work = s._reserve_span(state, rows, [], allow_preemption=False)
-    assert work is not None and work.count == rows
+    assert work is not None and work.token_count == rows
     work.next_op = op
     work.next_depth = depth
     work.completed_depth = depth if op is CODA else depth - 1
@@ -249,7 +249,7 @@ def test_c9_mixed_core_full_and_indivisible_gap(make_v1):
     seed(s, "b", CORE, decode=True)
     step = dispatch(s, Op.SAME_DEPTH_CORE_FULL)
     assert step.num_scheduled_tokens == {"large": 62, "a": 1, "b": 1}
-    assert next(iter(s._states["cannot-fit"].spans.values())).count == 4
+    assert next(iter(s._states["cannot-fit"].spans.values())).token_count == 4
 
 
 @pytest.mark.parametrize("aged", [False, True])
@@ -370,7 +370,7 @@ def test_block_fallback_chooses_largest_decode_batch_at_same_priority(
     s = make_v1(speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4})
     coda = seed(s, "coda", CODA, depth=2, decode=True, max_tokens=12)
     verify = next(iter(coda.spans.values()))
-    verify.count = verify.block.width
+    verify.token_count = verify.block.width
     for i in range(size):
         seed(
             s,
@@ -392,7 +392,7 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(make_v1,
     for name, limit, priority in cohorts:
         state = seed(s, name, CODA, depth=2, decode=True, max_tokens=limit, priority=priority)
         verify = next(iter(state.spans.values()))
-        verify.count = verify.block.width
+        verify.token_count = verify.block.width
     for index in range(2):
         seed(s, f"core-{index}", CORE, decode=True, max_tokens=6)
     plan = dispatch(s, Op.CODA_SUBMIT)
@@ -431,7 +431,7 @@ def test_block_prefill_fallback_order(
     seed(s, "core", CORE, core_rows, depth=1, priority=core_priority)
     if coda_ready:
         seed(s, "coda", CODA, depth=2)
-    order = BatchBuilder(s, view(s), s._prefill_capacity()).fallback_order()
+    order = V1BatchBuilder(s, view(s), s._prefill_capacity()).fallback_order()
     assert order[:2] == (Op.CODA_SUBMIT, second)
 
 
@@ -443,12 +443,12 @@ def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens
     state = seed(s, "waiting", CODA, depth=2, decode=not prefill, max_tokens=12)
     work = next(iter(state.spans.values()))
     if work.block:
-        work.count = work.block.width
+        work.token_count = work.block.width
     work.ready_dispatch = 0
     s._dispatch_step = age - 1
     assert view(s).oldest_overdue_work() is None
     s._dispatch_step = age
-    assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.count}
+    assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.token_count}
 
 
 def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
@@ -560,7 +560,7 @@ def test_c15_draft_coda_saving_and_sampler_isolation(make_v1, spec_tokens):
     wd.draft_coda = True
     wt = next(iter(target.spans.values()))
     if wt.block:
-        wt.count = wt.block.width
+        wt.token_count = wt.block.width
     q = view(s)
     assert q.core[0].decode_stats.known_exit_slots == 1
     assert len(q.coda_by_key) == 2
@@ -825,7 +825,7 @@ def test_split_prefill_coda_respects_worker_depth(scheduler_factory, policy):
     prompt = seed(s, "prompt", CODA, 8, depth=2)
     step = s.schedule()
     assert step.op is CODA and step.num_scheduled_tokens == {"decode": 1}
-    assert prompt.spans[0].count == 8
+    assert prompt.spans[0].token_count == 8
 
 
 @pytest.mark.parametrize("depth", [1, 2])
@@ -937,7 +937,7 @@ def test_spec4_width_and_core_terminal_variant_isolation(make_v1, op):
         depth = 1 if op is CORE else loops - 1
         state = seed(s, name, op, depth=depth, decode=True, loops=loops, max_tokens=max_tokens)
         w = next(iter(state.spans.values()))
-        w.count = w.block.width
+        w.token_count = w.block.width
     if op is CORE:
         # A full class behind the head wins. Both width-five CORE rows continue.
         step = dispatch(s, Op.SAME_DEPTH_CORE_FULL)
@@ -1084,4 +1084,4 @@ def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(make_
     next(iter(aged.spans.values())).ready_dispatch = 0
     step = dispatch(s, Op.AGING_SUBMIT)
     assert step.num_scheduled_tokens == {"aged": 2, "decode": 1}
-    assert next(iter(other.spans.values())).count == 6
+    assert next(iter(other.spans.values())).token_count == 6

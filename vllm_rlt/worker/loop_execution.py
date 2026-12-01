@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, TypeAlias
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -18,6 +18,12 @@ if TYPE_CHECKING:
 
 from vllm_rlt.core.loop import LoopOp, LoopSpan
 
+PreparedRow: TypeAlias = tuple[str, int, int, int, bool]
+"""Request ID, request slot, absolute token start, token count, and prefill flag."""
+
+LoopStateStore: TypeAlias = dict[str, dict[int, object]]
+"""Model-specific values keyed by request ID and absolute token start."""
+
 
 class PackedLoopState(Protocol):
     def unpack(self) -> None: ...
@@ -26,7 +32,7 @@ class PackedLoopState(Protocol):
 @dataclass(slots=True)
 class PreparedBatch:
     # All views borrow MRv2's most recently prepared input and backend buffers.
-    rows: tuple[tuple[str, int, int, int, bool], ...]
+    rows: tuple[PreparedRow, ...]
     descriptor: BatchExecutionDescriptor
     inputs: InputBatch
     attention: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None = None
@@ -46,8 +52,8 @@ class PreparedBatch:
 class LoopExecution:
     op: LoopOp
     spans: tuple[LoopSpan, ...]
-    state: dict[str, dict[int, object]]
-    draft_state: dict[str, dict[int, object]]
+    state: LoopStateStore
+    draft_state: LoopStateStore
     graphs: LoopCudaGraphs | None = None
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)

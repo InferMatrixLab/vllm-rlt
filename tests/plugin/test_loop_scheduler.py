@@ -233,7 +233,7 @@ def test_promoted_prefill_shares_first_core_capacity(
     assert core.op is LoopOp.CORE
     assert {span.depth for span in core.spans} == {0}
     assert core.num_scheduled_tokens == expected
-    assert state.spans[0].count == 14
+    assert state.spans[0].token_count == 14
 
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
@@ -481,7 +481,7 @@ def test_block_speculation_batches_by_execution_path(scheduler_factory, op, firs
             work.next_depth = 0
             work.draft_coda = op is LoopOp.CODA
         elif work.block is not None:
-            work.count = work.block.width
+            work.token_count = work.block.width
             if op is LoopOp.CORE:
                 work.next_depth = 1
 
@@ -717,7 +717,7 @@ def test_core_completion_order_preserves_promoted_and_decode_positions():
             rank=rank,
             depth=depth,
             prefill=prefill,
-            progress=SimpleNamespace(start=0, count=8, depth_limit=3, next_depth=depth),
+            progress=SimpleNamespace(start=0, token_count=8, depth_limit=3, next_depth=depth),
             state=SimpleNamespace(request=SimpleNamespace(num_prompt_tokens=8 if final else 16)),
         )
 
