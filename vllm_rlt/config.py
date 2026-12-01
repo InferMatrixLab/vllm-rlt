@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 
 POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
-SCHEDULER_POLICIES = ("legacy", "v1")
+SCHEDULER_POLICIES = ("v1",)
 
 
 @dataclass(frozen=True, slots=True)

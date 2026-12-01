@@ -1,11 +1,13 @@
 """Asynchronous loop scheduling for operations with known successors."""
 
-from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.loop import LoopOp, LoopSpan
+from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler
+from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 
 class LoopAsyncScheduler(LoopScheduler):
-    def _pending_coda(self, state):
+    def _pending_coda(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
         if not self.layout.has_coda or len(state.spans) != 1:
             return None
@@ -37,7 +39,9 @@ class LoopAsyncScheduler(LoopScheduler):
             return work
         return None
 
-    def _on_submit(self, state, work, op, span):
+    def _on_submit(
+        self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
+    ) -> bool:
         if span.sample:
             state.request.num_output_placeholders += 1
         if self.decode_pipeline:
@@ -60,6 +64,6 @@ class LoopAsyncScheduler(LoopScheduler):
             return True
         return super()._on_submit(state, work, op, span)
 
-    def _resolve_output_placeholder(self, request):
+    def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         if request.num_output_placeholders:
             request.num_output_placeholders -= 1

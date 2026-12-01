@@ -81,6 +81,7 @@ def test_integer_metrics_and_slot_limit():
     ("key", "value"),
     [
         ("scheduler_policy", "v2"),
+        ("scheduler_policy", "legacy"),
         ("scheduler_policy", True),
         ("v1_policy_order", "policy_d_graph"),
         ("v1_policy_order", []),
@@ -100,7 +101,6 @@ def test_config_validation(key, value):
     ("flags", "policy", "aging"),
     [
         ([], "v1", 16),
-        (["--rlt-scheduler-policy", "legacy"], "legacy", 16),
         (["--rlt-scheduler-policy", "v1", "--rlt-v1-aging-steps", "4"], "v1", 4),
         (["--rlt-self-speculation"], "v1", 4),
         (["--rlt-self-speculation", "--rlt-v1-aging-steps", "16"], "v1", 16),
@@ -119,6 +119,14 @@ def test_cli_scheduler_options(flags, policy, aging):
     apply_runtime_args(args)
     config = LoopRuntimeConfig.from_additional_config(args.additional_config)
     assert (config.scheduler_policy, config.v1_aging_steps) == (policy, aging)
+
+
+def test_cli_rejects_removed_legacy_scheduler():
+    parser = ArgumentParser()
+    add_runtime_args(parser)
+    with pytest.raises(SystemExit) as exc_info:
+        parser.parse_args(["--rlt-scheduler-policy", "legacy"])
+    assert exc_info.value.code == 2
 
 
 def test_policy_order_is_additional_config_only():
@@ -147,7 +155,7 @@ def test_ablation_options_are_additional_config_only(field):
     parser = ArgumentParser()
     key = f"rlt_{field}"
     parser.set_defaults(
-        additional_config={key: False, "rlt_scheduler_policy": "legacy"},
+        additional_config={key: False, "rlt_scheduler_policy": "v1"},
         async_scheduling=True,
         scheduler_cls=None,
         worker_cls="auto",
@@ -159,7 +167,7 @@ def test_ablation_options_are_additional_config_only(field):
     assert unrecognized == flags
     apply_runtime_args(args)
     config = LoopRuntimeConfig.from_additional_config(args.additional_config)
-    assert config.scheduler_policy == "legacy"
+    assert config.scheduler_policy == "v1"
     assert getattr(config, field) is False
 
 
@@ -454,49 +462,42 @@ def test_aging_threshold_for_prefill_and_speculative_decode(make_v1, spec_tokens
 def test_staggered_spec4_c16_verifies_as_one_cohort(make_v1):
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-    def replay(policy):
-        scheduler = make_v1(
-            tokens=1024,
-            speculate=True,
-            async_scheduling=True,
-            additional_config={"rlt_scheduler_policy": policy, "rlt_speculative_tokens": 4},
-        )
-        scheduler.max_model_len = 256
-        scheduler.kv = KVCacheManager(
-            replace(scheduler.kv.kv_cache_config, num_blocks=1024),
-            scheduler.max_model_len,
-            4,
-            4,
-            enable_caching=False,
-            log_stats=False,
-        )
-        requests = [request(str(index), prompt=[1] * 128, max_tokens=64) for index in range(16)]
-        for index, req in enumerate(requests):
-            req.arrival_time = float(index)
-        waves = (requests[:6], requests[6:11], requests[11:])
-        pending = deque()
-        forwards, verify_batches = 0, set()
-        for tick in range(2048):
-            if tick < len(waves):
-                for req in waves[tick]:
-                    scheduler.add_request(req)
-            if scheduler.has_requests():
-                plan = scheduler.schedule()
-                pending.append(plan)
-                forwards += bool(plan.spans)
-                if plan.op is CODA and plan.spans[0].verifies_block:
-                    verify_batches.add((plan.spans[0].token_count, len(plan.spans)))
-            if pending and (len(pending) == 2 or not scheduler.has_requests()):
-                complete(scheduler, pending.popleft())
-            if not pending and not scheduler.has_requests():
-                break
-        assert not pending and not scheduler.has_requests()
-        assert all(list(req.output_token_ids) == [42] * 64 for req in requests)
-        return forwards, verify_batches
-
-    legacy, _ = replay("legacy")
-    policy_a, verified = replay("v1")
-    assert policy_a < legacy
+    scheduler = make_v1(
+        tokens=1024,
+        speculate=True,
+        async_scheduling=True,
+        additional_config={"rlt_speculative_tokens": 4},
+    )
+    scheduler.max_model_len = 256
+    scheduler.kv = KVCacheManager(
+        replace(scheduler.kv.kv_cache_config, num_blocks=1024),
+        scheduler.max_model_len,
+        4,
+        4,
+        enable_caching=False,
+        log_stats=False,
+    )
+    requests = [request(str(index), prompt=[1] * 128, max_tokens=64) for index in range(16)]
+    for index, req in enumerate(requests):
+        req.arrival_time = float(index)
+    waves = (requests[:6], requests[6:11], requests[11:])
+    pending = deque()
+    verified = set()
+    for tick in range(2048):
+        if tick < len(waves):
+            for req in waves[tick]:
+                scheduler.add_request(req)
+        if scheduler.has_requests():
+            plan = scheduler.schedule()
+            pending.append(plan)
+            if plan.op is CODA and plan.spans[0].verifies_block:
+                verified.add((plan.spans[0].token_count, len(plan.spans)))
+        if pending and (len(pending) == 2 or not scheduler.has_requests()):
+            complete(scheduler, pending.popleft())
+        if not pending and not scheduler.has_requests():
+            break
+    assert not pending and not scheduler.has_requests()
+    assert all(list(req.output_token_ids) == [42] * 64 for req in requests)
     assert verified == {(width, 16) for width in (5, 4, 3, 2)}
 
 
@@ -813,13 +814,12 @@ def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unifi
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
 
 
-@pytest.mark.parametrize("policy", ["legacy", "v1"])
-def test_split_prefill_coda_respects_worker_depth(scheduler_factory, policy):
+def test_split_prefill_coda_respects_worker_depth(scheduler_factory):
     s = scheduler_factory(
         policy="priority",
         max_num_batched_tokens=8,
         split_prefill_coda=True,
-        additional_config={"rlt_scheduler_policy": policy, "rlt_unified_coda": False},
+        additional_config={"rlt_unified_coda": False},
     )
     seed(s, "decode", CODA, decode=True, depth=0, loops=1, priority=-1)
     prompt = seed(s, "prompt", CODA, 8, depth=2)

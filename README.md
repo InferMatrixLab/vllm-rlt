@@ -77,8 +77,8 @@ to cap uncompleted prefill CORE rows. The default window holds two full
 prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 `--scheduling-policy priority` to select request ordering.
 
-`--rlt-scheduler-policy {v1,legacy}` defaults to `v1`, the operation-driven
-scheduler.
+RLT uses the operation-driven V1 scheduler. `--rlt-scheduler-policy v1`
+is accepted explicitly.
 `--rlt-v1-aging-steps` sets the base aging threshold in nonempty dispatches
 and takes a positive integer. The default is `16`, or `4` when self-speculation
 is enabled.

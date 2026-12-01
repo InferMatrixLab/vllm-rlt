@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from vllm_rlt.core.loop import LoopOp
+from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 if TYPE_CHECKING:
-    from vllm_rlt.core.scheduler import LoopScheduler, _RequestState, _SpanProgress
+    from vllm_rlt.core.scheduler import LoopScheduler
 
 
 @dataclass(slots=True)
@@ -32,6 +33,42 @@ class ReadyWork:
     def request_order(self) -> tuple[tuple[int, int], float, int]:
         chunk = self.state.next_chunk_id if self.progress is None else self.progress.chunk_id
         return self.rank, self.state.request.arrival_time, chunk
+
+
+CodaKey = tuple[int | None, int | None, bool]
+
+
+def block_batch_key(item: ReadyWork) -> tuple[int, bool] | None:
+    work = item.progress
+    if work is None or work.block is None:
+        return None
+    # Draft and verification Coda use different samplers. Verification
+    # graphs require uniform query widths and CORE terminal variants.
+    if item.op is LoopOp.CODA:
+        return item.token_count, work.draft_coda
+    return item.token_count, item.depth + 1 == work.depth_limit
+
+
+def coda_key(item: ReadyWork, draft: bool, *, unified: bool) -> CodaKey:
+    # CORE and CODA block keys both carry their query width. The
+    # successor's sampler can differ even for single-token speculation.
+    block = block_batch_key(item)
+    return (
+        None if unified else item.depth,
+        None if block is None else block[0],
+        draft,
+    )
+
+
+def ordinary_decode(item: ReadyWork) -> bool:
+    work = item.progress
+    return (
+        not item.prefill
+        and item.token_count == 1
+        and work is not None
+        and not (work.adaptive or work.tentative or work.draft_coda)
+        and work.block is None
+    )
 
 
 @dataclass(slots=True)
@@ -124,12 +161,12 @@ class ReadyQueueView:
                     draft = scheduler._proposes_draft(work)
                     known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
                     if known_exit:
-                        key = scheduler._coda_key(item, draft)
+                        key = coda_key(item, draft, unified=scheduler._unified_coda)
                         self.exits_by_coda[key].append(item)
                 self.core_stats.add(item, known_exit)
             elif item.op is LoopOp.CODA:
                 queue = self.coda
-                key = scheduler._coda_key(item, work.draft_coda)
+                key = coda_key(item, work.draft_coda, unified=scheduler._unified_coda)
                 self.coda_by_key[key].append(item)
                 if work.produces_token and work.block is None and not work.draft_coda:
                     self.coda_may_continue = True
