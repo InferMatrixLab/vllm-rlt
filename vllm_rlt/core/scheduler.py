@@ -362,7 +362,14 @@ class LoopScheduler(SchedulerInterface):
             return [], None
         failed = {}
         builder = BatchBuilder(self, ReadyQueueView(self, ready), capacity)
+        fallback = None
         for op in self._v1_ops:
+            if op is ScheduleOp.CODA_SUBMIT and (
+                self.speculative_tokens > 1 or self.decode_pipeline
+            ):
+                fallback = iter(builder.fallback_order())
+            if fallback is not None:
+                op = next(fallback)
             while True:
                 before = len(failed)
                 for candidate in builder.candidates(op):
@@ -429,7 +436,8 @@ class LoopScheduler(SchedulerInterface):
                     undo.append((checkpoint, work))
                 if work.prefill:
                     prefill_reserved += work.count
-                item = replace(item, progress=work, rows=work.count, prefill=work.prefill)
+                item = _ReadyWork(state, work, item.op, item.depth, work.count, work.prefill,
+                                  item.rank, item.since)
             actual.append(item)
         changed = undo or len(actual) != len(candidate.work)
         if not actual or (changed and not builder.valid(op, candidate, actual)):

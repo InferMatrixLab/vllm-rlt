@@ -33,7 +33,7 @@ class LoopRuntimeConfig:
     v1_enable_full_core: bool = True
     v1_enable_cross_depth: bool = True
     v1_enable_decode_reservation: bool = True
-    v1_aging_steps: int = 8
+    v1_aging_steps: int = 4
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":

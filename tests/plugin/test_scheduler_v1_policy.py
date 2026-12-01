@@ -121,7 +121,8 @@ def test_cli_and_additional_config_use_the_same_switches():
         v1_enable_decode_reservation=False,
         v1_aging_steps=3,
     )
-    assert LoopRuntimeConfig.from_additional_config({}).scheduler_policy == "legacy"
+    defaults = LoopRuntimeConfig.from_additional_config({})
+    assert defaults.scheduler_policy == "legacy" and defaults.v1_aging_steps == 4
 
 
 @pytest.mark.parametrize(
@@ -216,7 +217,9 @@ def test_c9_mixed_core_full_and_indivisible_gap(make_v1):
 @pytest.mark.parametrize("aged", [False, True])
 @pytest.mark.parametrize("reserve", [False, True])
 def test_c10_prelude_decode_reservation_and_aging(make_v1, aged, reserve):
-    s = make_v1(additional_config={"rlt_v1_enable_decode_reservation": reserve})
+    s = make_v1(
+        additional_config={"rlt_v1_enable_decode_reservation": reserve, "rlt_v1_aging_steps": 8}
+    )
     prompt = seed(s, "prompt", PRE, 64)
     seed(s, "d1", PRE, decode=True)
     seed(s, "d2", PRE, decode=True)
@@ -263,7 +266,7 @@ def test_c11_aging_under_sustained_full_core_counts_only_dispatches(make_v1):
 
 
 def test_aging_core_entry_shares_with_same_stage_decode(make_v1):
-    s = make_v1(ouro=True, tokens=8)
+    s = make_v1(ouro=True, tokens=8, additional_config={"rlt_v1_aging_steps": 8})
     prompt = seed(s, "prompt", PRE, 8)  # An unreserved Ouro entry starts at CORE.
     seed(s, "d1", CORE, decode=True)
     seed(s, "d2", CORE, decode=True)
@@ -292,6 +295,69 @@ def test_c12_basic_fallback_order_and_slot_full(make_v1):
         seed(s, name, CORE, decode=True)
     step = dispatch(s, Op.SAME_DEPTH_CORE_FULL)
     assert len(step.spans) == step.total_num_scheduled_tokens == 2
+
+
+@pytest.mark.parametrize(
+    ("shallow", "deep", "priority", "expected_depth"),
+    [(1, 3, 0, 1), (3, 1, 0, 0), (2, 2, 0, 1), (1, 3, -1, 0)],
+)
+def test_best_effort_core_wave_size_depth_and_request_priority(
+    make_v1, shallow, deep, priority, expected_depth
+):
+    s = make_v1(policy="priority", additional_config={"rlt_cross_depth_decode": False})
+    for i in range(shallow):
+        state = seed(s, f"shallow-{i}", CORE, decode=True, priority=priority)
+        next(iter(state.spans.values())).ready_dispatch = 0
+    s._dispatch_step = 1
+    for i in range(deep):
+        seed(s, f"deep-{i}", CORE, decode=True, depth=1)
+    plan = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert {i.depth for i in plan.spans} == {expected_depth}
+    assert len(plan.spans) == (deep if expected_depth else shallow)
+
+
+@pytest.mark.parametrize(
+    ("stage", "size", "priority", "prefill", "winner"),
+    [
+        (CORE, 3, 0, False, Op.CORE_BEST_EFFORT),
+        (PRE, 3, 0, False, Op.PRELUDE_SUBMIT),
+        (CORE, 3, 1, False, Op.CODA_SUBMIT),
+        (PRE, 3, 0, True, Op.CODA_SUBMIT),
+        (CORE, 1, 0, False, Op.CODA_SUBMIT),
+    ],
+)
+def test_block_fallback_chooses_largest_decode_batch_at_same_priority(
+    make_v1, stage, size, priority, prefill, winner
+):
+    s = make_v1(speculate=True, policy="priority", additional_config={"rlt_speculative_tokens": 4})
+    coda = seed(s, "coda", CODA, depth=2, decode=True, max_tokens=12)
+    verify = next(iter(coda.spans.values()))
+    verify.count = verify.block.width
+    for i in range(size):
+        seed(
+            s,
+            f"peer-{i}",
+            stage,
+            depth=1 if stage is CORE else 0,
+            decode=not prefill,
+            priority=priority,
+            max_tokens=12,
+        )
+    plan = dispatch(s, winner)
+    assert len(plan.spans) == (1 if winner is Op.CODA_SUBMIT else size)
+
+
+def test_block_fallback_yields_to_coda_at_default_aging_threshold(make_v1):
+    s = make_v1(speculate=True, additional_config={"rlt_speculative_tokens": 4})
+    coda = seed(s, "coda", CODA, depth=2, decode=True, max_tokens=12)
+    verify = next(iter(coda.spans.values()))
+    verify.count, verify.ready_dispatch = verify.block.width, 0
+    s._dispatch_step = 3
+    for i in range(3):
+        seed(s, f"peer-{i}", CORE, depth=1, decode=True, max_tokens=12)
+    assert view(s).oldest_overdue_work() is None
+    s._dispatch_step = 4
+    assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"coda": verify.block.width}
 
 
 @pytest.mark.parametrize(
@@ -482,7 +548,7 @@ def test_c18_pipeline_only_packs_its_own_tentative_successor(make_v1, token):
         draft,
         LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[]], draft_tokens={"a": token}),
     )
-    successor = dispatch(s, Op.PRELUDE_FOR_CORE_REFILL)
+    successor = dispatch(s, Op.PRELUDE_SUBMIT)
     assert successor.spans[0].input_token == token
     complete(s, successor)
     pair = dispatch(s, Op.CORE_BEST_EFFORT)
@@ -532,7 +598,7 @@ def test_policy_cross_depth_full_vs_coda_continuation(make_v1, order):
     seed(s, "d0", CORE, 4)
     seed(s, "d1", CORE, 4, depth=1)
     seed(s, "coda", CODA, decode=True, depth=2, max_tokens=5)
-    seed(s, "entry", PRE, 4)
+    seed(s, "entry", PRE, 5)  # Fits the CODA continuation but cannot refill CORE[0].
     if order in ("policy_b", "policy_c"):
         assert dispatch(s, Op.CODA_FOR_PRELUDE_MERGE).op is CODA
     else:
@@ -609,7 +675,7 @@ def test_op5_requires_known_continuation(make_v1, stop):
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
 def test_pd_queues_stats_request_order_and_aging_are_independent(make_v1, policy):
-    s = make_v1(policy=policy)
+    s = make_v1(policy=policy, additional_config={"rlt_v1_aging_steps": 8})
     a = seed(s, "older", CORE, 3, depth=2, priority=5)
     b = seed(s, "higher-priority", CORE, 2, depth=2, priority=1)
     c = seed(s, "decode", CORE, decode=True, depth=1, loops=2)
@@ -644,20 +710,30 @@ def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unifi
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
 
 
-def test_cross_depth_refill_needs_an_executable_successor(make_v1):
-    s = make_v1(tokens=8, additional_config={"rlt_cross_depth_decode": False})
-    seed(s, "d1", CORE, depth=1, decode=True)
-    seed(s, "same-stage-decode", PRE, decode=True)
-    # The two pure decode depths cannot share the worker path.
-    assert dispatch(s, Op.CORE_BEST_EFFORT).op is CORE
-    s = make_v1(tokens=8, additional_config={"rlt_cross_depth_decode": False})
-    seed(s, "d1", CORE, depth=1, decode=True)
+@pytest.mark.parametrize("depth", [1, 2])
+def test_prelude_does_not_refill_a_deeper_core_even_when_cross_depth_fits(make_v1, depth):
+    s = make_v1(tokens=8)
+    seed(s, "deep", CORE, depth=depth, decode=True)
     seed(s, "prefill", PRE, 6)
     seed(s, "decode", PRE, decode=True)
-    pre = dispatch(s, Op.PRELUDE_FOR_CORE_REFILL)
-    complete(s, pre)
-    step = dispatch(s, Op.CROSS_DEPTH_CORE_FULL)
-    assert step.num_scheduled_tokens == {"d1": 1, "prefill": 6, "decode": 1}
+    step = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert step.num_scheduled_tokens == {"deep": 1}
+
+
+def test_prelude_does_not_refill_a_full_core0_queue_of_indivisible_spans(make_v1):
+    s = make_v1(tokens=8)
+    seed(s, "first", CORE, 6)
+    seed(s, "second", CORE, 6)
+    seed(s, "entry", PRE, 2)
+    assert dispatch(s, Op.CORE_BEST_EFFORT).num_scheduled_tokens == {"first": 6}
+
+
+def test_refill_needs_room_in_core0_even_with_a_smaller_deeper_group(make_v1):
+    s = make_v1(tokens=8, additional_config={"rlt_v1_policy_order": "policy_c"})
+    seed(s, "core0", CORE, 7)
+    seed(s, "deep", CORE, 1, depth=1)
+    seed(s, "entry", PRE, 2)
+    assert dispatch(s, Op.CROSS_DEPTH_CORE_FULL).num_scheduled_tokens == {"core0": 7, "deep": 1}
 
 
 def test_same_owner_dependency_and_contiguous_preludes(make_v1):
@@ -834,12 +910,15 @@ def test_c16_one_available_page_can_advance_a_larger_entry(make_v1):
 @pytest.mark.parametrize("incoming_prefill", [False, True])
 def test_graph_refill_requires_a_successor_the_graph_policy_can_dispatch(make_v1, incoming_prefill):
     s = make_v1(tokens=8, additional_config={"rlt_v1_policy_order": "policy_d_graph"})
-    # 3 + 1 fits, but crossing for one extra row would discard the protected layout.
+    # A partial same-depth refill must preserve the ordinary decode layout.
     for i in range(3):
-        seed(s, f"decode-{i}", CORE, depth=1, decode=True)
+        seed(s, f"decode-{i}", CORE, decode=True)
     seed(s, "entry", PRE, decode=not incoming_prefill)
+    if not incoming_prefill:
+        complete(s, dispatch(s, Op.PRELUDE_FOR_CORE_REFILL))
     step = dispatch(s, Op.CORE_BEST_EFFORT)
-    assert len(step.spans) == 3 and all(i.depth == 1 and not i.prefill for i in step.spans)
+    assert len(step.spans) == (3 if incoming_prefill else 4)
+    assert all(i.depth == 0 and not i.prefill for i in step.spans)
 
 
 def test_op5_checks_successor_reservation_as_well_as_raw_capacity(make_v1):
@@ -893,7 +972,7 @@ def test_coda_saving_uses_future_fcfs_order_for_indivisible_chunks(make_v1):
 
 
 def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(make_v1):
-    s = make_v1(tokens=8)
+    s = make_v1(tokens=8, additional_config={"rlt_v1_aging_steps": 8})
     aged = seed(s, "aged", CODA, 2, depth=2)
     other = seed(s, "prefill", CODA, 6, depth=2)
     seed(s, "decode", CODA, depth=0, decode=True, loops=1)

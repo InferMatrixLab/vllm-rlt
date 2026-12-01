@@ -49,15 +49,31 @@ class QueueStats:
         if self.oldest_ready_dispatch is None or item.since < self.oldest_ready_dispatch:
             self.oldest_ready_dispatch = item.since
 
+    def combined(self, other: QueueStats) -> QueueStats:
+        if not self.ready_slots:
+            return other
+        if not other.ready_slots:
+            return self
+        return QueueStats(
+            self.ready_tokens + other.ready_tokens,
+            self.ready_slots + other.ready_slots,
+            self.known_exit_tokens + other.known_exit_tokens,
+            self.known_exit_slots + other.known_exit_slots,
+            min(self.oldest_ready_dispatch, other.oldest_ready_dispatch),
+        )
+
 
 @dataclass(slots=True)
 class PDQueue:
     prefill: list[ReadyWork] = field(default_factory=list)
     decode: list[ReadyWork] = field(default_factory=list)
-    stats: QueueStats = field(default_factory=QueueStats)
     prefill_stats: QueueStats = field(default_factory=QueueStats)
     decode_stats: QueueStats = field(default_factory=QueueStats)
     ordered: list[ReadyWork] = field(default_factory=list)
+
+    @property
+    def stats(self):
+        return self.prefill_stats.combined(self.decode_stats)
 
     def add(self, item: ReadyWork, known_exit: bool):
         items, stats = (
@@ -66,19 +82,19 @@ class PDQueue:
         items.append(item)
         self.ordered.append(item)
         stats.add(item, known_exit)
-        self.stats.add(item, known_exit)
 
 
 class ReadyQueueView:
     def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]):
         self.prelude = PDQueue()
         self.core = [PDQueue() for _ in range(scheduler.layout.num_loops)]
+        self.active_core_depths: list[PDQueue] = []
         self.coda = PDQueue()
-        self.stats = QueueStats()
         self.core_stats = QueueStats()
         self.core_work: list[ReadyWork] = []
         self.exits_by_coda = defaultdict(list)
         self.coda_by_key = defaultdict(list)
+        self.coda_may_continue = False
         self._overdue = None
         cutoff = scheduler._dispatch_step - scheduler.options.v1_aging_steps
         # Insertion order breaks exact FCFS ties. Aging never reorders a queue.
@@ -87,6 +103,8 @@ class ReadyQueueView:
             known_exit = False
             if item.op is LoopOp.CORE:
                 queue = self.core[item.depth]
+                if not queue.ordered:
+                    self.active_core_depths.append(queue)
                 self.core_work.append(item)
                 if work is not None:
                     draft = scheduler._proposes_draft(work)
@@ -99,12 +117,17 @@ class ReadyQueueView:
                 queue = self.coda
                 key = scheduler._coda_key(item, work.draft_coda)
                 self.coda_by_key[key].append(item)
+                if work.produces_token and work.block is None and not work.draft_coda:
+                    self.coda_may_continue = True
             else:
                 queue = self.prelude
             queue.add(item, known_exit)
-            self.stats.add(item, known_exit)
             if item.since <= cutoff and (self._overdue is None or item.since < self._overdue.since):
                 self._overdue = item
 
     def oldest_overdue_work(self) -> ReadyWork | None:
         return self._overdue
+
+    @property
+    def stats(self):
+        return self.core_stats.combined(self.prelude.stats).combined(self.coda.stats)

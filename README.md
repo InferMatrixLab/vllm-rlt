@@ -78,13 +78,17 @@ prefill batches across all CORE rounds. Use `--scheduling-policy fcfs` or
 `--scheduling-policy priority` to select request ordering.
 
 Use `--rlt-scheduler-policy v1` to select the operation-driven scheduler.
-The default is `legacy`. V1 considers work overdue after eight nonempty
+The default is `legacy`. V1 considers work overdue after four nonempty
 dispatches by default (`--rlt-v1-aging-steps`). Select the operation order
 with `--rlt-v1-policy-order` (`policy_a` by default, `policy_b`, `policy_c`,
 `policy_d`, or `policy_d_graph`). The graph variant protects a ready
 single-depth ordinary decode batch. It allows cross-depth decode when the
 additional depths supply at least as many decode rows as the best single
 depth, and lets a waiting CODA dispatch first after both CORE merge checks.
+PRELUDE can refill a partial CORE batch at depth zero. Best-effort CORE
+prefers the largest ready group in slots, then the deeper group, within a
+request priority. Under block self-speculation the fallback stages favor
+the largest ready decode batch at the same service priority.
 
 For ablations, the `--rlt-v1-enable-merge`, `--rlt-v1-enable-full-core`,
 `--rlt-v1-enable-cross-depth`, `--rlt-v1-enable-coda-for-prelude-merge`, and

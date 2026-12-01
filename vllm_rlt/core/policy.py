@@ -17,6 +17,9 @@ class ScheduleOp(StrEnum):
     PRELUDE_SUBMIT = "prelude_submit"
 
 
+FALLBACK_OPS = (ScheduleOp.CODA_SUBMIT, ScheduleOp.CORE_BEST_EFFORT, ScheduleOp.PRELUDE_SUBMIT)
+
+
 def is_full(tokens: int, slots: int, max_tokens: int, max_slots: int) -> bool:
     return tokens >= max_tokens or slots >= max_slots
 
@@ -60,4 +63,4 @@ def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
             middle = same + refill + cross + continuation
         case _:
             raise ValueError(f"Unknown V1 policy order {config.v1_policy_order!r}")
-    return (op.AGING_SUBMIT, *middle, op.CODA_SUBMIT, op.CORE_BEST_EFFORT, op.PRELUDE_SUBMIT)
+    return (op.AGING_SUBMIT, *middle, *FALLBACK_OPS)
