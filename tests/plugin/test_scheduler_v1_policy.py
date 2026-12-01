@@ -96,36 +96,54 @@ def test_config_validation(key, value):
         LoopRuntimeConfig.from_additional_config({f"rlt_{key}": value})
 
 
-def test_cli_and_additional_config_use_the_same_switches():
+@pytest.mark.parametrize(
+    ("flags", "policy", "order", "aging"),
+    [
+        ([], "v1", "policy_a", 4),
+        (["--rlt-scheduler-policy", "legacy"], "legacy", "policy_a", 4),
+        (["--rlt-scheduler-policy", "v1", "--rlt-v1-policy-order", "policy_d_graph",
+          "--rlt-v1-aging-steps", "3"], "v1", "policy_d_graph", 3),
+    ],
+)
+def test_cli_scheduler_options(flags, policy, order, aging):
     parser = ArgumentParser()
     parser.set_defaults(
-        additional_config={"rlt_v1_enable_merge": False},
+        additional_config={},
         async_scheduling=True,
         scheduler_cls=None,
         worker_cls="auto",
     )
     add_runtime_args(parser)
-    args = parser.parse_args(
-        [
-            "--rlt-scheduler-policy",
-            "v1",
-            "--rlt-v1-policy-order",
-            "policy_d",
-            "--rlt-v1-enable-merge",
-            "--no-rlt-v1-enable-decode-reservation",
-            "--rlt-v1-aging-steps",
-            "3",
-        ]
-    )
+    args = parser.parse_args(flags)
     apply_runtime_args(args)
-    assert LoopRuntimeConfig.from_additional_config(args.additional_config) == LoopRuntimeConfig(
-        scheduler_policy="v1",
-        v1_policy_order="policy_d",
-        v1_enable_decode_reservation=False,
-        v1_aging_steps=3,
+    config = LoopRuntimeConfig.from_additional_config(args.additional_config)
+    assert (config.scheduler_policy, config.v1_policy_order, config.v1_aging_steps) == (
+        policy, order, aging,
     )
-    defaults = LoopRuntimeConfig.from_additional_config({})
-    assert defaults.scheduler_policy == "legacy" and defaults.v1_aging_steps == 4
+
+
+@pytest.mark.parametrize("field", [
+    "v1_enable_merge", "v1_enable_coda_for_prelude_merge", "v1_enable_full_core",
+    "v1_enable_cross_depth", "v1_enable_decode_reservation",
+])
+def test_ablation_options_are_additional_config_only(field):
+    parser = ArgumentParser()
+    key = f"rlt_{field}"
+    parser.set_defaults(
+        additional_config={key: False, "rlt_scheduler_policy": "legacy"},
+        async_scheduling=True,
+        scheduler_cls=None,
+        worker_cls="auto",
+    )
+    add_runtime_args(parser)
+    option = key.replace("_", "-")
+    flags = [f"--{option}", f"--no-{option}"]
+    args, unrecognized = parser.parse_known_args(flags)
+    assert unrecognized == flags
+    apply_runtime_args(args)
+    config = LoopRuntimeConfig.from_additional_config(args.additional_config)
+    assert config.scheduler_policy == "legacy"
+    assert getattr(config, field) is False
 
 
 @pytest.mark.parametrize(
@@ -807,6 +825,19 @@ def test_variable_depth_coda_merge_requires_matching_worker_class(make_v1, unifi
         assert set(dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens) == {"coda", "ending"}
     else:
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
+
+
+@pytest.mark.parametrize("policy", ["legacy", "v1"])
+def test_split_prefill_coda_respects_worker_depth(scheduler_factory, policy):
+    s = scheduler_factory(
+        policy="priority", max_num_batched_tokens=8, split_prefill_coda=True,
+        additional_config={"rlt_scheduler_policy": policy, "rlt_unified_coda": False},
+    )
+    seed(s, "decode", CODA, decode=True, depth=0, loops=1, priority=-1)
+    prompt = seed(s, "prompt", CODA, 8, depth=2)
+    step = s.schedule()
+    assert step.op is CODA and step.num_scheduled_tokens == {"decode": 1}
+    assert prompt.spans[0].count == 8
 
 
 @pytest.mark.parametrize("depth", [1, 2])

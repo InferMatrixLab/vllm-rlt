@@ -26,7 +26,7 @@ class LoopRuntimeConfig:
     cross_depth_decode: bool = True
     split_prefill_coda: bool = False
     silu_and_mul: bool = False
-    scheduler_policy: str = "legacy"
+    scheduler_policy: str = "v1"
     v1_policy_order: str = "policy_a"
     v1_enable_merge: bool = True
     v1_enable_coda_for_prelude_merge: bool = True

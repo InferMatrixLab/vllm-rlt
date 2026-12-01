@@ -458,6 +458,9 @@ class LoopScheduler(SchedulerInterface):
                 else:
                     span = self._make_span(item.state.request, tail, LoopOp.PRELUDE)
                     selected.append((item.state, span))
+        elif actual[0].op is LoopOp.CODA and self.split_prefill_coda:
+            budget = self.max_num_scheduled_tokens - sum(item.rows for item in actual)
+            self._fill_coda_budget(selected, actual, budget)
         return selected
 
     def _ready_reserved_spans(self):
@@ -895,22 +898,24 @@ class LoopScheduler(SchedulerInterface):
                     prefill_capacity -= work.count
                     remaining.append(state)
                 owners = remaining
-        if batch.op is LoopOp.CODA and self.split_prefill_coda and (
-            budget and len(selected) < self.max_num_seqs
-        ):
-            picked = {span.request_id for _, span in selected}
-            for item in batch.work:
-                picked.add(item.state.request.request_id)
-            for item in self._ready_reserved_spans():
-                state, work = item
-                if (
-                    work.next_op is LoopOp.CODA and work.count > budget
-                    and state.request.request_id not in picked
-                    and self._can_split_prefill_coda(state, work)
-                ):
-                    selected.append((state, self._split_prefill_coda(state, work, budget)))
-                    break
+        if batch.op is LoopOp.CODA and self.split_prefill_coda:
+            self._fill_coda_budget(selected, batch.work, budget)
         return selected
+
+    def _fill_coda_budget(self, selected, batch_work, budget):
+        if not budget or len(selected) >= self.max_num_seqs:
+            return
+        picked = {item.request_id for item in batch_work}
+        depth = batch_work[0].depth
+        for state, work in self._ready_reserved_spans():
+            if (
+                work.next_op is LoopOp.CODA and work.count > budget
+                and state.request.request_id not in picked
+                and (self._unified_coda or work.next_depth == depth)
+                and self._can_split_prefill_coda(state, work)
+            ):
+                selected.append((state, self._split_prefill_coda(state, work, budget)))
+                break
 
     def _remember_skips(self, ready, selected, failed):
         positions = {(span.request_id, span.token_start) for _, span in selected}
@@ -1038,6 +1043,7 @@ class LoopScheduler(SchedulerInterface):
             count=work.count - count,
             awaiting_coda_at=work.start,
             coda_tail=True,
+            ready_dispatch=None,
         )
         state.spans[tail.start] = tail
         work.count = count
