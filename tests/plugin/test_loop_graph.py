@@ -9,6 +9,15 @@ import torch
 from vllm_rlt.core.loop import LoopLayout, LoopOp, LoopSpan
 
 
+def _make_runner():
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    runner = object.__new__(LoopModelRunner)
+    runner._loop_inputs = LoopInputBuilder()
+    return runner
+
+
 def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
@@ -39,9 +48,9 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
 
 def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.worker import model_runner as loop_model_runner
+    from vllm_rlt.worker import speculative
 
-    runner = object.__new__(loop_model_runner.LoopModelRunner)
+    runner = _make_runner()
     batch = SimpleNamespace(
         req_ids=["short", "long"],
         num_reqs=2,
@@ -56,14 +65,14 @@ def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypa
         cudagraph_stats=None,
     )
     runner._block_tokens = torch.tensor([[11, 99, 42], [0, 0, 0], [7, 8, 11]])
-    runner._greedy_block_tokens = lambda hidden: hidden
+    monkeypatch.setattr(speculative, "_greedy_block_tokens", lambda runner, hidden: hidden)
     runner.main_stream = runner.output_copy_stream = None
     runner.check_ep_fault = False
     updates = []
     runner.postprocess_sampled = lambda *args: updates.append(args)
-    monkeypatch.setattr(loop_model_runner, "AsyncOutput", lambda _, sampler, *args: sampler)
+    monkeypatch.setattr(speculative, "AsyncOutput", lambda _, sampler, *args: sampler)
 
-    output = runner._verify_speculative_block()
+    output = speculative.verify_speculative_block(runner)
     assert output.num_sampled.tolist() == [2, 2]
     assert output.num_rejected.tolist() == [0, 2]
     assert output.sampled_token_ids[:, :2].tolist() == [[7, 8], [11, 12]]
@@ -76,15 +85,14 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
     monkeypatch.setattr(
         GPUModelRunner,
         "prepare_inputs",
         lambda self, output, state, *args: SimpleNamespace(req_ids=state.req_ids),
     )
-    runner = object.__new__(LoopModelRunner)
-    runner._prepared_batch = runner._loop_graphs = None
+    runner = _make_runner()
+    runner._loop_graphs = None
     runner._decode_pipeline = False
     runner.model = object()
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
@@ -111,14 +119,14 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
             loop_execution.reset(token)
 
     entry = prepare(LoopOp.PRELUDE, span)
-    assert runner._prepared_batch.keep_model_state
+    assert runner._loop_inputs.prepared.keep_model_state
     assert prepare(LoopOp.CORE, replace(span, propose_draft=True)) is entry
     assert prepare(LoopOp.CODA, replace(span, draft_coda=True)) is not entry
-    assert runner._prepared_batch is None
+    assert runner._loop_inputs.prepared is None
 
     verify = replace(span, token_count=3, depth=1)
     deep = prepare(LoopOp.CORE, verify)
-    assert runner._prepared_batch.keep_model_state
+    assert runner._loop_inputs.prepared.keep_model_state
     assert prepare(LoopOp.CODA, replace(verify, depth=2)) is deep
     assert prepare(LoopOp.PRELUDE, span) is not deep
 
@@ -321,7 +329,6 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
         _InklingState,
     )
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
     calls = []
 
@@ -340,8 +347,7 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     monkeypatch.setattr(GPUModelRunner, "prepare_inputs", make_inputs)
     monkeypatch.setattr(GPUModelRunner, "prepare_attn", prepare_attn)
     monkeypatch.setattr(DefaultModelState, "prepare_attn", build_metadata)
-    runner = object.__new__(LoopModelRunner)
-    runner._prepared_batch = None
+    runner = _make_runner()
     runner._loop_graphs = None
     runner._decode_pipeline = False
     runner.model = object()
@@ -385,22 +391,22 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
             loop_execution.reset(token)
 
     first_inputs, first_metadata = prepare(LoopOp.PRELUDE, 0, 7)
-    assert runner._prepared_batch.keep_model_state is not explicit_positions
+    assert runner._loop_inputs.prepared.keep_model_state is not explicit_positions
     stack = torch.arange(10).view(1, 10, 1)
     packed = _InklingBatchState(
         _InklingState(stack, stack[0], stack, None, 0, 0), old_spans, state_store
     )
     if not explicit_positions:
-        runner._prepared_batch.packed_state = packed
+        runner._loop_inputs.prepared.packed_state = packed
     next_inputs, next_metadata = prepare(LoopOp.CORE, 0, 7)
     assert next_inputs is first_inputs and next_metadata is first_metadata
-    assert runner._prepared_batch.packed_state is (None if explicit_positions else packed)
+    assert runner._loop_inputs.prepared.packed_state is (None if explicit_positions else packed)
     assert not state_store
     assert calls == ["inputs", "block tables", "builder"]
 
     changed_inputs, changed_metadata = prepare(LoopOp.CORE, 0, 6)
     assert changed_inputs is not first_inputs and changed_metadata is not first_metadata
-    assert runner._prepared_batch.packed_state is None
+    assert runner._loop_inputs.prepared.packed_state is None
     if not explicit_positions:
         stack.fill_(-1)
         assert state_store["decode"][8].stack.flatten().tolist() == [0]
@@ -408,8 +414,14 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     assert calls == ["inputs", "block tables", "builder"] * 2
 
     spans = (old_spans[0], LoopSpan("prefill", 0, 6, 2, prefill=True))
-    assert runner._input_rows(LoopExecution(LoopOp.CORE, spans, {}, {}), batch, 0) is None
-    assert runner._input_rows(LoopExecution(LoopOp.CODA, spans, {}, {}), batch, 0) is not None
+    assert (
+        runner._loop_inputs.input_rows(runner, LoopExecution(LoopOp.CORE, spans, {}, {}), batch, 0)
+        is None
+    )
+    assert (
+        runner._loop_inputs.input_rows(runner, LoopExecution(LoopOp.CODA, spans, {}, {}), batch, 0)
+        is not None
+    )
 
     # The same slot and graph width can belong to the next WCPB chunk.
     moved_inputs, moved_metadata = prepare(LoopOp.PRELUDE, 6, 6)
@@ -573,7 +585,6 @@ def test_explicit_position_update_preserves_mrv2_admission_staging(monkeypatch):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
     def keep_native_request_updates(self, output):
         self.req_states.num_computed_tokens_np[0] = 7
@@ -582,7 +593,7 @@ def test_explicit_position_update_preserves_mrv2_admission_staging(monkeypatch):
         return SimpleNamespace(copy_to_uva=lambda values: torch.tensor(values, dtype=dtype))
 
     monkeypatch.setattr(GPUModelRunner, "update_requests", keep_native_request_updates)
-    runner = object.__new__(LoopModelRunner)
+    runner = _make_runner()
     runner._loop_position_slots = position_pool(torch.int64)
     runner._loop_positions = position_pool(torch.int32)
     # The native add_requests path owns the staging methods on this writer.
@@ -617,11 +628,10 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
 
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
     spans = (LoopSpan("prompt", 0, 4, 1, prefill=True), LoopSpan("prompt", 4, 4, 0, prefill=True))
-    runner = object.__new__(LoopModelRunner)
-    runner._loop_graphs = runner._prepared_batch = None
+    runner = _make_runner()
+    runner._loop_graphs = None
     runner.model_state = SimpleNamespace(can_pack_core=lambda: packed)
     runner.decode_query_len = 1
     runner.req_states = SimpleNamespace(
@@ -640,7 +650,7 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
         assert descriptor.num_reqs is None and descriptor.num_tokens == 8
         return batch
 
-    runner._ordinary_inputs = SimpleNamespace(prepare=prepare)
+    runner._loop_inputs.ordinary = SimpleNamespace(prepare=prepare)
     step.explicit_positions = True
     token = loop_execution.set(step)
     try:
@@ -661,10 +671,8 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
-    runner = object.__new__(LoopModelRunner)
-    runner._prepared_batch = None
+    runner = _make_runner()
     runner.model_state = SimpleNamespace(can_pack_core=lambda: True)
     runner.decode_query_len = 1
     runner.use_pp = False
@@ -695,7 +703,7 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
         assert descriptor == BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 16, None)
         return batch
 
-    runner._ordinary_inputs = SimpleNamespace(prepare=prepare)
+    runner._loop_inputs.ordinary = SimpleNamespace(prepare=prepare)
     token = loop_execution.set(step)
     try:
         batch, uniform = runner.gather_batch_req_state(output, False)
@@ -733,10 +741,8 @@ def test_graph_padding_preserves_actual_token_positions(
     from vllm_rlt.models.inkling2.model import LoopInklingModelState
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
-    runner = object.__new__(LoopModelRunner)
-    runner._prepared_batch = None
+    runner = _make_runner()
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner._decode_pipeline = False
     runner.model = object()
@@ -811,7 +817,7 @@ def test_graph_padding_preserves_actual_token_positions(
     assert inputs.positions.tolist() == [*real_positions, 0]
     assert inputs.input_ids.tolist() == [1] * state.num_tokens + [0]
     runner.req_states.num_computed_tokens_np[-1] -= 1
-    assert runner._input_rows(step, state, 0, allow_drafts=True) is None
+    assert runner._loop_inputs.input_rows(runner, step, state, 0, allow_drafts=True) is None
 
 
 @pytest.mark.parametrize(
@@ -833,13 +839,12 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     pytest.importorskip("vllm")
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
-    runner = object.__new__(LoopModelRunner)
+    runner = _make_runner()
     runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_partition_core_variants=True)
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner.vllm_config = SimpleNamespace(lora_config=None, kv_transfer_config=None)
-    runner._prepared_batch = runner._loop_completion = None
+    runner._loop_completion = None
     runner._loop_states = {}
     runner._draft_states = {}
     runner._prefill_pipeline = prefill_pipeline
@@ -902,9 +907,8 @@ def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch, compact
     pytest.importorskip("vllm")
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
-    runner = object.__new__(LoopModelRunner)
+    runner = _make_runner()
     runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_partition_core_variants=True)
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None, lora_config=None)
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
@@ -1206,7 +1210,6 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
 
     from vllm_rlt.models.inkling2.model import LoopInklingModelState
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
     calls = []
     event_ids = iter(range(2))
@@ -1239,7 +1242,7 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
 
     monkeypatch.setattr(DefaultModelState, "prepare_inputs", prepare_inputs)
     monkeypatch.setattr(GPUModelRunner, "execute_model", execute_model)
-    runner = object.__new__(LoopModelRunner)
+    runner = _make_runner()
     runner.model = object()
     runner.ubatch_runner = None
     runner._early_uva_release = True
@@ -1306,7 +1309,6 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_rlt.worker.loop_execution import PreparedBatch
-    from vllm_rlt.worker.model_runner import LoopModelRunner
 
     def unexpected_slot_computation(*args):
         pytest.fail("the fused input path already prepared the slot mappings")
@@ -1329,10 +1331,10 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
         calls.append(indices)
         return tables
 
-    runner = object.__new__(LoopModelRunner)
+    runner = _make_runner()
     runner.block_tables = SimpleNamespace(gather_block_tables=gather, slot_mappings=slots)
     runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed))
-    runner._prepared_batch = PreparedBatch((), None, batch, decode_slots_prepared=True)
+    runner._loop_inputs.prepared = PreparedBatch((), None, batch, decode_slots_prepared=True)
 
     attention = runner.prepare_attn(batch)
     assert attention[0] is tables
