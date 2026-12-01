@@ -5,7 +5,8 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 
-from vllm_rlt.models.inkling2.packed_core import _attend, _attention_metadata
+from vllm_rlt.models.inkling2.compact_core import _attend
+from vllm_rlt.models.inkling2.metadata import use_attention_metadata
 from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
 
 
@@ -136,7 +137,7 @@ class PackedCoreGraphInputs:
         core = model.loop_core
         stack, blocks = self.stack, self.prelude_blocks
         inputs = self.initial
-        with _attention_metadata(self.conv_metadata):
+        with use_attention_metadata(self.conv_metadata):
             for i in core:
                 layer = model.layers[i]
                 norm = layer.attn_norm

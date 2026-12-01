@@ -1,0 +1,115 @@
+"""Adapt vLLM attention metadata for Inkling capture, replay, and short convolution."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from types import MethodType
+from typing import TYPE_CHECKING, Any
+
+from vllm.config import CUDAGraphMode
+from vllm.forward_context import get_forward_context
+from vllm.models.inkling.nvidia.sconv_swa_attn import (
+    InklingSconvMetadata,
+    InklingSconvMetadataBuilder,
+)
+from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
+from vllm.utils.math_utils import cdiv
+from vllm.utils.platform_utils import num_compute_units
+
+from vllm_rlt.worker.loop_execution import loop_execution
+
+if TYPE_CHECKING:
+    from vllm.models.inkling2.nvidia.attention import Inkling2Attention
+    from vllm.v1.attention.backend import AttentionMetadataBuilder, CommonAttentionMetadata
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+    from vllm.v1.worker.utils import AttentionGroup
+
+sconv_sequence_metadata: ContextVar[dict[tuple[int, int, int], InklingSconvMetadata] | None] = (
+    ContextVar("rlt_sconv_sequence_metadata", default=None)
+)
+
+
+def _share_sconv_sequence_metadata(builder: AttentionMetadataBuilder) -> None:
+    if type(builder) is not InklingSconvMetadataBuilder or getattr(
+        builder, "_rlt_shared_sequence", False
+    ):
+        return
+    native = builder.build
+
+    def build(
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> InklingSconvMetadata:
+        common = common_attn_metadata
+        cache = sconv_sequence_metadata.get()
+        if cache is None:
+            return native(common_prefix_len, common, fast_build)
+        key = (id(common.query_start_loc), common.num_reqs, common.slot_mapping.shape[0])
+        source = cache.get(key)
+        if source is not None:
+            return InklingSconvMetadata(
+                block_table=common.block_table_tensor,
+                slot_mapping=common.slot_mapping,
+                seq_idx=source.seq_idx,
+                query_start=source.query_start,
+            )
+        result = native(common_prefix_len, common, fast_build)
+        cache[key] = result
+        return result
+
+    builder.build = build
+    builder._rlt_shared_sequence = True
+
+
+def configure_metadata_builders(group: AttentionGroup) -> None:
+    for builder in group.metadata_builders:
+        if type(builder) is Inkling2AttentionMetadataBuilder:
+            # Inkling's relative attention never reads FlashAttention's FA3
+            # schedule. Its size can differ between FULL capture and replay.
+            builder.aot_schedule = False
+        else:
+            _share_sconv_sequence_metadata(builder)
+
+
+def bind_uniform_decode_plan(layer: Inkling2Attention) -> None:
+    native = layer._plan_decode
+
+    def plan(
+        self: Inkling2Attention, metadata: FlashAttentionMetadata, tokens: int
+    ) -> tuple[int, int, int]:
+        requests, decode_tokens, splits = native(metadata, tokens)
+        step = loop_execution.get()
+        warming_full = (
+            step is not None
+            and step.graphs is not None
+            and step.graphs.warming_up
+            and not any(span.prefill for span in step.ordered)
+        )
+        if (
+            step is not None
+            and splits
+            and requests
+            and decode_tokens == tokens
+            and metadata.max_query_len == 1
+            and (warming_full or get_forward_context().cudagraph_runtime_mode is CUDAGraphMode.FULL)
+        ):
+            work_per_split = requests * self.num_kv_heads
+            splits = min(splits, cdiv(2 * num_compute_units(), work_per_split))
+        return requests, decode_tokens, splits
+
+    if not layer.is_local:
+        layer._plan_decode = MethodType(plan, layer)
+
+
+@contextmanager
+def use_attention_metadata(metadata: dict[str, Any]) -> Iterator[None]:
+    context = get_forward_context()
+    previous = context.attn_metadata
+    context.attn_metadata = metadata
+    try:
+        yield
+    finally:
+        context.attn_metadata = previous

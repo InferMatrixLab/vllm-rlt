@@ -133,7 +133,8 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
 
 def test_prefill_coda_keeps_the_exact_suffix_of_the_worker_state():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration, _InklingState
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling2.state import _InklingState
     from vllm_rlt.worker.loop_execution import LoopExecution
 
     stack = torch.arange(16).reshape(2, 8, 1)
@@ -323,11 +324,8 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling2.model import (
-        LoopInklingModelState,
-        _InklingBatchState,
-        _InklingState,
-    )
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
+    from vllm_rlt.models.inkling2.state import _InklingBatchState, _InklingState
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     calls = []
@@ -738,7 +736,7 @@ def test_graph_padding_preserves_actual_token_positions(
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling2.model import LoopInklingModelState
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -1044,11 +1042,8 @@ def test_live_core_routes_reuse_kernel_across_batch_shapes():
 
 def test_mixed_core_retains_owned_rows_from_a_decode_slot():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling2.model import (
-        LoopInklingForConditionalGeneration,
-        _InklingState,
-        _InklingStateSlot,
-    )
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling2.state import _InklingState, _InklingStateSlot
 
     rows = torch.arange(12).reshape(3, 4, 1)
     backing = _InklingState(rows, rows[0], rows[:1], rows[1:2], 0, 2)
@@ -1086,7 +1081,7 @@ def test_mixed_core_retains_owned_rows_from_a_decode_slot():
 )
 def test_decode_state_slots_gather_by_mrv2_order_and_preserve_live_positions(device):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling2.model import _InklingDecodeStatePool, _InklingState
+    from vllm_rlt.models.inkling2.state import _InklingDecodeStatePool, _InklingState
 
     source = torch.tensor([10, 20], device=device, dtype=torch.bfloat16)
     source = source.reshape(1, 2, 1).expand(4, 2, 1)
@@ -1120,8 +1115,9 @@ def test_decode_state_slots_gather_by_mrv2_order_and_preserve_live_positions(dev
 def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(monkeypatch):
     pytest.importorskip("vllm")
     from vllm_rlt.models.inkling2 import model as inkling_plugin
+    from vllm_rlt.models.inkling2.state import _InklingDecodeStatePool, _InklingState
 
-    state_cls = inkling_plugin._InklingState
+    state_cls = _InklingState
     scheduler_state = {}
     slots = (2, 0, 3, 1)
     spans = (
@@ -1155,7 +1151,7 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
         state.bank = state.stack[1:2].clone()
         state.num_blocks = 0
 
-    pool = inkling_plugin._InklingDecodeStatePool(4)
+    pool = _InklingDecodeStatePool(4)
     adapter = SimpleNamespace(_continue_core=continue_core)
     inkling_plugin.LoopInklingForConditionalGeneration._store_packed_decode(
         adapter,
@@ -1208,7 +1204,7 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling2.model import LoopInklingModelState
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     calls = []
@@ -1278,7 +1274,8 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
 )
 def test_routed_state_reuse_requires_the_complete_frame_in_order(rows, physical_tokens, reuse):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration, _InklingState
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling2.state import _InklingState
 
     stack = torch.arange(16).reshape(2, 8, 1)
     frame = _InklingState(stack, stack[0], stack[:1], None, 0, 0)
@@ -1349,7 +1346,7 @@ def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monk
     from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.inkling2.model import LoopInklingModelState
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
 
     relative = object.__new__(Inkling2AttentionMetadataBuilder)
     relative.aot_schedule = True
@@ -1376,9 +1373,9 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
         InklingSconvMetadataBuilder,
     )
 
-    from vllm_rlt.models.inkling2.model import (
-        _sconv_sequence_metadata,
+    from vllm_rlt.models.inkling2.metadata import (
         _share_sconv_sequence_metadata,
+        sconv_sequence_metadata,
     )
 
     calls = []
@@ -1411,13 +1408,13 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     first_group, next_group = make_batch(offsets, 2), make_batch(offsets, 3)
     other_layout = make_batch(torch.tensor([0, 3, 6]), 4)
 
-    handle = _sconv_sequence_metadata.set({})
+    handle = sconv_sequence_metadata.set({})
     try:
         native = first.build(0, first_group)
         shared = second.build(0, next_group)
         separate = second.build(0, other_layout)
     finally:
-        _sconv_sequence_metadata.reset(handle)
+        sconv_sequence_metadata.reset(handle)
 
     assert calls == [first_group, other_layout]
     assert shared.seq_idx is native.seq_idx

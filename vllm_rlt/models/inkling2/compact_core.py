@@ -1,260 +1,39 @@
-"""Execute shared Inkling CORE weights for spans at different depths."""
+"""Execute Inkling CORE with compact variants or a packed KV layout."""
 
-from collections import defaultdict
-from contextlib import contextmanager
+from __future__ import annotations
+
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from itertools import groupby
 from operator import attrgetter
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
-from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.forward_context import get_forward_context
-from vllm.models.inkling2.nvidia.lora import add_linear_lora
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 from vllm.utils.torch_utils import async_tensor_h2d
 
+from vllm_rlt.models.inkling2.metadata import use_attention_metadata
 from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
 
+if TYPE_CHECKING:
+    from vllm.models.inkling2.nvidia.loop import Inkling2LoopModel
 
-@dataclass
-class _CoreGroup:
-    depth: int
-    final: bool
-    proposal: bool
-    rows: torch.Tensor
-    metadata: dict
-    inputs: torch.Tensor
-    bank: torch.Tensor | None
-
-
-def _group_metadata(metadata, rows, size, ranges):
-    active = torch.zeros(size, device=rows.device, dtype=torch.bool)
-    active.index_fill_(0, rows, True)
-    by_metadata = {}
-    grouped = {}
-    for name, value in metadata.items():
-        if id(value) not in by_metadata:
-            slots = value.slot_mapping
-            updates = {"slot_mapping": slots.masked_fill(~active, -1)}
-            if hasattr(value, "query_start"):
-                conv_starts = value.query_start.clone()
-                for start, end in ranges:
-                    conv_starts[start:end].fill_(start)
-                updates["query_start"] = conv_starts
-            by_metadata[id(value)] = replace(value, **updates)
-        grouped[name] = by_metadata[id(value)]
-    return grouped
-
-
-@contextmanager
-def _attention_metadata(metadata):
-    context = get_forward_context()
-    previous = context.attn_metadata
-    context.attn_metadata = metadata
-    try:
-        yield
-    finally:
-        context.attn_metadata = previous
-
-
-def _gather_rows(values, groups, size):
-    first = values[0]
-    result = first.new_empty((*first.shape[:-2], size, first.shape[-1]))
-    for group, value in zip(groups, values, strict=True):
-        result.index_copy_(-2, group.rows, value)
-    return result
-
-
-def _run_mixed_layer(model, i, positions, tau, stack, blocks, groups):
-    layer = model.layers[i]
-    size = positions.numel()
-    partial = stack[blocks]
-    messages = [
-        attn_res(
-            group.bank[:1],
-            group.bank[1],
-            None,
-            model.message_queries[i - model.loop_core.start],
-            None,
-            0.0,
-            True,
-        )
-        if group.bank is not None
-        else None
-        for group in groups
-    ]
-    norm = layer.attn_norm
-    weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
-    attn_inputs = [
-        group.inputs.expand(3, -1, -1)
-        if message is None
-        else layer.blend(
-            slice(0, 3), group.inputs.expand(3, -1, -1), message[:3], weights, norm.eps
-        )
-        for group, message in zip(groups, messages, strict=True)
-    ]
-    xq, xk, xv = _gather_rows(attn_inputs, groups, size)
-    attn = layer.attn
-    q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
-    k_dynamic = attn.k_sconv.dynamic_taps(xk)
-    v_dynamic = attn.v_sconv.dynamic_taps(xv)
-    attn_result = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
-    scratch = torch.empty_like(attn_result)
-    for group in groups:
-        with _attention_metadata(group.metadata):
-            attn._attention(
-                positions,
-                q,
-                r,
-                gate,
-                sinks,
-                k,
-                v,
-                k_dynamic,
-                v_dynamic,
-                None if layer.is_local else tau,
-                scratch,
-                group.depth,
-            )
-        attn_result.index_copy_(0, group.rows, scratch.index_select(0, group.rows))
-    projected = linear(attn_result, attn.wo_ud.weight)
-    add_linear_lora(attn.wo_ud, projected, attn_result)
-    projected = tensor_model_parallel_all_reduce(projected)
-
-    first = i % model.block_size == 0
-    attn_out = torch.empty_like(partial)
-    scratch = torch.empty_like(partial)
-    mlp_inputs = []
-    for group, message in zip(groups, messages, strict=True):
-        with _attention_metadata(group.metadata):
-            mixed = layer.attn_sconv.conv_mix(
-                projected,
-                positions,
-                scratch,
-                stack[: blocks + first],
-                None if first else partial,
-                model.attn_res.mlp_queries[i],
-                layer.mlp_norm if message is None else None,
-                owner=layer.conv_states[group.depth],
-            )
-        attn_out.index_copy_(0, group.rows, scratch.index_select(0, group.rows))
-        mixed = mixed.index_select(1, group.rows)
-        if message is not None:
-            norm = layer.mlp_norm
-            mixed = layer.blend(slice(3, 4), mixed, message[3:], norm.weight, norm.eps)
-        mlp_inputs.append(mixed)
-    mlp_out = layer.mlp(_gather_rows(mlp_inputs, groups, size)[0])
-
-    next_blocks = blocks + first
-    next_partial = torch.empty_like(partial)
-    for group in groups:
-        following = i + 1
-        following_depth = group.depth
-        if following == model.loop_core.stop:
-            if group.final or group.proposal:
-                following_depth = 0
-            else:
-                following = model.loop_core.start
-                following_depth += 1
-        query = model.attn_res.attn_queries[following - 1]
-        next_norm = None if following_depth else model.layers[following].attn_norm
-        with _attention_metadata(group.metadata):
-            mixed = layer.mlp_sconv.conv_mix(
-                mlp_out,
-                positions,
-                scratch,
-                stack[:next_blocks],
-                None,
-                query,
-                next_norm,
-                addend=attn_out,
-                residual=None if first else partial,
-                owner=layer.conv_states[group.depth],
-            )
-        next_partial.index_copy_(0, group.rows, scratch.index_select(0, group.rows))
-        group.inputs = mixed.index_select(1, group.rows)
-    stack[next_blocks].copy_(next_partial)
-    return next_blocks
-
-
-def execute_mixed_core(adapter, step, positions, tau):
-    model = adapter.model
-    metadata = get_forward_context().attn_metadata
-    assert isinstance(metadata, dict)
-    groups_by_key = defaultdict(list)
-    states = []
-    offset = 0
-    for span in step.ordered:
-        state = step.state[span.request_id].pop(span.token_start)
-        end = offset + span.token_count
-        key = (span.depth, span.last_core, span.propose_draft)
-        groups_by_key[key].append((span, state, offset, end))
-        states.append(state)
-        offset = end
-    assert offset == positions.numel()
-    stack = torch.cat([state.stack for state in states], dim=1)
-    blocks = states[0].num_blocks
-    groups = []
-    for key, spans in groups_by_key.items():
-        ranges = [(start, end) for _, _, start, end in spans]
-        row_ids = [row for start, end in ranges for row in range(start, end)]
-        rows = torch.as_tensor(row_ids, device=positions.device)
-        state = type(states[0]).concatenate([state for _, state, _, _ in spans])
-        groups.append(
-            _CoreGroup(
-                *key,
-                rows,
-                _group_metadata(metadata, rows, offset, ranges),
-                state.inputs,
-                state.bank,
-            )
-        )
-
-    for i in model.loop_core:
-        blocks = _run_mixed_layer(model, i, positions, tau, stack, blocks, groups)
-
-    for spans, group in zip(groups_by_key.values(), groups, strict=True):
-        group_offset = 0
-        for span, state, start, end in spans:
-            group_end = group_offset + span.token_count
-            state.stack = stack[:, start:end].clone()
-            state.num_blocks = blocks
-            state.inputs = group.inputs[:, group_offset:group_end].contiguous()
-            if group.final:
-                state.bank = None
-            else:
-                if group.proposal:
-                    step.draft_state.setdefault(span.request_id, {})[span.token_start] = state.rows(
-                        0, span.token_count
-                    )
-                state.bank = state.stack[state.prelude_blocks + 1 : blocks + 1].clone()
-                state.num_blocks = state.prelude_blocks
-                state.stack[state.num_blocks].copy_(state.prelude)
-                state.inputs = attn_res(
-                    state.stack[: state.num_blocks],
-                    state.prelude,
-                    None,
-                    model.attn_res.attn_queries[model.loop_core.start - 1],
-                    None,
-                    0.0,
-                    True,
-                )
-            step.state[span.request_id][span.token_start] = state
-            group_offset = group_end
-    return stack[blocks]
+    from vllm_rlt.core.loop import LoopSpan
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling2.state import _InklingState
+    from vllm_rlt.worker.loop_execution import LoopExecution
 
 
 @dataclass
 class _CompactCoreGroup:
     depth: int
     final: bool
-    spans: tuple
+    spans: tuple[LoopSpan, ...]
     rows: slice
-    metadata: dict
-    state: object
+    metadata: dict[str, Any]
+    state: _InklingState
 
 
 @dataclass
@@ -379,7 +158,7 @@ def _attend(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic):
     if isinstance(execution, _PackedCoreExecution):
         live = execution.positions.numel()
         attn, metadata = execution.metadata[i - model.loop_core.start]
-        with _attention_metadata(metadata):
+        with use_attention_metadata(metadata):
             attn._attention(
                 execution.positions,
                 q[:live],
@@ -397,7 +176,7 @@ def _attend(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic):
         return
     for group in execution.groups:
         rows = group.rows
-        with _attention_metadata(group.metadata):
+        with use_attention_metadata(group.metadata):
             layer.attn._attention(
                 execution.positions[rows],
                 q[rows],
@@ -430,7 +209,7 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
         live = execution.positions.numel()
         attn, metadata = execution.metadata[i - model.loop_core.start]
         norm = layer.mlp_norm
-        with _attention_metadata(metadata):
+        with use_attention_metadata(metadata):
             mixed = layer.attn_sconv.conv_mix(
                 projected[:live],
                 execution.positions,
@@ -466,7 +245,7 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
     assert execution.messages is not None
     for group, message in zip(execution.groups, execution.messages, strict=True):
         rows = group.rows
-        with _attention_metadata(group.metadata):
+        with use_attention_metadata(group.metadata):
             mixed = layer.attn_sconv.conv_mix(
                 projected[rows],
                 execution.positions[rows],
@@ -499,7 +278,7 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
         following = i + 1
         last_layer = following == model.loop_core.stop
         attn, metadata = execution.metadata[i - model.loop_core.start]
-        with _attention_metadata(metadata):
+        with use_attention_metadata(metadata):
             inputs = layer.mlp_sconv.conv_mix(
                 mlp_out[: execution.positions.numel()],
                 execution.positions,
@@ -528,7 +307,7 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
                 following = model.loop_core.start
         query = model.attn_res.attn_queries[following - 1]
         next_norm = None if following_depth else model.layers[following].attn_norm
-        with _attention_metadata(group.metadata):
+        with use_attention_metadata(group.metadata):
             group.state.inputs = layer.mlp_sconv.conv_mix(
                 mlp_out[rows],
                 execution.positions[rows],
@@ -546,7 +325,9 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
         _prepare_qkv(model, i + 1, qkv)
 
 
-def run_compact_layers(model, qkv_inputs, mlp_inputs):
+def run_compact_layers(
+    model: Inkling2LoopModel, qkv_inputs: torch.Tensor, mlp_inputs: torch.Tensor
+) -> torch.Tensor:
     # The graph is keyed only by row width. Depth-specific KV and continuation
     # routing read the current execution inside the breakable graph callbacks.
     _start_compact_layers(model, qkv_inputs)
@@ -583,7 +364,12 @@ def _run_compact_core(model, step, positions, execution):
         _compact_core_execution.reset(token)
 
 
-def _execute_packed_core(adapter, step, positions, tau):
+def _execute_packed_core(
+    adapter: LoopInklingForConditionalGeneration,
+    step: LoopExecution,
+    positions: torch.Tensor,
+    tau: torch.Tensor | None,
+) -> torch.Tensor:
     pool = adapter._decode_pool_for(step)
     # The packed inputs are copied before any of the request slots are written.
     states = adapter._pop_core_states(step, step.ordered, copy_slots=pool is None)
@@ -646,7 +432,12 @@ def _execute_packed_core(adapter, step, positions, tau):
     return stack[execution.blocks]
 
 
-def execute_compact_core(adapter, step, positions, tau):
+def execute_compact_core(
+    adapter: LoopInklingForConditionalGeneration,
+    step: LoopExecution,
+    positions: torch.Tensor,
+    tau: torch.Tensor | None,
+) -> torch.Tensor:
     """Run shared CORE weights, using one packed attention and convolution when supported."""
     if step.packed_core:
         return _execute_packed_core(adapter, step, positions, tau)

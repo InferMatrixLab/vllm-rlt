@@ -538,7 +538,7 @@ class LoopCudaGraphs:
         return True
 
     def _warm_compact_core(self, runner, tokens):
-        from vllm_rlt.models.inkling2.packed_core import run_compact_layers
+        from vllm_rlt.models.inkling2.compact_core import run_compact_layers
 
         model = runner.get_model().model
         prototype = model.layers[model.loop_core.start].attn_norm.weight
