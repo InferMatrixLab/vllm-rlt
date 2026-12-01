@@ -150,9 +150,13 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     packed = compact or (prefill_pipeline and has_prefill)
 
     def submit(output):
-        assert loop_execution.get().spans == output.spans
-        assert loop_execution.get().compact_core is packed
-        merged.append(loop_execution.get().merged_core)
+        step = loop_execution.get()
+        assert step.spans == output.spans
+        assert step.compact_core is packed
+        if not step.compact_core:
+            assert len({(span.depth, span.propose_draft) for span in step.spans}) == 1
+            assert step.merged_core == (len({span.last_core for span in step.spans}) > 1)
+        merged.append(step.merged_core)
         submissions.append(output)
 
     monkeypatch.setattr(runner, "_submit_forward", submit)
@@ -242,7 +246,7 @@ def test_packed_core_inputs_blend_dtypes_and_zero_capture_padding():
     pytest.importorskip("vllm")
     from vllm.models.inkling2.nvidia.ops.norm import rms_norm
 
-    from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
+    from vllm_rlt.models.inkling2.state import pack_core_inputs
 
     width, hidden = 5, 1024
     first = torch.randn((1, 2, hidden), device="cuda")

@@ -15,7 +15,7 @@ from vllm.models.inkling2.nvidia.ops.linear import linear
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_rlt.models.inkling2.metadata import use_attention_metadata
-from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
+from vllm_rlt.models.inkling2.state import pack_core_inputs
 
 if TYPE_CHECKING:
     from vllm.models.inkling2.nvidia.loop import Inkling2LoopModel

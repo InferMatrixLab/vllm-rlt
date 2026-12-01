@@ -34,7 +34,7 @@ def test_prefill_coda_keeps_the_exact_suffix_of_the_worker_state():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
 def test_live_core_routes_reuse_kernel_across_batch_shapes():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling2.state_routing import CoreRoutes, _route_live_rows, route_live_rows
+    from vllm_rlt.models.inkling2.state import CoreRoutes, _route_live_rows, route_live_rows
 
     hidden = 2304
     generator = torch.Generator(device="cuda").manual_seed(413)

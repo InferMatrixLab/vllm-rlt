@@ -18,15 +18,16 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.inkling2.compact_core import execute_compact_core
 from vllm_rlt.models.inkling2.metadata import bind_uniform_decode_plan
-from vllm_rlt.models.inkling2.mixed_core import execute_mixed_core
 from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
 from vllm_rlt.models.inkling2.state import (
+    CoreRoutes,
     _InklingBatchState,
     _InklingDecodeStatePool,
     _InklingState,
     _InklingStateSlot,
+    prepare_routes,
+    route_live_rows,
 )
-from vllm_rlt.models.inkling2.state_routing import CoreRoutes, prepare_routes, route_live_rows
 from vllm_rlt.models.inkling_state_io import gather_state_rows
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
@@ -89,16 +90,6 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         tau = None if identity_scale else model._log_scaling_tau(positions)
         if step.compact_core:
             return execute_compact_core(self, step, positions, tau)
-        if (
-            step.op is LoopOp.CORE
-            and not step.merged_core
-            and not step.merged_block_l1
-            and len(
-                {(span.depth, span.last_core, span.propose_draft) for span in step.ordered_spans}
-            )
-            > 1
-        ):
-            return execute_mixed_core(self, step, positions, tau)
         plan = [(False, False)] * 2
         workspace = model.allreduce_workspace
         if workspace is not None and conv_metadata(model.layers[0].conv_state) is not None:
