@@ -67,7 +67,9 @@ def slerp_norm(residual: torch.Tensor, update: torch.Tensor, weight: torch.Tenso
 
 
 def slerp_alpha(residual, update, alpha, alpha_scale):
-    return slerp_norm(residual, update, (alpha.float() * alpha_scale).abs())
+    from vllm_rlt.kernels.dory_triton import slerp_alpha_triton
+
+    return slerp_alpha_triton(residual, update, alpha, alpha_scale)
 
 
 @dataclass(frozen=True)
@@ -460,8 +462,11 @@ class DorySublayer(nn.Module):
     ) -> torch.Tensor:
         if self.is_attention:
             update = self.mixer(hidden, position_ids, batch, cache)
-            return slerp_alpha(hidden, update, self.attn_alpha, self.alpha_scale)
-        return slerp_alpha(hidden, self.mixer(hidden), self.mlp_alpha, self.alpha_scale)
+            alpha = self.attn_alpha
+        else:
+            update = self.mixer(hidden)
+            alpha = self.mlp_alpha
+        return slerp_alpha(hidden, update, alpha, self.alpha_scale)
 
 
 class DoryBackbone(nn.Module):

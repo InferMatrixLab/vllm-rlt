@@ -15,7 +15,9 @@ from vllm_rlt.attention import create_backend
 from vllm_rlt.core.kv_cache_manager import KVCacheManager
 from vllm_rlt.core.memory import plan_cache
 from vllm_rlt.engine.llm_engine import LLMEngine
+from vllm_rlt.kernels.dory_triton import slerp_alpha_triton
 from vllm_rlt.models import DoryForCausalLM
+from vllm_rlt.models.dory import slerp_alpha
 
 pytestmark = pytest.mark.gpu
 
@@ -49,6 +51,48 @@ def test_dory_mlp_triton_activation_matches_torch(dtype):
         actual = mlp(hidden)
 
     tolerance = (2e-5, 2e-6) if dtype == torch.float32 else (2e-3, 2e-4)
+    torch.testing.assert_close(actual, expected, rtol=tolerance[0], atol=tolerance[1])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(3, 37), (2, 3, 2560)])
+@pytest.mark.parametrize("strided", [False, True])
+def test_slerp_alpha_triton_matches_eager(dtype, shape, strided):
+    torch.manual_seed(74)
+    hidden = shape[-1]
+    if strided:
+        residual_storage = torch.randn((*shape[:-1], hidden * 2), device=DEVICE, dtype=dtype)
+        update_storage = torch.randn_like(residual_storage)
+        residual = residual_storage[..., ::2]
+        update = update_storage[..., 1::2]
+        alpha = torch.randn((hidden * 2,), device=DEVICE, dtype=dtype)[::2]
+    else:
+        residual = torch.randn(shape, device=DEVICE, dtype=dtype)
+        update = torch.randn_like(residual)
+        alpha = torch.randn((hidden,), device=DEVICE, dtype=dtype)
+
+    alpha_scale = 0.05 / 0.0177
+    with torch.inference_mode():
+        expected = slerp_alpha(residual, update, alpha, alpha_scale)
+        actual = slerp_alpha_triton(residual, update, alpha, alpha_scale)
+
+    tolerance = (1e-6, 1e-7) if dtype == torch.float32 else (1e-3, 1e-3)
+    torch.testing.assert_close(actual, expected, rtol=tolerance[0], atol=tolerance[1])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_slerp_alpha_triton_preserves_transposed_output_layout(dtype):
+    torch.manual_seed(75)
+    residual = torch.randn((2560, 3), device=DEVICE, dtype=dtype).transpose(0, 1)
+    update = torch.randn((2560, 3), device=DEVICE, dtype=dtype).transpose(0, 1)
+    alpha = torch.randn((5120,), device=DEVICE, dtype=dtype)[::2]
+    alpha_scale = 0.05 / 0.0177
+    with torch.inference_mode():
+        expected = slerp_alpha(residual, update, alpha, alpha_scale)
+        actual = slerp_alpha_triton(residual, update, alpha, alpha_scale)
+
+    assert actual.stride() == expected.stride()
+    tolerance = (1e-6, 1e-7) if dtype == torch.float32 else (1e-3, 1e-3)
     torch.testing.assert_close(actual, expected, rtol=tolerance[0], atol=tolerance[1])
 
 
