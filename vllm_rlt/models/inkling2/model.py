@@ -311,8 +311,13 @@ class _InklingState:
     def select_rows(self, indices, padded_tokens=None):
         return _InklingState(
             *gather_state_rows(
-                self.stack, self.prelude, self.inputs, self.bank, indices,
-                self.num_blocks + 1, padded_tokens,
+                self.stack,
+                self.prelude,
+                self.inputs,
+                self.bank,
+                indices,
+                self.num_blocks + 1,
+                padded_tokens,
             ),
             self.prelude_blocks,
             self.num_blocks,
@@ -420,7 +425,8 @@ class _InklingDecodeStatePool:
         store_state_rows(
             (target.stack, target.prelude, target.inputs, target.bank),
             (source.stack, source.prelude, source.inputs, source.bank),
-            indices, source.num_blocks + 1,
+            indices,
+            source.num_blocks + 1,
         )
 
 
@@ -582,7 +588,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             verify_block = not span.prefill and span.token_count > 1
             handoff_to_coda = (
                 (step.graphs is not None and not verify_block)
-                or final or proposal or step.merged_core
+                or final
+                or proposal
+                or step.merged_core
             )
             blocks, inputs = self._execute_layers(
                 step,
@@ -713,9 +721,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             zero_storage = self._state_padding = {}
         return _InklingState.concatenate(
             [
-                item.rows(copy=len(states) == 1)
-                if isinstance(item, _InklingStateSlot)
-                else item
+                item.rows(copy=len(states) == 1) if isinstance(item, _InklingStateSlot) else item
                 for item in states
             ],
             step.padded_tokens,
@@ -757,7 +763,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             if not terminal:
                 previous = (
                     torch.cat([states[index].inputs for index in indices], dim=1)
-                    if reuse_inputs else None
+                    if reuse_inputs
+                    else None
                 )
                 self._continue_core(source, previous)
             pool.store(
@@ -860,7 +867,12 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             source_inputs = inputs if final else state.inputs if state.bank is not None else None
             child = _InklingState(
                 *gather_state_rows(
-                    state.stack, state.prelude, source_inputs, None, rows, blocks + 1,
+                    state.stack,
+                    state.prelude,
+                    source_inputs,
+                    None,
+                    rows,
+                    blocks + 1,
                 ),
                 state.prelude_blocks,
                 blocks,

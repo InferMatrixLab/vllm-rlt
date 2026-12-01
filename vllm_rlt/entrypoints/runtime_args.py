@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import SCHEDULER_POLICIES, LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
@@ -36,11 +36,20 @@ def add_runtime_args(parser: ArgumentParser) -> None:
         type=int,
         help="Maximum drafts per block. Default: one candidate.",
     )
+    group.add_argument("--rlt-scheduler-policy", choices=SCHEDULER_POLICIES)
+    group.add_argument("--rlt-v1-aging-steps", type=int, help="Nonempty dispatches before aging.")
 
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
-    for flag in (*_BOOL_OPTIONS, "prefill-chunk-size", "prefill-window", "speculative-tokens"):
+    for flag in (
+        *_BOOL_OPTIONS,
+        "prefill-chunk-size",
+        "prefill-window",
+        "speculative-tokens",
+        "scheduler-policy",
+        "v1-aging-steps",
+    ):
         key = "rlt_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:
