@@ -32,7 +32,6 @@ def scheduler_factory():
         prefill_window=None,
         policy="fcfs",
         split_prefill_coda=False,
-        merge_decode_core=False,
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
@@ -85,7 +84,6 @@ def scheduler_factory():
             "prefill_window": prefill_window,
             "decode_pipeline": pipeline,
             "async_prefill_lookahead": prefill_lookahead,
-            "merge_decode_core": merge_decode_core,
             "split_prefill_coda": split_prefill_coda,
             **(runtime_overrides or {}),
         }

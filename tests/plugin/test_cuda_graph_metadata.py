@@ -188,7 +188,9 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     assert runner._loop_input_builder.prepared_batch.keep_model_state is not explicit_positions
     stack = torch.arange(10).view(1, 10, 1)
     packed = _InklingBatchState(
-        _InklingState(stack, stack[0], stack, None, 0, 0), old_spans, state_store
+        _InklingState(stack, stack[0].clone(), stack.clone(), None, 0, 0, uses_graph_stack=True),
+        old_spans,
+        state_store,
     )
     if not explicit_positions:
         runner._loop_input_builder.prepared_batch.packed_state = packed

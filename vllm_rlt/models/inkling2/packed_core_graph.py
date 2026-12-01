@@ -2,10 +2,13 @@
 
 import torch
 from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
-from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
-from vllm.models.inkling2.nvidia.ops.linear import linear
 
-from vllm_rlt.models.inkling2.compact_core import _run_core_attention
+from vllm_rlt.models.inkling2.compact_core import (
+    finish_packed_layer,
+    prepare_packed_mlp,
+    prepare_packed_qkv,
+    project_core_attention,
+)
 from vllm_rlt.models.inkling2.metadata import use_attention_metadata
 from vllm_rlt.models.inkling2.state import pack_core_inputs
 
@@ -140,77 +143,50 @@ class PackedCoreGraphBuffers:
         with use_attention_metadata(self.conv_metadata):
             for i in core:
                 layer = model.layers[i]
-                norm = layer.attn_norm
-                weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
-                messages = attn_res(
-                    self.bank[:1],
-                    self.bank[1],
-                    None,
-                    model.message_queries[i - core.start],
-                    None,
-                    0.0,
-                    True,
-                )
-                mixed = layer.blend(
-                    slice(0, 3), inputs.expand(3, -1, -1), messages[:3], weights, norm.eps
-                )
-                pack_core_inputs(
+                messages = prepare_packed_qkv(
+                    model,
+                    i,
                     self.qkv,
                     inputs,
-                    mixed,
+                    inputs,
+                    self.bank,
                     self.routes,
                     self.width,
-                    norm,
                     normalize_first=i != core.start,
                     first_is_full=True,
                 )
-                xq, xk, xv = self.qkv.unbind()
-                attn = layer.attn
-                q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
-                k_dynamic = attn.k_sconv.dynamic_taps(xk)
-                v_dynamic = attn.v_sconv.dynamic_taps(xv)
-                out = torch.empty_like(gate, dtype=q.dtype)
-                _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
-                projected = linear(out, attn.wo_ud.weight)
-
+                projected = project_core_attention(
+                    model, i, self.qkv, memory_format=torch.preserve_format
+                )
+                owner = self.conv_owners[i - core.start]
                 first = i % model.block_size == 0
                 partial = stack[blocks]
-                attn_out = torch.empty_like(partial)
-                owner = self.conv_owners[i - core.start]
-                mlp_inputs = layer.attn_sconv.conv_mix(
+                attention = torch.empty_like(partial)
+                prepare_packed_mlp(
+                    model,
+                    i,
                     projected,
+                    self.mlp,
                     self.positions,
-                    attn_out,
                     stack[: blocks + first],
                     None if first else partial,
-                    model.attn_res.mlp_queries[i],
-                    None,
-                    owner=owner,
-                )
-                norm = layer.mlp_norm
-                mixed = layer.blend(slice(3, 4), mlp_inputs, messages[3:], norm.weight, norm.eps)
-                pack_core_inputs(
-                    self.mlp,
-                    mlp_inputs,
-                    mixed,
+                    attention,
+                    owner,
+                    messages,
                     self.routes,
-                    self.width,
-                    norm,
-                    normalize_first=True,
-                    first_is_full=True,
                 )
-                blocks += first
-                inputs = layer.mlp_sconv.conv_mix(
+                next_blocks = blocks + first
+                inputs = finish_packed_layer(
+                    model,
+                    i,
                     layer.mlp(self.mlp[0]),
                     self.positions,
-                    stack[blocks],
-                    stack[:blocks],
-                    None,
-                    model.attn_res.attn_queries[i],
-                    model.layers[core.stop].attn_norm if i + 1 == core.stop else None,
-                    addend=attn_out,
-                    residual=None if first else partial,
-                    owner=owner,
+                    stack,
+                    next_blocks,
+                    attention,
+                    None if first else partial,
+                    owner,
                 )
+                blocks = next_blocks
         self.coda.copy_(inputs)
         return self.coda

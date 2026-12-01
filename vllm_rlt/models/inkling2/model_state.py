@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.ubatch_utils import UBatchSlice, _slice_input_batch
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_rlt.core.loop_types import LoopLayout
+from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
 from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
 from vllm_rlt.models.inkling2.metadata import configure_metadata_builders, sconv_sequence_metadata
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -167,7 +168,7 @@ class LoopInklingModelState(DefaultModelState):
             self._compact_core_attn_groups = groups_by_depth
 
         req_start = token_start = 0
-        metadata = []
+        core_groups = []
         for (depth, terminal), variant_spans in groupby(
             step.ordered_spans, attrgetter("depth", "last_core")
         ):
@@ -183,18 +184,17 @@ class LoopInklingModelState(DefaultModelState):
                 input_batch.seq_lens.new_empty(len(spans)),
             )
             batch.max_query_len = max(span.token_count for span in spans)
-            metadata.append(
-                super().prepare_attn(
-                    batch,
-                    CUDAGraphMode.NONE,
-                    tuple(table[requests] for table in block_tables),
-                    slot_mappings[:, tokens],
-                    groups_by_depth[depth],
-                    kv_cache_config,
-                    ubatch_idx=int(terminal),
-                )
+            metadata = super().prepare_attn(
+                batch,
+                CUDAGraphMode.NONE,
+                tuple(table[requests] for table in block_tables),
+                slot_mappings[:, tokens],
+                groups_by_depth[depth],
+                kv_cache_config,
+                ubatch_idx=int(terminal),
             )
+            core_groups.append(CompactCoreGroup(depth, terminal, spans, tokens, metadata))
             req_start, token_start = req_end, token_end
-        step.core_group_metadata = tuple(metadata)
+        step.core_groups = tuple(core_groups)
         # Only the per-group metadata is consumed by this CORE execution.
         return {}

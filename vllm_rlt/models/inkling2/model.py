@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
@@ -15,16 +14,14 @@ from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.sconv import conv_metadata
 from vllm.utils.torch_utils import async_tensor_h2d
 
-from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.inkling2.compact_core import execute_compact_core
 from vllm_rlt.models.inkling2.metadata import bind_uniform_decode_plan
 from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
 from vllm_rlt.models.inkling2.state import (
     CoreRoutes,
     _InklingBatchState,
-    _InklingDecodeStatePool,
     _InklingState,
-    _InklingStateSlot,
     gather_state_rows,
     prepare_routes,
     route_live_rows,
@@ -33,8 +30,6 @@ from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_ex
 
 if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
-
-    from vllm_rlt.models.inkling2.compact_core import _PackedCoreExecution
 
 _coda_tail_padding: ContextVar[torch.Tensor | None] = ContextVar(
     "rlt_coda_tail_padding", default=None
@@ -198,9 +193,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         final = step.ordered_spans[0].last_core
         proposal = step.merged_block_l1 or step.ordered_spans[0].propose_draft
         conv = (
-            conv_metadata(model.layers[core.start].conv_states[depth])
-            if step.merged_core and not step.decode_slot_capacity
-            else None
+            conv_metadata(model.layers[core.start].conv_states[depth]) if step.merged_core else None
         )
         if conv is not None:
             routes = prepare_routes(step.ordered_spans, positions.device)
@@ -264,53 +257,16 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         self, step: LoopExecution, state: _InklingState, prepared: PreparedBatch | None
     ) -> None:
         if prepared is None:
-            self._store_state_rows(step, state, step.ordered_spans)
-        else:
-            if step.cudagraph_manager is not None and (
-                step.op is LoopOp.PRELUDE or step.ordered_spans[0].last_core
-            ):
-                # These outputs can alias a replay buffer that the next use of the graph overwrites.
-                state.inputs = state.inputs.clone()
-            pool = self._get_decode_state_pool(step)
-            if pool is None:
-                prepared.packed_state = _InklingBatchState(
-                    state, step.ordered_spans, step.states_by_request, move_rows=True
-                )
-            else:
-                prepared.packed_state = _InklingBatchState(
-                    state,
-                    step.ordered_spans,
-                    step.states_by_request,
-                    pool,
-                    tuple(row[1] for row in prepared.row_keys),
-                    prepared.input_batch.idx_mapping,
-                )
-
-    @staticmethod
-    def _store_span_state(step: LoopExecution, span: LoopSpan, state: _InklingState) -> None:
-        step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
-
-    def _store_state_rows(
-        self,
-        step: LoopExecution,
-        state: _InklingState,
-        spans: tuple[LoopSpan, ...],
-        *,
-        copy: bool = True,
-        keep_frame: bool = False,
-    ) -> None:
-        state.store_rows(spans, step.states_by_request, copy=copy, keep_frame=keep_frame)
-
-    @staticmethod
-    def _pop_core_states(
-        step: LoopExecution, spans: tuple[LoopSpan, ...], *, copy_slots: bool = True
-    ) -> list[_InklingState]:
-        states = [step.states_by_request[span.request_id].pop(span.token_start) for span in spans]
-        # Mixed CORE can retain an input row after the decode slot is reused.
-        return [
-            state.get_row_state(copy=copy_slots) if isinstance(state, _InklingStateSlot) else state
-            for state in states
-        ]
+            state.store_rows(step.ordered_spans, step.states_by_request)
+            return
+        if step.cudagraph_manager is not None and (
+            step.op is LoopOp.PRELUDE or step.ordered_spans[0].last_core
+        ):
+            # These outputs can alias a replay buffer that the next use of the graph overwrites.
+            state.inputs = state.inputs.clone()
+        prepared.packed_state = _InklingBatchState(
+            state, step.ordered_spans, step.states_by_request
+        )
 
     def _pop_batch_state(self, step: LoopExecution) -> _InklingState:
         states = []
@@ -329,7 +285,6 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 positions[span.token_end] = state.slice_rows(span.token_count, end, copy=False)
                 state = state.slice_rows(0, span.token_count, copy=False)
             states.append(state)
-        prepared = step.prepared_batch
         first = states[0]
         if isinstance(first, _InklingState) and first.frame is not None:
             frame = first.frame
@@ -349,85 +304,10 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                 else:
                     if offset == frame.live_tokens:
                         return frame
-        if (
-            isinstance(first, _InklingStateSlot)
-            and prepared is not None
-            and all(
-                isinstance(item, _InklingStateSlot)
-                and item.state is first.state
-                and item.index == row[1]
-                for item, row in zip(states, prepared.row_keys, strict=True)
-            )
-        ):
-            return first.state.select_rows(
-                prepared.input_batch.idx_mapping, step.num_tokens_after_padding
-            )
         zero_storage = getattr(self, "_state_padding_buffers", None)
         if step.num_tokens_after_padding is not None and zero_storage is None:
             zero_storage = self._state_padding_buffers = {}
-        return _InklingState.concatenate(
-            [
-                item.get_row_state(copy=len(states) == 1)
-                if isinstance(item, _InklingStateSlot)
-                else item
-                for item in states
-            ],
-            step.num_tokens_after_padding,
-            zero_storage,
-        )
-
-    def _get_decode_state_pool(self, step: LoopExecution) -> _InklingDecodeStatePool | None:
-        if not step.decode_slot_capacity or step.prepared_batch is None:
-            return None
-        pool = getattr(self, "_decode_state_pool", None)
-        if pool is None:
-            pool = self._decode_state_pool = _InklingDecodeStatePool(step.decode_slot_capacity)
-        return pool
-
-    def _store_packed_decode(
-        self,
-        step: LoopExecution,
-        pool: _InklingDecodeStatePool,
-        states: list[_InklingState],
-        execution: _PackedCoreExecution,
-    ) -> None:
-        prepared = step.prepared_batch
-        assert prepared is not None
-        routed = defaultdict(list)
-        for index, (span, state) in enumerate(zip(step.ordered_spans, states, strict=True)):
-            routed[span.last_core, not span.last_core and state.bank is not None].append(index)
-        order = async_tensor_h2d(
-            [index for indices in routed.values() for index in indices],
-            device=execution.stack.device,
-            dtype=torch.long,
-        )
-        offset = 0
-        for (terminal, reuse_inputs), indices in routed.items():
-            end = offset + len(indices)
-            rows = order[offset:end]
-            offset = end
-            source = _InklingState(
-                execution.stack.index_select(1, rows),
-                torch.cat([states[index].prelude for index in indices], dim=0),
-                execution.coda_inputs.index_select(1, rows) if terminal else None,
-                None,
-                states[0].prelude_blocks,
-                execution.num_blocks,
-            )
-            if not terminal:
-                previous = (
-                    torch.cat([states[index].inputs for index in indices], dim=1)
-                    if reuse_inputs
-                    else None
-                )
-                self._prepare_next_core_state(source, previous)
-            pool.store(
-                source,
-                tuple(step.ordered_spans[index] for index in indices),
-                step.states_by_request,
-                tuple(prepared.row_keys[index][1] for index in indices),
-                prepared.input_batch.idx_mapping.index_select(0, rows),
-            )
+        return _InklingState.concatenate(states, step.num_tokens_after_padding, zero_storage)
 
     def _prepare_next_core_state(
         self, state: _InklingState, prelude_dests: torch.Tensor | None = None
@@ -521,8 +401,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             continuing.inputs = torch.nn.functional.pad(
                 continuing.inputs, (0, 0, 0, continue_width - continuing_rows)
             )
-        self._store_state_rows(step, continuing, routes.spans[0], copy=False, keep_frame=True)
-        self._store_state_rows(step, terminal, routes.spans[1], copy=False)
+        continuing.store_rows(routes.spans[0], step.states_by_request, copy=False, keep_frame=True)
+        terminal.store_rows(routes.spans[1], step.states_by_request, copy=False)
 
     def _store_merged_core(
         self,
@@ -534,7 +414,6 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     ) -> None:
         # The last layer writes the same stack for both routes. Its Coda mix is
         # consumed by terminal rows; continuing rows re-mix the Prelude stack.
-        pool = self._get_decode_state_pool(step)
         for final, (indices, rows) in zip((False, True), routes, strict=True):
             spans = tuple(step.ordered_spans[i] for i in indices)
             source_inputs = inputs if final else state.inputs if state.bank is not None else None
@@ -552,18 +431,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             )
             if not final:
                 self._prepare_next_core_state(child, child.inputs)
-            if pool is None:
-                self._store_state_rows(step, child, spans, copy=False)
-            else:
-                prepared = step.prepared_batch
-                assert prepared is not None
-                pool.store(
-                    child,
-                    spans,
-                    step.states_by_request,
-                    (prepared.row_keys[i][1] for i in indices),
-                    prepared.input_batch.idx_mapping.index_select(0, rows),
-                )
+            child.store_rows(spans, step.states_by_request, copy=False)
 
     def _coda_mlp_padding(
         self, step: LoopExecution, positions: torch.Tensor

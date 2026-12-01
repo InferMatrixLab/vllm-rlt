@@ -272,7 +272,7 @@ def test_ready_decode_prelude_can_refill_partial_core(scheduler_factory):
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_next_core_batch_can_use_newly_ready_rows(scheduler_factory, async_scheduling):
-    scheduler = scheduler_factory(async_scheduling, runtime_overrides={"mixed_core": True})
+    scheduler = scheduler_factory(async_scheduling)
     for name, loops in zip("abcd", (1, 2, 3, 3), strict=True):
         scheduler.add_request(request(name, loops=loops))
     for _ in range(5):
@@ -318,7 +318,7 @@ def test_coda_never_waits_for_an_outstanding_core(scheduler_factory):
 
 
 def test_pure_decode_core_packs_ready_rows_from_multiple_depths(scheduler_factory):
-    scheduler = scheduler_factory(runtime_overrides={"mixed_core": True})
+    scheduler = scheduler_factory()
     for name in "abc":
         scheduler.add_request(request(name))
     for _ in range(5):

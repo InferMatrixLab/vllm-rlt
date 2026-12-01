@@ -67,21 +67,6 @@ class _InklingState:
         if keep_frame:
             self.live_tokens = start
 
-    def select_rows(self, indices: torch.Tensor, padded_tokens: int | None = None) -> _InklingState:
-        return _InklingState(
-            *gather_state_rows(
-                self.stack,
-                self.prelude,
-                self.inputs,
-                self.bank,
-                indices,
-                self.num_blocks + 1,
-                padded_tokens,
-            ),
-            self.prelude_blocks,
-            self.num_blocks,
-        )
-
     @classmethod
     def concatenate(
         cls,
@@ -133,107 +118,22 @@ class _InklingState:
 
 
 @dataclass(slots=True)
-class _InklingStateSlot:
-    state: _InklingState
-    index: int
-
-    def get_row_state(self, *, copy: bool = True) -> _InklingState:
-        return self.state.slice_rows(self.index, self.index + 1, copy=copy)
-
-
-DecodeStateLayout = tuple[int, int, int, torch.dtype, tuple[int, torch.dtype] | None]
-SlotOwners = dict[int, tuple[str, int]]
-
-
-class _InklingDecodeStatePool:
-    """Own decode rows at MRv2 request slots for each intermediate state layout."""
-
-    def __init__(self, capacity: int) -> None:
-        self.capacity = capacity
-        self.layouts: dict[DecodeStateLayout, tuple[_InklingState, SlotOwners]] = {}
-
-    def store(
-        self,
-        source: _InklingState,
-        spans: tuple[LoopSpan, ...],
-        store: LoopStateStore,
-        slots: Iterable[int],
-        indices: torch.Tensor,
-    ) -> None:
-        layout = (
-            source.prelude_blocks,
-            source.num_blocks,
-            source.inputs.shape[0],
-            source.inputs.dtype,
-            None if source.bank is None else (source.bank.shape[0], source.bank.dtype),
-        )
-        entry = self.layouts.get(layout)
-        if entry is None:
-            target = _InklingState(
-                source.stack.new_empty(
-                    (source.stack.shape[0], self.capacity, source.stack.shape[2])
-                ),
-                source.prelude.new_empty((self.capacity, source.prelude.shape[1])),
-                source.inputs.new_empty(
-                    (source.inputs.shape[0], self.capacity, source.inputs.shape[2])
-                ),
-                None
-                if source.bank is None
-                else source.bank.new_empty(
-                    (source.bank.shape[0], self.capacity, source.bank.shape[2])
-                ),
-                source.prelude_blocks,
-                source.num_blocks,
-            )
-            owners: SlotOwners = {}
-            entry = target, owners
-            self.layouts[layout] = entry
-        target, owners = entry
-        for span, slot in zip(spans, slots, strict=True):
-            key = (span.request_id, span.token_start)
-            old = owners.get(slot)
-            if old is not None and old != key:
-                positions = store.get(old[0], {})
-                existing = positions.get(old[1])
-                if isinstance(existing, _InklingStateSlot) and existing.state is target:
-                    # An older position can still be live with an async lookahead.
-                    positions[old[1]] = target.slice_rows(slot, slot + 1)
-            owners[slot] = key
-            store.setdefault(span.request_id, {})[span.token_start] = _InklingStateSlot(
-                target, slot
-            )
-        store_state_rows(
-            (target.stack, target.prelude, target.inputs, target.bank),
-            (source.stack, source.prelude, source.inputs, source.bank),
-            indices,
-            source.num_blocks + 1,
-        )
-
-
-@dataclass(slots=True)
 class _InklingBatchState:
     state: _InklingState
     spans: tuple[LoopSpan, ...]
     store: LoopStateStore
-    pool: _InklingDecodeStatePool | None = None
-    slots: tuple[int, ...] = ()
-    indices: torch.Tensor | None = None
-    move_rows: bool = False
 
     @torch.inference_mode()
     def unpack(self) -> None:
-        # Use the physical order of the preceding op and exclude padding rows.
-        if self.pool is None:
-            if self.move_rows and self.state.uses_graph_stack:
-                stack = torch.empty_like(self.state.stack)
-                live = self.state.num_blocks + 1
-                stack[:live].copy_(self.state.stack[:live])
-                self.state.stack = stack
-                self.state.uses_graph_stack = False
-            self.state.store_rows(self.spans, self.store, copy=not self.move_rows)
-        else:
-            assert self.indices is not None
-            self.pool.store(self.state, self.spans, self.store, self.slots, self.indices)
+        # Keep the live stack before replay can overwrite it. Store views in
+        # physical batch order, excluding padding rows.
+        if self.state.uses_graph_stack:
+            stack = torch.empty_like(self.state.stack)
+            live = self.state.num_blocks + 1
+            stack[:live].copy_(self.state.stack[:live])
+            self.state.stack = stack
+            self.state.uses_graph_stack = False
+        self.state.store_rows(self.spans, self.store, copy=False)
 
 
 @triton.jit(
@@ -509,7 +409,6 @@ def _move_decode_state(
     blocks: tl.constexpr,
     queries: tl.constexpr,
     bank_blocks: tl.constexpr,
-    scatter: tl.constexpr,
     tile: tl.constexpr,
 ):
     field = tl.program_id(1)
@@ -518,12 +417,8 @@ def _move_decode_state(
     column = offset % hidden
     live = row < live_rows
     index = tl.load(Indices + row, live, other=0)
-    if scatter:
-        src_row, dst_row = row, index
-        write = live
-    else:
-        src_row, dst_row = index, row
-        write = row < width
+    src_row, dst_row = index, row
+    write = row < width
 
     if field < blocks:
         _move_field(
@@ -595,7 +490,7 @@ def _strides(tensor):
     return tensor.stride(0), tensor.stride(1)
 
 
-def _launch(source, target, indices, blocks, width, *, scatter):
+def _launch(source, target, indices, blocks, width):
     stack, _, inputs, bank = source
     queries = 0 if inputs is None else inputs.shape[0]
     bank_blocks = 0 if bank is None else bank.shape[0]
@@ -616,7 +511,6 @@ def _launch(source, target, indices, blocks, width, *, scatter):
         blocks,
         queries,
         bank_blocks,
-        scatter,
         tile,
     )
 
@@ -644,7 +538,7 @@ def gather_state_rows(
             else tensor.new_empty((*tensor.shape[:-2], width, tensor.shape[-1]))
             for tensor in source
         )
-        _launch(source, target, indices, blocks, width, scatter=False)
+        _launch(source, target, indices, blocks, width)
         return target  # type: ignore[return-value]
 
     def gather(tensor):
@@ -654,19 +548,3 @@ def gather_state_rows(
         return torch.nn.functional.pad(rows, (0, 0, 0, width - live)) if width > live else rows
 
     return tuple(gather(tensor) for tensor in source)  # type: ignore[return-value]
-
-
-def store_state_rows(target, source, indices, blocks):
-    """Write all live state fields to the request slots in one launch."""
-    live = indices.numel()
-    if live and _can_fuse((*source, *target), indices):
-        _launch(source, target, indices, blocks, live, scatter=True)
-        return
-
-    stack, prelude, inputs, bank = source
-    dst_stack, dst_prelude, dst_inputs, dst_bank = target
-    dst_stack[:blocks].index_copy_(1, indices, stack[:blocks, :live])
-    dst_prelude.index_copy_(0, indices, prelude[:live])
-    dst_inputs.index_copy_(1, indices, inputs[:, :live])
-    if dst_bank is not None:
-        dst_bank.index_copy_(1, indices, bank[:, :live])

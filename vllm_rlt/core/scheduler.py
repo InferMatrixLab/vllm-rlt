@@ -28,7 +28,6 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
-    supports_cross_depth_decode,
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
@@ -117,7 +116,7 @@ class LoopScheduler(SchedulerInterface):
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
-        self._cross_depth_decode = supports_cross_depth_decode(vllm_config, options)
+        self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self._mixed_prefill_core
         if self.decode_pipeline and (
             not self.self_speculation

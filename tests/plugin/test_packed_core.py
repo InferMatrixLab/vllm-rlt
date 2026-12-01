@@ -107,21 +107,13 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
         loop_execution.reset(token)
 
 
+@pytest.mark.parametrize("has_prefill", (False, True))
 @pytest.mark.parametrize(
-    ("has_prefill", "merge", "compact", "merge_prefill", "prefill_pipeline"),
-    (
-        (False, False, False, False, False),
-        (True, True, False, False, False),
-        (False, True, False, False, False),
-        (False, True, True, False, False),
-        (True, True, True, False, False),
-        (True, True, False, True, False),
-        (False, True, False, False, True),
-        (True, True, False, True, True),
-    ),
+    ("prefill_pipeline", "supports_layout"),
+    [(False, True), (True, False), (True, True)],
 )
-def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
-    monkeypatch, has_prefill, merge, compact, merge_prefill, prefill_pipeline
+def test_cross_depth_core_keeps_one_logical_receipt(
+    monkeypatch, has_prefill, prefill_pipeline, supports_layout
 ):
     pytest.importorskip("vllm")
     from vllm_rlt.core.output import LoopSchedulerOutput
@@ -136,23 +128,19 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     runner._draft_states = {}
     runner._prefill_pipeline = prefill_pipeline
     runner._decode_pipeline = runner._trace_steps = False
-    runner._mixed_core = runner._packed_prefill = True
-    runner._compact_mixed_core = compact
-    runner._merge_decode_core = merge
-    runner._merge_prefill_core = merge_prefill
-    runner._decode_state_slots = False
+    monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: supports_layout)
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.fast_prefill = None
     runner.dcp_size = 1
     runner._loop_cudagraph_manager = None  # Partition even in eager mode.
     submissions = []
     merged = []
-    packed = compact or (prefill_pipeline and has_prefill)
+    compact = prefill_pipeline and supports_layout
 
     def submit(output):
         step = loop_execution.get()
         assert step.spans == output.spans
-        assert step.compact_core is packed
+        assert step.compact_core is compact
         if not step.compact_core:
             assert len({(span.depth, span.propose_draft) for span in step.spans}) == 1
             assert step.merged_core == (len({span.last_core for span in step.spans}) > 1)
@@ -175,17 +163,14 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     runner.execute_model(output)
 
     groups = [tuple(step.num_scheduled_tokens) for step in submissions]
-    if packed:
+    if compact:
         assert groups == [tuple(dict.fromkeys(span.request_id for span in spans))]
-        assert not any(merged)
-    elif merge_prefill or (merge and not has_prefill):
-        merged_ids = ("a", "b", "d", "e") if has_prefill else ("a", "b", "d")
-        other_chunk = prefill_pipeline and has_prefill
-        assert groups == [merged_ids, ("c", "e") if other_chunk else ("c",)]
-        assert merged == [True, other_chunk]
     else:
-        assert groups == [("a", "d"), ("b", "e") if has_prefill else ("b",), ("c",)]
-        assert not any(merged)
+        expected = [("a", "d"), ("b", "e") if has_prefill else ("b",), ("c",)]
+        if prefill_pipeline and has_prefill:
+            expected.append(("e",))
+        assert groups == expected
+    assert not any(merged)
     assert [step.new_block_ids_to_zero for step in submissions] == (
         [[11]] + [None] * (len(groups) - 1)
     )
@@ -193,8 +178,7 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     assert runner.sample_tokens(None).req_ids == expected_req_ids
 
 
-@pytest.mark.parametrize("compact", (False, True))
-def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch, compact):
+def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch):
     pytest.importorskip("vllm")
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import loop_execution
@@ -205,10 +189,8 @@ def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch, compact
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner._draft_states, runner._loop_states = {}, {}
     runner._pending_loop_output = runner._loop_cudagraph_manager = runner.fast_prefill = None
-    runner._mixed_core = runner._packed_prefill = runner._prefill_pipeline = True
-    runner._merge_decode_core = runner._merge_prefill_core = True
-    runner._decode_state_slots = runner._trace_steps = False
-    runner._compact_mixed_core = compact
+    runner._prefill_pipeline = True
+    runner._trace_steps = False
     monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: True)
     spans = (
         LoopSpan("decode", 24, 1, 1, last_core=True),

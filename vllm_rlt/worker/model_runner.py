@@ -26,7 +26,6 @@ from vllm.v1.worker.workspace import lock_workspace
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
-    supports_cross_depth_decode,
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
@@ -85,10 +84,6 @@ class LoopModelRunner(GPUModelRunner):
             and not options.decode_pipeline
         )
         self._trace_steps = options.trace_steps
-        self._cross_depth_decode = supports_cross_depth_decode(vllm_config, options)
-        self._mixed_core = self._cross_depth_decode
-        self._compact_mixed_core = options.compact_mixed_core
-        self._packed_prefill = options.packed_prefill
         self._decode_pipeline = options.decode_pipeline
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
         if options.speculative_tokens > 1:
@@ -110,16 +105,6 @@ class LoopModelRunner(GPUModelRunner):
                 self.max_num_reqs, torch.int64, self._uva_capacity
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
-        self._merge_decode_core = options.merge_decode_core
-        self._merge_prefill_core = options.merge_prefill_core or self._prefill_pipeline
-        self._decode_state_slots = options.decode_state_slots
-        if (self._mixed_core or self._packed_prefill) and (
-            self.parallel_config.tensor_parallel_size != 1
-            or getattr(self.model_config, "enable_return_routed_experts", False)
-        ):
-            raise ValueError(
-                "RLT CORE packing requires TP=1 with routed-experts reporting disabled"
-            )
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -279,39 +264,29 @@ class LoopModelRunner(GPUModelRunner):
             op is LoopOp.CORE
             and not contains_prefill
             and mixed_depth
-            and getattr(self, "_cross_depth_decode", False)
+            and self._prefill_pipeline
             and all(
                 span.token_count == 1 and not span.check_exit for span in scheduler_output.spans
             )
             and len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
         )
-        compact_core = self._can_use_compact_core(
-            scheduler_output, op, mixed_depth, mixed_prefill, mixed_decode
-        )
-        pack_core = self._mixed_core or (self._packed_prefill and contains_prefill)
-        if (
-            op is LoopOp.CORE
-            and getattr(self.model, "rlt_partition_core_variants", False)
-            and self.vllm_config.kv_transfer_config is None
-        ):
-            # Build real request and attention metadata per variant through MRv2.
-            pack_core = False
-        ordinary_core = (
-            (self._merge_decode_core or self._merge_prefill_core or self._decode_state_slots)
-            and getattr(self.model, "rlt_partition_core_variants", False)
-            and self.parallel_config.tensor_parallel_size == 1
-            and self.vllm_config.kv_transfer_config is None
-            and self.vllm_config.lora_config is None
+        partition_core = getattr(self.model, "rlt_partition_core_variants", False)
+        compact_core = (
+            (mixed_prefill or mixed_decode)
+            and partition_core
+            and self.fast_prefill is None
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and not any(span.block_start is not None for span in scheduler_output.spans)
             and self._supports_input_layout(scheduler_output.spans)
         )
-        ordinary_decode = (
-            ordinary_core
-            and not contains_prefill
-            and all(span.token_count == 1 for span in scheduler_output.spans)
-        )
-        merge_core = op is LoopOp.CORE and (
-            (self._merge_decode_core and ordinary_decode)
-            or (self._merge_prefill_core and ordinary_core and contains_prefill)
+        # Partitioned models build real request and attention metadata per MRv2 variant.
+        pack_core = self._prefill_pipeline and not partition_core
+        merge_core = (
+            op is LoopOp.CORE
+            and contains_prefill
+            and self._prefill_pipeline
+            and partition_core
+            and self._supports_input_layout(scheduler_output.spans)
         )
         if merge_core and mixed_prefill:
             # The same request can appear at several depths with different
@@ -381,8 +356,6 @@ class LoopModelRunner(GPUModelRunner):
                 and merge_core
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
-            if ordinary_decode and self._decode_state_slots:
-                step.decode_slot_capacity = self.max_num_reqs
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
@@ -459,35 +432,6 @@ class LoopModelRunner(GPUModelRunner):
                     for position in positions:
                         states[request_id].pop(position, None)
 
-    def _can_use_compact_core(
-        self,
-        scheduler_output: LoopSchedulerOutput,
-        op: LoopOp,
-        mixed_depth: bool,
-        mixed_prefill: bool,
-        mixed_decode: bool,
-    ) -> bool:
-        # A single depth already shares one KV view, including Prefill/Decode
-        # batches. Only a cross-depth batch needs the packed layout.
-        return (
-            op is LoopOp.CORE
-            and mixed_depth
-            and (mixed_prefill or mixed_decode or (self._mixed_core and self._compact_mixed_core))
-            and getattr(self.model, "rlt_partition_core_variants", False)
-            and self.parallel_config.tensor_parallel_size == 1
-            and self.vllm_config.kv_transfer_config is None
-            and self.vllm_config.lora_config is None
-            and (mixed_prefill or mixed_decode or not self._decode_state_slots)
-            and self.fast_prefill is None
-            and not scheduler_output.scheduled_spec_decode_tokens
-            and not any(span.block_start is not None for span in scheduler_output.spans)
-            and self._supports_input_layout(scheduler_output.spans)
-            and (
-                mixed_prefill
-                or len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
-            )
-        )
-
     def _build_execution_groups(
         self,
         spans: tuple[LoopSpan, ...],
@@ -508,14 +452,12 @@ class LoopModelRunner(GPUModelRunner):
                 key = 0
             elif op is LoopOp.PRELUDE:
                 key = 0
-            elif core_samples and not self._mixed_core:
+            elif core_samples and not self._prefill_pipeline:
                 key = span.request_id
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE and not pack_core:
                 key = span.depth, span.last_core and not merge_core, span.propose_draft
-            elif op is LoopOp.CORE and span.prefill and self._packed_prefill:
-                key = 0
             elif op is LoopOp.CODA and span.draft_coda and span.block_start is not None:
                 key = "block_draft"
             elif op is LoopOp.CODA and span.verifies_block:

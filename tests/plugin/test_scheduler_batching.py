@@ -138,7 +138,6 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(
 @pytest.mark.parametrize(
     "runtime_overrides, shared_kv",
     [
-        ({"mixed_core": False}, False),
         ({"cross_depth_decode": False}, False),
         ({"scheduler_enable_cross_depth": False}, False),
         ({"scheduler_enable_full_core": False}, False),

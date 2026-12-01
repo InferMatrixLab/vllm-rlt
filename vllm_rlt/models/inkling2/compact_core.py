@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 from contextvars import ContextVar
-from dataclasses import dataclass
-from itertools import groupby
-from operator import attrgetter
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -26,19 +24,20 @@ if TYPE_CHECKING:
     from vllm_rlt.worker.loop_execution import LoopExecution
 
 
-@dataclass
-class _CompactCoreGroup:
+@dataclass(slots=True)
+class CompactCoreGroup:
     depth: int
     final: bool
     spans: tuple[LoopSpan, ...]
     rows: slice
     metadata: dict[str, Any]
-    state: _InklingState
+    # The model takes ownership of the span activations when this group executes.
+    state: _InklingState = field(init=False, repr=False)
 
 
 @dataclass
 class _CompactCoreExecution:
-    groups: list[_CompactCoreGroup]
+    groups: tuple[CompactCoreGroup, ...]
     positions: torch.Tensor
     tau: torch.Tensor | None
     stack: torch.Tensor
@@ -63,24 +62,35 @@ class _PackedCoreExecution:
     attention: torch.Tensor | None = None
     coda_inputs: torch.Tensor | None = None
 
-    def select_rows(self, tensor, indices):
-        if indices.shape[0] == self.positions.numel():
-            return tensor
-        return tensor.index_select(-2, indices)
-
 
 _compact_core_execution = ContextVar("compact_core_execution", default=None)
 
 
-def _prepare_packed_qkv(model, i, execution, qkv, inputs=None):
+def _select_later_rows(tensor, rows, width):
+    if rows is None or rows.shape[0] == width:
+        return tensor
+    return tensor.index_select(-2, rows)
+
+
+def prepare_packed_qkv(
+    model,
+    i,
+    qkv,
+    first,
+    later,
+    bank,
+    routes,
+    width,
+    *,
+    normalize_first,
+    first_is_full,
+    later_rows=None,
+):
     layer = model.layers[i]
     norm = layer.attn_norm
-    live = execution.positions.numel()
-    first = execution.first_inputs if inputs is None else inputs
-    mixed = None
-    if execution.later_rows is not None:
-        bank = execution.bank
-        execution.messages = attn_res(
+    messages = mixed = None
+    if bank is not None:
+        messages = attn_res(
             bank[:1],
             bank[1],
             None,
@@ -89,24 +99,35 @@ def _prepare_packed_qkv(model, i, execution, qkv, inputs=None):
             0.0,
             True,
         )
-        later = (
-            execution.later_inputs
-            if inputs is None
-            else execution.select_rows(inputs, execution.later_rows)
-        )
+        later = _select_later_rows(later, later_rows, width)
         weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
-        mixed = layer.blend(
-            slice(0, 3), later.expand(3, -1, -1), execution.messages[:3], weights, norm.eps
-        )
+        mixed = layer.blend(slice(0, 3), later.expand(3, -1, -1), messages[:3], weights, norm.eps)
     pack_core_inputs(
         qkv,
         first,
         mixed,
-        execution.row_routes,
-        live,
+        routes,
+        width,
         norm,
+        normalize_first=normalize_first,
+        first_is_full=first_is_full,
+    )
+    return messages
+
+
+def _prepare_execution_qkv(model, i, execution, qkv, inputs=None):
+    execution.messages = prepare_packed_qkv(
+        model,
+        i,
+        qkv,
+        execution.first_inputs if inputs is None else inputs,
+        execution.later_inputs if inputs is None else inputs,
+        execution.bank,
+        execution.row_routes,
+        execution.positions.numel(),
         normalize_first=inputs is not None,
         first_is_full=inputs is not None,
+        later_rows=execution.later_rows if inputs is not None else None,
     )
 
 
@@ -116,7 +137,7 @@ def _prepare_qkv(model, i, qkv):
         qkv.zero_()
         return
     if isinstance(execution, _PackedCoreExecution):
-        _prepare_packed_qkv(model, i, execution, qkv)
+        _prepare_execution_qkv(model, i, execution, qkv)
         return
     layer = model.layers[i]
     execution.messages = []
@@ -194,6 +215,67 @@ def _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dyn
     out[execution.stack.shape[1] :].zero_()
 
 
+def project_core_attention(model, i, qkv_inputs, *, memory_format=torch.contiguous_format):
+    attn = model.layers[i].attn
+    xq, xk, xv = qkv_inputs.unbind()
+    q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
+    k_dynamic = attn.k_sconv.dynamic_taps(xk)
+    v_dynamic = attn.v_sconv.dynamic_taps(xv)
+    out = torch.empty_like(gate, dtype=q.dtype, memory_format=memory_format)
+    _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
+    return linear(out, attn.wo_ud.weight)
+
+
+def prepare_packed_mlp(
+    model,
+    i,
+    projected,
+    mlp_inputs,
+    positions,
+    residual_stack,
+    residual,
+    attention,
+    conv_owner,
+    messages,
+    routes,
+    later_rows=None,
+):
+    layer = model.layers[i]
+    norm = layer.mlp_norm
+    mixed = layer.attn_sconv.conv_mix(
+        projected,
+        positions,
+        attention,
+        residual_stack,
+        residual,
+        model.attn_res.mlp_queries[i],
+        norm if messages is None else None,
+        owner=conv_owner,
+    )
+    width = positions.numel()
+    later = (
+        layer.blend(
+            slice(3, 4),
+            _select_later_rows(mixed, later_rows, width),
+            messages[3:],
+            norm.weight,
+            norm.eps,
+        )
+        if messages is not None
+        else None
+    )
+    pack_core_inputs(
+        mlp_inputs,
+        mixed,
+        later,
+        routes,
+        width,
+        norm,
+        normalize_first=later is not None,
+        first_is_full=True,
+    )
+
+
 @eager_break_during_capture
 def _prepare_mlp(model, i, projected, mlp_inputs):
     execution = _compact_core_execution.get()
@@ -208,39 +290,21 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
     if isinstance(execution, _PackedCoreExecution):
         live = execution.positions.numel()
         attn, metadata = execution.metadata[i - model.loop_core.start]
-        norm = layer.mlp_norm
         with use_attention_metadata(metadata):
-            mixed = layer.attn_sconv.conv_mix(
+            prepare_packed_mlp(
+                model,
+                i,
                 projected[:live],
+                mlp_inputs.unsqueeze(0),
                 execution.positions,
-                execution.attention,
                 stack[: blocks + first],
                 None if first else partial,
-                model.attn_res.mlp_queries[i],
-                None if execution.later_rows is not None else norm,
-                owner=attn.conv_states[0],
+                execution.attention,
+                attn.conv_states[0],
+                execution.messages,
+                execution.row_routes,
+                execution.later_rows,
             )
-        later_inputs = (
-            layer.blend(
-                slice(3, 4),
-                execution.select_rows(mixed, execution.later_rows),
-                execution.messages[3:],
-                norm.weight,
-                norm.eps,
-            )
-            if execution.later_rows is not None
-            else None
-        )
-        pack_core_inputs(
-            mlp_inputs.unsqueeze(0),
-            mixed,
-            later_inputs,
-            execution.row_routes,
-            live,
-            norm,
-            normalize_first=later_inputs is not None,
-            first_is_full=True,
-        )
         return
     assert execution.messages is not None
     for group, message in zip(execution.groups, execution.messages, strict=True):
@@ -263,6 +327,24 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
     mlp_inputs[stack.shape[1] :].zero_()
 
 
+def finish_packed_layer(
+    model, i, mlp_out, positions, stack, next_blocks, attention, residual, conv_owner
+):
+    following = i + 1
+    return model.layers[i].mlp_sconv.conv_mix(
+        mlp_out,
+        positions,
+        stack[next_blocks],
+        stack[:next_blocks],
+        None,
+        model.attn_res.attn_queries[i],
+        model.layers[following].attn_norm if following == model.loop_core.stop else None,
+        addend=attention,
+        residual=residual,
+        owner=conv_owner,
+    )
+
+
 @eager_break_during_capture
 def _finish_compact_layer(model, i, mlp_out, qkv):
     execution = _compact_core_execution.get()
@@ -279,23 +361,22 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
         last_layer = following == model.loop_core.stop
         attn, metadata = execution.metadata[i - model.loop_core.start]
         with use_attention_metadata(metadata):
-            inputs = layer.mlp_sconv.conv_mix(
+            inputs = finish_packed_layer(
+                model,
+                i,
                 mlp_out[: execution.positions.numel()],
                 execution.positions,
-                stack[next_blocks],
-                stack[:next_blocks],
-                None,
-                model.attn_res.attn_queries[i],
-                model.layers[following].attn_norm if last_layer else None,
-                addend=execution.attention,
-                residual=None if first else partial,
-                owner=attn.conv_states[0],
+                stack,
+                next_blocks,
+                execution.attention,
+                None if first else partial,
+                attn.conv_states[0],
             )
         execution.num_blocks = next_blocks
         if last_layer:
             execution.coda_inputs = inputs
         else:
-            _prepare_packed_qkv(model, following, execution, qkv, inputs)
+            _prepare_execution_qkv(model, following, execution, qkv, inputs)
         return
     for group in execution.groups:
         rows = group.rows
@@ -333,14 +414,7 @@ def run_compact_layers(
     _start_compact_layers(model, qkv_inputs)
     for i in model.loop_core:
         layer = model.layers[i]
-        attn = layer.attn
-        xq, xk, xv = qkv_inputs.unbind()
-        q, r, gate, sinks, k, v = attn._project(xq, xk, xv)
-        k_dynamic = attn.k_sconv.dynamic_taps(xk)
-        v_dynamic = attn.v_sconv.dynamic_taps(xv)
-        out = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
-        _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
-        projected = linear(out, attn.wo_ud.weight)
+        projected = project_core_attention(model, i, qkv_inputs)
         _prepare_mlp(model, i, projected, mlp_inputs)
         _finish_compact_layer(model, i, layer.mlp(mlp_inputs), qkv_inputs)
     return qkv_inputs
@@ -372,9 +446,10 @@ def _execute_packed_core(
     positions: torch.Tensor,
     tau: torch.Tensor | None,
 ) -> torch.Tensor:
-    pool = adapter._get_decode_state_pool(step)
-    # The packed inputs are copied before any of the request slots are written.
-    states = adapter._pop_core_states(step, step.ordered_spans, copy_slots=pool is None)
+    states = [
+        cast("_InklingState", step.states_by_request[span.request_id].pop(span.token_start))
+        for span in step.ordered_spans
+    ]
     first = states[0]
     live = sum(span.token_count for span in step.ordered_spans)
     stack = first.stack.new_empty((first.stack.shape[0], live, first.stack.shape[2]))
@@ -410,9 +485,6 @@ def _execute_packed_core(
         rows[len(later_rows) :],
     )
     _run_compact_core_layers(adapter.model, step, positions, execution)
-    if pool is not None:
-        adapter._store_packed_decode(step, pool, states, execution)
-        return stack[execution.num_blocks]
 
     offset = 0
     for span, state in zip(step.ordered_spans, states, strict=True):
@@ -429,7 +501,7 @@ def _execute_packed_core(
         else:
             previous_inputs = state.inputs if state.bank is not None else None
             adapter._prepare_next_core_state(state, previous_inputs)
-        adapter._store_span_state(step, span, state)
+        step.states_by_request[span.request_id][span.token_start] = state
         offset = end
     return stack[execution.num_blocks]
 
@@ -443,17 +515,13 @@ def execute_compact_core(
     """Run shared CORE weights, using one packed attention and convolution when supported."""
     if step.packed_core:
         return _execute_packed_core(adapter, step, positions, tau)
-    groups = []
-    offset = 0
-    variants = groupby(step.ordered_spans, attrgetter("depth", "last_core"))
-    for ((depth, final), spans), metadata in zip(variants, step.core_group_metadata, strict=True):
-        spans = tuple(spans)
-        states = adapter._pop_core_states(step, spans)
-        state = type(states[0]).concatenate(states)
-        end = offset + sum(span.token_count for span in spans)
-        groups.append(_CompactCoreGroup(depth, final, spans, slice(offset, end), metadata, state))
-        offset = end
-    assert offset == sum(span.token_count for span in step.ordered_spans)
+    groups = step.core_groups
+    for group in groups:
+        states = [
+            cast("_InklingState", step.states_by_request[span.request_id].pop(span.token_start))
+            for span in group.spans
+        ]
+        group.state = type(states[0]).concatenate(states)
     stack = torch.cat([group.state.stack for group in groups], dim=1)
     execution = _CompactCoreExecution(groups, positions, tau, stack, groups[0].state.num_blocks)
     _run_compact_core_layers(adapter.model, step, positions, execution)
@@ -466,5 +534,5 @@ def execute_compact_core(
         state.bank = None
         if not group.final:
             adapter._prepare_next_core_state(state)
-        adapter._store_state_rows(step, state, group.spans, copy=False)
+        state.store_rows(group.spans, step.states_by_request, copy=False)
     return stack[blocks]
