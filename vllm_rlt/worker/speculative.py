@@ -28,7 +28,7 @@ def store_block_drafts(runner: LoopModelRunner, spans: tuple[LoopSpan, ...]) -> 
         dtype=torch.long,
         device=tokens.device,
     )
-    runner._block_tokens[batch.idx_mapping.long(), columns] = tokens
+    runner._block_draft_token_ids[batch.idx_mapping.long(), columns] = tokens
 
 
 def _greedy_block_tokens(runner: LoopModelRunner, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -50,7 +50,7 @@ def verify_speculative_block(runner: LoopModelRunner) -> AsyncOutput:
     lengths = offsets.diff()
     rows = offsets[:-1, None] + columns
     target = target[rows.clamp_max(batch.num_tokens - 1)]
-    drafts = runner._block_tokens[:, : width - 1].index_select(0, batch.idx_mapping)
+    drafts = runner._block_draft_token_ids[:, : width - 1].index_select(0, batch.idx_mapping)
     # Keep the target prefix through the first mismatch, or the bonus row.
     matches = (target[:, :-1] == drafts) & (columns[:-1] < lengths[:, None] - 1)
     sampled = matches.cumprod(dim=1, dtype=torch.int32).sum(dim=1, dtype=torch.int32) + 1
@@ -77,9 +77,9 @@ def mask_draft_samples(step: LoopExecution | None, num_sampled: torch.Tensor) ->
     if (
         step is not None
         and step.op is LoopOp.CODA
-        and any(span.draft_coda for span in step.ordered)
+        and any(span.draft_coda for span in step.ordered_spans)
     ):
-        rows = [i for i, span in enumerate(step.ordered) if span.draft_coda]
+        rows = [i for i, span in enumerate(step.ordered_spans) if span.draft_coda]
         row_ids = torch.as_tensor(rows, device=num_sampled.device)
         step.uncommitted_row_ids = row_ids
         num_sampled = num_sampled.clone()

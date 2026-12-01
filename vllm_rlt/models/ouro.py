@@ -15,7 +15,7 @@ from vllm_rlt.worker.kv_cache_updates import backfill_kv, mask_slot_mapping
 from vllm_rlt.worker.loop_execution import loop_execution
 
 
-class _OuroLayer(LlamaDecoderLayer):
+class _OuroDecoderLayer(LlamaDecoderLayer):
     def __init__(self, vllm_config, prefix):
         super().__init__(vllm_config, prefix)
         config = vllm_config.model_config.hf_config
@@ -41,9 +41,9 @@ class _OuroLayer(LlamaDecoderLayer):
             for depth in range(1, config.total_ut_steps)
         )
 
-    def _project(self, positions, hidden):
+    def _project_qkv(self, positions, hidden_states):
         attention = self.self_attn
-        normalized = self.input_layernorm(hidden)
+        normalized = self.input_layernorm(hidden_states)
         qkv, _ = attention.qkv_proj(normalized)
         query, key, value = qkv.split(
             [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
@@ -51,40 +51,42 @@ class _OuroLayer(LlamaDecoderLayer):
         query, key = attention.rotary_emb(positions, query, key)
         return query, key, value
 
-    def _finish(self, hidden, attention_output):
+    def _apply_attention_output_and_mlp(self, hidden_states, attention_output):
         projected, _ = self.self_attn.o_proj(attention_output)
-        hidden = hidden + self.input_layernorm_2(projected)
-        return hidden + self.post_attention_layernorm_2(
-            self.mlp(self.post_attention_layernorm(hidden))
+        hidden_states = hidden_states + self.input_layernorm_2(projected)
+        return hidden_states + self.post_attention_layernorm_2(
+            self.mlp(self.post_attention_layernorm(hidden_states))
         )
 
-    def _cache(self, depth):
+    def _get_attention_for_depth(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn
 
-    def forward(self, positions, hidden, depth):
-        query, key, value = self._project(positions, hidden)
-        hidden = self._finish(hidden, self._cache(depth)(query, key, value))
-        return hidden, key, value
+    def forward(self, positions, hidden_states, depth):
+        query, key, value = self._project_qkv(positions, hidden_states)
+        hidden_states = self._apply_attention_output_and_mlp(
+            hidden_states, self._get_attention_for_depth(depth)(query, key, value)
+        )
+        return hidden_states, key, value
 
-    def forward_mixed(self, positions, hidden, groups):
-        query, key, value = self._project(positions, hidden)
+    def forward_mixed(self, positions, hidden_states, groups):
+        query, key, value = self._project_qkv(positions, hidden_states)
         attention = torch.empty_like(query)
         context = get_forward_context()
         original = context.slot_mapping
         try:
             for depth, rows, slots in groups:
                 context.slot_mapping = slots
-                output = self._cache(depth)(query, key, value)
+                output = self._get_attention_for_depth(depth)(query, key, value)
                 attention.index_copy_(0, rows, output.index_select(0, rows))
         finally:
             context.slot_mapping = original
-        return self._finish(hidden, attention), key, value
+        return self._apply_attention_output_and_mlp(hidden_states, attention), key, value
 
 
 @dataclass(slots=True)
 class _OuroState:
-    hidden: torch.Tensor
-    remaining: torch.Tensor | None = None
+    hidden_states: torch.Tensor
+    survival_probability: torch.Tensor | None = None
 
 
 class LoopOuroForCausalLM(LlamaForCausalLM):
@@ -98,40 +100,44 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             raise ValueError("rlt_silu_and_mul requires an unquantized Ouro model")
         if getattr(config, "rope_parameters", None) is None:
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
-        super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroLayer)
+        super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
         if step is None:
-            hidden = (
+            hidden_states = (
                 self.model.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
             )
             for depth in range(self.config.total_ut_steps):
-                hidden, _ = self._run_pass(positions, hidden, depth, capture_kv=False)
-            return hidden
+                hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
+            return hidden_states
 
-        if len(step.ordered) > 1:
+        if len(step.ordered_spans) > 1:
             return self._forward_mixed(step, input_ids, positions)
 
-        (span,) = step.ordered
-        states = step.state.setdefault(span.request_id, {})
+        (span,) = step.ordered_spans
+        states = step.states_by_request.setdefault(span.request_id, {})
         state = states.pop(span.token_start, None)
         if state is None:
             state = _OuroState(self.model.embed_input_ids(input_ids))
-        hidden, kv = self._run_pass(
+        hidden_states, kv = self._run_pass(
             positions,
-            state.hidden,
+            state.hidden_states,
             span.depth,
             capture_kv=not span.prefill and span.depth + 1 < self.config.total_ut_steps,
         )
         adaptive_exit = False
         if span.exit_threshold is not None and not span.last_core:
-            hazard = self.model.early_exit_gate(hidden).float().sigmoid().squeeze(-1)
-            remaining = state.remaining
-            state.remaining = (1.0 - hazard) if remaining is None else remaining * (1.0 - hazard)
+            hazard = self.model.early_exit_gate(hidden_states).float().sigmoid().squeeze(-1)
+            survival_probability = state.survival_probability
+            state.survival_probability = (
+                (1.0 - hazard)
+                if survival_probability is None
+                else survival_probability * (1.0 - hazard)
+            )
             adaptive_exit = span.depth + 1 >= span.min_loops and bool(
-                (1.0 - state.remaining >= span.exit_threshold).item()
+                (1.0 - state.survival_probability >= span.exit_threshold).item()
             )
         if adaptive_exit or span.last_core:
             if span.check_exit:
@@ -140,9 +146,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 for cache in layer.pass_caches[span.depth :]:
                     backfill_kv(cache, key, value)
         else:
-            state.hidden = hidden
+            state.hidden_states = hidden_states
             states[span.token_start] = state
-        return hidden
+        return hidden_states
 
     def _forward_mixed(self, step, input_ids, positions):
         ctx = get_forward_context()
@@ -152,9 +158,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         embedded = self.model.embed_input_ids(input_ids)
         states, ranges, by_depth = [], [], defaultdict(list)
         start = 0
-        for span in step.ordered:
+        for span in step.ordered_spans:
             end = start + span.token_count
-            stash = step.state.setdefault(span.request_id, {})
+            stash = step.states_by_request.setdefault(span.request_id, {})
             state = stash.pop(span.token_start, None) or _OuroState(embedded[start:end])
             states.append(state)
             ranges.append((start, end))
@@ -168,29 +174,31 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             return rows, mask_slot_mapping(slots, active)
 
         groups = [(depth, *build_slots(rows)) for depth, rows in by_depth.items()]
-        hidden = torch.cat([state.hidden for state in states])
+        hidden_states = torch.cat([state.hidden_states for state in states])
         kv = []
         for layer in self.model.layers:
-            hidden, key, value = layer.forward_mixed(positions, hidden, groups)
+            hidden_states, key, value = layer.forward_mixed(positions, hidden_states, groups)
             kv.append((key, value))
-        hidden = self.model.norm(hidden)
+        hidden_states = self.model.norm(hidden_states)
 
         checked = [
             (span, state, start)
-            for span, state, (start, _) in zip(step.ordered, states, ranges, strict=True)
+            for span, state, (start, _) in zip(step.ordered_spans, states, ranges, strict=True)
             if span.check_exit and not span.last_core
         ]
         exit_ids = set()
         if checked:
-            hazards = self.model.early_exit_gate(hidden).float().sigmoid().squeeze(-1)
+            hazards = self.model.early_exit_gate(hidden_states).float().sigmoid().squeeze(-1)
             results = []
             for span, state, start in checked:
-                remaining = 1.0 - hazards[start : start + 1]
-                state.remaining = (
-                    remaining if state.remaining is None else state.remaining * remaining
+                pass_survival_probability = 1.0 - hazards[start : start + 1]
+                state.survival_probability = (
+                    pass_survival_probability
+                    if state.survival_probability is None
+                    else state.survival_probability * pass_survival_probability
                 )
                 results.append(
-                    (1.0 - state.remaining >= span.exit_threshold)
+                    (1.0 - state.survival_probability >= span.exit_threshold)
                     & (span.depth + 1 >= span.min_loops)
                 )
             exit_ids.update(
@@ -200,7 +208,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             )
 
         backfill = defaultdict(list)
-        for span, state, (start, end) in zip(step.ordered, states, ranges, strict=True):
+        for span, state, (start, end) in zip(step.ordered_spans, states, ranges, strict=True):
             if span.last_core or span.request_id in exit_ids:
                 if span.check_exit:
                     step.exit_depths[span.request_id] = span.depth
@@ -208,21 +216,21 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     for depth in range(span.depth + 1, self.config.total_ut_steps):
                         backfill[depth].extend(range(start, end))
             else:
-                state.hidden = hidden[start:end].clone()
-                step.state[span.request_id][span.token_start] = state
+                state.hidden_states = hidden_states[start:end].clone()
+                step.states_by_request[span.request_id][span.token_start] = state
         try:
             for depth, row_ids in backfill.items():
                 _, ctx.slot_mapping = build_slots(row_ids)
                 for layer, (key, value) in zip(self.model.layers, kv, strict=True):
-                    backfill_kv(layer._cache(depth), key, value)
+                    backfill_kv(layer._get_attention_for_depth(depth), key, value)
         finally:
             ctx.slot_mapping = slots
-        return hidden
+        return hidden_states
 
-    def _run_pass(self, positions, hidden, depth, *, capture_kv):
+    def _run_pass(self, positions, hidden_states, depth, *, capture_kv):
         kv = []
         for layer in self.model.layers:
-            hidden, key, value = layer(positions, hidden, depth)
+            hidden_states, key, value = layer(positions, hidden_states, depth)
             if capture_kv:
                 kv.append((key, value))
-        return self.model.norm(hidden), kv
+        return self.model.norm(hidden_states), kv

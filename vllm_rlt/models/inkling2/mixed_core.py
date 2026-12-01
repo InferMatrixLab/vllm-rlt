@@ -194,8 +194,8 @@ def execute_mixed_core(
     groups_by_key = defaultdict(list)
     states = []
     offset = 0
-    for span in step.ordered:
-        state = step.state[span.request_id].pop(span.token_start)
+    for span in step.ordered_spans:
+        state = step.states_by_request[span.request_id].pop(span.token_start)
         end = offset + span.token_count
         key = (span.depth, span.last_core, span.propose_draft)
         groups_by_key[key].append((span, state, offset, end))
@@ -234,9 +234,9 @@ def execute_mixed_core(
                 state.bank = None
             else:
                 if group.proposal:
-                    step.draft_state.setdefault(span.request_id, {})[span.token_start] = state.rows(
-                        0, span.token_count
-                    )
+                    step.draft_states_by_request.setdefault(span.request_id, {})[
+                        span.token_start
+                    ] = state.slice_rows(0, span.token_count)
                 state.bank = state.stack[state.prelude_blocks + 1 : blocks + 1].clone()
                 state.num_blocks = state.prelude_blocks
                 state.stack[state.num_blocks].copy_(state.prelude)
@@ -249,6 +249,6 @@ def execute_mixed_core(
                     0.0,
                     True,
                 )
-            step.state[span.request_id][span.token_start] = state
+            step.states_by_request[span.request_id][span.token_start] = state
             group_offset = group_end
     return stack[blocks]

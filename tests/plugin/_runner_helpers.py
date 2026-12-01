@@ -6,5 +6,5 @@ def _make_runner():
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
     runner = object.__new__(LoopModelRunner)
-    runner._loop_inputs = LoopInputBuilder()
+    runner._loop_input_builder = LoopInputBuilder()
     return runner

@@ -323,7 +323,7 @@ class _GraphEntry:
         ) and (not self.borrowed_padding or _same_view(self.padding, padding))
 
 
-class LoopCudaGraphs:
+class LoopCudaGraphManager:
     def __init__(self, config, mode):
         self.config = config
         self.mode = mode
@@ -356,17 +356,19 @@ class LoopCudaGraphs:
         options = LoopRuntimeConfig.from_additional_config(
             getattr(config, "additional_config", None)
         )
-        self.verify_width = options.speculative_tokens + 1
+        self.verify_query_len = options.speculative_tokens + 1
         verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
         self.verify_sizes = (
-            tuple(size for size in self.decode_sizes if size * self.verify_width <= verify_limit)
+            tuple(
+                size for size in self.decode_sizes if size * self.verify_query_len <= verify_limit
+            )
             if options.speculative_tokens > 1 and mode.decode_mode() is CUDAGraphMode.FULL
             else ()
         )
         self.sizes = frozenset(
             self.prefill_sizes
             + self.decode_sizes
-            + tuple(size * self.verify_width for size in self.verify_sizes)
+            + tuple(size * self.verify_query_len for size in self.verify_sizes)
         )
         self.entries = {}
         self.compact_core_graphs = {}
@@ -446,7 +448,7 @@ class LoopCudaGraphs:
                         plan_decode_attention(
                             layer.attn.is_local,
                             size,
-                            self.verify_width,
+                            self.verify_query_len,
                             layer.attn.num_heads,
                             layer.attn.num_kv_heads,
                             layer.attn.rel_extent,
@@ -457,7 +459,7 @@ class LoopCudaGraphs:
                         self._warm_shape(
                             runner,
                             size,
-                            size * self.verify_width,
+                            size * self.verify_query_len,
                             False,
                             verify_targets,
                         )
@@ -465,7 +467,7 @@ class LoopCudaGraphs:
                             verify_sizes.append(size)
                 logger.info(
                     "RLT FULL verify query width=%d request sizes=%s",
-                    self.verify_width,
+                    self.verify_query_len,
                     verify_sizes,
                 )
             logger.info(
@@ -493,7 +495,7 @@ class LoopCudaGraphs:
             return None
         return self.full_decode_sizes[index]
 
-    def padded_verify_size(self, requests):
+    def get_padded_verify_num_reqs(self, requests):
         index = bisect_left(self.full_verify_sizes, requests)
         if index < len(self.full_verify_sizes):
             return self.full_verify_sizes[index]
@@ -518,9 +520,9 @@ class LoopCudaGraphs:
         )
 
     def _warm_packed_core(self, runner, tokens, cache):
-        from vllm_rlt.models.inkling2.packed_core_graph import PackedCoreGraphInputs
+        from vllm_rlt.models.inkling2.packed_core_graph import PackedCoreGraphBuffers
 
-        inputs = PackedCoreGraphInputs(runner, runner.get_model().model, cache, tokens)
+        inputs = PackedCoreGraphBuffers(runner, runner.get_model().model, cache, tokens)
         inputs.warm_initial_inputs()
         graph = self._capture_core_graph(runner, tokens, inputs.forward)
         self.packed_core_graphs[tokens] = graph, inputs
@@ -531,10 +533,10 @@ class LoopCudaGraphs:
         if captured is None:
             return False
         graph, inputs = captured
-        if not inputs.stage(positions, execution):
+        if not inputs.stage_replay_inputs(positions, execution):
             return False
         self._replay_core_graph(tokens, graph)
-        inputs.finish(execution)
+        inputs.copy_replay_outputs(execution)
         return True
 
     def _warm_compact_core(self, runner, tokens):
@@ -666,11 +668,11 @@ class LoopCudaGraphs:
                             for row in rows
                         )
                         step = LoopExecution(op, spans, states, {}, self)
-                        step.context_limit = self.config.model_config.max_model_len
+                        step.max_model_len = self.config.model_config.max_model_len
                         if not prefill and query_len > 1 and mode is CUDAGraphMode.FULL:
-                            step.uniform_decode = True
+                            step.is_uniform_decode = True
                         step.coda_tail_moe = coda_tail_moe
-                        step.ordered = spans
+                        step.ordered_spans = spans
                         context = loop_execution.set(step)
                         try:
                             model(
@@ -688,15 +690,15 @@ class LoopCudaGraphs:
         context = get_forward_context()
         metadata = context.attn_metadata
         prepared = step.prepared_batch
-        uniform_decode = step.uniform_decode
+        uniform_decode = step.is_uniform_decode
         if uniform_decode is None:
             uniform_decode = all(
-                not span.prefill and span.token_count == 1 for span in step.ordered
+                not span.prefill and span.token_count == 1 for span in step.ordered_spans
             )
-        tokens = step.padded_tokens or (
-            prepared.inputs.num_tokens
+        tokens = step.num_tokens_after_padding or (
+            prepared.input_batch.num_tokens
             if prepared is not None
-            else sum(span.token_count for span in step.ordered)
+            else sum(span.token_count for span in step.ordered_spans)
         )
         mode = self.mode.decode_mode() if uniform_decode else self.mode.mixed_mode()
         if mode is CUDAGraphMode.FULL and not uniform_decode:
@@ -707,10 +709,10 @@ class LoopCudaGraphs:
 
         layout = None
         if mode is CUDAGraphMode.FULL:
-            if prepared is not None and prepared.metadata is metadata:
-                if prepared.metadata_layout is None:
-                    prepared.metadata_layout = _metadata_layout(metadata)
-                layout = prepared.metadata_layout
+            if prepared is not None and prepared.attn_metadata is metadata:
+                if prepared.attn_metadata_layout is None:
+                    prepared.attn_metadata_layout = _metadata_layout(metadata)
+                layout = prepared.attn_metadata_layout
             else:
                 layout = _metadata_layout(metadata)
         key = (
@@ -770,7 +772,7 @@ class LoopCudaGraphs:
                     entry.forward(*entry.inputs)
                 current.wait_stream(self.capture_stream)
                 self.entries[key] = entry
-                span = step.ordered[0]
+                span = step.ordered_spans[0]
                 logger.debug(
                     "rlt captured %s %s for %d tokens (depth=%d, terminal=%s)",
                     mode.name,

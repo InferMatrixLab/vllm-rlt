@@ -42,7 +42,7 @@ class _CompactCoreExecution:
     positions: torch.Tensor
     tau: torch.Tensor | None
     stack: torch.Tensor
-    blocks: int
+    num_blocks: int
     messages: list[torch.Tensor | None] | None = None
     attention: torch.Tensor | None = None
 
@@ -53,7 +53,7 @@ class _PackedCoreExecution:
     positions: torch.Tensor
     tau: torch.Tensor | None
     stack: torch.Tensor
-    blocks: int
+    num_blocks: int
     later_rows: torch.Tensor | None
     first_inputs: torch.Tensor | None
     later_inputs: torch.Tensor | None
@@ -63,7 +63,7 @@ class _PackedCoreExecution:
     attention: torch.Tensor | None = None
     coda_inputs: torch.Tensor | None = None
 
-    def rows(self, tensor, indices):
+    def select_rows(self, tensor, indices):
         if indices.shape[0] == self.positions.numel():
             return tensor
         return tensor.index_select(-2, indices)
@@ -92,7 +92,7 @@ def _prepare_packed_qkv(model, i, execution, qkv, inputs=None):
         later = (
             execution.later_inputs
             if inputs is None
-            else execution.rows(inputs, execution.later_rows)
+            else execution.select_rows(inputs, execution.later_rows)
         )
         weights = norm.weight.expand(3, -1) if layer.is_local else norm.weight
         mixed = layer.blend(
@@ -148,7 +148,7 @@ def _start_compact_layers(model, qkv):
 
 
 @eager_break_during_capture
-def _attend(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic):
+def _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic):
     execution = _compact_core_execution.get()
     if execution is None:
         out.zero_()
@@ -202,7 +202,7 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
         return
     layer = model.layers[i]
     first = i % model.block_size == 0
-    stack, blocks = execution.stack, execution.blocks
+    stack, blocks = execution.stack, execution.num_blocks
     partial = stack[blocks]
     execution.attention = torch.empty_like(partial)
     if isinstance(execution, _PackedCoreExecution):
@@ -223,7 +223,7 @@ def _prepare_mlp(model, i, projected, mlp_inputs):
         later_inputs = (
             layer.blend(
                 slice(3, 4),
-                execution.rows(mixed, execution.later_rows),
+                execution.select_rows(mixed, execution.later_rows),
                 execution.messages[3:],
                 norm.weight,
                 norm.eps,
@@ -270,7 +270,7 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
         return
     layer = model.layers[i]
     first = i % model.block_size == 0
-    stack, blocks = execution.stack, execution.blocks
+    stack, blocks = execution.stack, execution.num_blocks
     partial = stack[blocks]
     next_blocks = blocks + first
     assert execution.attention is not None
@@ -291,7 +291,7 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
                 residual=None if first else partial,
                 owner=attn.conv_states[0],
             )
-        execution.blocks = next_blocks
+        execution.num_blocks = next_blocks
         if last_layer:
             execution.coda_inputs = inputs
         else:
@@ -320,7 +320,7 @@ def _finish_compact_layer(model, i, mlp_out, qkv):
                 residual=None if first else partial[rows],
                 owner=layer.conv_states[group.depth],
             )
-    execution.blocks = next_blocks
+    execution.num_blocks = next_blocks
     if i + 1 < model.loop_core.stop:
         _prepare_qkv(model, i + 1, qkv)
 
@@ -339,20 +339,22 @@ def run_compact_layers(
         k_dynamic = attn.k_sconv.dynamic_taps(xk)
         v_dynamic = attn.v_sconv.dynamic_taps(xv)
         out = torch.empty(gate.shape, dtype=q.dtype, device=q.device)
-        _attend(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
+        _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
         projected = linear(out, attn.wo_ud.weight)
         _prepare_mlp(model, i, projected, mlp_inputs)
         _finish_compact_layer(model, i, layer.mlp(mlp_inputs), qkv_inputs)
     return qkv_inputs
 
 
-def _run_compact_core(model, step, positions, execution):
+def _run_compact_core_layers(model, step, positions, execution):
     token = _compact_core_execution.set(execution)
     try:
-        if step.packed_core and step.graphs is not None:
-            if step.graphs.replay_packed_core(positions, execution):
+        if step.packed_core and step.cudagraph_manager is not None:
+            if step.cudagraph_manager.replay_packed_core(positions, execution):
                 return
-        graph = step.graphs is not None and step.graphs.replay_compact_core(positions.numel())
+        graph = step.cudagraph_manager is not None and step.cudagraph_manager.replay_compact_core(
+            positions.numel()
+        )
         if not graph:
             width, hidden = positions.numel(), execution.stack.shape[-1]
             run_compact_layers(
@@ -370,18 +372,18 @@ def _execute_packed_core(
     positions: torch.Tensor,
     tau: torch.Tensor | None,
 ) -> torch.Tensor:
-    pool = adapter._decode_pool_for(step)
+    pool = adapter._get_decode_state_pool(step)
     # The packed inputs are copied before any of the request slots are written.
-    states = adapter._pop_core_states(step, step.ordered, copy_slots=pool is None)
+    states = adapter._pop_core_states(step, step.ordered_spans, copy_slots=pool is None)
     first = states[0]
-    live = sum(span.token_count for span in step.ordered)
+    live = sum(span.token_count for span in step.ordered_spans)
     stack = first.stack.new_empty((first.stack.shape[0], live, first.stack.shape[2]))
     blocks = first.num_blocks + 1
     torch.cat([state.stack[:blocks] for state in states], dim=1, out=stack[:blocks])
     later_rows, row_routes = [], []
     first_inputs, later_inputs, banks = [], [], []
     offset = first_count = 0
-    for span, state in zip(step.ordered, states, strict=True):
+    for span, state in zip(step.ordered_spans, states, strict=True):
         end = offset + span.token_count
         if state.bank is None:
             row_routes.extend(range(-first_count - 1, -first_count - span.token_count - 1, -1))
@@ -407,16 +409,16 @@ def _execute_packed_core(
         torch.cat(banks, dim=1) if banks else None,
         rows[len(later_rows) :],
     )
-    _run_compact_core(adapter.model, step, positions, execution)
+    _run_compact_core_layers(adapter.model, step, positions, execution)
     if pool is not None:
         adapter._store_packed_decode(step, pool, states, execution)
-        return stack[execution.blocks]
+        return stack[execution.num_blocks]
 
     offset = 0
-    for span, state in zip(step.ordered, states, strict=True):
+    for span, state in zip(step.ordered_spans, states, strict=True):
         end = offset + span.token_count
         state.stack = stack[:, offset:end]
-        state.num_blocks = execution.blocks
+        state.num_blocks = execution.num_blocks
         # This row no longer belongs to the shared state from the previous pass.
         state.frame = None
         state.frame_start = 0
@@ -426,10 +428,10 @@ def _execute_packed_core(
             state.inputs = execution.coda_inputs[:, offset:end]
         else:
             previous_inputs = state.inputs if state.bank is not None else None
-            adapter._continue_core(state, previous_inputs)
+            adapter._prepare_next_core_state(state, previous_inputs)
         adapter._store_span_state(step, span, state)
         offset = end
-    return stack[execution.blocks]
+    return stack[execution.num_blocks]
 
 
 def execute_compact_core(
@@ -443,7 +445,7 @@ def execute_compact_core(
         return _execute_packed_core(adapter, step, positions, tau)
     groups = []
     offset = 0
-    variants = groupby(step.ordered, attrgetter("depth", "last_core"))
+    variants = groupby(step.ordered_spans, attrgetter("depth", "last_core"))
     for ((depth, final), spans), metadata in zip(variants, step.core_group_metadata, strict=True):
         spans = tuple(spans)
         states = adapter._pop_core_states(step, spans)
@@ -451,11 +453,11 @@ def execute_compact_core(
         end = offset + sum(span.token_count for span in spans)
         groups.append(_CompactCoreGroup(depth, final, spans, slice(offset, end), metadata, state))
         offset = end
-    assert offset == sum(span.token_count for span in step.ordered)
+    assert offset == sum(span.token_count for span in step.ordered_spans)
     stack = torch.cat([group.state.stack for group in groups], dim=1)
     execution = _CompactCoreExecution(groups, positions, tau, stack, groups[0].state.num_blocks)
-    _run_compact_core(adapter.model, step, positions, execution)
-    blocks = execution.blocks
+    _run_compact_core_layers(adapter.model, step, positions, execution)
+    blocks = execution.num_blocks
 
     for group in groups:
         state = group.state
@@ -463,6 +465,6 @@ def execute_compact_core(
         state.num_blocks = blocks
         state.bank = None
         if not group.final:
-            adapter._continue_core(state)
+            adapter._prepare_next_core_state(state)
         adapter._store_state_rows(step, state, group.spans, copy=False)
     return stack[blocks]

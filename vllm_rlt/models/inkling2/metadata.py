@@ -84,9 +84,9 @@ def bind_uniform_decode_plan(layer: Inkling2Attention) -> None:
         step = loop_execution.get()
         warming_full = (
             step is not None
-            and step.graphs is not None
-            and step.graphs.warming_up
-            and not any(span.prefill for span in step.ordered)
+            and step.cudagraph_manager is not None
+            and step.cudagraph_manager.warming_up
+            and not any(span.prefill for span in step.ordered_spans)
         )
         if (
             step is not None

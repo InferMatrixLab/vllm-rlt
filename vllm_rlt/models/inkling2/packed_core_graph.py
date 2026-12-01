@@ -5,12 +5,12 @@ from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 from vllm.models.inkling2.nvidia.ops.linear import linear
 
-from vllm_rlt.models.inkling2.compact_core import _attend
+from vllm_rlt.models.inkling2.compact_core import _run_core_attention
 from vllm_rlt.models.inkling2.metadata import use_attention_metadata
 from vllm_rlt.models.inkling2.state_routing import pack_core_inputs
 
 
-class PackedCoreGraphInputs:
+class PackedCoreGraphBuffers:
     def __init__(self, runner, model, cache, width):
         self.model = model
         self.width = width
@@ -85,9 +85,9 @@ class PackedCoreGraphInputs:
                 first_is_full=False,
             )
 
-    def stage(self, positions, execution):
+    def stage_replay_inputs(self, positions, execution):
         live = execution.positions.numel()
-        if execution.blocks != self.prelude_blocks or positions.numel() != self.width:
+        if execution.num_blocks != self.prelude_blocks or positions.numel() != self.width:
             return False
         sources = [execution.metadata[i][1][name] for i, name, _ in self.conv_sources]
         if any(
@@ -96,7 +96,7 @@ class PackedCoreGraphInputs:
             for source, (_, _, target) in zip(sources, self.conv_sources, strict=True)
         ):
             return False
-        blocks = execution.blocks + 1
+        blocks = execution.num_blocks + 1
         self.stack[:blocks, :live].copy_(execution.stack[:blocks])
         self.stack[:blocks, live:].zero_()
         self.positions.copy_(positions)
@@ -125,9 +125,9 @@ class PackedCoreGraphInputs:
             target.slot_mapping[live:].fill_(-1)
         return True
 
-    def finish(self, execution):
+    def copy_replay_outputs(self, execution):
         live = execution.positions.numel()
-        execution.blocks = self.completed
+        execution.num_blocks = self.completed
         execution.stack[: self.completed + 1].copy_(self.stack[: self.completed + 1, :live])
         # Decode rows may survive another replay before their CODA consumes them.
         execution.coda_inputs = self.coda[:, :live].clone(memory_format=torch.contiguous_format)
@@ -170,7 +170,7 @@ class PackedCoreGraphInputs:
                 k_dynamic = attn.k_sconv.dynamic_taps(xk)
                 v_dynamic = attn.v_sconv.dynamic_taps(xv)
                 out = torch.empty_like(gate, dtype=q.dtype)
-                _attend(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
+                _run_core_attention(model, i, out, q, r, gate, sinks, k, v, k_dynamic, v_dynamic)
                 projected = linear(out, attn.wo_ud.weight)
 
                 first = i % model.block_size == 0

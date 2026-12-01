@@ -471,7 +471,7 @@ CPU。输入和输出的所有权由两条路径分别管理。
 | `LoopSchedulerOutput` 与 `LoopSpan` | 后继计划发 `op=PRELUDE` 和 `LoopSpan(token_start=p+1, token_count=1, depth=0, prefill=False, sample=False, input_token=None)`。保留原有 `request_id`。普通 decode 的 `input_token=None` 沿用 MRv2 的设备输入来源，调度计划无需携带采样 ID。 |
 | 原生 `CachedRequestData` | 该行 `req_ids` 仍指向已注册的请求，`num_computed_tokens=p+1` 是 **本次 Worker 输入的 CPU 上界**。它根据本次 span 的起点构造，独立于 `LoopRequest.num_computed_tokens`。`new_block_ids` 只携带 `allocate_slots` 返回的各 KV group 增量，`num_output_tokens` 填 CPU 已确认的计数，TP1 的 `new_token_ids` 为空。 |
 | MRv2 Worker 的 `RequestState` | `req_id_to_index[request_id]` 得到持久槽 `s`。`last_sampled_tokens[s, 0]` 保存 `Coda(p)` 生成的真实 ID，`num_computed_tokens.gpu[s]` 由 MRv2 `postprocess_sampled` 推到 `p+1`。`update_requests` 将上面的 CPU 上界写到 `num_computed_tokens_np[s]`。`prepare_pos_seq_lens` 和 `combine_sampled_and_draft_tokens` 读取设备状态，填 `InputBuffers.positions` 和 `input_ids`。 |
-| 原生 `ModelRunnerOutput` 与 `AsyncOutput` | 通过 `req_ids` 对齐 `sampled_token_ids` 和 `logprobs`，原生 D2H stream 和 `copy_event` 驱动输出 Future。中间 Prelude/CORE 继续用 `_loop_completion` 返回 CPU 回执，表示该 op 已入流。它的 `sampled_token_ids` 为空行，EngineCore 仍通过 `sample_tokens` 收取。 |
+| 原生 `ModelRunnerOutput` 与 `AsyncOutput` | 通过 `req_ids` 对齐 `sampled_token_ids` 和 `logprobs`，原生 D2H stream 和 `copy_event` 驱动输出 Future。中间 Prelude/CORE 继续用 `_pending_loop_output` 返回 CPU 回执，表示该 op 已入流。它的 `sampled_token_ids` 为空行，EngineCore 仍通过 `sample_tokens` 收取。 |
 
 示例中若 CPU 前缀终点仍为 `p`，为后继申请的覆盖范围到 `p+2` 独占，
 `allocate_slots` 的 `num_new_tokens` 参数按 `p+2 - request.num_computed_tokens`
@@ -535,7 +535,7 @@ GPU 视图，`idx_mapping`、`logits_indices` 保留同一批准备时生成的�
 
 下一 op 仍走 `execute_model` 和 `gather_batch_req_state` 检查实际批顺序。只有
 `rows`、`input_epoch`、`batch_desc` 都相同，并且当前 op 的通用输入语义相同，才在
-Runner 的 `prepare_inputs`、`prepare_attn` 钩子复用上述对象。`LoopExecution.ordered`
+Runner 的 `prepare_inputs`、`prepare_attn` 钩子复用上述对象。`LoopExecution.ordered_spans`
 每步依据当前 `LoopSpan` 重新绑定，因此 `depth`、`last_core` 及 op 使用各自当前值。
 `model_state.prepare_attn` 第一轮照常调用现有 builder。若它也形成可观测瓶颈，再用
 Inkling 的 `get_model_state_cls` 钩子保存经验证可复用的 backend metadata。
@@ -578,7 +578,7 @@ UVA 使用 pinned host memory 的设备视图。它省去显式 DMA 的场合仍
 由 Runner 管理一套设备 workspace 和当前 `rows` 的关联，Graph entry 只持有设备
 视图与原生 wrapper。同一批连续执行时，各 op 就地交接 `_InklingState`，省去
 `stage_inputs` 和整块 stack 回拷。旧批仍有未完成 span 且新批要使用该 workspace 时，
-先把旧批活跃行写回现有 `LoopExecution.state[request_id][token_start]` 的独立
+先把旧批活跃行写回现有 `LoopExecution.states_by_request[request_id][token_start]` 的独立
 `_InklingState`，再用设备 gather/scatter 装载新批。首版允许保留当前逐 entry staging
 作为变批回退。buffer 与 graph 录制时绑定，所有覆盖先按同一 compute stream 排序。
 这项用 NVTX 和 CUPTI 分别归因 metadata、跨轮 hidden 与算子内部的 D2D，保留逐 op
@@ -800,7 +800,7 @@ builder 次数、metadata D2D 次数和无 profiler 的吞吐、TTFT 共同决�
 
 ### 3. 同深度 decode 使用可覆盖的 FULL 档位
 
-RLT 的精确匹配来自当前接入位置。`LoopCudaGraphs.run()` 在模型层收到已经按真实
+RLT 的精确匹配来自当前接入位置。`LoopCudaGraphManager.run()` 在模型层收到已经按真实
 行数准备好的 tensors，再按 `tokens in self.sizes`、每个 span 长度和 tensor layout
 查图。此处把 15 改成 16 时，attention metadata、hidden 和输出行的形状需要一起变。
 
@@ -812,7 +812,7 @@ RLT 的精确匹配来自当前接入位置。`LoopCudaGraphs.run()` 在模型�
 
 | 15 行使用 16 行图 | 真实和物理形状 |
 |---|---|
-| Scheduler 和 `LoopExecution.ordered` | 15 条真实行。只有它们参与 KV 分配、hidden 归属、采样和输出提交。 |
+| Scheduler 和 `LoopExecution.ordered_spans` | 15 条真实行。只有它们参与 KV 分配、hidden 归属、采样和输出提交。 |
 | MRv2 `InputBatch` | `num_reqs=num_tokens=15`，`num_reqs_after_padding=num_tokens_after_padding=16`。复用 MRv2 的 `prepare_inputs`、`BlockTables`、`PAD_SLOT_ID` 和 `is_padding`。 |
 | Padding attention 行 | `query_start_loc=[0, 1, …, 15, 15]`，尾行 `seq_lens=0`，块表按 MRv2 空块规则准备，slot 为 `PAD_SLOT_ID`。验证 SConv 也跳过尾行，MoE 使用 `is_padding`。 |
 | Graph 的 Inkling 输入及输出 | `positions`、stack、bank 等设备 view 按物理档位准备，尾部处理遵循各 backend 的 padding 契约。保存 hidden 和采样时沿用实际行映射与 MRv2 `logits_indices`。 |

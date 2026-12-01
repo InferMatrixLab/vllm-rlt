@@ -8,7 +8,7 @@ from vllm.v1 import request as vllm_request
 from vllm_rlt.core.request import LoopRequest
 
 
-def replace_request() -> None:
+def replace_request_class() -> None:
     """Replace the request class and any aliases imported before plugin loading.
 
     vLLM g3146a9df4 binds Request at module scope in vllm/v1/engine/core.py.

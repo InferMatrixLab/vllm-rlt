@@ -69,26 +69,26 @@ class LoopInklingModelState(DefaultModelState):
                 step, input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
             )
         prepared = step.prepared_batch if step is not None else None
-        if step is not None and step.padded_graph_mode is not None:
+        if step is not None and step.cudagraph_mode_override is not None:
             # MRv2 passes its original descriptor's mode. FULL metadata must
             # use the padding chosen for this loop op, even with fresh inputs.
-            cudagraph_mode = step.padded_graph_mode
+            cudagraph_mode = step.cudagraph_mode_override
         eligible = (
             prepared is not None
-            and prepared.inputs is input_batch
+            and prepared.input_batch is input_batch
             and prepared.descriptor.cg_mode is cudagraph_mode
-            and prepared.attention is not None
-            and prepared.attention[0] is block_tables
-            and prepared.attention[1] is slot_mappings
+            and prepared.attn_inputs is not None
+            and prepared.attn_inputs[0] is block_tables
+            and prepared.attn_inputs[1] is slot_mappings
             and not for_capture
             and not ubatch_idx
             and model_specific_attn_metadata is None
         )
-        if eligible and prepared.metadata is not None:  # type: ignore[union-attr]
-            return prepared.metadata  # type: ignore[union-attr]
+        if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
+            return prepared.attn_metadata  # type: ignore[union-attr]
         if prepared is not None:
-            prepared.metadata = None
-            prepared.metadata_layout = None
+            prepared.attn_metadata = None
+            prepared.attn_metadata_layout = None
 
         if getattr(self, "_bound_attn_groups", None) is not attn_groups:
             for groups in attn_groups:
@@ -115,10 +115,10 @@ class LoopInklingModelState(DefaultModelState):
             sconv_sequence_metadata.reset(sequence_cache)
         if step is not None and step.packed_core:
             step.packed_core_metadata = self._packed_loop_cache.prepare(
-                step.ordered, metadata, input_batch
+                step.ordered_spans, metadata, input_batch
             )
         if eligible:
-            prepared.metadata = metadata  # type: ignore[union-attr]
+            prepared.attn_metadata = metadata  # type: ignore[union-attr]
         return metadata
 
     def _prepare_compact_core(
@@ -169,7 +169,7 @@ class LoopInklingModelState(DefaultModelState):
         req_start = token_start = 0
         metadata = []
         for (depth, terminal), variant_spans in groupby(
-            step.ordered, attrgetter("depth", "last_core")
+            step.ordered_spans, attrgetter("depth", "last_core")
         ):
             spans = tuple(variant_spans)
             req_end = req_start + len(spans)

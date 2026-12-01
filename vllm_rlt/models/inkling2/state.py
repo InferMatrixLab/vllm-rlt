@@ -27,7 +27,7 @@ class _InklingState:
     frame_start: int = 0
     live_tokens: int | None = None
 
-    def rows(self, start: int, end: int, *, copy: bool = True) -> _InklingState:
+    def slice_rows(self, start: int, end: int, *, copy: bool = True) -> _InklingState:
         stack = self.stack[:, start:end]
         prelude = self.prelude[start:end]
         inputs = self.inputs[:, start:end]
@@ -55,7 +55,7 @@ class _InklingState:
         start = 0
         for span in spans:
             end = start + span.token_count
-            row = self.rows(start, end, copy=copy)
+            row = self.slice_rows(start, end, copy=copy)
             if keep_frame:
                 row.frame = self
                 row.frame_start = start
@@ -134,8 +134,8 @@ class _InklingStateSlot:
     state: _InklingState
     index: int
 
-    def rows(self, *, copy: bool = True) -> _InklingState:
-        return self.state.rows(self.index, self.index + 1, copy=copy)
+    def get_row_state(self, *, copy: bool = True) -> _InklingState:
+        return self.state.slice_rows(self.index, self.index + 1, copy=copy)
 
 
 DecodeStateLayout = tuple[int, int, int, torch.dtype, tuple[int, torch.dtype] | None]
@@ -194,7 +194,7 @@ class _InklingDecodeStatePool:
                 existing = positions.get(old[1])
                 if isinstance(existing, _InklingStateSlot) and existing.state is target:
                     # An older position can still be live with an async lookahead.
-                    positions[old[1]] = target.rows(slot, slot + 1)
+                    positions[old[1]] = target.slice_rows(slot, slot + 1)
             owners[slot] = key
             store.setdefault(span.request_id, {})[span.token_start] = _InklingStateSlot(
                 target, slot

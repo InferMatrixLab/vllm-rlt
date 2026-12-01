@@ -15,7 +15,7 @@ if TYPE_CHECKING:
 
 @dataclass(slots=True)
 class ReadyWork:
-    """BatchCandidate work before its entry KV has necessarily been reserved."""
+    """A reserved span or an entry eligible for KV reservation."""
 
     state: _RequestState
     progress: _SpanProgress | None

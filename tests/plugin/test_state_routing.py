@@ -17,16 +17,16 @@ def test_prefill_coda_keeps_the_exact_suffix_of_the_worker_state():
     prefix = LoopSpan("prompt", 10, 7, 2, prefill=True, coda_remainder=1)
     states = {"prompt": {10: original}}
     step = LoopExecution(LoopOp.CODA, (prefix,), states, {})
-    step.ordered = step.spans
-    actual = LoopInklingForConditionalGeneration._take_state(SimpleNamespace(), step)
+    step.ordered_spans = step.spans
+    actual = LoopInklingForConditionalGeneration._pop_batch_state(SimpleNamespace(), step)
     assert torch.equal(actual.stack, stack[:, :7])
     assert tuple(states["prompt"]) == (17,)
     assert torch.equal(states["prompt"][17].stack, stack[:, 7:])
 
     suffix = LoopSpan("prompt", 17, 1, 2, prefill=True, sample=True)
     step = LoopExecution(LoopOp.CODA, (suffix,), states, {})
-    step.ordered = step.spans
-    actual = LoopInklingForConditionalGeneration._take_state(SimpleNamespace(), step)
+    step.ordered_spans = step.spans
+    actual = LoopInklingForConditionalGeneration._pop_batch_state(SimpleNamespace(), step)
     assert torch.equal(actual.inputs, stack[:1, 7:])
     assert not states["prompt"]
 
@@ -106,10 +106,10 @@ def test_mixed_core_retains_owned_rows_from_a_decode_slot():
 
     rows = torch.arange(12).reshape(3, 4, 1)
     backing = _InklingState(rows, rows[0], rows[:1], rows[1:2], 0, 2)
-    prefill = backing.rows(0, 2)
+    prefill = backing.slice_rows(0, 2)
     spans = (LoopSpan("decode", 8, 1, 1), LoopSpan("prompt", 0, 2, 0, prefill=True))
     step = SimpleNamespace(
-        state={
+        states_by_request={
             "decode": {8: _InklingStateSlot(backing, 2)},
             "prompt": {0: prefill},
         }
@@ -122,7 +122,7 @@ def test_mixed_core_retains_owned_rows_from_a_decode_slot():
     assert decode.inputs.flatten().tolist() == [2]
     assert decode.bank.flatten().tolist() == [6]
     assert prompt is prefill
-    assert not any(step.state.values())
+    assert not any(step.states_by_request.values())
 
 
 @pytest.mark.parametrize(
@@ -186,15 +186,17 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
         LoopSpan("d", 13, 1, 2, last_core=True),
     )
     step = SimpleNamespace(
-        ordered=spans,
-        state=scheduler_state,
+        ordered_spans=spans,
+        states_by_request=scheduler_state,
         prepared_batch=SimpleNamespace(
-            rows=tuple((span.request_id, slot) for span, slot in zip(spans, slots, strict=True)),
-            inputs=SimpleNamespace(idx_mapping=torch.tensor(slots)),
+            row_keys=tuple(
+                (span.request_id, slot) for span, slot in zip(spans, slots, strict=True)
+            ),
+            input_batch=SimpleNamespace(idx_mapping=torch.tensor(slots)),
         ),
     )
     stack = torch.arange(12).reshape(3, 4, 1)
-    execution = SimpleNamespace(stack=stack, blocks=2, coda_inputs=stack[:1] + 100)
+    execution = SimpleNamespace(stack=stack, num_blocks=2, coda_inputs=stack[:1] + 100)
     states = []
     for index, span in enumerate(spans):
         row = stack[:, index : index + 1]
@@ -211,7 +213,7 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
         state.num_blocks = 0
 
     pool = _InklingDecodeStatePool(4)
-    adapter = SimpleNamespace(_continue_core=continue_core)
+    adapter = SimpleNamespace(_prepare_next_core_state=continue_core)
     inkling_plugin.LoopInklingForConditionalGeneration._store_packed_decode(
         adapter,
         step,
@@ -222,7 +224,7 @@ def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(mon
     for span, slot, expected in zip(spans, slots, (100, 1, 22, 103), strict=True):
         stored = scheduler_state[span.request_id][span.token_start]
         assert stored.index == slot
-        assert stored.rows().inputs.item() == expected
+        assert stored.get_row_state().inputs.item() == expected
 
 
 @pytest.mark.parametrize("prefill_count", (1, 4))
@@ -238,7 +240,7 @@ def test_merged_core_stages_both_routes_in_one_transfer(monkeypatch, prefill_cou
 
     monkeypatch.setattr(inkling_plugin, "async_tensor_h2d", transfer)
     step = SimpleNamespace(
-        ordered=(
+        ordered_spans=(
             LoopSpan("a", 5, 1, 0, last_core=True),
             LoopSpan("b", 7, prefill_count, 0, prefill=prefill_count > 1),
             LoopSpan("c", 9, 1, 0, last_core=True),
@@ -269,15 +271,15 @@ def test_routed_state_reuse_requires_the_complete_frame_in_order(rows, physical_
     states = {}
     frame.store_rows(spans, states, copy=False, keep_frame=True)
     step = SimpleNamespace(
-        ordered=tuple(spans[index] for index in rows),
-        state=states,
-        draft_state={},
+        ordered_spans=tuple(spans[index] for index in rows),
+        states_by_request=states,
+        draft_states_by_request={},
         prepared_batch=None,
-        padded_tokens=physical_tokens,
+        num_tokens_after_padding=physical_tokens,
     )
 
     model = object.__new__(LoopInklingForConditionalGeneration)
-    actual = model._take_state(step)
+    actual = model._pop_batch_state(step)
     assert (actual is frame) is reuse
     if not reuse:
         row_tokens = ([0, 1, 2], [3, 4])

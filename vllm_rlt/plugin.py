@@ -4,9 +4,9 @@
 def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
-    from vllm_rlt.compat.request_patch import replace_request
+    from vllm_rlt.compat.request_patch import replace_request_class
 
-    replace_request()
+    replace_request_class()
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",

@@ -19,7 +19,7 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
 
     spans = (LoopSpan("prompt", 0, 4, 1, prefill=True), LoopSpan("prompt", 4, 4, 0, prefill=True))
     runner = _make_runner()
-    runner._loop_graphs = None
+    runner._loop_cudagraph_manager = None
     runner.model_state = SimpleNamespace(can_pack_core=lambda: packed)
     runner.decode_query_len = 1
     runner.req_states = SimpleNamespace(
@@ -38,12 +38,12 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
         assert descriptor.num_reqs is None and descriptor.num_tokens == 8
         return batch
 
-    runner._loop_inputs.ordinary = SimpleNamespace(prepare=prepare)
+    runner._loop_input_builder.single_logit_builder = SimpleNamespace(prepare=prepare)
     step.explicit_positions = True
     token = loop_execution.set(step)
     try:
         batch, uniform = runner.gather_batch_req_state(output, False)
-        assert uniform is None and step.ordered == (spans if packed else spans[::-1])
+        assert uniform is None and step.ordered_spans == (spans if packed else spans[::-1])
         assert step.packed_core is packed
         assert runner.prepare_inputs(output, batch, native_descriptor, 0) is batch
     finally:
@@ -57,7 +57,7 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
     from vllm_rlt.core.output import LoopSchedulerOutput
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     runner = _make_runner()
@@ -70,7 +70,7 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
         prefill_len=SimpleNamespace(np=np.array([64, 16])),
         num_computed_prefill_tokens=np.array([24, 16]),
     )
-    graphs = runner._loop_graphs = object.__new__(LoopCudaGraphs)
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
     graphs.prefill_sizes = (8, 16, 32)
     graphs.compact_core_graphs = {32: object()}
     graphs.packed_core_graphs = {16: object()}
@@ -91,15 +91,18 @@ def test_cross_round_packed_inputs_reuse_mrv2_request_layout(monkeypatch):
         assert descriptor == BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 16, None)
         return batch
 
-    runner._loop_inputs.ordinary = SimpleNamespace(prepare=prepare)
+    runner._loop_input_builder.single_logit_builder = SimpleNamespace(prepare=prepare)
     token = loop_execution.set(step)
     try:
         batch, uniform = runner.gather_batch_req_state(output, False)
-        assert step.ordered == (decode, prompt)
+        assert step.ordered_spans == (decode, prompt)
         assert uniform is None and not batch.decode_graph_eligible
         desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 9, 2)
         assert runner.prepare_inputs(output, batch, desc, 0) is batch
-        assert step.padded_tokens == 16 and step.padded_graph_mode is CUDAGraphMode.PIECEWISE
+        assert (
+            step.num_tokens_after_padding == 16
+            and step.cudagraph_mode_override is CUDAGraphMode.PIECEWISE
+        )
     finally:
         loop_execution.reset(token)
 
@@ -128,7 +131,7 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_partition_core_variants=True)
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner.vllm_config = SimpleNamespace(lora_config=None, kv_transfer_config=None)
-    runner._loop_completion = None
+    runner._pending_loop_output = None
     runner._loop_states = {}
     runner._draft_states = {}
     runner._prefill_pipeline = prefill_pipeline
@@ -141,7 +144,7 @@ def test_mixed_core_uses_variant_groups_with_one_logical_receipt(
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.fast_prefill = None
     runner.dcp_size = 1
-    runner._loop_graphs = None  # Partition even in eager mode.
+    runner._loop_cudagraph_manager = None  # Partition even in eager mode.
     submissions = []
     merged = []
     packed = compact or (prefill_pipeline and has_prefill)
@@ -197,7 +200,7 @@ def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch, compact
     runner.vllm_config = SimpleNamespace(kv_transfer_config=None, lora_config=None)
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
     runner._draft_states, runner._loop_states = {}, {}
-    runner._loop_completion = runner._loop_graphs = runner.fast_prefill = None
+    runner._pending_loop_output = runner._loop_cudagraph_manager = runner.fast_prefill = None
     runner._mixed_core = runner._packed_prefill = runner._prefill_pipeline = True
     runner._merge_decode_core = runner._merge_prefill_core = True
     runner._decode_state_slots = runner._trace_steps = False

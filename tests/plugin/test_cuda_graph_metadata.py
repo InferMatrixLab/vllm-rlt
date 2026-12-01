@@ -142,7 +142,7 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     monkeypatch.setattr(GPUModelRunner, "prepare_attn", prepare_attn)
     monkeypatch.setattr(DefaultModelState, "prepare_attn", build_metadata)
     runner = _make_runner()
-    runner._loop_graphs = None
+    runner._loop_cudagraph_manager = None
     runner._decode_pipeline = False
     runner.model = object()
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
@@ -185,22 +185,24 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
             loop_execution.reset(token)
 
     first_inputs, first_metadata = prepare(LoopOp.PRELUDE, 0, 7)
-    assert runner._loop_inputs.prepared.keep_model_state is not explicit_positions
+    assert runner._loop_input_builder.prepared_batch.keep_model_state is not explicit_positions
     stack = torch.arange(10).view(1, 10, 1)
     packed = _InklingBatchState(
         _InklingState(stack, stack[0], stack, None, 0, 0), old_spans, state_store
     )
     if not explicit_positions:
-        runner._loop_inputs.prepared.packed_state = packed
+        runner._loop_input_builder.prepared_batch.packed_state = packed
     next_inputs, next_metadata = prepare(LoopOp.CORE, 0, 7)
     assert next_inputs is first_inputs and next_metadata is first_metadata
-    assert runner._loop_inputs.prepared.packed_state is (None if explicit_positions else packed)
+    assert runner._loop_input_builder.prepared_batch.packed_state is (
+        None if explicit_positions else packed
+    )
     assert not state_store
     assert calls == ["inputs", "block tables", "builder"]
 
     changed_inputs, changed_metadata = prepare(LoopOp.CORE, 0, 6)
     assert changed_inputs is not first_inputs and changed_metadata is not first_metadata
-    assert runner._loop_inputs.prepared.packed_state is None
+    assert runner._loop_input_builder.prepared_batch.packed_state is None
     if not explicit_positions:
         stack.fill_(-1)
         assert state_store["decode"][8].stack.flatten().tolist() == [0]
@@ -209,11 +211,15 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
 
     spans = (old_spans[0], LoopSpan("prefill", 0, 6, 2, prefill=True))
     assert (
-        runner._loop_inputs.input_rows(runner, LoopExecution(LoopOp.CORE, spans, {}, {}), batch, 0)
+        runner._loop_input_builder.get_input_row_keys(
+            runner, LoopExecution(LoopOp.CORE, spans, {}, {}), batch, 0
+        )
         is None
     )
     assert (
-        runner._loop_inputs.input_rows(runner, LoopExecution(LoopOp.CODA, spans, {}, {}), batch, 0)
+        runner._loop_input_builder.get_input_row_keys(
+            runner, LoopExecution(LoopOp.CODA, spans, {}, {}), batch, 0
+        )
         is not None
     )
 
@@ -226,9 +232,9 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
 @pytest.mark.parametrize(("rows", "expected"), ((1, 1), (3, 4), (15, 16), (16, 16), (17, None)))
 def test_decode_padding_chooses_smallest_captured_bucket(rows, expected):
     pytest.importorskip("vllm")
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 
-    graphs = object.__new__(LoopCudaGraphs)
+    graphs = object.__new__(LoopCudaGraphManager)
     graphs.full_decode_sizes = (1, 2, 4, 8, 16)
 
     assert graphs.padded_decode_size(rows) == expected
@@ -307,7 +313,7 @@ def test_graph_padding_preserves_actual_token_positions(
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
     from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphs
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     runner = _make_runner()
@@ -316,10 +322,10 @@ def test_graph_padding_preserves_actual_token_positions(
     runner.model = object()
     runner.fast_prefill = runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.dcp_size = 1
-    runner._loop_graphs = object.__new__(LoopCudaGraphs)
-    runner._loop_graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
-    runner._loop_graphs.piecewise_sizes = (8, 16, 32)
-    runner._loop_graphs.full_decode_sizes = (1, 2, 4)
+    runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    runner._loop_cudagraph_manager.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    runner._loop_cudagraph_manager.piecewise_sizes = (8, 16, 32)
+    runner._loop_cudagraph_manager.full_decode_sizes = (1, 2, 4)
     spans = (
         (LoopSpan("a", 8, 1, 0), LoopSpan("b", 32, 14, 0, prefill=True))
         if prefill
@@ -375,7 +381,7 @@ def test_graph_padding_preserves_actual_token_positions(
     finally:
         loop_execution.reset(token)
 
-    assert step.ordered == spans and step.padded_tokens == expected.num_tokens
+    assert step.ordered_spans == spans and step.num_tokens_after_padding == expected.num_tokens
     if draft_op is None:
         assert step.prepared_batch is not None
         assert step.prepared_batch.keep_model_state is not explicit_positions
@@ -385,7 +391,10 @@ def test_graph_padding_preserves_actual_token_positions(
     assert inputs.positions.tolist() == [*real_positions, 0]
     assert inputs.input_ids.tolist() == [1] * state.num_tokens + [0]
     runner.req_states.num_computed_tokens_np[-1] -= 1
-    assert runner._loop_inputs.input_rows(runner, step, state, 0, allow_drafts=True) is None
+    assert (
+        runner._loop_input_builder.get_input_row_keys(runner, step, state, 0, allow_drafts=True)
+        is None
+    )
 
 
 def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
@@ -418,7 +427,9 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
     runner = _make_runner()
     runner.block_tables = SimpleNamespace(gather_block_tables=gather, slot_mappings=slots)
     runner.req_states = SimpleNamespace(num_computed_tokens=SimpleNamespace(gpu=computed))
-    runner._loop_inputs.prepared = PreparedBatch((), None, batch, decode_slots_prepared=True)
+    runner._loop_input_builder.prepared_batch = PreparedBatch(
+        (), None, batch, decode_slots_prepared=True
+    )
 
     attention = runner.prepare_attn(batch)
     assert attention[0] is tables
