@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system-body, ui-sans-serif, -apple-system, system-ui, &quot;Segoe UI&quot;, Helvetica, &quot;Apple Color Emoji&quot;, Arial, sans-serif, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;" font-weight="400" fill="currentColor" style="color:rgb(13, 13, 13)" viewBox="0 0 340 210" width="680" height="420" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system-body, ui-sans-serif, -apple-system, system-ui, &quot;Segoe UI&quot;, Helvetica, &quot;Apple Color Emoji&quot;, Arial, sans-serif, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;" font-weight="400" fill="currentColor" style="color:rgb(13, 13, 13)" viewBox="0 0 308 210" width="960" height="500" preserveAspectRatio="xMidYMid meet" role="img" aria-labelledby="title description">
   <title id="title">Token-level scheduling and operation-level batching</title>
   <desc id="description">Three requests advance through Prelude, Core, and Coda. The lower panel highlights a mixed-depth Core batch containing C1 spans from R1 and R2 and a C0 span from R3.</desc>
-  <rect width="340" height="210" rx="8" fill="#fff" />
+  <rect width="308" height="210" rx="8" fill="#fff" />
   <text x="8" y="15" font-size="11" font-weight="bold" fill="currentColor">Conventional token-level scheduling</text>
   <text x="9" y="38" font-size="10" fill="currentColor">R1</text>
   <rect x="40" y="25" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />

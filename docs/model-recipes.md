@@ -12,6 +12,23 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 
+## Adaptive Computation
+
+Decode depth can come from the checkpoint, a request's loop budget, or
+a learned gate. Prefill and the first generated token use the checkpoint's
+configured depth.
+
+| Mode | How later decode depth is chosen |
+| --- | --- |
+| Fixed depth | Run the configured number of passes. Inkling Fixed Loop requires this depth. |
+| Request-level budget | Set `rlt_target_loops` once for a VarLoop or Ouro request. Its later tokens use that budget. |
+| Learned exit | Enable Ouro's gate with `rlt_exit_threshold`. The gate may exit at a different depth for each decode token within the selected bounds. |
+
+A shorter decode can change output quality. Use the same checkpoint and
+workload to compare actual loop depths, output lengths, and task scores.
+[Request parameters](serving.md#request-level-loop-options) ·
+[Ouro KV backfill](kv-cache.md#ouro-early-exit) · [Evaluation protocol](performance.md)
+
 ## Inkling-2 Mini Fixed Loop
 
 The checkpoint repeats a shared Core between Prelude and Coda. It stores

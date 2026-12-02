@@ -12,6 +12,21 @@ batches with useful work. It also bounds ready-work delay, respects context
 dependencies, and keeps progress possible under KV or slot pressure.
 [Synchronization and interface](architecture.md#schedulerworker-interface)
 
+## Loop-Level Continuous Batching
+
+An inference request advances as a set of ready operations on token spans.
+A dispatch selects one stage and collects eligible spans for that stage.
+As requests progress or new work arrives, the next dispatch can have a
+different set of spans. For example, a request finishing Core can move
+toward Coda while another request enters Core at depth zero. Other ready
+spans remain available for the next operation selection.
+
+Compatible Core spans may share a dispatch even when their depths differ.
+The scheduler still tracks each span's own depth, token positions, and
+dependencies. The runner decides which of those rows can share a physical
+forward. [CDB illustration](../README.md#how-rlt-works) ·
+[Mixed-depth execution](model-runner.md#mixed-depth-batching)
+
 ## Request and Span Lifecycle
 
 A waiting or preempted request can enter when an active slot and KV capacity

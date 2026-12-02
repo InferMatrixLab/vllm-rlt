@@ -29,6 +29,18 @@ rows beyond the scheduled work. Padding is excluded from real token
 commit and receives the appropriate non-writing cache mapping.
 [Input builder](../vllm_rlt/worker/input_batch.py)
 
+## GPU Execution Paths
+
+| Mechanism | What the runner does |
+| --- | --- |
+| [Asynchronous execution](#async-execution-and-resource-lifetime) | Retains device and host state through completion and can feed an eligible decode successor from the device sample. |
+| [Packed Core](#mixed-depth-batching) | Packs compatible Inkling rows around shared layer work while retaining per-depth attention state. |
+| [CUDA Graphs](cuda-graphs.md) | Replays captured operations for compatible shapes and metadata. |
+| [Self-speculative decoding](speculative-decoding.md) | Stores uncommitted Inkling drafts and verifies them against deeper passes. |
+
+The available path depends on the checkpoint, input layout, and serving
+configuration. [Feature compatibility](compatibility.md#feature-gates)
+
 ## Direct and Packed Batches
 
 | Path | Physical execution |
@@ -45,6 +57,20 @@ verification groups and assigns repeated request occurrences to distinct
 lanes.
 [Group construction](../vllm_rlt/worker/model_runner.py) ·
 [Compact Core](../vllm_rlt/models/inkling2/compact_core.py)
+
+### Mixed-Depth Batching
+
+The scheduler can select Core spans at different depths for one logical
+dispatch. The packed Inkling path gathers compatible rows and shares
+layer work across them. Each row still uses its own token position and
+the attention state for its pass. The adapter routes terminal rows toward
+Coda and stores continuing rows for the next Core operation.
+
+Mixed-depth execution can include eligible prefill and decode work.
+Per-pass KV and supported input layouts are required for packed execution.
+If a selected plan cannot use the packed layout, the runner can execute
+separate compatible groups. [Feature gates](compatibility.md#feature-gates) ·
+[Per-pass KV](kv-cache.md#inkling-attention-and-convolution-layouts)
 
 ## State Routing
 

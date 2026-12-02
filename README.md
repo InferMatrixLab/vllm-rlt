@@ -35,7 +35,7 @@ KV entries.
 
 <p align="center">
   <a href="docs/assets/continuous-depth-batching.svg">
-    <img src="docs/assets/continuous-depth-batching.svg" alt="Token-level and RLT operation-level scheduling. The green outline groups two C1 spans with one C0 span for a mixed-depth Core batch." width="680">
+    <img src="docs/assets/continuous-depth-batching.svg" alt="Token-level and RLT operation-level scheduling. The green outline groups two C1 spans with one C0 span for a mixed-depth Core batch." width="960">
   </a>
 </p>
 
@@ -53,7 +53,7 @@ adapters execute the planned spans.
 
 <p align="center">
   <a href="docs/assets/rlt-architecture.svg">
-    <img src="docs/assets/rlt-architecture.svg" alt="The vLLM-RLT plugin within vLLM. Blue shows RLT components, and gray shows the vLLM entry points and runtime infrastructure." width="544">
+    <img src="docs/assets/rlt-architecture.svg" alt="The vLLM-RLT plugin within vLLM. Blue shows RLT components, and gray shows the vLLM entry points and runtime infrastructure." width="960">
   </a>
 </p>
 
@@ -61,19 +61,18 @@ adapters execute the planned spans.
 
 ## Key Features
 
-- **Native vLLM integration** reuses vLLM serving, execution infrastructure,
-  model loading, operators, and KV allocation.
-- **Loop-level continuous batching** schedules pieces of token forwards as
-  soon as their dependencies are ready.
-- **Operation-aware scheduling** selects among Prelude, Core, and Coda
-  using ready work, batch capacity, and dispatch age.
-- **Mixed-depth batching** combines compatible Core rows across depths,
-  including eligible prompt and decode work.
-- **Adaptive computation** supports fixed depth, a request-level decode
-  depth, and learned per-token exit where the model provides a gate.
-- **Optimized GPU execution** includes asynchronous scheduling, loop-aware
-  CUDA Graphs, packed Core execution, and Inkling self-speculation.
-  [Feature compatibility](docs/compatibility.md)
+- **[Native vLLM Integration](docs/architecture.md#vllm-plugin-integration)** reuses
+  vLLM serving, execution infrastructure, model loading, operators, and KV allocation.
+- **[Loop-Level Continuous Batching](docs/scheduling-policy.md#loop-level-continuous-batching)**
+  admits ready spans between loop operations, so requests can advance independently.
+- **[Operation-Aware Scheduling](docs/scheduling-policy.md#operation-selection)**
+  selects among Prelude, Core, and Coda using readiness, batch capacity, and dispatch age.
+- **[Mixed-Depth Batching](docs/model-runner.md#mixed-depth-batching)** combines
+  compatible Core rows across depths, including eligible prefill and decode work.
+- **[Adaptive Computation](docs/model-recipes.md#adaptive-computation)** supports
+  fixed depth, a request-level decode depth, and learned per-token exit.
+- **[Optimized GPU Execution](docs/model-runner.md#gpu-execution-paths)** covers
+  asynchronous execution, loop CUDA Graphs, packed Core, and Inkling self-speculation.
 
 ## Supported Models
 
