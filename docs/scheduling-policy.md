@@ -238,175 +238,88 @@ filters candidates before these checks.
 
 ## Operation Selection
 
-The nine rules are grouped by purpose. Their relative priority is discussed separately below.
+Six rules look for a specific opportunity. Three fallbacks submit work
+when no higher-priority rule yields a legal batch. All candidates must
+pass packing and admission checks.
 
-| Category | Rule | Intent |
-| --- | --- | --- |
-| Progress | `AGING_SUBMIT` | Advance eligible overdue work |
-| Full Core | `SAME_DEPTH_CORE_FULL` | Fill a same-depth Core batch |
-| Full Core | `CROSS_DEPTH_CORE_FULL` | Fill a compatible cross-depth Core batch |
-| Coda merge | `CORE_FOR_CODA_MERGE` | Combine future Coda work |
-| Core refill | `PRELUDE_FOR_CORE_REFILL` | Refill Core[0] and reduce Core fragmentation |
-| Prelude merge | `CODA_FOR_PRELUDE_MERGE` | Combine next-token Prelude work |
-| Fallback | `CODA_SUBMIT` | Advance ready Coda |
-| Fallback | `CORE_BEST_EFFORT` | Advance a best-effort Core batch |
-| Fallback | `PRELUDE_SUBMIT` | Advance ready Prelude |
+For a successor stage $X$, write $\Delta N_X$ for the
+[estimated dispatch savings](#estimated-dispatch-savings)
+$\Delta\widehat N(Q_X,I_X)$. Here $Q_X$ is ready work at that stage and
+$I_X$ is the compatible work the candidate would make ready.
 
 ### Aging Submit
 
-**Purpose.** Keep eligible work moving when repeated optimization
-opportunities displace it.
+**Trigger.** $D-D_{\mathrm{ready},i}\ge \tau_i$, where $\tau_i$ is the applicable
+[aging cutoff](#aging). **Submit** the oldest eligible overdue span's stage
+with that span required. Other compatible work can share the batch.
 
-**Trigger and construction.** Find the eligible work with the earliest
-ready dispatch after its age reaches the applicable cutoff. In a tie,
-the view's request order applies. Put the overdue work first as a
-required item and fill spare compatible capacity. Admission and
-revalidation must preserve the required work. If it cannot be legally
-admitted, the rule yields.
-
-**Example and limits.** With the ordinary cutoff of 16, an eligible
-Coda span that became ready at dispatch 10 can receive priority at
-dispatch counter 26, even with full Core work nearby. It can share its
-Coda batch with other compatible spans. The counter measures issued
-dispatches and eligibility still depends on resources.
+![A span ready at dispatch 10 reaches the cutoff of 16 at dispatch 26 and is required in the next batch](assets/scheduler/aging-submit.svg)
 
 ### Same-depth Core Full
 
-**Purpose.** Use a full homogeneous-depth candidate when one is available.
+**Trigger.** $\operatorname{Full}(b)$ and every span in $b$ is at the
+**same Core depth**. **Submit** that Core batch. Fullness is checked on
+the admitted batch.
 
-**Trigger and construction.** Screen the ready Core totals, then check
-individual depth groups and their speculative execution class when
-applicable. Order candidate groups by the head's request priority and
-readiness age, with request order breaking remaining ties. Pack within
-the token and span budgets. The actual admitted batch must fill one
-capacity dimension.
-
-**Example and limits.** With room for eight one-token spans, eight ready
-spans at Core[1] can run together while smaller Core[0] and Core[2] groups
-remain ready. Homogeneous depth avoids cross-depth organization. Whether
-the result is uniform decode or can replay a FULL CUDA Graph depends on
-the runner's execution and capture gates.
-
-![Same-depth full batch](assets/scheduler/05-same-depth-core-full.svg)
+![Only Core depth 1 reaches the budget of eight, so the dispatch takes that one depth](assets/scheduler/05-same-depth-core-full.svg)
 
 ### Cross-depth Core Full
 
-**Purpose.** Fill Core capacity using eligible spans at more than one depth.
+**Trigger.** $\operatorname{Full}(b)$ and $b$ contains **at least two
+Core depths**. **Submit** one compatible logical Core batch when
+cross-depth execution is enabled. The runner may split it into physical
+forwards. [Mixed-depth execution](model-runner.md#mixed-depth-batching)
 
-**Trigger and construction.** The cross-depth and full-Core gates must be
-enabled, the ready view must contain at least two nonempty depths, and the
-aggregate demand must reach a capacity limit. The builder chooses an
-anchor group and tries compatible work from other depths. After admission,
-the batch must still be full and include multiple depths.
-
-**Example and limits.** Three, two, and three compatible one-token spans
-from Core[0], Core[1], and Core[2] can fill an eight-span batch. The runtime
-checks block shape, ownership, and model and worker capability. Ordinary
-cross-depth batching uses the supported mixed path, and pure decode has
-additional shape restrictions. A logical batch can become several physical
-forwards. [Mixed-depth execution](model-runner.md#mixed-depth-batching) ·
-[Capability requirements](compatibility.md#feature-gates)
-
-![Cross-depth full batch](assets/scheduler/06-cross-depth-core-full.svg)
+![Three partial depth groups combine into one full Core dispatch of eight](assets/scheduler/06-cross-depth-core-full.svg)
 
 ### Core for Coda Merge
 
-**Purpose.** Advance Core work that can share a later Coda dispatch with
-work already waiting for Coda.
+**Trigger.** Ready Coda and known Core exits share a Coda class, and
 
-**Trigger and construction.** Ready Coda and known terminal or draft Core
-work must share a Coda compatibility class. A producer must own the next
-commit position for its request. The builder prefers eligible producers
-and adds compatible Core work. It then recomputes which actual spans
-produce successors. A learned gate with an unresolved result cannot
-establish an eligible exit.
+$$
+\Delta N_{\mathrm{coda}}>0.
+$$
 
-**Feasibility and limits.** Require positive estimated savings and distinct
-request owners. When the ready target's dispatch bound is one, the positive
-difference and class checks already establish the fit. For larger bounds,
-the builder places whole spans into the earliest fitting bins in request
-order. It uses the ready target's lower bound as the bin count. If a span
-cannot fit, this candidate yields.
+**Submit CORE first.** Count terminal or draft exits that own the next
+commit position. Verify that the Coda spans have distinct owners and fit
+as whole spans in the future queue order.
 
-**Example.** With token capacity eight, three ready Coda rows and five
-known incoming rows can use one Coda dispatch if the class and packing
-checks pass. This advances one local merge opportunity. Future arrivals
-and rule choices still affect the realized schedule.
-
-![Core produces a merge opportunity for Coda](assets/scheduler/07-core-for-coda-merge.svg)
+![Advance known Core exits so five incoming Coda tokens join three ready Coda tokens, giving estimated savings of one](assets/scheduler/07-core-for-coda-merge.svg)
 
 ### Prelude for Core Refill
 
-**Purpose.** Increase useful width at Core[0] by admitting compatible
-Prelude successors.
+**Trigger.** The nonempty Core[0] ready queue is below both budgets and
+$\Delta N_{\mathrm{core}[0]}>0$. **Submit PRELUDE first.** Its eligible
+successors must fit with the waiting Core[0] spans. Check chunk
+dependencies and revalidate the combined pack after entry reservation.
 
-**Trigger and construction.** Prelude and Core[0] must both have ready
-work, and Core[0]'s aggregate demand must be below both budgets. The
-builder packs a target at depth zero and proposes Prelude producers.
-Predicted successors must have satisfied chunk dependencies, be free of
-a pending Coda dependency, and match the target's block class. The rule
-requires positive estimated savings and a combined pack that preserves
-all selected spans and tokens. Entry reservation can change the
-candidate, so the scheduler revalidates the admitted work.
-
-**Example and limits.** Five ready Core[0] rows and three compatible
-Prelude successors can reach eight rows. With capacity 64, two groups
-of 16 rows can also qualify when they combine into one legal 32-row
-batch. The successor is always Core[0]. A deeper Core group or a hole
-left by an indivisible span in an already full Core[0] queue does not
-provide the same refill opportunity.
-
-![Prelude replenishes Core depth zero](assets/scheduler/08-prelude-for-core-refill.svg)
+![Two Prelude tokens refill a three-token Core[0] group, producing a wider batch that remains partial at five of eight](assets/scheduler/08-prelude-for-core-refill.svg)
 
 ### Coda for Prelude Merge
 
-**Purpose.** Combine the next decode token's Prelude with work already
-ready for Prelude.
+**Trigger.** The ready Prelude pack is partial, Coda has a known
+continuation, and $\Delta N_{\mathrm{prelude}}>0$. **Submit CODA first.**
+Each known continuation contributes one next-token Prelude span. The
+combined pack must fit after prefill extensions and decode reservation.
+EOS, stop conditions, and speculative state can exclude a continuation.
+[Continuation predicate](../vllm_rlt/core/batch_builder.py)
 
-**Trigger and construction.** The current Prelude pack must be nonempty
-and partial. The candidate uses an ordinary Coda class with at least
-one known continuation. The builder prefers those producers and models
-each continuation as one additional Prelude token and span. It compares
-the estimated dispatches and validates the real successor pack against
-decode reservations and possible consecutive prompt chunks.
-
-**Continuation limits.** The predicate requires sampling Coda, one active
-span, room for another token in the output and context limits, and
-ordinary state. It excludes draft, tentative, and block work and checks
-for speculation at the next decode depth. A stop reason, a configured EOS
-token ID, stop token IDs or strings, or repetition detection also
-prevents this prediction. The ordinary Coda rule can still submit the
-same work.
-
-**Example.** Five ready Prelude rows can share capacity eight with
-three known next-token Prelude rows. A regression also exercises seven
-ready prompt tokens plus one Coda continuation at the same capacity.
-Both cases require enough span slots and a legal pack after reservations.
-
-![Coda produces known next-token Prelude work](assets/scheduler/09-coda-for-prelude-merge.svg)
+![Sampling Coda provides one next-token Prelude span to join seven ready Prelude tokens, giving estimated savings of one](assets/scheduler/09-coda-for-prelude-merge.svg)
 
 ### Fallback Operations
 
-The normal fallback order is Coda, best-effort Core, then Prelude. These
-rules can submit a partial batch when higher-priority opportunities
-are unavailable.
+Each fallback needs a legal nonempty batch. The usual order is
+`CODA_SUBMIT` → `CORE_BEST_EFFORT` → `PRELUDE_SUBMIT`.
 
-| Rule | Construction and limit | Example |
-| --- | --- | --- |
-| `CODA_SUBMIT` | Select a compatible Coda class and pack its ready spans. Across classes, compare head priority, capped span and token counts, readiness age, and request order. | A ready Coda span can run when EOS prevents predicting a follow-on Prelude. |
-| `CORE_BEST_EFFORT` | Select a Core pack without requiring fullness. Among comparable groups the builder can favor more spans, then greater depth. It may add compatible cross-depth work when the gates allow it. | A legal two-span Core batch can run even with eight span slots available. |
-| `PRELUDE_SUBMIT` | Pack ready Prelude work within admission and decode-reservation budgets. An unreserved prefill entry can be sliced to fit. | A prompt and an eligible one-token decode can share Prelude even if the successor Core batch stays partial. |
+| Rule | Submit |
+| --- | --- |
+| `CODA_SUBMIT` | Ready spans from one compatible Coda class |
+| `CORE_BEST_EFFORT` | Ready Core spans, including other depths where supported |
+| `PRELUDE_SUBMIT` | Ready Prelude spans within admission and decode-reservation budgets |
 
-Block speculation can move Prelude ahead of Core when Coda is empty,
-Prelude has a full pack containing prefill, and Core is absent or partial
-with no higher priority. Otherwise, when multiple stages have ready work,
-the highest-priority pure-decode candidates can promote their largest
-span group if one contains an active speculative block. Ties use the
-normal fallback order. With the internal single-draft decode pipeline
-and no ready Coda, Prelude can also move ahead of Core when it can
-consume a lookahead draft at priority at least that of the head Core.
-[Fallback implementation](../vllm_rlt/core/batch_builder.py) ·
-[Speculation modes](speculative-decoding.md)
+![Three fallback rules submit eligible work at their own stage, even when each shown batch uses only two of eight slots](assets/scheduler/fallback-operations.svg)
+
+[Fallback order under speculation](#fallback-order-under-speculation)
 
 ## Operation Priority
 
@@ -455,6 +368,22 @@ for seven tokens, creating a Coda merge opportunity of five plus three.
 The regression checks the first dispatch. The realized benefit depends
 on subsequent candidates and physical execution.
 [Policy conflict tests](../tests/plugin/test_scheduler_merging.py)
+
+### Fallback Order Under Speculation
+
+- With the internal decode pipeline and no ready Coda, Prelude can
+  precede Core if an eligible lookahead draft has at least the head
+  Core's request priority.
+- With block speculation and no ready Coda, a full Prelude pack
+  containing prefill can precede an absent Core pack or a partial
+  Core pack of equal or lower request priority.
+- Otherwise, with block speculation and work ready at multiple stages,
+  consider the pure-decode packs at the best head priority. If any
+  contains an active block, try the pack with the most spans first.
+  Ties follow the usual fallback order.
+
+[Fallback implementation](../vllm_rlt/core/batch_builder.py) ·
+[Speculation modes](speculative-decoding.md)
 
 ## Batch Construction
 

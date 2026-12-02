@@ -1,35 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="300" viewBox="0 0 800 300" role="img" aria-label="Prelude for Core refill">
-<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
-<rect x="0" y="0" width="800" height="300" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
-<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Prelude for Core refill</text>
-<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Example: capacity = 8; all shown successor work is legal and compatible.</text>
-<text x="30" y="110" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">Prelude</text>
-<rect x="260" y="87" width="48" height="30" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="313" y="87" width="48" height="30" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="366" y="87" width="48" height="30" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="419" y="87" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<rect x="472" y="87" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<rect x="525" y="87" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<rect x="578" y="87" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<rect x="631" y="87" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<text x="30" y="160" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">Core [0] (ready)</text>
-<rect x="260" y="137" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="313" y="137" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="366" y="137" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="419" y="137" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="472" y="137" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="525" y="137" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<rect x="578" y="137" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<rect x="631" y="137" width="48" height="30" rx="4" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
-<path d="M450 180 L450 210" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
-<text x="30" y="246" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">Core [0] (merged)</text>
-<rect x="260" y="222" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="313" y="222" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="366" y="222" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="419" y="222" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="472" y="222" width="48" height="30" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="525" y="222" width="48" height="30" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="578" y="222" width="48" height="30" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="631" y="222" width="48" height="30" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<text x="30" y="282" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#15803d" text-anchor="start">Core width rises from 5 to 8; partial refill can also be useful.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="244" viewBox="0 0 760 244" role="img" aria-labelledby="title description">
+  <title id="title">Prelude for Core refill</title>
+  <desc id="description">Ready CORE[0]: 3. Run PRELUDE · first Core pass next: 2. Next CORE[0] · combined: 5. The estimate is one plus one minus one, or one fewer target-stage dispatch.</desc>
+
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #182b46; }
+    .title { font-size: 21px; font-weight: 720; }
+    .label { font-size: 14px; font-weight: 680; }
+    .detail { font-size: 13px; fill: #52657d; }
+    .count { font-size: 13px; font-weight: 680; }
+    .math { font-size: 17px; font-weight: 680; }
+    .sub { font-size: 11px; }
+    .mono { font-family: ui-monospace, monospace; font-size: 13px; font-weight: 680; }
+    .frame { fill: #fff; stroke: #d7e1ed; }
+    .panel { fill: #f5f7fa; stroke: #e2e8f0; }
+    .decision { fill: #edf7f4; stroke: #a4cbbf; }
+    .empty { fill: #fff; stroke: #c3cfde; stroke-dasharray: 3 2; }
+    .blue { fill: #e3edff; stroke: #9ab5e6; }
+    .green { fill: #e0f3ee; stroke: #8bc7ba; }
+    .violet { fill: #eee8ff; stroke: #baa7e2; }
+  </style>
+  <rect class="frame" x=".5" y=".5" width="759" height="243" rx="14"/>
+  <text class="title" x="26" y="34">Prelude for Core refill</text>
+  <rect class="decision" x="475" y="13" width="258" height="31" rx="7"/>
+  <text class="math" x="493" y="34">ΔN<tspan class="sub" baseline-shift="sub">core[0]</tspan><tspan> &gt; 0</tspan></text>
+  <text class="detail" x="26" y="60">Eight-token budget · sufficient span slots · ready CORE[0] must be partial</text>
+  <rect class="panel" x="20" y="73" width="720" height="75" rx="7"/>
+  <text class="label" x="34" y="97">Ready CORE[0]</text>
+  <rect class="blue" x="304" y="82" width="31" height="20" rx="4"/>
+  <rect class="blue" x="340" y="82" width="31" height="20" rx="4"/>
+  <rect class="blue" x="376" y="82" width="31" height="20" rx="4"/>
+  <rect class="empty" x="412" y="82" width="31" height="20" rx="4"/>
+  <rect class="empty" x="448" y="82" width="31" height="20" rx="4"/>
+  <rect class="empty" x="484" y="82" width="31" height="20" rx="4"/>
+  <rect class="empty" x="520" y="82" width="31" height="20" rx="4"/>
+  <rect class="empty" x="556" y="82" width="31" height="20" rx="4"/>
+  <text class="count" x="609" y="97">3 / 8</text>
+  <text class="label" x="34" y="130">Run PRELUDE · first Core pass next</text>
+  <rect class="green" x="304" y="115" width="31" height="20" rx="4"/>
+  <rect class="green" x="340" y="115" width="31" height="20" rx="4"/>
+  <rect class="empty" x="376" y="115" width="31" height="20" rx="4"/>
+  <rect class="empty" x="412" y="115" width="31" height="20" rx="4"/>
+  <rect class="empty" x="448" y="115" width="31" height="20" rx="4"/>
+  <rect class="empty" x="484" y="115" width="31" height="20" rx="4"/>
+  <rect class="empty" x="520" y="115" width="31" height="20" rx="4"/>
+  <rect class="empty" x="556" y="115" width="31" height="20" rx="4"/>
+  <text class="count" x="609" y="130">2 / 8</text>
+  <rect class="decision" x="20" y="154" width="720" height="43" rx="7"/>
+  <text class="label" x="34" y="181">Next CORE[0] · combined</text>
+  <rect class="blue" x="304" y="166" width="31" height="20" rx="4"/>
+  <rect class="blue" x="340" y="166" width="31" height="20" rx="4"/>
+  <rect class="blue" x="376" y="166" width="31" height="20" rx="4"/>
+  <rect class="green" x="412" y="166" width="31" height="20" rx="4"/>
+  <rect class="green" x="448" y="166" width="31" height="20" rx="4"/>
+  <rect class="empty" x="484" y="166" width="31" height="20" rx="4"/>
+  <rect class="empty" x="520" y="166" width="31" height="20" rx="4"/>
+  <rect class="empty" x="556" y="166" width="31" height="20" rx="4"/>
+  <text class="count" x="609" y="181">5 / 8</text>
+  <text class="math" x="26" y="225">ΔN<tspan class="sub" baseline-shift="sub">core[0]</tspan><tspan> = 1 + 1 − 1 = 1 &gt; 0</tspan></text>
+  <text class="detail" x="316" y="224">CORE[0] gets wider and still has room.</text>
 </svg>

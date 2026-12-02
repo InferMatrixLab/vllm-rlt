@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="222" viewBox="0 0 760 222" role="img" aria-labelledby="title description">
+  <title id="title">Fallback submissions</title>
+  <desc id="description">Three independent examples dispatch legal partial batches. Normal fallback order is Coda, Core best effort, then Prelude. Each shown dispatch uses two of eight slots.</desc>
+
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #182b46; }
+    .title { font-size: 21px; font-weight: 720; }
+    .label { font-size: 14px; font-weight: 680; }
+    .detail { font-size: 13px; fill: #52657d; }
+    .count { font-size: 13px; font-weight: 680; }
+    .math { font-size: 17px; font-weight: 680; }
+    .sub { font-size: 11px; }
+    .mono { font-family: ui-monospace, monospace; font-size: 13px; font-weight: 680; }
+    .frame { fill: #fff; stroke: #d7e1ed; }
+    .panel { fill: #f5f7fa; stroke: #e2e8f0; }
+    .decision { fill: #edf7f4; stroke: #a4cbbf; }
+    .empty { fill: #fff; stroke: #c3cfde; stroke-dasharray: 3 2; }
+    .blue { fill: #e3edff; stroke: #9ab5e6; }
+    .green { fill: #e0f3ee; stroke: #8bc7ba; }
+    .violet { fill: #eee8ff; stroke: #baa7e2; }
+  </style>
+  <rect class="frame" x=".5" y=".5" width="759" height="221" rx="14"/>
+  <text class="title" x="26" y="34">Fallback submissions</text>
+  <rect class="decision" x="475" y="13" width="258" height="31" rx="7"/>
+  <text class="label" x="493" y="33">A legal partial batch can run</text>
+  <text class="detail" x="26" y="60">Normal fallback order · each row is an independent example</text>
+  <rect class="panel" x="20" y="69" width="720" height="40" rx="7"/>
+  <text class="mono" x="34" y="94">1  CODA_SUBMIT</text>
+  <text class="detail" x="264" y="94">CODA · one compatible class</text>
+  <rect class="blue" x="572" y="79" width="23" height="20" rx="4"/>
+  <rect class="blue" x="600" y="79" width="23" height="20" rx="4"/>
+  <text class="count" x="639" y="94">2 / 8</text>
+  <rect class="panel" x="20" y="116" width="720" height="40" rx="7"/>
+  <text class="mono" x="34" y="141">2  CORE_BEST_EFFORT</text>
+  <text class="detail" x="264" y="141">CORE · ready spans</text>
+  <rect class="green" x="572" y="126" width="23" height="20" rx="4"/>
+  <rect class="green" x="600" y="126" width="23" height="20" rx="4"/>
+  <text class="count" x="639" y="141">2 / 8</text>
+  <rect class="panel" x="20" y="163" width="720" height="40" rx="7"/>
+  <text class="mono" x="34" y="188">3  PRELUDE_SUBMIT</text>
+  <text class="detail" x="264" y="188">PRELUDE · eligible entry spans</text>
+  <rect class="violet" x="572" y="173" width="23" height="20" rx="4"/>
+  <rect class="violet" x="600" y="173" width="23" height="20" rx="4"/>
+  <text class="count" x="639" y="188">2 / 8</text>
+</svg>
