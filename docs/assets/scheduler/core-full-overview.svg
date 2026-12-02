@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="252" viewBox="0 0 760 252" role="img" aria-labelledby="title description">
+  <title id="title">Core fullness uses the current dispatch's capacity</title>
+  <desc id="description">Four already-ready one-token requests fill one Core dispatch. In the first example, all four requests are at Core depth 1. In the second, two are at depth 1 and two are at depth 0. Both fill the dispatch's four available slots.</desc>
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #182b46; }
+    .title { font-size: 21px; font-weight: 720; }
+    .label { font-size: 14px; font-weight: 680; }
+    .detail { font-size: 13px; fill: #52657d; }
+    .tile { font-size: 12px; font-weight: 680; text-anchor: middle; }
+    .pass { font-size: 11px; fill: #52657d; text-anchor: middle; }
+    .frame { fill: #fff; stroke: #d7e1ed; }
+    .lane { fill: #f5f7fa; stroke: #e2e8f0; }
+    .pass-0 { fill: #e3edff; stroke: #9ab5e6; }
+    .pass-1 { fill: #e0f3ee; stroke: #8bc7ba; }
+  </style>
+  <defs>
+    <rect id="cell" width="43" height="35" rx="5"/>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0L7 3.5L0 7Z" fill="#64748b"/>
+    </marker>
+    <g id="same">
+      <use href="#cell" class="pass-1" x="0"/><use href="#cell" class="pass-1" x="48"/>
+      <use href="#cell" class="pass-1" x="96"/><use href="#cell" class="pass-1" x="144"/>
+    </g>
+    <g id="mixed">
+      <use href="#front"/>
+      <use href="#back" x="96"/>
+    </g>
+    <g id="front"><use href="#cell" class="pass-1"/><use href="#cell" class="pass-1" x="48"/></g>
+    <g id="back"><use href="#cell" class="pass-0"/><use href="#cell" class="pass-0" x="48"/></g>
+    <g id="first-two">
+      <text class="tile" x="21.5" y="14">R1</text><text class="tile" x="69.5" y="14">R2</text>
+      <text class="pass" x="21.5" y="28">C1</text><text class="pass" x="69.5" y="28">C1</text>
+    </g>
+    <g id="last-two"><text class="tile" x="21.5" y="14">R3</text><text class="tile" x="69.5" y="14">R4</text></g>
+    <g id="requests"><use href="#first-two"/><use href="#last-two" x="96"/></g>
+    <g id="same-pass"><text class="pass" x="117.5" y="28">C1</text><text class="pass" x="165.5" y="28">C1</text></g>
+    <g id="depth-zero"><text class="pass" x="21.5" y="28">C0</text><text class="pass" x="69.5" y="28">C0</text></g>
+  </defs>
+  <rect class="frame" x=".5" y=".5" width="759" height="251" rx="14"/>
+  <text class="title" x="26" y="34">Fill the current CORE dispatch</text>
+  <text class="detail" x="26" y="55">Four slots · one token per span · C0 and C1 are Core depths</text>
+  <text class="label" x="185" y="86">Ready Core work by depth</text>
+  <text class="label" x="463" y="86">One Core dispatch</text>
+  <rect class="lane" x="20" y="96" width="720" height="64" rx="8"/>
+  <rect class="lane" x="20" y="169" width="720" height="64" rx="8"/>
+  <g transform="translate(0 110)">
+    <text class="label" x="36" y="22">Same-depth</text>
+    <g transform="translate(185 0)"><use href="#same"/><use href="#requests"/><use href="#same-pass"/></g>
+    <path d="M394 17.5H441" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <g transform="translate(463 0)"><use href="#same"/><use href="#requests"/><use href="#same-pass"/></g>
+    <text class="label" x="675" y="22">4 / 4</text>
+  </g>
+  <g transform="translate(0 183)">
+    <text class="label" x="36" y="22">Cross-depth</text>
+    <g transform="translate(185 0)">
+      <use href="#front"/><use href="#first-two"/>
+      <use href="#back" x="113"/><use href="#last-two" x="113"/><use href="#depth-zero" x="113"/>
+    </g>
+    <path d="M405 17.5H441" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+    <g transform="translate(463 0)"><use href="#mixed"/><use href="#requests"/><use href="#depth-zero" x="96"/></g>
+    <text class="label" x="675" y="22">4 / 4</text>
+  </g>
+</svg>

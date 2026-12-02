@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="274" viewBox="0 0 760 274" role="img" aria-labelledby="title description">
+  <title id="title">Coda and Prelude merging reduces target-stage dispatches</title>
+  <desc id="description">Ready Coda work for R1 and R2 waits while R3 runs its known final Core pass. Their three Coda spans then share one dispatch with a slot free. Ready Prelude work for R1 and R2 waits while R3 samples a known continuation at Coda. The next token's Prelude joins the other two in one dispatch with a slot free. Each example combines two potential target-stage dispatches into one.</desc>
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #182b46; }
+    .title { font-size: 21px; font-weight: 720; }
+    .label { font-size: 14px; font-weight: 680; }
+    .detail { font-size: 13px; fill: #52657d; }
+    .tile { font-size: 12px; font-weight: 680; text-anchor: middle; }
+    .frame { fill: #fff; stroke: #d7e1ed; }
+    .lane { fill: #f5f7fa; stroke: #e2e8f0; }
+    .ready { fill: #e3edff; stroke: #9ab5e6; }
+    .next { fill: #e0f3ee; stroke: #8bc7ba; }
+    .empty { fill: #fff; stroke: #a4b2c4; stroke-dasharray: 3 3; }
+  </style>
+  <defs>
+    <rect id="cell" width="36" height="25" rx="4"/>
+    <marker id="arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <path d="M0 0L7 3.5L0 7Z" fill="#64748b"/>
+    </marker>
+    <g id="ready-work">
+      <use href="#cell" class="ready" x="0"/><use href="#cell" class="ready" x="41"/>
+      <text class="tile" x="18" y="17">R1</text><text class="tile" x="59" y="17">R2</text>
+    </g>
+    <g id="producer">
+      <use href="#cell" class="next"/>
+      <text class="tile" x="18" y="17">R3</text>
+    </g>
+    <g id="target">
+      <use href="#ready-work"/><use href="#producer" x="82"/><use href="#cell" class="empty" x="123"/>
+    </g>
+    <g id="flow">
+      <use href="#ready-work" x="173"/>
+      <text class="label" x="268" y="17">+</text>
+      <use href="#producer" x="305"/>
+      <path d="M441 12.5H475" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+      <use href="#target" x="495"/>
+      <text class="label" x="672" y="17">2 → 1</text>
+    </g>
+  </defs>
+  <rect class="frame" x=".5" y=".5" width="759" height="273" rx="14"/>
+  <text class="title" x="26" y="34">Merge work for a later CODA or PRELUDE</text>
+  <text class="detail" x="26" y="55">Four slots · one token per span · compatible successors</text>
+  <text class="label" x="173" y="86">Already ready</text>
+  <text class="label" x="305" y="86">Run producer first</text>
+  <text class="label" x="495" y="86">Combined dispatch</text>
+  <text class="label" x="660" y="86">Dispatches</text>
+  <rect class="lane" x="20" y="96" width="720" height="66" rx="8"/>
+  <rect class="lane" x="20" y="170" width="720" height="66" rx="8"/>
+  <g transform="translate(0 124)">
+    <text class="label" x="36" y="17">Coda merge</text>
+    <text class="detail" x="173" y="-8">Coda</text>
+    <text class="detail" x="305" y="-8">Final Core pass</text>
+    <text class="detail" x="495" y="-8">Coda</text>
+    <use href="#flow"/>
+  </g>
+  <g transform="translate(0 198)">
+    <text class="label" x="36" y="17">Prelude merge</text>
+    <text class="detail" x="173" y="-8">Prelude</text>
+    <text class="detail" x="305" y="-8">Sampling Coda</text>
+    <text class="detail" x="495" y="-8">Prelude · R3's next token</text>
+    <use href="#flow"/>
+  </g>
+  <text class="detail" x="26" y="258">The target stage can submit once instead of twice, with a slot still free.</text>
+</svg>

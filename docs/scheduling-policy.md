@@ -48,12 +48,29 @@ forwards, and wall-clock timing are outside the figure.
 
 ## Scheduling Objectives
 
-- **Minimize dispatches:** avoid unnecessary separate submissions, especially by
-  combining compatible successor work at Prelude and Coda and avoiding
-  fragmented Core batches.
-- **Maximize useful Core batch width:** use available token and span capacity
-  for real work rather than padding or idle capacity, while preferring efficient
-  same-depth paths when appropriate.
+### Fill a Core batch
+
+The **Core fullness** rules increase the useful width of the **current
+Core dispatch**. They select already-ready Core spans at one depth or
+across compatible depths. The admitted batch is full when it reaches
+either its token budget or its span budget.
+
+![Same-depth and cross-depth Core work filling the current dispatch](assets/scheduler/core-full-overview.svg)
+
+### Merge Coda or Prelude work
+
+The **Coda and Prelude merge** rules reduce the number of **later
+target-stage dispatches**. The scheduler first advances a producer
+whose known successor can join compatible work already ready at the
+target stage. A final Core pass can feed a Coda merge, and a sampling
+Coda with a known continuation can feed a Prelude merge. The combined
+target batch can remain partial.
+
+![Known successors joining ready work in a later Coda or Prelude dispatch](assets/scheduler/stage-merge-overview.svg)
+
+**Core refill** is a distinct rule. It advances Prelude to add work to a
+later Core[0] batch. It can improve Core width even when the resulting
+batch stays below both budgets.
 
 The objectives can conflict. A full Core batch may be available now
 while another Core batch could produce a future Coda merge. The
@@ -211,9 +228,9 @@ packing instead produces `[4,4]`, `[6]`, and `[6]`. The saving disappears.
 
 For Core-to-Coda merge, the builder checks the compatibility class and
 distinct owners, then tests whole spans in future request order. For the
-other two merge rules it checks the actual successor pack and, where
-applicable, the reservation-adjusted budgets. The count estimate filters
-candidates before these checks.
+Prelude merge and Core refill rules, it checks the actual successor
+pack and any applicable reservation-adjusted budgets. The count estimate
+filters candidates before these checks.
 
 ## Operation Selection
 
@@ -224,9 +241,9 @@ The nine rules are grouped by purpose. Their relative priority is discussed sepa
 | Progress | `AGING_SUBMIT` | Advance eligible overdue work |
 | Full Core | `SAME_DEPTH_CORE_FULL` | Fill a same-depth Core batch |
 | Full Core | `CROSS_DEPTH_CORE_FULL` | Fill a compatible cross-depth Core batch |
-| Successor merge | `CORE_FOR_CODA_MERGE` | Combine future Coda work |
-| Successor merge | `PRELUDE_FOR_CORE_REFILL` | Refill Core[0] and reduce Core fragmentation |
-| Successor merge | `CODA_FOR_PRELUDE_MERGE` | Combine next-token Prelude work |
+| Coda merge | `CORE_FOR_CODA_MERGE` | Combine future Coda work |
+| Core refill | `PRELUDE_FOR_CORE_REFILL` | Refill Core[0] and reduce Core fragmentation |
+| Prelude merge | `CODA_FOR_PRELUDE_MERGE` | Combine next-token Prelude work |
 | Fallback | `CODA_SUBMIT` | Advance ready Coda |
 | Fallback | `CORE_BEST_EFFORT` | Advance a best-effort Core batch |
 | Fallback | `PRELUDE_SUBMIT` | Advance ready Prelude |
@@ -394,12 +411,12 @@ first legal, admitted candidate wins. Aging comes first to give overdue
 work a chance. The default then prefers a full same-depth Core group,
 followed by a full cross-depth group. These rules fill available Core
 capacity immediately. The next three rules look for an immediate successor
-that can share a future batch. Basic submissions remain available when
-there is no legal fullness or merge opportunity.
+that can share a future batch through Coda merge, Core refill, or Prelude
+merge. Basic submissions remain available when these rules yield.
 
-The alternative orders explore where to place successor merges relative
-to full Core candidates. The choices express local preferences. Measured
-policy comparisons require the same logical work and resources.
+The alternative orders move merge and refill rules relative to full Core
+candidates. Measured policy comparisons require the same logical work
+and resources.
 
 | Abbreviation | Rule |
 | --- | --- |
@@ -412,9 +429,9 @@ policy comparisons require the same logical work and resources.
 | Internal policy | Middle rule order | Design hypothesis |
 | --- | --- | --- |
 | A (`policy_a`, default) | SF → CF → CM → PR → PM | Current Core fullness first |
-| B (`policy_b`) | SF → CM → PR → PM → CF | Preserve same-depth full, then favor successor merges |
-| C (`policy_c`) | CM → PR → PM → SF → CF | Prioritize successor merge opportunities |
-| D (`policy_d`) | SF → CM → PR → CF → PM | Keep same-depth full first; delay cross-depth until after two merges |
+| B (`policy_b`) | SF → CM → PR → PM → CF | Preserve same-depth full, then favor merge and refill |
+| C (`policy_c`) | CM → PR → PM → SF → CF | Prioritize merge and refill opportunities |
+| D (`policy_d`) | SF → CM → PR → CF → PM | Allow Coda merge and Core refill before cross-depth full |
 
 All four start with Aging and finish with basic submissions, subject to
 the fallback exceptions described above. The policy order and ablation
@@ -669,12 +686,12 @@ the free-block count to its starting value in both cases.
 The following matrix is proposed and has no measurements. Use the internal
 configuration overrides in the scheduler tests to exercise the matrix.
 
-| Group | Full rules | Merge rules | Decode reservation |
+| Group | Full rules | Merge and refill rules | Decode reservation |
 | --- | --- | --- | --- |
 | Baseline (normal fallback) | Off | Off | Off |
 | Full only | On | Off | Off |
-| Merge only | Off | On | Off |
-| Full + merge | On | On | Off |
+| Merge and refill only | Off | On | Off |
+| Full + merge and refill | On | On | Off |
 | Complete policy | On | On | On |
 
 All arms keep dependency checks, aging, and KV safeguards. Record the
