@@ -1,0 +1,220 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+from threading import Barrier, Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+import torch
+
+INKLING = SimpleNamespace(
+    model_type="inkling2", num_loop_passes=3, loop_config={"is_varloop": True}
+)
+OURO = SimpleNamespace(model_type="ouro", total_ut_steps=4)
+
+
+def _config(text, batch_depth, *, optional_pools):
+    return Mock(
+        model_config=Mock(
+            hf_text_config=text,
+            dtype=torch.float32,
+            max_model_len=32,
+            masked_token_ids=None,
+            get_vocab_size=lambda: 128,
+            get_inputs_embeds_size=lambda: 8,
+            is_encoder_decoder=False,
+            supports_multimodal_inputs=False,
+            runner_type="generate",
+            enable_return_routed_experts=False,
+            enable_prompt_embeds=optional_pools,
+            uses_mrope=optional_pools,
+            mrope_num_dims=3,
+            multimodal_config=None,
+            logits_processors=(
+                (
+                    "vllm.model_executor.models.unlimited_ocr2:PageCountGuardLogitsProcessor",
+                    "vllm.model_executor.models.ming_v3_asr_logits_processor:"
+                    "NoRepeatNGramLogitsProcessor",
+                )
+                if optional_pools
+                else ()
+            ),
+            enable_trace_replay=optional_pools,
+        ),
+        parallel_config=Mock(
+            world_size=1,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            tensor_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            cp_kv_cache_interleave_size=1,
+            use_ubatching=False,
+            enable_eplb=False,
+            enable_batch_sharded_sampling=False,
+        ),
+        scheduler_config=Mock(max_num_seqs=64, max_num_batched_tokens=128),
+        cache_config=Mock(cache_dtype="auto", kv_sharing_fast_prefill=False),
+        compilation_config=Mock(static_forward_context={}),
+        max_concurrent_batches=batch_depth,
+        num_speculative_tokens=0,
+        num_prefill_lookahead_tokens=0,
+        lora_config=None,
+        kv_transfer_config=None,
+        speculative_config=None,
+        reasoning_config=(
+            SimpleNamespace(
+                reasoning_start_token_ids=[1],
+                natural_reasoning_end_token_ids=[2],
+                reasoning_end_token_ids=[3],
+            )
+            if optional_pools
+            else None
+        ),
+        watermark_config=Mock() if optional_pools else None,
+        additional_config={},
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "batch_depth", "capacity", "groups", "optional_pools"),
+    [
+        (INKLING, 2, 10, 12, False),
+        (OURO, 2, 8, 1, True),
+        (OURO, 1, 8, 1, False),
+        (INKLING, 4, 20, 12, False),
+    ],
+    ids=["inkling-wave1", "ouro-optional-pools", "sync-floor", "async-depth-four"],
+)
+def test_runner_allocates_every_uva_slot(
+    monkeypatch, text, batch_depth, capacity, groups, optional_pools
+):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    # Use MRv2's actual constructors and storage shapes on its pageable CPU path.
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
+    monkeypatch.setattr(buffer_utils, "is_pin_memory_available", lambda: False)
+    monkeypatch.setattr(model_runner.current_platform, "device_type", "cpu")
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(
+        model_runner, "get_pp_group", lambda: Mock(is_first_rank=True, is_last_rank=True)
+    )
+    monkeypatch.setattr(
+        model_runner, "DeviceMemoryProfiler", lambda: nullcontext(Mock(consumed_memory=0))
+    )
+    monkeypatch.setattr(model_runner, "get_model_loader", Mock())
+    monkeypatch.setattr(model_runner, "log_layer_backends", Mock())
+    monkeypatch.setattr(model_runner, "create_offloader", Mock())
+    monkeypatch.setattr(model_runner, "set_offloader", Mock())
+    monkeypatch.setattr(model_runner, "get_offloader", Mock())
+    monkeypatch.setattr(model_runner, "create_watermarker", Mock())
+    monkeypatch.setattr(model_runner, "init_attn_backend", Mock(return_value=([], Mock(), [])))
+    monkeypatch.setattr(model_runner, "init_kv_cache", Mock(return_value={}))
+    monkeypatch.setattr(model_runner, "ModelCudaGraphManager", Mock())
+
+    pools, writers = [], []
+
+    def track(cls, created):
+        init = cls.__init__
+
+        def record(self, *args, **kwargs):
+            init(self, *args, **kwargs)
+            created.append(self)
+
+        monkeypatch.setattr(cls, "__init__", record)
+
+    track(buffer_utils.UvaBufferPool, pools)
+    track(buffer_utils.StagedWriteTensor, writers)
+    # A native runner may own a different default before *each* phase.
+    monkeypatch.setattr(buffer_utils, "_DEFAULT_MAX_CONCURRENCY", 3)
+    config = _config(text, batch_depth, optional_pools=optional_pools)
+    runner = LoopModelRunner(config, torch.device("cpu"), graph_mode=None)
+    assert runner._uva_capacity == capacity
+    assert len(pools) == 14 + (2 if runner._prefill_pipeline else 0)
+    assert buffer_utils._DEFAULT_MAX_CONCURRENCY == 3
+
+    model = torch.nn.Module()
+    model.get_model_state_cls = lambda: DefaultModelState
+    model.supports_mrope = True
+    model.get_mrope_input_positions = Mock()
+    buffer_utils.set_default_max_concurrency(4)
+    runner.load_model(model=model)
+    assert buffer_utils._DEFAULT_MAX_CONCURRENCY == 4
+    # Normal sampler has 43 pools. Extras cover prompt embeds, M-RoPE,
+    # trace replay, reasoning budget, watermarking and the pinned custom processors.
+    sampler_and_state = 43 + (3 + 5 + 5 + 1 + 1 + 9 if optional_pools else 0)
+    before_kv = len(pools)
+    assert before_kv == 14 + (2 if runner._prefill_pipeline else 0) + sampler_and_state
+
+    group = SimpleNamespace(
+        block_size=16,
+        uses_slot_mapping=True,
+        dcp_sharded=True,
+        sliding_window_reach=0,
+        block_table_width=lambda *_: 2,
+        kv_cache_specs={},
+    )
+    buffer_utils.set_default_max_concurrency(5)
+    runner.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[group] * groups), is_profiling=True)
+    assert buffer_utils._DEFAULT_MAX_CONCURRENCY == 5
+    assert config.max_concurrent_batches == batch_depth
+    assert len(pools) - before_kv == 4 * groups + 1 + (5 if groups > 1 else 0)
+    assert len(writers) == 3 + 7 + groups + (4 if optional_pools else 0)
+    for writer in writers:
+        assert writer.max_concurrency == capacity
+    for pool in pools:
+        assert pool.max_concurrency == len(pool._uva_bufs) == capacity
+    if groups == 12:
+        # Wave 1 dimensions. Only the staging slots grow with ring depth.
+        assert sum(pool._uva_bufs[0].cpu.nbytes for pool in pools) == 37_724
+
+
+def test_overlapping_model_loads_keep_their_own_uva_default(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
+
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
+    monkeypatch.setattr(buffer_utils, "is_pin_memory_available", lambda: False)
+    monkeypatch.setattr(current_platform, "device_type", "cpu")
+    monkeypatch.setattr(buffer_utils, "_DEFAULT_MAX_CONCURRENCY", 3)
+    loading = Barrier(3, timeout=5)
+    proceed = Event()
+
+    def load_model(self):
+        loading.wait()
+        assert proceed.wait(timeout=5)
+        return buffer_utils.UvaBufferPool(1, torch.int32).max_concurrency
+
+    monkeypatch.setattr(model_runner.GPUModelRunner, "load_model", load_model)
+
+    def load(capacity):
+        runner = object.__new__(LoopModelRunner)
+        runner._uva_capacity = capacity
+        return runner.load_model()
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        inkling = workers.submit(load, 10)
+        ouro = workers.submit(load, 8)
+        try:
+            loading.wait()
+            model_runner.set_default_max_concurrency(6)
+            assert buffer_utils.UvaBufferPool(1, torch.int32).max_concurrency == 6
+        finally:
+            proceed.set()
+        assert (inkling.result(), ouro.result()) == (10, 8)
+    assert buffer_utils._DEFAULT_MAX_CONCURRENCY == 6
+
+    def fail_during_allocation(self):
+        buffer_utils.StagedWriteTensor(1, torch.complex64, torch.device("cpu"))
+
+    monkeypatch.setattr(model_runner.GPUModelRunner, "load_model", fail_during_allocation)
+    with pytest.raises(ValueError, match="Unsupported dtype"):
+        load(10)
+    assert buffer_utils.UvaBufferPool(1, torch.int32).max_concurrency == 6
