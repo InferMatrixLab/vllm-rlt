@@ -24,9 +24,28 @@ using the vLLM serve parser and frontend.
 [Package metadata](../pyproject.toml) · [Plugin entry point](../vllm_rlt/plugin.py) ·
 [Request compatibility hook](../vllm_rlt/compat/request_patch.py)
 
-## Component Responsibilities
+## Runtime Architecture
 
-See the [component diagram](../README.md#architecture) for the call boundaries.
+<p align="center">
+  <a href="assets/rlt-runtime-architecture.svg">
+    <img src="assets/rlt-runtime-architecture.svg" alt="EngineCore connects RLT scheduling and vLLM's GPU executor. The scheduler manages physical KV blocks through vLLM, while the loop runner and model adapters use the worker block table to access GPU KV buffers." width="960">
+  </a>
+</p>
+
+Blue denotes RLT extensions and gray denotes reused vLLM components.
+The scheduler builds a `LoopSchedulerOutput` with the operation, ordered
+spans, and worker request and block updates. EngineCore sends the plan
+through the executor and gives the worker result back to the scheduler
+to commit. The runner can break one plan into multiple physical execution
+groups.
+[Scheduler–worker interface](#schedulerworker-interface)
+
+The scheduler's KV manager allocates blocks and tracks prefix references.
+The worker uses block IDs from the plan to update its block table and
+construct slot mappings. Model execution reads and writes K/V in device
+buffers through those mappings. [KV cache](kv-cache.md)
+
+## Component Responsibilities
 
 | Component | Responsibility |
 | --- | --- |

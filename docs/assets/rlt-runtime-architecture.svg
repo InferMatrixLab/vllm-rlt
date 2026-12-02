@@ -1,0 +1,137 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="776" viewBox="0 0 1040 776" role="img" aria-labelledby="title description">
+  <title id="title">vLLM-RLT runtime architecture</title>
+  <desc id="description">vLLM's OpenAI frontend gives tokenized requests to EngineCore, which calls the RLT scheduler to plan and commit work. The scheduler uses vLLM's KV cache manager to allocate or reuse blocks. EngineCore sends the plan through the vLLM executor to RLT's loop worker and model runner. The runner prepares rows and block mappings, forms execution groups, and calls the model adapters. Adapters use vLLM operators and read or write GPU KV slots. Worker results return through the executor to EngineCore, which sends them back to the scheduler for commit.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1L7 4 1 7" fill="none" stroke="#7186a1" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="plan-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M1 1L7 4 1 7" fill="none" stroke="#5279c5" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: system-ui, sans-serif; fill: #182b46; }
+      .section { font-size: 19px; font-weight: 720; }
+      .title { font-size: 18px; font-weight: 720; }
+      .item { font-size: 15px; font-weight: 650; }
+      .detail { font-size: 14px; fill: #4a5e79; }
+      .edge-label { font-size: 14px; font-weight: 620; fill: #445a75; }
+      .plan-label { fill: #345b9e; }
+      .lane { fill: #f8fafc; stroke: #d7e1ed; }
+      .reused { fill: #edf0f3; stroke: #b1bdca; }
+      .extension { fill: #e3edff; stroke: #a0b7e0; }
+      .extension-group { fill: #f2f6ff; stroke: #829fd4; }
+      .rail { fill: none; stroke: #7186a1; stroke-width: 1.65; stroke-linejoin: round; }
+      .plan { stroke: #5279c5; stroke-width: 1.85; }
+      .receipt { stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+
+  <rect x=".5" y=".5" width="1039" height="775" rx="18" fill="#fff" stroke="#d7e1ed"/>
+
+  <g aria-label="Legend">
+    <rect class="extension" x="800" y="30" width="14" height="14" rx="3"/>
+    <text class="detail" x="824" y="42">RLT extensions</text>
+    <rect class="reused" x="800" y="56" width="14" height="14" rx="3"/>
+    <text class="detail" x="824" y="68">vLLM infrastructure</text>
+  </g>
+
+  <g aria-label="Serving and EngineCore">
+    <rect class="reused" x="380" y="24" width="280" height="45" rx="10"/>
+    <text class="title" x="520" y="53" text-anchor="middle">OpenAI-compatible API</text>
+    <path class="rail" d="M502 69V102" marker-end="url(#arrow)"/>
+    <path class="rail receipt" d="M538 104V71" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="489" y="91" text-anchor="end">Tokenized request</text>
+    <text class="edge-label" x="551" y="91">Streamed output</text>
+
+    <rect class="reused" x="380" y="104" width="280" height="49" rx="10"/>
+    <text class="title" x="520" y="135" text-anchor="middle">vLLM EngineCore</text>
+  </g>
+
+  <rect class="lane" x="32" y="222" width="456" height="530" rx="14"/>
+  <rect class="lane" x="552" y="222" width="456" height="530" rx="14"/>
+  <text class="section" x="54" y="253">Scheduling</text>
+  <text class="section" x="574" y="253">GPU Execution</text>
+
+  <g aria-label="Engine dispatch and receipt">
+    <path class="rail" d="M440 155V187H260V268" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="351" y="179" text-anchor="middle">Schedule / commit</text>
+
+    <path class="rail plan" d="M594 153V176H820V268" marker-end="url(#plan-arrow)"/>
+    <text class="edge-label plan-label" x="707" y="166" text-anchor="middle">LoopSchedulerOutput</text>
+
+    <path class="rail receipt" d="M778 269V204H553V155" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="671" y="196" text-anchor="middle">ModelRunnerOutput</text>
+  </g>
+
+  <g aria-label="Scheduler and physical KV block management">
+    <rect class="extension-group" x="54" y="270" width="412" height="265" rx="12"/>
+    <text class="title" x="76" y="302">Loop Scheduler</text>
+    <text class="detail" x="444" y="301" text-anchor="end">Sync or async</text>
+
+    <rect class="extension" x="76" y="319" width="368" height="46" rx="8"/>
+    <text class="item" x="260" y="339" text-anchor="middle">Request and Span State</text>
+    <text class="detail" x="260" y="357" text-anchor="middle">Depth · readiness · in-flight work</text>
+    <path class="rail" d="M260 365V382" marker-end="url(#arrow)"/>
+
+    <rect class="extension" x="76" y="384" width="368" height="46" rx="8"/>
+    <text class="item" x="260" y="404" text-anchor="middle">Ready Queue and Batch Builder</text>
+    <text class="detail" x="260" y="422" text-anchor="middle">Choose one operation and its spans</text>
+    <path class="rail" d="M260 430V447" marker-end="url(#arrow)"/>
+
+    <rect class="extension" x="76" y="449" width="368" height="46" rx="8"/>
+    <text class="item" x="260" y="469" text-anchor="middle">KV Reservation</text>
+    <text class="detail" x="260" y="487" text-anchor="middle">Admit work · roll back provisional entries</text>
+
+    <path class="rail" d="M260 495V570" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="274" y="559">Reserve / reuse / release</text>
+    <rect class="reused" x="76" y="572" width="368" height="60" rx="9"/>
+    <text class="title" x="260" y="598" text-anchor="middle">vLLM KV Cache Manager</text>
+    <text class="detail" x="260" y="618" text-anchor="middle">Physical blocks and prefix references</text>
+
+    <text class="detail" x="260" y="671" text-anchor="middle">Block IDs travel in the execution plan</text>
+    <text class="detail" x="260" y="693" text-anchor="middle">and update the worker's block table.</text>
+  </g>
+
+  <g aria-label="Executor, loop worker, runner, and device state">
+    <rect class="reused" x="574" y="270" width="412" height="49" rx="10"/>
+    <text class="title" x="780" y="301" text-anchor="middle">vLLM Executor</text>
+    <path class="rail" d="M780 319V337" marker-end="url(#arrow)"/>
+
+    <rect class="extension" x="574" y="339" width="412" height="42" rx="9"/>
+    <text class="title" x="780" y="366" text-anchor="middle">Loop Worker</text>
+    <path class="rail" d="M780 381V400" marker-end="url(#arrow)"/>
+
+    <rect class="extension-group" x="574" y="402" width="412" height="137" rx="12"/>
+    <text class="title" x="595" y="432">Loop Model Runner</text>
+    <text class="detail" x="965" y="431" text-anchor="end">Model Runner V2</text>
+
+    <rect class="extension" x="594" y="448" width="181" height="31" rx="6"/>
+    <rect class="extension" x="785" y="448" width="181" height="31" rx="6"/>
+    <text class="item" x="684.5" y="469" text-anchor="middle">Inputs and Block Table</text>
+    <text class="item" x="875.5" y="469" text-anchor="middle">Group and Route</text>
+
+    <rect class="extension" x="594" y="491" width="116" height="30" rx="6"/>
+    <rect class="extension" x="720" y="491" width="134" height="30" rx="6"/>
+    <rect class="reused" x="864" y="491" width="102" height="30" rx="6"/>
+    <text class="item" x="652" y="511" text-anchor="middle">CUDA Graphs</text>
+    <text class="item" x="787" y="511" text-anchor="middle">Self-Speculation</text>
+    <text class="item" x="915" y="511" text-anchor="middle">Sampling</text>
+
+    <path class="rail" d="M780 539V565" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="793" y="558">Loop forward</text>
+    <rect class="extension" x="574" y="567" width="412" height="56" rx="9"/>
+    <text class="title" x="780" y="591" text-anchor="middle">Model Adapters</text>
+    <text class="detail" x="780" y="611" text-anchor="middle">Inkling-2 Mini and Ouro</text>
+
+    <path class="rail" d="M780 623V649H671V675" marker-end="url(#arrow)"/>
+    <path class="rail" d="M780 649H889V675" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="868" y="642" text-anchor="middle">Read / write slots</text>
+    <rect class="reused" x="574" y="677" width="194" height="55" rx="9"/>
+    <rect class="reused" x="792" y="677" width="194" height="55" rx="9"/>
+    <text class="title" x="671" y="700" text-anchor="middle">vLLM Operators</text>
+    <text class="detail" x="671" y="720" text-anchor="middle">Attention and model ops</text>
+    <text class="title" x="889" y="700" text-anchor="middle">GPU KV Buffers</text>
+    <text class="detail" x="889" y="720" text-anchor="middle">Device-resident K/V</text>
+  </g>
+</svg>

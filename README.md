@@ -57,7 +57,7 @@ adapters execute the planned spans.
   </a>
 </p>
 
-[Architecture guide](docs/architecture.md)
+[Full runtime architecture](docs/architecture.md#runtime-architecture)
 
 ## Key Features
 
