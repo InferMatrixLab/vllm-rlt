@@ -63,14 +63,17 @@ sequenceDiagram
         E->>W: Execute scheduled work
         W-->>E: Completion with optional tokens and exits
         E->>S: Apply completion to submitted spans
+        opt Committed tokens or terminal status
+            S-->>E: Return committed output for this step
+        end
     end
-    S-->>E: Report committed tokens and completion status
     S->>K: Release blocks after required receipts
 ```
 
 A prefill chunk updates the prompt prefix on completion of its terminal
 operation. Non-final chunks normally do not sample. The final prompt span
-can produce the first output token. Decode creates additional work until
+can produce the first output token. EngineCore can stream committed tokens
+as each sampling step returns them. Decode creates additional work until
 the request reaches its stop or length condition. The scheduler records the
 exact submitted work so a delayed result can be applied to the correct
 request and span.
