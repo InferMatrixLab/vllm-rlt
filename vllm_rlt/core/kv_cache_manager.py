@@ -116,6 +116,27 @@ class _Allocation:
     release_requested: bool = False
     # Frontier borrowed at admission; later chunk writes do not change it.
     reused_prefix_tokens: int = 0
+    # Confirmed pages of this allocation's append-only, processed token history.
+    prefix_keys: list[bytes] | None = None
+    prefix_epoch: int = 0
+    # Deferred writers need stable token IDs even if the caller mutates its list.
+    prefix_snapshot: list[int] | None = None
+
+
+@dataclass
+class _PendingPrefix:
+    owner: _Allocation
+    length: int
+    events: list
+
+
+def _history_slice(prompt, generated, start, end):
+    """Take only the requested span, including a page straddling the prompt end."""
+    if end <= len(prompt):
+        return prompt[start:end]
+    if start >= len(prompt):
+        return generated[start - len(prompt) : end - len(prompt)]
+    return [*prompt[start:], *generated[: end - len(prompt)]]
 
 
 @dataclass(frozen=True)
@@ -330,7 +351,8 @@ class KVCacheManager:
         self._prefix_leaves = []
         self._prefix_used = {}
         self._prefix_clock = 0
-        self._pending_prefixes = []
+        self._prefix_epoch = 0
+        self._pending_prefixes: dict[str, _PendingPrefix] = {}
         self.prefix_hits = self.prefix_queries = 0
         if enable_prefix_caching and layout != "last_exited":
             raise ValueError("prefix caching requires last_exited KV")
@@ -431,6 +453,7 @@ class KVCacheManager:
     def _pop_prefix(self, key):
         """Remove one entry, re-queueing the tail its removal exposes."""
         blocks = self._prefixes.pop(key)
+        self._prefix_epoch += 1
         self._prefix_child_counts.pop(key, None)
         self._prefix_used.pop(key, None)
         parent = self._prefix_parents.pop(key, None)
@@ -444,39 +467,63 @@ class KVCacheManager:
                 heapq.heappush(self._prefix_leaves, (self._prefix_used.get(parent, 0), parent))
         return blocks
 
-    def _prefix_keys(self, tokens):
-        digest = b""
+    def _prefix_keys(self, tokens, digest=b""):
         for start in range(0, len(tokens) // self.block_size * self.block_size, self.block_size):
             values = tokens[start : start + self.block_size]
             digest = hashlib.sha256(digest + struct.pack(f"<{len(values)}q", *values)).digest()
             yield digest
 
     def poll_prefixes(self):
-        pending, self._pending_prefixes = self._pending_prefixes, []
-        for request_id, allocation, tokens, length, event in pending:
-            if self._allocations.get(request_id) is not allocation:
-                continue
-            if event is not None and not event.query():
-                self._pending_prefixes.append((request_id, allocation, tokens, length, event))
-                continue
-            self.publish_prefix(request_id, tokens, length)
+        if not self._pending_prefixes:
+            return
+        for rid, pending in list(self._pending_prefixes.items()):
+            if self._allocations.get(rid) is pending.owner:
+                pending.events[:] = [event for event in pending.events if not event.query()]
+                if pending.events:
+                    continue
+                self._index_prefix(pending.owner, pending.owner.prefix_snapshot, (), pending.length)
+            del self._pending_prefixes[rid]
 
     def publish_prefix(self, request_id, tokens, length, event=None):
-        """Index complete pages of processed token history without copying their KV.
+        """Index processed full pages once every outstanding writer has completed."""
+        if self.enable_prefix_caching:
+            self._publish_history(request_id, tokens, (), min(length, len(tokens)), event)
 
-        length is the processed extent of the supplied token sequence.
-        A supplied event defers publication until the GPU writes complete.
-        """
-        if not self.enable_prefix_caching:
-            return
+    def _publish_history(self, request_id, prompt, generated, length, event=None):
         allocation = self._get_allocation(request_id)
-        if event is not None:
-            self._pending_prefixes.append((request_id, allocation, tuple(tokens), length, event))
+        pending = self._pending_prefixes.get(request_id)
+        if event is not None and not event.query():
+            if pending is None:
+                pending = self._pending_prefixes[request_id] = _PendingPrefix(allocation, 0, [])
+            pending.events.append(event)
+        if pending is not None:
+            # A later event can complete first. Keep one extensible snapshot and
+            # all unfinished writers, including when finish adds generated IDs.
+            if allocation.prefix_snapshot is None:
+                allocation.prefix_snapshot = []
+            snapshot = allocation.prefix_snapshot
+            if length > len(snapshot):
+                snapshot.extend(_history_slice(prompt, generated, len(snapshot), length))
+            pending.length = max(pending.length, length)
             return
-        # A longer consumer can reuse even a page ending at the donor boundary.
-        parent = None
-        for index, key in enumerate(self._prefix_keys(tokens[:length])):
+        self._index_prefix(allocation, prompt, generated, length)
+
+    def _index_prefix(self, allocation, prompt, generated, length):
+        if length < self.block_size:
+            return
+        keys = allocation.prefix_keys
+        if keys is None or allocation.prefix_epoch != self._prefix_epoch:
+            keys = allocation.prefix_keys = []
+            allocation.prefix_epoch = self._prefix_epoch
+        start = len(keys)
+        stop = length // self.block_size * self.block_size
+        if start * self.block_size >= stop:
+            return
+        parent = keys[-1] if keys else b""
+        tail = _history_slice(prompt, generated, start * self.block_size, stop)
+        for index, key in enumerate(self._prefix_keys(tail, parent), start=start):
             if key in self._prefixes:
+                keys.append(key)
                 parent = key
                 continue
             end = (index + 1) * self.block_size
@@ -488,10 +535,11 @@ class KVCacheManager:
             for b in blocks:
                 self._refs[b] += 1
             self._prefixes[key] = blocks
-            if parent is not None:
+            if index:
                 self._prefix_parents[key] = parent
                 self._prefix_child_counts[parent] = self._prefix_child_counts.get(parent, 0) + 1
             self._touch_prefix(key)
+            keys.append(key)
             parent = key
 
     def publish_generated_prefix(self, request_id, prompt, generated):
@@ -503,7 +551,7 @@ class KVCacheManager:
             self.enable_prefix_caching
             and processed // self.block_size > len(prompt) // self.block_size
         ):
-            self.publish_prefix(request_id, prompt + generated[:-1], processed)
+            self._publish_history(request_id, prompt, generated, processed)
 
     def lookup_prefix(self, tokens):
         if not self.enable_prefix_caching:
@@ -597,6 +645,12 @@ class KVCacheManager:
         for table in allocation.block_tables:
             if any(self._refs[b] > 1 for b in table[frontier // self.block_size :]):
                 raise ValueError("cannot truncate shared prefix pages")
+        if allocation.prefix_keys is not None:
+            del allocation.prefix_keys[frontier // self.block_size :]
+        if allocation.prefix_snapshot is not None:
+            del allocation.prefix_snapshot[frontier:]
+        if pending := self._pending_prefixes.get(request_id):
+            pending.length = min(pending.length, frontier)
         for plane in allocation.written:
             for written in plane:
                 written.prefix = min(written.prefix, frontier)
@@ -609,6 +663,7 @@ class KVCacheManager:
             return
         allocation = self._allocations.pop(request_id, None)
         if allocation is not None:
+            self._pending_prefixes.pop(request_id, None)
             self._allocation_epoch += 1
             self._drop_refs(b for table in allocation.block_tables for b in reversed(table))
 
