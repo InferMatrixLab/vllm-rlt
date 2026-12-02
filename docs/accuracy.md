@@ -12,6 +12,14 @@ request at a time, three demonstrations, a 2,048-token context and a
 requires at least 59 correct. Adaptive runs report accuracy and actual decode
 depth for each generated token.
 
+## Current Plugin Scope
+
+Use the vLLM pin in [Compatibility](compatibility.md) for plugin evaluations.
+The historical 59/87 reference defines the existing regression target.
+Record the current plugin's score, actual output count, and depth
+distribution when running this protocol. The historical score alone
+does not qualify the current plugin. [Testing](testing.md#accuracy-regression)
+
 ## Serve Ouro
 
 Use the vLLM environment from the [installation guide](getting-started.md).

@@ -14,3 +14,9 @@ guide, including the [performance skill](.agents/skills/rlt-perf-opt/SKILL.md)
 and [refactoring skill](.agents/skills/rlt-refactor/SKILL.md). Scale evidence to
 the changed behavior and disclose unrun checks; documentation-only changes do
 not justify irrelevant GPU benchmarks.
+
+For plugin changes, include the vLLM version, GPU or CPU environment,
+checkpoint revision when applicable, and commands needed to reproduce
+the result. Update the linked guide when changing an option, execution
+path, or model's support scope. [Testing](docs/testing.md) ·
+[Documentation](docs/README.md)

@@ -1,13 +1,111 @@
 # Architecture
 
-*Outline only.*
+vLLM-RLT serves recurrent language models on the vLLM engine. Its unit of
+scheduling is an operation on a token span. Requests keep their own progress
+through the loop while the scheduler batches whichever compatible work is
+ready.
+
+## Design Philosophy
+
+Recurrent models can reuse the same weights across passes. Executing a whole
+token forward as one indivisible unit hides those opportunities from the
+scheduler. A loop operation gives the scheduler an admission and batching
+point at each stage. The adapter defines the model's boundaries and the
+runner chooses how to execute the selected work on the GPU.
 
 ## vLLM Plugin Integration
 
-## Loop-Level Scheduling
+The package registers `rlt` under `vllm.general_plugins`. The plugin
+registers model adapters under vLLM's architecture names and installs an
+idempotent compatibility hook for the upstream request class. A
+`LoopRequest` carries validated loop options alongside the upstream
+request fields. The plugin CLI selects the scheduler and worker while
+using the vLLM serve parser and frontend.
+[Package metadata](../pyproject.toml) · [Plugin entry point](../vllm_rlt/plugin.py) ·
+[Request compatibility hook](../vllm_rlt/compat/request_patch.py)
 
-## Worker Execution and Model State
+## Component Responsibilities
 
-## KV Cache Layout and Lifecycle
+See the [component diagram](../README.md#architecture) for the call boundaries.
 
-## CUDA Graphs and Self-Speculation
+| Component | Responsibility |
+| --- | --- |
+| vLLM frontend and EngineCore | Request inputs, engine loop, executor coordination, streaming, and client results |
+| RLT loop scheduler | Admission, readiness, operation choice, KV reservations, logical commits, and cancellation |
+| vLLM KV manager | Physical block allocation, block groups, prefix reuse, and block reference counting |
+| RLT worker and model runner | Translate spans to MRv2 inputs, select execution groups, route intermediate state, and collect outputs |
+| Model adapters | Model-specific forward stages, state, attention metadata, and depth or exit behavior |
+
+## Loop Execution Abstraction
+
+`LoopLayout` describes the configured pass count and whether the model has
+Prelude, Coda, variable depth, or an exit gate. Inkling has Prelude, repeated
+Core, and Coda. Ouro routes through Core and samples from the final or exited
+Core state. A `LoopSpan` identifies the request, contiguous token positions,
+depth, and whether the operation is prefill, terminal, or sampling work.
+Depth in internal spans starts at zero.
+
+## Request Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant E as vLLM EngineCore
+    participant S as Loop scheduler
+    participant K as vLLM KV manager
+    participant W as Loop worker
+    E->>S: Add tokenized request
+    loop While span operations are ready
+        E->>S: Schedule
+        opt New entry span
+            S->>K: Reserve slots and attach any cached prefix
+        end
+        S-->>E: Stage, ordered spans and request/block deltas
+        E->>W: Execute scheduled work
+        W-->>E: Completion with optional tokens and exits
+        E->>S: Apply completion to submitted spans
+    end
+    S-->>E: Report committed tokens and completion status
+    S->>K: Release blocks after required receipts
+```
+
+A prefill chunk updates the prompt prefix on completion of its terminal
+operation. Non-final chunks normally do not sample. The final prompt span
+can produce the first output token. Decode creates additional work until
+the request reaches its stop or length condition. The scheduler records the
+exact submitted work so a delayed result can be applied to the correct
+request and span.
+
+## Scheduler–Worker Interface
+
+`LoopSchedulerOutput` extends the vLLM output with one operation, ordered
+spans, and discarded state identifiers. The upstream fields still carry
+new and cached requests, block changes, scheduled token counts, and
+finished IDs. The runner may split a plan into execution groups. Completion
+uses the upstream result fields and RLT exit or draft information where
+needed. The scheduler installs output tokens and advances the committed
+prefix after validation of the receipt.
+[Output types](../vllm_rlt/core/output.py) · [GPU execution](model-runner.md)
+
+## Synchronous and Asynchronous Execution
+
+The synchronous scheduler waits for operation completion to advance the span.
+The asynchronous scheduler can expose a deterministic successor after
+submission and resolve a sampling placeholder later. Model-dependent exits
+and token commits still require a result. An eligible ordinary Inkling decode
+can feed the next Prelude with the previous Coda's device sample. Cancellation
+holds resources needed by submitted work until their receipts arrive.
+[Scheduling policy](scheduling-policy.md#asynchronous-progress)
+
+## Source Code Organization
+
+| Code | Responsibility |
+| --- | --- |
+| [Loop types and progress](../vllm_rlt/core/loop_types.py), [state](../vllm_rlt/core/state.py) | Operation, span, layout, request progress, and submission records |
+| [Scheduler](../vllm_rlt/core/scheduler.py), [async scheduler](../vllm_rlt/core/async_scheduler.py) | Dispatch and completion lifecycle |
+| [Ready views](../vllm_rlt/core/ready_queue.py), [batch builder](../vllm_rlt/core/batch_builder.py), [policy](../vllm_rlt/core/scheduling_policy.py) | Candidate ordering, formation, and validation |
+| [KV reservation](../vllm_rlt/core/kv_reservation.py) | Entry allocations and rollback |
+| [Worker](../vllm_rlt/worker/gpu_worker.py), [runner](../vllm_rlt/worker/model_runner.py), [input builder](../vllm_rlt/worker/input_batch.py) | vLLM worker integration and physical execution |
+| [Inkling adapter](../vllm_rlt/models/inkling2), [Ouro adapter](../vllm_rlt/models/ouro.py) | Recurrent forward, state and metadata, sampling boundaries |
+
+Continue with [KV Cache](kv-cache.md), [CUDA Graphs](cuda-graphs.md), and
+[Speculative Decoding](speculative-decoding.md) for individual mechanisms.

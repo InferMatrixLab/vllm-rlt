@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Questions
-    url: https://github.com/InferMatrixLab/vllm-rlt#contributing
-    about: Ask questions and discuss with other vllm-rlt developers in the WeChat developer group (QR code in the Contributing section of the README).
+    url: https://github.com/InferMatrixLab/vllm-rlt/tree/vllm-rlt-plugin2#join-the-community
+    about: Ask questions and discuss with other vllm-rlt developers in the WeChat developer group (QR code in Join the Community of the README).

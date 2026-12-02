@@ -1,0 +1,80 @@
+# Model Runner
+
+The scheduler issues a logical stage and span list. The GPU runner groups
+that work into physical executions, prepares inputs, and reconciles each
+result with the original spans.
+
+## Worker and MRv2 Integration
+
+`LoopWorker` uses the upstream GPU worker lifecycle and constructs
+`LoopModelRunner`, a subclass of the MRv2 runner. MRv2 retains its request
+table, input buffers, block table, attention preparation, sampling
+facilities, and asynchronous output objects. RLT applies worker request and
+KV-table deltas once per logical dispatch, even if several execution
+groups use them. Unrelated or dummy scheduler outputs use the upstream path.
+[Worker](../vllm_rlt/worker/gpu_worker.py) · [Runner](../vllm_rlt/worker/model_runner.py)
+
+## Input Preparation
+
+`LoopInputBuilder` gathers request indices, positions, tokens, slot mappings,
+and attention metadata for the active spans. A common contiguous span can
+use the usual MRv2 row layout. Some mixed-depth or lookahead paths need
+explicit positions and can present different chunks of the same request
+at different depths. The builder checks layout eligibility, orders rows
+for attention and Core variants, and reuses a prepared buffer only when
+the new execution satisfies its layout and lifetime constraints.
+
+A row is a worker-side view of a span position. Graph padding can add
+rows beyond the scheduled work. Padding is excluded from real token
+commit and receives the appropriate non-writing cache mapping.
+[Input builder](../vllm_rlt/worker/input_batch.py)
+
+## Direct and Packed Batches
+
+| Path | Physical execution |
+| --- | --- |
+| Direct | Homogeneous groups can use their regular stage input and metadata. Core groups can be keyed by depth, terminal variant, and draft status. |
+| Packed/compact Core | The Inkling adapter gathers and partitions compatible mixed-depth rows, executes shared layer work, applies the appropriate per-depth attention, and scatters row results. |
+| Grouped | If an eligible packed layout cannot be built, the runner processes separate execution groups. Ouro Core groups by request because its outputs can exit independently. |
+
+A logical dispatch therefore can lead to more than one physical forward.
+For example, a mixed-depth Core plan with unsupported explicit positions
+can use groups keyed by depth. A compatible Inkling plan can combine
+shared layer work on its packed path. Coda separates manual draft and
+verification groups and assigns repeated request occurrences to distinct
+lanes.
+[Group construction](../vllm_rlt/worker/model_runner.py) ·
+[Compact Core](../vllm_rlt/models/inkling2/compact_core.py)
+
+## State Routing
+
+`LoopExecution` carries the step context through the upstream forward.
+The runner maintains intermediate state per request and token start.
+Model adapters stage state in appropriate buffers and recover or route it
+to the next phase. Inkling separates persistent decode slots, reusable
+batch state, and packed row routing. Prepared buffers and graph slots have
+their own storage lifetimes. Cancellation, rejected lookahead, and request
+finish can invalidate the saved state.
+[Execution context](../vllm_rlt/worker/loop_execution.py) ·
+[Inkling state](../vllm_rlt/models/inkling2/state.py)
+
+## Sampling
+
+A prefill-only Coda can complete state without producing a token. A
+sampling Coda runs the model's output projection and the MRv2 sampler.
+Ouro exposes a final or early-exit Core result directly for sampling.
+The runner returns per-request tokens or logprobs and aligns exit depths
+with submitted spans. Draft samples remain separate until verification.
+[Speculative decoding](speculative-decoding.md)
+
+## Async Execution and Resource Lifetime
+
+Device execution and CPU receipt are separate events. In eligible ordinary
+decode, the runner can fill a successor input from the device sample before
+the CPU receipt commits it. The scheduler owns acceptance, stop handling,
+and release decisions. Input source buffers used through unified virtual
+addressing (UVA) stay alive through recorded CUDA completion events.
+Graph replay stages compatible data into captured buffers, whose addresses
+must survive the replay. The runner applies finished-request and discarded
+state records before delivering the next operation to the adapter.
+[CUDA graphs](cuda-graphs.md) · [KV lifetime](kv-cache.md)

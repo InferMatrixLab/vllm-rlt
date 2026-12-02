@@ -21,7 +21,12 @@ GPU. Verify the built operator with
 
 Ouro selects the RLT activation automatically for unquantized CUDA models
 in FP16, BF16, or FP32 when the native extension is installed. Other
-configurations retain vLLM's activation.
+configurations retain vLLM's activation. The choice is automatic and
+does not require a serving flag. A missing optional module uses the
+upstream activation. An existing native module that fails to import
+still needs its build or dependency issue resolved.
+[Extension loading](../vllm_rlt/ops/_extension.py) ·
+[Ouro recipe](model-recipes.md#ouro-14b)
 
 vLLM's gate/up projection produces one packed tensor. Unpacking it into
 contiguous tensors may copy data for multiple rows. Run

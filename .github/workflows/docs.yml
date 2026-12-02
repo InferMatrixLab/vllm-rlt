@@ -1,0 +1,25 @@
+name: Documentation checks
+
+on:
+  pull_request:
+  push:
+    branches: [main, vllm-rlt-plugin2]
+
+permissions:
+  contents: read
+
+jobs:
+  links-and-examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check documentation links
+        run: python .github/scripts/check_doc_links.py
+      - name: Check shell example syntax
+        run: |
+          for script in examples/*.sh benchmarks/run-serving.sh; do
+            bash -n "$script"
+          done

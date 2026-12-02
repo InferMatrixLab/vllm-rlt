@@ -1,0 +1,53 @@
+# Compatibility
+
+This page describes the vLLM plugin branch. The installation pin and code
+gates define the supported setup. The evidence column describes the scope
+of the checks available for it.
+
+## Software and Hardware
+
+| Layer | Requirement or evidence |
+| --- | --- |
+| vLLM | Exactly `0.35.0rc0` in the [package metadata](../pyproject.toml). The source tag is `v0.35.0rc0`. |
+| Python | Python 3.11 through 3.14 in package metadata. CI and the published installation example use 3.12. |
+| PyTorch | Use the build compatible with the vLLM tag. Its CUDA requirements pin PyTorch 2.14.0, and CPU CI uses the 2.14.0 CPU wheel. [Pinned CUDA requirements](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/requirements/cuda.txt) |
+| CUDA | A CUDA-enabled vLLM build and a compatible driver are required for serving. Building from source also needs a CUDA toolkit and compiler. The single-GPU B300 checks used CUDA 13-compatible PyTorch. [Pinned vLLM build instructions](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/docs/getting_started/installation/gpu.cuda.inc.md) |
+| Platform | The RLT runner targets the NVIDIA GPU worker and the NVIDIA Inkling adapter. CPU CI validates contracts and algorithms. Current checkpoint checks are scoped to NVIDIA B300. |
+| Parallelism | The loop worker requires DP=1 and PP=1. TP is subject to the model backend and the feature restrictions below. Single-GPU is the documented recipe. |
+
+## Model and Feature Matrix
+
+| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B |
+| --- | --- | --- | --- |
+| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint |
+| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth |
+| Learned per-token early exit | No | No | Yes, for decode |
+| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path |
+| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe |
+| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation |
+
+Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
+with the pinned vLLM build. Graph, batching, and speculation entries describe
+code paths. A model smoke check does not qualify every feature combination.
+See [model recipes](model-recipes.md) and [performance](performance.md).
+
+## Feature Gates
+
+- Packed mixed prefill/Core execution requires Inkling loop metadata with
+  per-pass cache, TP=1 and both prefill and decode context parallel sizes
+  equal to one. LoRA, KV transfer, upstream speculation, microbatching,
+  routed-expert output, and the internal decode pipeline disable the path.
+  Single-candidate self-speculation disables it too.
+- RLT block verification requires greedy requests, a single GPU with
+  TP/DP/PP and both context parallel sizes equal to one, and Inkling with
+  per-pass KV. KV transfer, LoRA, upstream speculation, and custom logits
+  processors are excluded by the scheduler's checks.
+- Shared KV is a checkpoint layout choice. Packed mixed batches and block
+  verification require per-pass KV.
+- The worker rejects DP or PP above one even when an upstream vLLM
+  configuration accepts the same flags.
+
+The complete request validation rules are in [Serving](serving.md).
+[Runtime configuration](../vllm_rlt/config.py) ·
+[Scheduler checks](../vllm_rlt/core/scheduler.py) ·
+[Worker checks](../vllm_rlt/worker/gpu_worker.py)

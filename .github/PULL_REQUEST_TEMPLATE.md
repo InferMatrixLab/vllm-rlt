@@ -35,4 +35,8 @@ actual behavior); state whether it was reproduced locally.
 
 ## Test Result
 
-<!-- BEFORE SUBMITTING: read the contributing guide at https://github.com/InferMatrixLab/vllm-rlt#contributing and run `pre-commit run --all-files` from the repository root (Ruff lint, Ruff format, and the CPU regression test suite). -->
+Record the matched vLLM version, model/checkpoint revision, and execution
+mode for runtime changes. Link the affected serving or design documentation
+and report which CPU, GPU, service, and accuracy checks were applicable.
+
+<!-- BEFORE SUBMITTING: read the contributing guide at https://github.com/InferMatrixLab/vllm-rlt#contributing and run the applicable checks from docs/testing.md. -->

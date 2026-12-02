@@ -34,36 +34,62 @@ From the same source workspace, clone and install the plugin.
 ```bash
 git clone --branch vllm-rlt-plugin2 https://github.com/InferMatrixLab/vllm-rlt.git
 uv pip install --torch-backend=auto -e ./vllm-rlt
-vllm-rlt serve --help
 ```
+
+Verify the vLLM version, plugin registration metadata, and CLI before serving.
+
+```bash
+python - <<'PYTHON'
+from importlib.metadata import entry_points, version
+
+assert version("vllm") == "0.35.0rc0"
+assert any(
+    ep.name == "rlt" and ep.value == "vllm_rlt.plugin:register"
+    for ep in entry_points(group="vllm.general_plugins")
+)
+print("vLLM", version("vllm"), "with the RLT entry point installed")
+PYTHON
+vllm-rlt serve --help=all | grep -- --rlt-trace-steps
+```
+
+See the [compatibility matrix](compatibility.md) for the GPU and feature scope.
 
 ## 4. Serve Inkling-2 Mini
 
-Use the command for your local checkpoint. The CLI selects the RLT scheduler
-and worker and defaults to eager execution and asynchronous scheduling.
+Download a checkpoint with the Hugging Face CLI. Use the command for your
+checkpoint below, or substitute the path to weights you already have.
+The CLI selects the RLT scheduler and worker and defaults to eager
+execution and asynchronous scheduling.
 
 ### Fixed Loop
 
-The fixed checkpoint runs three loops for prefill and decode.
+The fixed checkpoint runs three loops for prefill and decode. [Fixed model card](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 
 ```bash
-vllm-rlt serve /path/to/inkling-fixed \
+hf download thinkingmachines/Inkling-2-Mini --local-dir ./inkling-fixed
+vllm-rlt serve ./inkling-fixed \
   --served-model-name inkling --language-model-only
 ```
 
 ### VarLoop
 
 The VarLoop checkpoint runs three loops by default and supports per-request
-decode depth.
+decode depth. [VarLoop model card](https://huggingface.co/thinkingmachines/TML-d24-varloop-research)
 
 ```bash
-vllm-rlt serve /path/to/inkling-varloop \
+hf download thinkingmachines/TML-d24-varloop-research --local-dir ./inkling-varloop
+vllm-rlt serve ./inkling-varloop \
   --served-model-name inkling --language-model-only
 ```
 
 ## 5. Send your first request
 
-Once the server is ready, run this command in a second terminal.
+In a second terminal, check that the server reports healthy. Then send a
+text completion request.
+
+```bash
+curl --fail --silent --show-error http://localhost:8000/health
+```
 
 ```bash
 curl http://localhost:8000/v1/completions \

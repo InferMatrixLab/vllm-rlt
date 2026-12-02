@@ -5,73 +5,154 @@
 <p align="center"><strong>Loop-level continuous batching for recurrent language models.</strong></p>
 
 <p align="center">
-  <a href="docs/getting-started.md">Getting Started</a> ·
-  <a href="#supported-models">Supported Models</a> ·
-  <a href="docs/README.md">Documentation</a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2563eb?style=flat-square" alt="Apache 2.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.11%E2%80%933.14-3776ab?style=flat-square" alt="Python 3.11–3.14"></a>
 </p>
-
-## How it works
-
-vLLM-RLT is a vLLM plugin that schedules individual recurrent operations.
-vLLM handles serving, model loading, and KV block allocation. RLT adds a
-loop scheduler and a Model Runner V2 worker. For Inkling, the scheduler picks
-ready Prelude, Core, and Coda work at each step. Compatible prompt chunks and
-decode tokens can share a Core batch while keeping their own loop depth,
-hidden state, and KV entries.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/inference/inkling-inference.svg#static">
-    <img src="docs/assets/inference/inkling-inference.svg" alt="Inkling runs two prefill chunks and one decode step, first with per-pass KV and then with shared KV. The cache row shows separate writes for each Core pass in the first run and overwrites at the same token positions in the second." width="960">
-  </picture>
+  <a href="#getting-started">Getting Started</a> ·
+  <a href="#supported-models">Supported Models</a> ·
+  <a href="#performance">Performance</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#join-the-community">Community</a>
 </p>
 
-*The two prompt chunks each run three Core passes. Chunk 0 writes the first
-16 positions. Chunk 1 uses the existing prefix, writes the next 16 positions,
-and samples `y₀` after Coda. Decode consumes `y₀`, reads the prompt cache and
-writes one position at each stage it runs. The example uses two Core passes
-for decode.*
+## About
 
-**Per-pass KV** keeps a separate cache for each pass of each Core layer.
-With **shared KV**, all passes of a Core layer use one cache and overwrite
-the entries for the same token positions. Convolution state stays per-pass
-in both layouts. The animation repeats the same example once with each layout.
-[Inkling cache layouts](https://vllm.ai/blog/2026-11-20-inkling2-mini) ·
-[Original Ouro animation](docs/assets/inference/ouro-inference.gif).
+vLLM-RLT is a vLLM plugin for serving language models that repeat a block of
+layers within a token forward. Requests can be ready at different depths,
+finish after different numbers of passes, or be processing different chunks
+of a prompt. Scheduling at loop granularity gives the GPU more
+compatible work to batch across those requests.
 
-## Getting Started
+### How RLT Works
 
-The quickstart walks you through installing vLLM `v0.35.0rc0` and the RLT
-plugin. You'll then start a server with a local Inkling-2 Mini checkpoint.
-The guide shows how to send an OpenAI-compatible completion
-request and set a custom decode loop count for VarLoop.
+The scheduler dispatches one ready operation at a time. A model can have
+Prelude layers before its recurrent Core and Coda layers after it. Each
+request keeps its own span progress, loop depth, and cache entries. With a
+compatible layout, the runner can execute Core rows from different depths
+together and route the results back to their respective requests.
 
-[Read the Getting Started guide](docs/getting-started.md).
+```mermaid
+flowchart LR
+    A["Request A · C at depth 1"]
+    B["Request B · C at depth 2"]
+    C["Request C · P ready"]
+    CORE["One compatible Core batch"]
+    A2["A · next C"]
+    B2["B · O ready"]
+    PRE["Eligible Prelude batch"]
+    A --> CORE
+    B --> CORE
+    CORE --> A2
+    CORE --> B2
+    C --> PRE
+    classDef extension fill:#e5efff,stroke:#4263aa,color:#172f63
+    class CORE,PRE extension
+```
+
+This diagram illustrates batch formation. P is Prelude, C is Core, and O
+is Coda. Readiness, resource limits, and policy determine dispatch order.
+[Scheduling policy](docs/scheduling-policy.md)
+
+### Architecture
+
+vLLM handles client requests, the engine and worker lifecycle, checkpoint
+loading, and physical KV block allocation. RLT supplies the loop scheduler,
+a Model Runner V2 extension, and recurrent-model adapters.
+
+```mermaid
+flowchart LR
+    API["vLLM serving API"] --> ENGINE["vLLM EngineCore"]
+    ENGINE <--> SCHED["RLT loop scheduler"]
+    SCHED <--> KV["vLLM KV block manager"]
+    ENGINE --> WORKER["vLLM GPU worker lifecycle"]
+    WORKER --> RUNNER["RLT model runner"]
+    RUNNER --> MODEL["RLT model adapters"]
+    MODEL --> OPS["vLLM layers and operators"]
+    classDef reused fill:#eef0f3,stroke:#66768b,color:#25344a
+    classDef extension fill:#e5efff,stroke:#4263aa,color:#172f63
+    class API,ENGINE,KV,WORKER,OPS reused
+    class SCHED,RUNNER,MODEL extension
+```
+
+Blue marks RLT extensions and gray marks vLLM infrastructure.
+[Architecture guide](docs/architecture.md)
+
+## Key Features
+
+- **Native vLLM integration** reuses vLLM serving, execution infrastructure,
+  model loading, operators, and KV allocation.
+- **Loop-level continuous batching** schedules pieces of token forwards as
+  soon as their dependencies are ready.
+- **Operation-aware scheduling** selects among Prelude, Core, and Coda
+  using ready work, batch capacity, and dispatch age.
+- **Mixed-depth batching** combines compatible Core rows across depths,
+  including eligible prompt and decode work.
+- **Adaptive computation** supports fixed depth, a request-level decode
+  depth, and learned per-token exit where the model provides a gate.
+- **Optimized GPU execution** includes asynchronous scheduling, loop-aware
+  CUDA Graphs, packed Core execution, and Inkling self-speculation.
+  [Feature compatibility](docs/compatibility.md)
 
 ## Supported Models
 
 | Checkpoint | Platforms | Loop behavior |
 | --- | --- | --- |
-| Inkling-2 Mini (Fixed Loop) | [CUDA SM10x](docs/getting-started.md#fixed-loop) | Three loops for prefill and decode. |
-| Inkling-2 Mini VarLoop | [CUDA SM10x](docs/getting-started.md#varloop) | Full-depth prefill with a per-request decode depth set by `rlt_target_loops`. |
-| Ouro-1.4B | [CUDA](docs/accuracy.md#serve-ouro) | A learned gate selects the exit depth for each decode token. RLT backfills skipped KV depths. |
+| Inkling-2 Mini (Fixed Loop) | [CUDA SM10x](docs/model-recipes.md#inkling-2-mini-fixed-loop) | Three loops for prefill and decode. |
+| Inkling-2 Mini VarLoop | [CUDA SM10x](docs/model-recipes.md#inkling-2-mini-varloop) | Full-depth prefill and request-level decode depth. |
+| Ouro-1.4B | [CUDA](docs/model-recipes.md#ouro-14b) | Learned per-token exit with KV backfill. |
+
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/inference/inkling-inference.svg#static">
+    <img src="docs/assets/inference/inkling-inference.svg" alt="Inkling serves two prompt chunks and a decode step, first with per-pass KV and then with shared KV." width="960">
+  </picture>
+</p>
+
+The animation follows two prompt chunks and one decode step in Inkling.
+[Model-specific execution notes](docs/model-recipes.md#inkling-loop-execution)
+
+## Performance
+
+Compare native vLLM full-depth execution with RLT at the same depth to
+measure plugin overhead. Compare both with RLT at variable decode depth
+to study how computation budgets affect latency, throughput, and quality.
+The [performance guide](docs/performance.md) defines the comparison and
+the [benchmark guide](benchmarks/README.md) provides the reproduction commands.
+
+## Getting Started
+
+The quickstart installs vLLM `v0.35.0rc0` and the RLT plugin. It shows
+how to download and serve an Inkling-2 Mini checkpoint and then send an
+OpenAI-compatible completion request. The VarLoop example also shows
+how to set the decode loop count for an individual request.
+
+[Read the Getting Started guide](docs/getting-started.md).
 
 ## Documentation
 
 Once you've sent your first request, start with the serving guide and the
-recipe for your checkpoint to choose a configuration. The runtime guides
-outline how RLT schedules requests at different loop depths and executes them
-on the GPU. Use the performance and troubleshooting guides when you need to
-measure or diagnose a running service.
+recipe for your checkpoint. The runtime guides explain how the scheduler,
+GPU worker, and model adapter share responsibility for that request.
+The evaluation guides help measure and diagnose the running service.
 
 - [Serving and Configuration](docs/serving.md)
-- [Model Recipes](docs/model-recipes.md)
-- [Architecture](docs/architecture.md)
-- [Scheduling Policy](docs/scheduling-policy.md)
-- [Performance and Evaluation](docs/performance.md)
-- [Troubleshooting](docs/troubleshooting.md)
+- [Model Recipes](docs/model-recipes.md) and [Compatibility](docs/compatibility.md)
+- [Architecture](docs/architecture.md), [Scheduling Policy](docs/scheduling-policy.md), and [Model Runner](docs/model-runner.md)
+- [KV Cache](docs/kv-cache.md), [CUDA Graphs](docs/cuda-graphs.md), and [Speculative Decoding](docs/speculative-decoding.md)
+- [Performance and Evaluation](docs/performance.md), [Profiling](docs/profiling.md), and [Troubleshooting](docs/troubleshooting.md)
 
-[Full documentation index](docs/README.md) · [Release history](CHANGELOG.md)
+[Full documentation index](docs/README.md) · [Examples](examples/README.md) ·
+[Release history](CHANGELOG.md)
+
+## Roadmap
+
+The next priorities are adding adapters for more recurrent architectures,
+qualifying additional GPU and parallel configurations, and publishing
+reproducible performance and quality comparisons. Follow the
+[model and feature roadmap](https://github.com/InferMatrixLab/vllm-rlt/issues/69)
+for proposals and ongoing work.
 
 ## Contributing
 

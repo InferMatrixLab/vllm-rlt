@@ -165,6 +165,24 @@ Before marking a PR ready for review, be able to answer:
 
 List unfinished validation and unresolved blockers explicitly. Draft PRs are useful for discussion, but an unverified implementation should not be described as completed development.
 
+## Plugin Development Entry Points
+
+Start with the [architecture](architecture.md) for the vLLM integration
+boundary. Follow [model adaptation](model-adaptation.md) for checkpoint
+and state contracts. Use the `tests/plugin/` regressions for scheduler,
+worker, and model adapter changes. [Testing matrix](testing.md)
+
+Run Ruff lint and format checks, Mypy with the pinned vLLM source on its
+module path, Clang-format for native code, and the CPU regression suite.
+The workflow records the tool versions, dependency pin, and commands.
+Documentation-only changes should validate local links and examples.
+[CPU workflow](../.github/workflows/cpu-tests.yml) ·
+[Documentation workflow](../.github/workflows/docs.yml)
+
+Historical experiments and rejected approaches remain available at the
+pre-removal revision. Interpret each run using its recorded checkpoint,
+revision and hardware. [Historical development record](https://github.com/InferMatrixLab/vllm-rlt/blob/dd650d4fbeb279e238c151d14fe7db1a23376f0a/docs/plugin-development.md)
+
 ## Development Skills
 
 The [rlt-perf-opt skill](../.agents/skills/rlt-perf-opt/SKILL.md) covers reproducible benchmarks, ops-only/full profiling, source-level attribution, optimization, and correctness checks.

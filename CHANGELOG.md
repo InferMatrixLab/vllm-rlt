@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased — vLLM plugin
+
+### Breaking Changes
+
+- vLLM-RLT loads as a general plugin for vLLM `0.35.0rc0`. The plugin
+  package requires Python 3.11–3.14.
+- Start serving with `vllm-rlt serve` or configure the RLT scheduler and
+  worker on `vllm serve`. The plugin CLI defaults to asynchronous scheduling
+  and uses vLLM's OpenAI-compatible frontend.
+- Text serving covers Inkling-2 Mini Fixed Loop and VarLoop and Ouro-1.4B.
+  See the [compatibility matrix](docs/compatibility.md) for the plugin scope.
+- Current RLT launch flags are `--rlt-trace-steps`, `--rlt-self-speculation`,
+  and `--rlt-speculative-tokens`. Per-request loop settings are carried by
+  `vllm_xargs`. [Serving and configuration](docs/serving.md)
+
+### Runtime
+
+- Added operation-level scheduling, dispatch-local ready views, and
+  compatible mixed-depth Core batches on vLLM's engine and KV allocator.
+- Added a Model Runner V2 extension for loop execution, intermediate state
+  routing, direct and packed Core, loop CUDA Graphs, and Inkling
+  self-speculation.
+- Split scheduler, worker, graph, and model-state regressions into focused
+  tests. CI checks Ruff, formatting, Mypy, native formatting, and CPU
+  regressions. [Testing](docs/testing.md)
+
 ## 0.2.0 — 2026-11-01
 
 This is a research and evaluation milestone, not a production-stability or

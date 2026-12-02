@@ -9,6 +9,7 @@ Upstream model/configuration sources include the following attribution:
 Copyright 2024 The Qwen team, Alibaba Group and the HuggingFace Inc. team.
 All rights reserved.
 
-vllm-rlt modifies the execution structure, configuration handling, model loading,
-and attention integration for standalone loop-level scheduling and depth-aware
-paged KV caching. It does not include an upstream CDB runtime implementation.
+vllm-rlt uses vLLM engine and GPU worker interfaces, model layers, and CUDA
+operators. Its model adapters extend the upstream Inkling loop implementation
+and vLLM's Llama components for depth-aware serving.
+https://github.com/vllm-project/vllm
