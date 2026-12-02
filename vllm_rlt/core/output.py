@@ -15,6 +15,8 @@ class LoopSchedulerOutput(SchedulerOutput):
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    # Inclusive final depth of a CORE dispatch starting at spans[0].depth.
+    core_end_depth: int | None = None
 
     if TYPE_CHECKING:
         # vLLM constructs using cls even though its return type names the base class.

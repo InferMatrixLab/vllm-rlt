@@ -74,12 +74,16 @@ def test_mixed_request_depths_match_trace(inkling_service):
             rf"request_id='{re.escape(result['id'])}-0(?:-[^']+)?', "
             r"token_start=(\d+), token_count=(\d+), depth=(\d+), prefill=(True|False)"
         )
-        events = Counter(
-            (pos, int(loop), prompt == "True")
-            for line in trace_lines
-            for position, count, loop, prompt in pattern.findall(line)
-            for pos in range(int(position), int(position) + int(count))
-        )
+        events = Counter()
+        for line in trace_lines:
+            end = re.search(r"core_end_depth=(\d+)", line)
+            for position, count, start_depth, prompt in pattern.findall(line):
+                last = int(end[1]) if end else int(start_depth)
+                events.update(
+                    (pos, loop, prompt == "True")
+                    for pos in range(int(position), int(position) + int(count))
+                    for loop in range(int(start_depth), last + 1)
+                )
         expected = Counter(
             (position, loop, True) for position in range(len(_PROMPT)) for loop in range(3)
         )

@@ -144,3 +144,30 @@ def test_single_core_preserves_full_and_aging_selection(
         monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
     op = Op.AGING_SUBMIT if overdue else Op.SAME_DEPTH_CORE_FULL
     assert dispatch(s, op).num_scheduled_tokens == {"decode": 1}
+
+
+@pytest.mark.parametrize(
+    ("age", "full_core", "selected_op", "end_depth"),
+    (
+        (1, True, Op.SAME_DEPTH_CORE_FULL, 2),
+        (2, True, Op.SAME_DEPTH_CORE_FULL, None),
+        (4, True, Op.AGING_SUBMIT, None),
+        (1, False, Op.CORE_BEST_EFFORT, None),
+    ),
+)
+def test_core_chain_respects_unselected_work_aging_and_policy(
+    batch_scheduler_factory, age, full_core, selected_op, end_depth
+):
+    s = batch_scheduler_factory(
+        tokens=1,
+        runtime_overrides={"scheduler_aging_steps": 4, "scheduler_enable_full_core": full_core},
+    )
+    seed(s, "decode", CORE, decode=True, loops=3)
+    waiting = seed(s, "waiting", PRE, decode=True)
+    s._num_dispatches = 4
+    waiting.ready_since_dispatch = s._num_dispatches - age
+
+    plan = dispatch(s, selected_op)
+    assert plan.op is (PRE if selected_op is Op.AGING_SUBMIT else CORE)
+    assert plan.core_end_depth == end_depth
+    assert s._num_dispatches == (5 if end_depth is None else 7)

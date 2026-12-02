@@ -122,10 +122,10 @@ def test_variable_depth_coda_merge_requires_matching_worker_class(
     seed(s, "coda", CODA, decode=True, depth=0, loops=1)
     seed(s, "ending", CORE, decode=True, depth=1, loops=loops)
     if unified:
-        for depth in range(1, loops):
-            plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
-            assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", depth)]
-            complete(s, plan)
+        plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+        assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", 1)]
+        assert plan.core_end_depth == (loops - 1 if loops > 2 else None)
+        complete(s, plan)
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1, "ending": 1}
     else:
         assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
@@ -139,10 +139,10 @@ def test_coda_merge_spans_full_loop_depth_beyond_three(
     seed(s, "coda", CODA, decode=True, depth=0, loops=1)
     seed(s, "ending", CORE, decode=True, depth=start_depth, loops=num_loops)
 
-    for depth in range(start_depth, num_loops):
-        plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
-        assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", depth)]
-        complete(s, plan)
+    plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+    assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", start_depth)]
+    assert plan.core_end_depth == num_loops - 1
+    complete(s, plan)
 
     assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1, "ending": 1}
 
@@ -203,7 +203,8 @@ def test_w6_c8_bimodal_dispatches_one_coda_per_token(batch_scheduler_factory):
             break
 
     assert not pending and not s.has_requests()
-    assert counts == {PRE: length, CORE: 3 * length, CODA: length}
+    # Prefill has three CORE dispatches. Decode shares CORE[0] and chains CORE[1..2].
+    assert counts == {PRE: length, CORE: 3 + 2 * (length - 1), CODA: length}
     assert all(req.num_output_tokens == length for req in requests)
 
 
@@ -280,3 +281,23 @@ def test_coda_saving_uses_future_fcfs_order_for_indivisible_chunks(batch_schedul
     for name in ("waiting", "also-waiting"):
         seed(s, name, CODA, 6, depth=2)
     assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"waiting": 6}
+
+
+def test_mixed_depth_limits_chain_only_after_the_shallow_core_finishes(batch_scheduler_factory):
+    s = batch_scheduler_factory()
+    seed(s, "shallow", CORE, decode=True, loops=1)
+    seed(s, "deep", CORE, decode=True, loops=3)
+    core = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert core.core_end_depth is None
+    assert [(span.request_id, span.depth, span.last_core) for span in core.spans] == [
+        ("shallow", 0, True),
+        ("deep", 0, False),
+    ]
+    complete(s, core)
+
+    chain = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+    assert chain.core_end_depth == 2
+    assert [(span.request_id, span.depth) for span in chain.spans] == [("deep", 1)]
+    complete(s, chain)
+    coda = dispatch(s, Op.CODA_SUBMIT)
+    assert [(span.request_id, span.depth) for span in coda.spans] == [("shallow", 0), ("deep", 2)]

@@ -356,3 +356,57 @@ def test_uniform_batch_bypasses_builder_in_request_order(
 
     monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
     assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True), ids=("sync", "async"))
+def test_uniform_decode_chains_all_core_depths(batch_scheduler_factory, async_scheduling):
+    s = batch_scheduler_factory(async_scheduling=async_scheduling)
+    states = [seed(s, name, CORE, decode=True, loops=3, max_tokens=2) for name in ("a", "b")]
+    work = [next(iter(state.spans.values())) for state in states]
+
+    chain = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert chain.op is CORE and chain.core_end_depth == 2
+    assert chain.num_scheduled_tokens == {"a": 1, "b": 1}
+    assert all(span.depth == 0 and span.last_core and not span.sample for span in chain.spans)
+    assert s._num_dispatches == 3
+    assert all(item.completed_depth == -1 for item in work)
+    if async_scheduling:
+        assert all(item.next_op is CODA and item.next_depth == 2 for item in work)
+        coda = dispatch(s, Op.CODA_SUBMIT)
+    else:
+        assert all(item.next_op is None for item in work)
+        assert not dispatch(s, None).spans
+
+    assert not complete(s, chain)
+    assert all(item.completed_depth == 2 and item.next_depth == 2 for item in work)
+    if not async_scheduling:
+        assert all(item.next_op is CODA for item in work)
+        coda = dispatch(s, Op.CODA_SUBMIT)
+    assert coda.op is CODA and all(span.depth == 2 for span in coda.spans)
+    assert not dispatch(s, None).spans
+    outputs = complete(s, coda)[0].outputs
+    assert {out.request_id: out.new_token_ids for out in outputs} == {"a": [42], "b": [42]}
+    assert not s._request_states and not s._submissions_by_output_id
+
+
+@pytest.mark.parametrize(
+    ("settings", "decode"),
+    (
+        pytest.param({}, False, id="prefill"),
+        pytest.param({"speculate": True}, True, id="self-speculation"),
+        pytest.param(
+            {"async_scheduling": True, "speculate": True, "pipeline": True},
+            True,
+            id="decode-pipeline",
+        ),
+        pytest.param({"ouro": True}, True, id="ouro"),
+        pytest.param({"data_parallel_size": 2}, True, id="data-parallel"),
+    ),
+)
+def test_core_chaining_requires_ordinary_inkling_decode(batch_scheduler_factory, settings, decode):
+    s = batch_scheduler_factory(**settings)
+    seed(s, "row", CORE, decode=decode, depth=1, loops=3)
+    plan = s.schedule()
+    assert plan.op is CORE and plan.core_end_depth is None
+    assert plan.spans[0].depth == 1 and not plan.spans[0].last_core
+    assert s._num_dispatches == 1
