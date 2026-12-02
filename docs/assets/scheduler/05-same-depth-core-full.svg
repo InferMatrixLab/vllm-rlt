@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="271" viewBox="0 0 760 271" role="img" aria-labelledby="title description">
   <title id="title">Same-depth Core full</title>
-  <desc id="description">Ready Core depth groups have 3, 8, and 2 spans. The current dispatch takes only the eight spans at depth 1.</desc>
+  <desc id="description">Ready Core depth groups have 3, 8, and 2 spans. The current dispatch takes the eight spans at depth 1 and can reuse the KV layout for that pass.</desc>
 
   <style>
     text { font-family: system-ui, sans-serif; fill: #182b46; }
@@ -66,5 +66,5 @@
   <rect class="green" x="520" y="199" width="31" height="20" rx="4"/>
   <rect class="green" x="556" y="199" width="31" height="20" rx="4"/>
   <text class="count" x="609" y="214">8 / 8</text>
-  <text class="detail" x="26" y="254">Core[1] fills the current dispatch by itself.</text>
+  <text class="detail" x="26" y="254">Direct path can reuse the existing KV layout for Core[1].</text>
 </svg>

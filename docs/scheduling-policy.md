@@ -52,8 +52,10 @@ forwards, and wall-clock timing are outside the figure.
 
 The **Core fullness** rules increase the useful width of the **current
 Core dispatch**. They select already-ready Core spans at one depth or
-across compatible depths. The admitted batch is full when it reaches
-either its token budget or its span budget.
+across compatible depths. Same-depth execution can directly use the
+KV layout for that pass. Packing across depths adds input and KV
+routing work. The admitted batch is full when it reaches either its
+token budget or its span budget.
 
 ![Same-depth and cross-depth Core work filling the current dispatch](assets/scheduler/core-full-overview.svg)
 
@@ -249,28 +251,33 @@ $I_X$ is the compatible work the candidate would make ready.
 
 ### Aging Submit
 
-**Trigger.** $D-D_{\mathrm{ready},i}\ge \tau_i$, where $\tau_i$ is the applicable
-[aging cutoff](#aging). **Submit** the oldest eligible overdue span's stage
-with that span required. Other compatible work can share the batch.
+**Prevent starvation.** A ready span becomes overdue when its wait in
+dispatches reaches the [threshold](#aging), $D-D_{\mathrm{ready},i}\ge \tau_i$.
+**Submit** the oldest eligible overdue span as a required member of its
+stage's batch. Other compatible work can share the batch.
 
-![A span ready at dispatch 10 reaches the cutoff of 16 at dispatch 26 and is required in the next batch](assets/scheduler/aging-submit.svg)
+![Starvation prevention: R1 reaches the waiting threshold and must be included in the dispatch](assets/scheduler/aging-submit.svg)
 
 ### Same-depth Core Full
 
 **Trigger.** $\operatorname{Full}(b)$ and every span in $b$ is at the
-**same Core depth**. **Submit** that Core batch. Fullness is checked on
-the admitted batch.
+**same Core depth**. **Submit** that Core batch. The direct path can
+reuse the existing KV layout for that depth and use the normal attention
+metadata preparation. Fullness is checked on the admitted batch.
 
-![Only Core depth 1 reaches the budget of eight, so the dispatch takes that one depth](assets/scheduler/05-same-depth-core-full.svg)
+![Core depth 1 fills the batch and can directly use its existing KV layout](assets/scheduler/05-same-depth-core-full.svg)
 
 ### Cross-depth Core Full
 
 **Trigger.** $\operatorname{Full}(b)$ and $b$ contains **at least two
 Core depths**. **Submit** one compatible logical Core batch when
-cross-depth execution is enabled. The runner may split it into physical
-forwards. [Mixed-depth execution](model-runner.md#mixed-depth-batching)
+cross-depth execution is enabled. The packed path does extra work to
+gather rows and route each row to the KV state for its pass. For
+example, Inkling can remap block tables and slot mappings over existing
+KV blocks. The runner can also split the batch into separate execution
+groups. [Mixed-depth execution](model-runner.md#mixed-depth-batching)
 
-![Three partial depth groups combine into one full Core dispatch of eight](assets/scheduler/06-cross-depth-core-full.svg)
+![Three depth groups fill one CORE dispatch. The packed path prepares the KV routing for their combined rows.](assets/scheduler/06-cross-depth-core-full.svg)
 
 ### Core for Coda Merge
 
@@ -515,6 +522,9 @@ A later chunk's Core at depth $d$ becomes ready only after the
 preceding active chunk completes at least depth $d$.
 
 ### Aging
+
+This rule prevents starvation when repeated full-batch or merge
+opportunities keep displacing otherwise eligible work.
 
 Let $D$ count issued nonempty dispatches, and $D_{ready,i}$ be the
 dispatch counter when work became eligible. Then $A_i=D-D_{ready,i}$.

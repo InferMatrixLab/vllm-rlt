@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="271" viewBox="0 0 760 271" role="img" aria-labelledby="title description">
   <title id="title">Cross-depth Core full</title>
-  <desc id="description">Ready Core depth groups have 3, 2, and 3 spans. The current dispatch packs those eight compatible spans together.</desc>
+  <desc id="description">Ready Core depth groups have 3, 2, and 3 spans. The current dispatch packs those eight compatible spans together. Packed execution prepares KV routing for work at several depths.</desc>
 
   <style>
     text { font-family: system-ui, sans-serif; fill: #182b46; }
@@ -66,5 +66,5 @@
   <rect class="violet" x="520" y="199" width="31" height="20" rx="4"/>
   <rect class="violet" x="556" y="199" width="31" height="20" rx="4"/>
   <text class="count" x="609" y="214">8 / 8</text>
-  <text class="detail" x="26" y="254">No depth fills a batch alone. Compatible depths fill it together.</text>
+  <text class="detail" x="26" y="254">Packed path prepares block tables and slot mappings across depths.</text>
 </svg>

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="183" viewBox="0 0 760 183" role="img" aria-labelledby="title description">
-  <title id="title">Aging submit</title>
-  <desc id="description">R1 became ready at dispatch 10. At dispatch 26 its age of 16 meets the cutoff. The submitted Coda batch is required to include R1 and can include compatible R2.</desc>
+  <title id="title">Aging submit prevents starvation</title>
+  <desc id="description">R1 became ready at dispatch 10. At dispatch 26 its wait of 16 dispatches meets the threshold. The submitted Coda batch is required to include R1 and can include compatible R2.</desc>
 
   <style>
     text { font-family: system-ui, sans-serif; fill: #182b46; }
@@ -20,9 +20,9 @@
     .violet { fill: #eee8ff; stroke: #baa7e2; }
   </style>
   <rect class="frame" x=".5" y=".5" width="759" height="182" rx="14"/>
-  <text class="title" x="26" y="34">Aging submit</text>
+  <text class="title" x="26" y="34">Aging submit prevents starvation</text>
   <rect class="decision" x="475" y="13" width="258" height="31" rx="7"/>
-  <text class="math" x="493" y="34">Ready age ≥ cutoff</text>
+  <text class="math" x="493" y="34">Waited dispatches ≥ cutoff</text>
   <rect class="panel" x="20" y="58" width="720" height="47" rx="7"/>
   <text class="label" x="34" y="86">R1 ready at dispatch 10</text>
   <text class="label" x="301" y="86">Now at dispatch 26</text>
