@@ -33,10 +33,18 @@ Coda dispatches may erase the gain from adaptive computation.
 
 ![Token-level scheduling versus operation-level continuous batching](assets/scheduler/01-loop-level-batching.svg)
 
-In the lower panel, additional compatible requests supply rows as the
-original cohort reaches its target depths. Intervening Prelude and Coda
-operations are omitted. The two panels illustrate where batching can
-happen. An equal-work comparison needs the same input and output workload.
+Both panels use the same seven requests, arrival order, target depths,
+and budget of four Core rows. R1–R4 start together, and R5–R7 arrive
+while the first token batch is in flight. The token-level path admits
+R5–R7 in the next token batch. Once R5 is Core-ready, the loop-level
+path can run its Core[0] together with R2–R4 at Core[1]. The third
+Core dispatch combines Core-ready R6 and R7 at Core[0] with R3 and R4
+at Core[2].
+
+Both paths perform 12 useful Core visits. The upper columns are Core
+passes within token batches, and the lower columns are scheduler
+dispatches. The example isolates Core packing. Prelude, Coda, physical
+forwards, and wall-clock timing are outside the figure.
 
 ## Scheduling Objectives
 

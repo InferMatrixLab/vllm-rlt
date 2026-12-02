@@ -1,61 +1,182 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="800" height="460" viewBox="0 0 800 460" role="img" aria-label="Token-level vs loop-level continuous batching">
-<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
-<rect x="0" y="0" width="800" height="460" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
-<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Token-level vs loop-level continuous batching</text>
-<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">The lower panel uses additional compatible work to fill available Core capacity.</text>
-<text x="32" y="98" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#172033" text-anchor="start">Token-level cohort (target depths: 1, 2, 3, 3)</text>
-<text x="235" y="126" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="middle">Core 0</text>
-<text x="410" y="126" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="middle">Core 1</text>
-<text x="585" y="126" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="middle">Core 2</text>
-<text x="45" y="154" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">R1</text>
-<rect x="160" y="135" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="235.0" y="153.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="335" y="135" width="150" height="26" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
-<text x="410.0" y="153.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">—</text>
-<rect x="510" y="135" width="150" height="26" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
-<text x="585.0" y="153.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">—</text>
-<text x="45" y="185" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">R2</text>
-<rect x="160" y="166" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="235.0" y="184.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="335" y="166" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="410.0" y="184.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="510" y="166" width="150" height="26" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
-<text x="585.0" y="184.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">—</text>
-<text x="45" y="216" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">R3</text>
-<rect x="160" y="197" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="235.0" y="215.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="335" y="197" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="410.0" y="215.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="510" y="197" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="585.0" y="215.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<text x="45" y="247" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">R4</text>
-<rect x="160" y="228" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="235.0" y="246.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="335" y="228" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="410.0" y="246.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<rect x="510" y="228" width="150" height="26" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
-<text x="585.0" y="246.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Active</text>
-<text x="235" y="278" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#15803d" text-anchor="middle">4/4 useful rows</text>
-<text x="410" y="278" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#b45309" text-anchor="middle">3/4 useful rows</text>
-<text x="585" y="278" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#b45309" text-anchor="middle">2/4 useful rows</text>
-<path d="M28 294 L772 294" stroke="#cbd5e1" fill="none"/>
-<text x="32" y="323" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#172033" text-anchor="start">Loop-level scheduling (with compatible ready work)</text>
-<text x="155" y="351" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="middle">Dispatch 1</text>
-<rect x="45" y="363" width="50" height="33" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="100" y="363" width="50" height="33" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="155" y="363" width="50" height="33" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<rect x="210" y="363" width="50" height="33" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<text x="155" y="421" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#15803d" text-anchor="middle">4/4 useful rows</text>
-<text x="400" y="351" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="middle">Dispatch 2</text>
-<rect x="290" y="363" width="50" height="33" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1"/>
-<rect x="345" y="363" width="50" height="33" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1"/>
-<rect x="400" y="363" width="50" height="33" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1"/>
-<rect x="455" y="363" width="50" height="33" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<text x="400" y="421" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#15803d" text-anchor="middle">4/4 useful rows</text>
-<text x="645" y="351" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="middle">Dispatch 3</text>
-<rect x="535" y="363" width="50" height="33" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="590" y="363" width="50" height="33" rx="4" fill="#7c3aed" stroke="#7c3aed" stroke-width="1"/>
-<rect x="645" y="363" width="50" height="33" rx="4" fill="#15803d" stroke="#15803d" stroke-width="1"/>
-<rect x="700" y="363" width="50" height="33" rx="4" fill="#2563eb" stroke="#2563eb" stroke-width="1"/>
-<text x="645" y="421" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#15803d" text-anchor="middle">4/4 useful rows</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="534" viewBox="0 0 800 534" role="img" aria-labelledby="title description">
+  <title id="title">Token-level and loop-level scheduling for the same requests</title>
+  <desc id="description">Both panels process seven requests and twelve Core visits. The token-level scheduler completes the first token batch before it can admit R5 through R7. The loop-level example admits those requests at operation boundaries, combining Core passes at different depths in its second and third dispatches.</desc>
+  <style>
+    text { font-family: system-ui, sans-serif; fill: #182b46; }
+    .heading { font-size: 21px; font-weight: 720; }
+    .section { font-size: 16px; font-weight: 720; }
+    .label { font-size: 13px; font-weight: 680; }
+    .detail { font-size: 13px; fill: #52657d; }
+    .tile-label { font-size: 12px; font-weight: 720; }
+    .frame { fill: #fff; stroke: #d7e1ed; }
+    .group { fill: #f5f7fa; stroke: #d4dfeb; }
+    .mixed { fill: #f4faf8; stroke: #4a9283; stroke-dasharray: 4 3; }
+    .pass-0 { fill: #e3edff; stroke: #9ab5e6; }
+    .pass-1 { fill: #e0f3ee; stroke: #8bc7ba; }
+    .pass-2 { fill: #eee8ff; stroke: #baa7e2; }
+  </style>
+  <rect class="frame" x=".5" y=".5" width="799" height="533" rx="14"/>
+  <text class="heading" x="30" y="33">Token-level vs. loop-level scheduling</text>
+  <text class="detail" x="30" y="54">R1–R4 start first. R5–R7 arrive during the first token batch.</text>
+  <text class="label" x="770" y="54" text-anchor="end">Same 12 Core visits</text>
+  <g id="token-level" transform="translate(0 0)">
+    <rect class="frame" x="20" y="70" width="760" height="210" rx="10"/>
+    <text class="section" x="36" y="93">Token-level scheduling</text>
+    <rect class="group" x="146" y="102" width="452" height="151" rx="8"/>
+    <rect class="group" x="606" y="102" width="140" height="151" rx="8"/>
+    <text class="label" x="372" y="120" text-anchor="middle">First token batch</text>
+    <text class="label" x="676" y="120" text-anchor="middle">Next token batch</text>
+    <text class="detail" x="36" y="120">Request</text>
+    <text class="detail" x="112" y="120" text-anchor="middle">Passes</text>
+    <path d="M36 195.5H746" fill="none" stroke="#c3cfde" stroke-dasharray="3 4"/>
+    <text class="label" x="36" y="140">R1</text>
+    <text class="detail" x="112" y="140" text-anchor="middle">1</text>
+    <g data-request="R1" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="129" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="140" text-anchor="middle">C0</text>
+    </g>
+    <text class="label" x="36" y="157">R2</text>
+    <text class="detail" x="112" y="157" text-anchor="middle">2</text>
+    <g data-request="R2" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="146" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="157" text-anchor="middle">C0</text>
+    </g>
+    <g data-request="R2" data-pass="1" data-step="2">
+      <rect class="pass-1" x="328" y="146" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="157" text-anchor="middle">C1</text>
+    </g>
+    <text class="label" x="36" y="174">R3</text>
+    <text class="detail" x="112" y="174" text-anchor="middle">3</text>
+    <g data-request="R3" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="163" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="174" text-anchor="middle">C0</text>
+    </g>
+    <g data-request="R3" data-pass="1" data-step="2">
+      <rect class="pass-1" x="328" y="163" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="174" text-anchor="middle">C1</text>
+    </g>
+    <g data-request="R3" data-pass="2" data-step="3">
+      <rect class="pass-2" x="480" y="163" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="524" y="174" text-anchor="middle">C2</text>
+    </g>
+    <text class="label" x="36" y="191">R4</text>
+    <text class="detail" x="112" y="191" text-anchor="middle">3</text>
+    <g data-request="R4" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="180" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="191" text-anchor="middle">C0</text>
+    </g>
+    <g data-request="R4" data-pass="1" data-step="2">
+      <rect class="pass-1" x="328" y="180" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="191" text-anchor="middle">C1</text>
+    </g>
+    <g data-request="R4" data-pass="2" data-step="3">
+      <rect class="pass-2" x="480" y="180" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="524" y="191" text-anchor="middle">C2</text>
+    </g>
+    <text class="label" x="36" y="208">R5</text>
+    <text class="detail" x="112" y="208" text-anchor="middle">1</text>
+    <g data-request="R5" data-pass="0" data-step="4">
+      <rect class="pass-0" x="632" y="197" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="676" y="208" text-anchor="middle">C0</text>
+    </g>
+    <text class="label" x="36" y="225">R6</text>
+    <text class="detail" x="112" y="225" text-anchor="middle">1</text>
+    <g data-request="R6" data-pass="0" data-step="4">
+      <rect class="pass-0" x="632" y="214" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="676" y="225" text-anchor="middle">C0</text>
+    </g>
+    <text class="label" x="36" y="242">R7</text>
+    <text class="detail" x="112" y="242" text-anchor="middle">1</text>
+    <g data-request="R7" data-pass="0" data-step="4">
+      <rect class="pass-0" x="632" y="231" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="676" y="242" text-anchor="middle">C0</text>
+    </g>
+    <text class="detail" x="36" y="270">Useful Core rows</text>
+    <text class="label" x="220" y="270" text-anchor="middle">4 / 4</text>
+    <text class="label" x="372" y="270" text-anchor="middle">3 / 4</text>
+    <text class="label" x="524" y="270" text-anchor="middle">2 / 4</text>
+    <text class="label" x="676" y="270" text-anchor="middle">3 / 4</text>
+  </g>
+  <g id="loop-level" transform="translate(0 222)">
+    <rect class="frame" x="20" y="70" width="760" height="210" rx="10"/>
+    <text class="section" x="36" y="93">Loop-level scheduling (CDB)</text>
+    <rect class="group" x="150" y="102" width="140" height="151" rx="8"/>
+    <text class="label" x="220" y="120" text-anchor="middle">Core dispatch 1</text>
+    <rect class="mixed" x="302" y="102" width="140" height="151" rx="8"/>
+    <text class="label" x="372" y="120" text-anchor="middle">Core dispatch 2</text>
+    <rect class="mixed" x="454" y="102" width="140" height="151" rx="8"/>
+    <text class="label" x="524" y="120" text-anchor="middle">Core dispatch 3</text>
+    <rect class="mixed" x="663" y="165" width="26" height="15" rx="3"/>
+    <text class="label" x="676" y="200" text-anchor="middle">Mixed-depth batch</text>
+    <text class="detail" x="36" y="120">Request</text>
+    <text class="detail" x="112" y="120" text-anchor="middle">Passes</text>
+    <path d="M36 195.5H594" fill="none" stroke="#c3cfde" stroke-dasharray="3 4"/>
+    <text class="label" x="36" y="140">R1</text>
+    <text class="detail" x="112" y="140" text-anchor="middle">1</text>
+    <g data-request="R1" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="129" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="140" text-anchor="middle">C0</text>
+    </g>
+    <text class="label" x="36" y="157">R2</text>
+    <text class="detail" x="112" y="157" text-anchor="middle">2</text>
+    <g data-request="R2" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="146" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="157" text-anchor="middle">C0</text>
+    </g>
+    <g data-request="R2" data-pass="1" data-step="2">
+      <rect class="pass-1" x="328" y="146" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="157" text-anchor="middle">C1</text>
+    </g>
+    <text class="label" x="36" y="174">R3</text>
+    <text class="detail" x="112" y="174" text-anchor="middle">3</text>
+    <g data-request="R3" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="163" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="174" text-anchor="middle">C0</text>
+    </g>
+    <g data-request="R3" data-pass="1" data-step="2">
+      <rect class="pass-1" x="328" y="163" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="174" text-anchor="middle">C1</text>
+    </g>
+    <g data-request="R3" data-pass="2" data-step="3">
+      <rect class="pass-2" x="480" y="163" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="524" y="174" text-anchor="middle">C2</text>
+    </g>
+    <text class="label" x="36" y="191">R4</text>
+    <text class="detail" x="112" y="191" text-anchor="middle">3</text>
+    <g data-request="R4" data-pass="0" data-step="1">
+      <rect class="pass-0" x="176" y="180" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="220" y="191" text-anchor="middle">C0</text>
+    </g>
+    <g data-request="R4" data-pass="1" data-step="2">
+      <rect class="pass-1" x="328" y="180" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="191" text-anchor="middle">C1</text>
+    </g>
+    <g data-request="R4" data-pass="2" data-step="3">
+      <rect class="pass-2" x="480" y="180" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="524" y="191" text-anchor="middle">C2</text>
+    </g>
+    <text class="label" x="36" y="208">R5</text>
+    <text class="detail" x="112" y="208" text-anchor="middle">1</text>
+    <g data-request="R5" data-pass="0" data-step="2">
+      <rect class="pass-0" x="328" y="197" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="372" y="208" text-anchor="middle">C0</text>
+    </g>
+    <text class="label" x="36" y="225">R6</text>
+    <text class="detail" x="112" y="225" text-anchor="middle">1</text>
+    <g data-request="R6" data-pass="0" data-step="3">
+      <rect class="pass-0" x="480" y="214" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="524" y="225" text-anchor="middle">C0</text>
+    </g>
+    <text class="label" x="36" y="242">R7</text>
+    <text class="detail" x="112" y="242" text-anchor="middle">1</text>
+    <g data-request="R7" data-pass="0" data-step="3">
+      <rect class="pass-0" x="480" y="231" width="88" height="14" rx="4"/>
+      <text class="tile-label" x="524" y="242" text-anchor="middle">C0</text>
+    </g>
+    <text class="detail" x="36" y="270">Useful Core rows</text>
+    <text class="label" x="220" y="270" text-anchor="middle">4 / 4</text>
+    <text class="label" x="372" y="270" text-anchor="middle">4 / 4</text>
+    <text class="label" x="524" y="270" text-anchor="middle">4 / 4</text>
+  </g>
+  <text class="detail" x="30" y="521">C0–C2 mark zero-based Core passes. Prelude and Coda are omitted.</text>
 </svg>
