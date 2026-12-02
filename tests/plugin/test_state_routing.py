@@ -6,6 +6,35 @@ import torch
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_draft_batch_snapshot_survives_source_reuse(order):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling2.state import _InklingState
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    stack = torch.arange(4 * 3 * 2).reshape(4, 3, 2)
+    original = stack.clone()
+    state = _InklingState(stack, stack[0], stack[1:2], stack[2:3], 0, 2)
+    spans = tuple(LoopSpan(req, 5, 1, 0, draft_coda=True) for req in ("a", "b"))
+    drafts = {}
+    state.store_draft_rows(spans, drafts)
+    frame = drafts["a"][5].frame
+    assert frame is not None and frame is drafts["b"][5].frame
+    stack.fill_(-1)
+    ordered = tuple(spans[i] for i in order)
+    step = LoopExecution(LoopOp.CODA, ordered, {}, drafts)
+    step.ordered_spans = ordered
+    step.num_tokens_after_padding = 2
+    model = object.__new__(LoopInklingForConditionalGeneration)
+    result = model._pop_batch_state(step)
+    assert (result is frame) == (order == (0, 1))
+    assert torch.equal(result.stack[:3], original[:3, list(order)])
+    assert torch.equal(result.inputs, original[1:2, list(order)])
+    assert torch.equal(result.prelude, original[0, list(order)])
+    assert torch.equal(result.bank, original[2:3, list(order)])
+
+
 def test_prefill_coda_keeps_the_exact_suffix_of_the_worker_state():
     pytest.importorskip("vllm")
     from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
