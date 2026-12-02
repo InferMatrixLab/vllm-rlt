@@ -355,8 +355,12 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
 
 
 @pytest.mark.parametrize("native_chain", (False, True), ids=("fallback", "native"))
-def test_worker_submits_chained_core_with_one_receipt(monkeypatch, native_chain):
+@pytest.mark.parametrize("whole_token", (False, True), ids=("core", "whole-token"))
+def test_worker_submits_chain_with_one_receipt(monkeypatch, native_chain, whole_token):
     pytest.importorskip("vllm")
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import loop_execution
 
@@ -367,48 +371,123 @@ def test_worker_submits_chained_core_with_one_receipt(monkeypatch, native_chain)
     runner._pending_loop_output = runner._loop_cudagraph_manager = None
     runner._loop_states, runner._draft_states = {}, {}
     runner._prefill_pipeline = False
-    runner._trace_steps = False
+    runner._coda_tail_moe = runner._trace_steps = False
+    runner.execute_model_state = None
     submissions = []
 
     def submit(output):
         step = loop_execution.get()
-        assert output.spans == step.spans and output.core_end_depth == step.core_end_depth
+        assert (output.op, output.spans) == (step.op, step.spans)
+        assert (output.core_end_depth, output.fused_token) == (
+            step.core_end_depth,
+            step.fused_token,
+        )
         assert output.num_scheduled_tokens == {"a": 1, "b": 1}
+        assert runner.execute_model_state is None
+        step.ordered_spans = step.spans
+        runner.execute_model_state = output
         submissions.append(output)
 
+    samples = []
+
+    def sample(self, grammar):
+        assert self.execute_model_state is submissions[-1] and submissions[-1].op is LoopOp.CODA
+        self.execute_model_state = None
+        samples.append(grammar)
+        return ModelRunnerOutput(req_ids=["a", "b"], sampled_token_ids=[[41], [42]])
+
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample)
     monkeypatch.setattr(runner, "_submit_forward", submit)
-    spans = (LoopSpan("a", 4, 1, 0, last_core=True), LoopSpan("b", 8, 1, 0, last_core=True))
-    chain = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
+    spans = tuple(
+        LoopSpan(name, start, 1, 0, last_core=True, sample=whole_token)
+        for name, start in (("a", 4), ("b", 8))
+    )
+    chain = LoopSchedulerOutput.for_step(LoopOp.CODA if whole_token else LoopOp.CORE, spans)
+    chain.fused_token = whole_token
     chain.core_end_depth = 2
     chain.finished_req_ids = {"finished"}
+    chain.preempted_req_ids = {"preempted"}
+    chain.discarded_states = {"a": (3,)}
+    chain.free_encoder_mm_hashes = ["encoder"]
     chain.scheduled_cached_reqs.req_ids = ["a", "b"]
     chain.new_block_ids_to_zero = [11]
+    chain.kv_cache_block_copies = [(11, 12)]
 
     assert runner.execute_model(chain) is None
     if native_chain:
         assert len(submissions) == 1 and submissions[0] is chain
     else:
-        assert len(submissions) == 3
-        for depth, output in enumerate(submissions):
-            assert output.core_end_depth is None
+        core = [LoopOp.CORE] * 3
+        stages = [LoopOp.PRELUDE, *core, LoopOp.CODA] if whole_token else core
+        assert [output.op for output in submissions] == stages
+        for depth, output in zip(
+            (0, 0, 1, 2, 2) if whole_token else range(3), submissions, strict=True
+        ):
+            assert output.core_end_depth is None and not output.fused_token
             assert output.spans == tuple(
-                replace(span, depth=depth, last_core=depth == 2) for span in spans
+                replace(
+                    span,
+                    depth=depth,
+                    last_core=output.op is LoopOp.CORE and depth == 2,
+                    sample=output.op is LoopOp.CODA,
+                )
+                for span in spans
             )
-        assert [output.new_block_ids_to_zero for output in submissions] == [[11], None, None]
-        assert [output.finished_req_ids for output in submissions] == [{"finished"}, set(), set()]
-        assert [output.scheduled_cached_reqs.req_ids for output in submissions] == [
-            ["a", "b"],
-            [],
-            [],
-        ]
+        assert submissions[0].scheduled_cached_reqs is chain.scheduled_cached_reqs
+        assert submissions[0].new_block_ids_to_zero == [11]
+        assert submissions[0].kv_cache_block_copies == [(11, 12)]
+        assert submissions[0].finished_req_ids == {"finished"}
+        assert submissions[0].scheduled_cached_reqs.req_ids == ["a", "b"]
+        assert submissions[0].preempted_req_ids == {"preempted"}
+        assert submissions[0].discarded_states == {"a": (3,)}
+        assert submissions[0].free_encoder_mm_hashes == ["encoder"]
+        for output in submissions[1:]:
+            assert output.new_block_ids_to_zero is None and output.kv_cache_block_copies is None
+            assert not output.finished_req_ids and not output.scheduled_cached_reqs.req_ids
+            assert output.preempted_req_ids is None
+            assert not output.discarded_states and not output.free_encoder_mm_hashes
+    assert not samples
     receipt = runner.sample_tokens(None)
-    assert receipt.req_ids == ["a", "b"] and receipt.exit_depths == (None, None)
-    assert receipt.sampled_token_ids == [[], []] and runner._pending_loop_output is None
+    assert receipt.req_ids == ["a", "b"] and runner._pending_loop_output is None
+    assert runner.execute_model_state is None
+    if whole_token:
+        assert samples == [None] and receipt.sampled_token_ids == [[41], [42]]
+    else:
+        assert not samples and receipt.exit_depths == (None, None)
+        assert receipt.sampled_token_ids == [[], []]
+
+
+def test_split_fused_token_rejoins_groups_for_sampling():
+    pytest.importorskip("vllm")
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    rows = tuple(LoopSpan(rid, 7, 1, 0, last_core=True, sample=True) for rid in ("a", "b"))
+    output = LoopSchedulerOutput.for_step(LoopOp.CODA, rows)
+    output.fused_token = True
+    output.core_end_depth = 0
+    forwards = list(LoopModelRunner._expand_chain(output, {0: [rows[0]], 1: [rows[1]]}))
+    assert [(stage, [span.request_id for span in group]) for stage, _, group in forwards] == [
+        (LoopOp.PRELUDE, ["a"]),
+        (LoopOp.PRELUDE, ["b"]),
+        (LoopOp.CORE, ["a"]),
+        (LoopOp.CORE, ["b"]),
+        (LoopOp.CODA, ["a", "b"]),
+    ]
+    assert all(
+        span.sample == (stage is LoopOp.CODA) for stage, _, group in forwards for span in group
+    )
 
 
 @pytest.mark.parametrize(
     ("first_op", "early"),
-    [(None, False), (LoopOp.PRELUDE, True), (LoopOp.CORE, True), (LoopOp.CODA, False)],
+    [
+        (None, False),
+        (LoopOp.PRELUDE, True),
+        (LoopOp.CORE, True),
+        (LoopOp.CODA, False),
+        ("fused", False),
+    ],
 )
 def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, first_op, early):
     pytest.importorskip("vllm")
@@ -485,6 +564,9 @@ def test_forward_retires_the_oldest_uva_consumer_before_slot_reuse(monkeypatch, 
     runner._uva_current_event = None
 
     step = LoopExecution(first_op, (), {}, {}) if first_op is not None else None
+    if first_op == "fused":
+        step.op = LoopOp.CODA
+        step.fused_token = True
     context = loop_execution.set(step)
     try:
         runner._submit_forward(0)
@@ -665,9 +747,8 @@ def _ordinary_tau_fixture(monkeypatch):
     return graphs, context, position_buffer, calls, run
 
 
-@pytest.mark.parametrize("mode_name", ("NONE", "FULL", "PIECEWISE"))
-@pytest.mark.parametrize("start_depth", (0, 1))
-def test_chained_inkling_core_matches_separate_forwards(monkeypatch, mode_name, start_depth):
+@pytest.fixture(params=("NONE", "FULL", "PIECEWISE"))
+def inkling_decode(monkeypatch, request):
     pytest.importorskip("vllm")
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 
@@ -677,24 +758,24 @@ def test_chained_inkling_core_matches_separate_forwards(monkeypatch, mode_name, 
     from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
     graphs, context, positions, _, _ = _ordinary_tau_fixture(monkeypatch)
-    mode = getattr(cuda_graph.CUDAGraphMode, mode_name)
+    mode = getattr(cuda_graph.CUDAGraphMode, request.param)
     graphs.mode = mode
     monkeypatch.setattr(inkling, "use_sm100_kernels", lambda: False)
     monkeypatch.setattr(inkling, "attn_res", lambda stack, last, *_: (stack.sum(0) + last)[None])
 
     class Replay:
-        """Recompute with staged inputs while returning a fixed output buffer."""
+        """Reuse a graph-pool output across ops, after staging each entry's inputs."""
+
+        output = None
 
         def __init__(self, function, *_args):
             self.function = function
-            self.output = None
 
         def __call__(self, *args):
             result = self.function(*args)
-            if self.output is None:
-                self.output = result.clone()
-            else:
-                self.output.copy_(result)
+            if Replay.output is None:
+                Replay.output = torch.empty_like(result)
+            self.output.copy_(result)
             return self.output
 
     monkeypatch.setattr(cuda_graph, "CUDAGraphWrapper", Replay)
@@ -734,32 +815,72 @@ def test_chained_inkling_core_matches_separate_forwards(monkeypatch, mode_name, 
         _run_layer=run_layer,
     )
     embeds = torch.arange(4.0).reshape(2, 2)
+    input_ids = torch.tensor([1, 0])
+
+    def embed(ids):
+        assert loop_execution.get().op is LoopOp.PRELUDE
+        return embeds.index_select(0, ids)
+
+    model.model.embed_input_ids = embed
     spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 16, 1, 0))
 
-    def run(*, chained):
+    def batch(use_prepared=True):
         states = {}
         prepared = PreparedBatch(
             (), None, SimpleNamespace(num_tokens=2), attn_metadata=context.attn_metadata
         )
 
-        def forward(op, depth=0, end_depth=None):
-            final = op is LoopOp.CORE and (depth == 2 or end_depth == 2)
-            rows = tuple(replace(span, depth=depth, last_core=final) for span in spans)
+        def forward(op, depth=0, *, last=False, end_depth=None, fused=False):
+            rows = tuple(
+                replace(span, depth=depth, last_core=last, sample=op is LoopOp.CODA)
+                for span in spans
+            )
             step = LoopExecution(op, rows, states, {}, graphs)
             step.ordered_spans = rows
-            step.prepared_batch = prepared
+            step.prepared_batch = prepared if use_prepared else None
             step.core_end_depth = end_depth
+            step.fused_token = fused
             handle = loop_execution.set(step)
             try:
-                return model(input_ids=None, positions=positions, inputs_embeds=embeds)
+                return model(input_ids=input_ids, positions=positions)
             finally:
                 loop_execution.reset(handle)
+                assert step.op is op
 
+        return forward, prepared
+
+    if mode is cuda_graph.CUDAGraphMode.NONE:
+        graphs = None
+    else:
+        context.attn_metadata = metadata(0)
+        if mode is cuda_graph.CUDAGraphMode.FULL:
+            graphs._capture_metadata = cuda_graph._FullGraphMetadata(context.attn_metadata)
+        else:
+            graphs._capture_metadata = SconvGraphMetadata(context.attn_metadata, 2)
+        # Warm only the usual maximum-depth, separate per-op graphs.
+        forward, _ = batch()
+        forward(LoopOp.PRELUDE)
+        for depth in range(3):
+            forward(LoopOp.CORE, depth, last=depth == 2)
+        forward(LoopOp.CODA)
+        graphs.warming_up = False
+
+    context.attn_metadata = metadata(11)
+    positions.copy_(torch.tensor([8, 16]))
+    return batch, graphs, context
+
+
+@pytest.mark.parametrize("start_depth", (0, 1))
+def test_chained_inkling_core_matches_separate_forwards(inkling_decode, start_depth):
+    batch, graphs, context = inkling_decode
+
+    def run(chained):
+        forward, prepared = batch()
         forward(LoopOp.PRELUDE)
         for depth in range(start_depth if chained else 3):
-            forward(LoopOp.CORE, depth)
+            forward(LoopOp.CORE, depth, last=depth == 2)
         if chained:
-            forward(LoopOp.CORE, start_depth, end_depth=2)
+            forward(LoopOp.CORE, start_depth, last=True, end_depth=2)
         state = prepared.packed_state.state
         assert state.bank is None and state.num_blocks == 2
         terminal = (state.stack[:3].clone(), state.inputs.clone())
@@ -777,23 +898,85 @@ def test_chained_inkling_core_matches_separate_forwards(monkeypatch, mode_name, 
             torch.testing.assert_close(state.inputs, terminal[1], rtol=0, atol=0)
         return (*terminal, forward(LoopOp.CODA).clone())
 
-    if mode is cuda_graph.CUDAGraphMode.NONE:
-        graphs = None
-    else:
-        context.attn_metadata = metadata(0)
-        if mode is cuda_graph.CUDAGraphMode.FULL:
-            graphs._capture_metadata = cuda_graph._FullGraphMetadata(context.attn_metadata)
-        else:
-            graphs._capture_metadata = SconvGraphMetadata(context.attn_metadata, 2)
-        run(chained=False)
-        graphs.warming_up = False
-
-    context.attn_metadata = metadata(11)
-    positions.copy_(torch.tensor([8, 16]))
     separate = run(chained=False)
     chained = run(chained=True)
     for actual, expected in zip(chained, separate, strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("loops", "use_prepared"), ((1, True), (2, True), (3, True), (3, False)))
+def test_fused_inkling_token_matches_separate_forwards(
+    inkling_decode, loops, use_prepared, monkeypatch
+):
+    from vllm_rlt.models.inkling2 import model as inkling
+    from vllm_rlt.worker import cuda_graph
+    from vllm_rlt.worker.loop_execution import PreparedBatch, loop_execution
+
+    batch, graphs, context = inkling_decode
+    separate, _ = batch()
+    separate(LoopOp.PRELUDE)
+    for depth in range(loops):
+        separate(LoopOp.CORE, depth, last=depth == loops - 1)
+    expected = separate(LoopOp.CODA).clone()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("a fused token crossed a packed-state boundary")
+
+    monkeypatch.setattr(inkling, "_InklingBatchState", unexpected)
+    monkeypatch.setattr(PreparedBatch, "unpack_state", unexpected)
+    replayed, staged, layouts = [], [], []
+    if graphs is not None:
+        # Force a fresh metadata identity so PRELUDE must stage it for this token.
+        context.attn_metadata = dict(context.attn_metadata)
+        variants = {entry: key[1] for key, entry in graphs.entries.items()}
+        stage_inputs = cuda_graph._GraphEntry.stage_inputs
+        (stager,) = {entry.metadata for entry in graphs.entries.values()}
+        stage_metadata = stager.stage
+        metadata_layout = cuda_graph._metadata_layout
+
+        def observe_inputs(entry, inputs):
+            op, _, _, depth, *_ = variants[entry]
+            assert loop_execution.get().op is op
+            if replayed:
+                assert entry.inputs[0] is inputs[0] is replayed[-1][2].inputs[0]
+                if op is LoopOp.CODA or depth == 0:
+                    # The producer's graph result goes directly into the next entry.
+                    assert inputs[1] is replayed[-1][2].forward.output
+                    storage = inputs[1].untyped_storage().data_ptr()
+                    assert all(
+                        storage != buf.untyped_storage().data_ptr() for buf in entry.inputs[:2]
+                    )
+            replayed.append((op, depth, entry))
+            stage_inputs(entry, inputs)
+
+        def observe_staging(metadata):
+            if stager.source is not metadata:
+                staged.append(loop_execution.get().op)
+            return stage_metadata(metadata)
+
+        def observe_layout(metadata):
+            layouts.append(loop_execution.get().op)
+            return metadata_layout(metadata)
+
+        monkeypatch.setattr(cuda_graph._GraphEntry, "stage_inputs", observe_inputs)
+        monkeypatch.setattr(stager, "stage", observe_staging)
+        monkeypatch.setattr(cuda_graph, "_metadata_layout", observe_layout)
+
+    forward, prepared = batch(use_prepared)
+    actual = forward(LoopOp.CODA, last=True, end_depth=loops - 1, fused=True)
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert prepared.packed_state is None
+    if graphs is not None:
+        expected_stages = [
+            (LoopOp.PRELUDE, 0),
+            *((LoopOp.CORE, i) for i in range(loops)),
+            (LoopOp.CODA, 0),
+        ]
+        assert [(op, depth) for op, depth, _ in replayed] == expected_stages
+        assert staged == [LoopOp.PRELUDE]
+        assert layouts == ([LoopOp.PRELUDE] if graphs.mode is cuda_graph.CUDAGraphMode.FULL else [])
+        if use_prepared:
+            assert prepared.graph_cache.source is context.attn_metadata
 
 
 def test_full_tau_captures_without_staging_and_falls_back_once(monkeypatch):

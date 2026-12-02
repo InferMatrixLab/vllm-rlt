@@ -105,11 +105,13 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_fa
         step = dispatch(s, Op.PRELUDE_SUBMIT)
         victim = s._request_states["b"]
         if rows == 4:
+            assert step.op is PRE and not step.fused_token
             assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
             assert victim.request.status == RequestStatus.PREEMPTED
             assert victim.request.num_preemptions == 1 and not victim.spans
             assert not any(s._kv_cache_manager.get_block_ids("b"))
         else:
+            assert step.fused_token
             assert step.num_scheduled_tokens == {"a": 1, "b": 1} and not step.finished_req_ids
             assert victim.request.status == RequestStatus.RUNNING
             assert victim.request.num_preemptions == 0

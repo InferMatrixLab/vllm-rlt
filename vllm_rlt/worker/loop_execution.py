@@ -59,7 +59,10 @@ class LoopExecution:
     draft_states_by_request: LoopStateStore
     cudagraph_manager: LoopCudaGraphManager | None = None
     core_end_depth: int | None = field(init=False, default=None)
+    fused_token: bool = field(init=False, default=False)
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
+    # A fused forward can reuse the graph layout even without reusable input rows.
+    graph_cache: _PreparedGraphCache | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)
     num_tokens_after_padding: int | None = field(init=False, default=None)
     cudagraph_mode_override: CUDAGraphMode | None = field(init=False, default=None)

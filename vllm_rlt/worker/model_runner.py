@@ -313,9 +313,10 @@ class LoopModelRunner(GPUModelRunner):
 
         if not getattr(self.model, "rlt_loop_ops", False):
             raise RuntimeError("the rlt worker loaded a model without the loop plugin adapter")
+        fused_token = scheduler_output.fused_token
         if self._trace_steps:
             chain = (
-                f" core_end_depth={scheduler_output.core_end_depth}"
+                f" core_end_depth={scheduler_output.core_end_depth} fused_token={fused_token}"
                 if scheduler_output.core_end_depth is not None
                 else ""
             )
@@ -383,37 +384,47 @@ class LoopModelRunner(GPUModelRunner):
             merge_block_l1=merge_block_l1,
             merge_core=merge_core,
         )
-        end_depth = scheduler_output.core_end_depth if op is LoopOp.CORE else None
+        end_depth = scheduler_output.core_end_depth if op is LoopOp.CORE or fused_token else None
         split_chain = end_depth is not None and (
-            len(groups) != 1 or compact_core or not getattr(self.model, "rlt_chained_core", False)
+            len(groups) != 1
+            or compact_core
+            or manual_coda
+            or not getattr(self.model, "rlt_chained_core", False)
         )
-        forwards = self._expand_chain(scheduler_output, groups) if split_chain else groups.items()
+        forwards = (
+            self._expand_chain(scheduler_output, groups)
+            if split_chain
+            else ((op, key, spans) for key, spans in groups.items())
+        )
         # Worker request/block deltas apply once across forwards in a dispatch.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
-        for index, (key, spans) in enumerate(forwards):
+        for index, (stage, key, spans) in enumerate(forwards):
             group_output = (
                 scheduler_output
                 if len(groups) == 1 and not split_chain
-                else self._build_group_scheduler_output(scheduler_output, spans, first=index == 0)
+                else self._build_group_scheduler_output(
+                    scheduler_output, stage, spans, first=index == 0
+                )
             )
             step = LoopExecution(
-                op,
+                stage,
                 tuple(spans),
                 self._loop_states,
                 self._draft_states,
                 self._loop_cudagraph_manager,
             )
             step.core_end_depth = group_output.core_end_depth
+            step.fused_token = group_output.fused_token
             step.explicit_positions = (
                 mixed_prefill
                 or (compact_core and mixed_decode)
                 or any(span.explicit_position for span in spans)
             )
             step.max_model_len = getattr(self, "max_model_len", None)
-            step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
+            step.coda_tail_moe = stage is LoopOp.CODA and self._coda_tail_moe
             step.compact_core = compact_core
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
@@ -425,18 +436,18 @@ class LoopModelRunner(GPUModelRunner):
             if result is not None:
                 return result
             if (
-                op is LoopOp.CODA
+                stage is LoopOp.CODA
                 and step.ordered_spans[0].draft_coda
                 and (step.ordered_spans[0].block_start is not None)
             ):
                 store_block_drafts(self, step.ordered_spans)
                 continue
-            if manual_coda or (
+            if (manual_coda and stage is LoopOp.CODA) or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
                 context = loop_execution.set(step)
                 try:
-                    if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
+                    if stage is LoopOp.CODA and step.ordered_spans[0].verifies_block:
                         sample_result = verify_speculative_block(self)
                         if len(groups) == 1:
                             self._pending_loop_output = sample_result
@@ -457,7 +468,7 @@ class LoopModelRunner(GPUModelRunner):
                                 step.exit_depths[span.request_id],
                                 span,
                             )
-            elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
+            elif stage is LoopOp.CORE or stage is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
         if op is not LoopOp.CODA or manual_coda:
@@ -534,22 +545,42 @@ class LoopModelRunner(GPUModelRunner):
     @staticmethod
     def _expand_chain(
         output: LoopSchedulerOutput, groups: dict[ExecutionGroupKey, list[LoopSpan]]
-    ) -> Iterator[tuple[ExecutionGroupKey, list[LoopSpan]]]:
+    ) -> Iterator[tuple[LoopOp, ExecutionGroupKey, list[LoopSpan]]]:
         end_depth = output.core_end_depth
         assert end_depth is not None
+        if output.fused_token:
+            for key, spans in groups.items():
+                yield (
+                    LoopOp.PRELUDE,
+                    key,
+                    [replace(span, depth=0, last_core=False, sample=False) for span in spans],
+                )
         for depth in range(output.spans[0].depth, end_depth + 1):
             for key, spans in groups.items():
                 yield (
+                    LoopOp.CORE,
                     key,
                     [
-                        replace(span, depth=depth, last_core=depth == end_depth and span.last_core)
+                        replace(
+                            span,
+                            depth=depth,
+                            last_core=depth == end_depth and span.last_core,
+                            sample=span.sample and not output.fused_token,
+                        )
                         for span in spans
                     ],
                 )
+        if output.fused_token:
+            # Reunite all rows for the single native sampling receipt.
+            yield (
+                LoopOp.CODA,
+                0,
+                [replace(span, depth=end_depth, last_core=False) for span in output.spans],
+            )
 
     @staticmethod
     def _build_group_scheduler_output(
-        scheduler_output: LoopSchedulerOutput, spans: list[LoopSpan], *, first: bool
+        scheduler_output: LoopSchedulerOutput, op: LoopOp, spans: list[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
         """Apply request and block deltas only on the dispatch's first forward."""
         counts: dict[str, int] = defaultdict(int)
@@ -557,8 +588,10 @@ class LoopModelRunner(GPUModelRunner):
             counts[span.request_id] += span.token_count
         return replace(
             scheduler_output,
+            op=op,
             spans=tuple(spans),
             core_end_depth=None,
+            fused_token=False,
             num_scheduled_tokens=dict(counts),
             total_num_scheduled_tokens=sum(span.token_count for span in spans),
             scheduled_new_reqs=scheduler_output.scheduled_new_reqs if first else [],
@@ -567,6 +600,7 @@ class LoopModelRunner(GPUModelRunner):
             ),
             finished_req_ids=scheduler_output.finished_req_ids if first else set(),
             preempted_req_ids=scheduler_output.preempted_req_ids if first else None,
+            discarded_states=scheduler_output.discarded_states if first else {},
             free_encoder_mm_hashes=scheduler_output.free_encoder_mm_hashes if first else [],
             new_block_ids_to_zero=(scheduler_output.new_block_ids_to_zero if first else None),
             kv_cache_block_copies=(scheduler_output.kv_cache_block_copies if first else None),

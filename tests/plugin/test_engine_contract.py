@@ -24,7 +24,8 @@ def test_loop_plan_keeps_same_request_spans_after_serialization():
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
-def test_engine_core_accepts_loop_steps_without_sampled_tokens(async_scheduling):
+@pytest.mark.parametrize("whole_token", [False, True], ids=["staged", "fused"])
+def test_engine_core_samples_only_the_terminal_loop_dispatch(async_scheduling, whole_token):
     pytest.importorskip("vllm")
     from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
     from vllm.v1.engine.core import EngineCore
@@ -41,6 +42,13 @@ def test_engine_core_accepts_loop_steps_without_sampled_tokens(async_scheduling)
             (LoopOp.CODA, 1),
         )
     ]
+    if whole_token:
+        fused = LoopSchedulerOutput.for_step(
+            LoopOp.CODA, [LoopSpan("a", 8, 1, 0, last_core=True, sample=True)]
+        )
+        fused.fused_token = True
+        fused.core_end_depth = 1
+        plan_sequence = [fused]
     pending = deque(plan_sequence)
     completed = []
     launched = []

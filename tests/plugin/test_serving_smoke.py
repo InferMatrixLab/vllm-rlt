@@ -63,7 +63,11 @@ def test_mixed_request_depths_match_trace(inkling_service):
         with ThreadPoolExecutor(max_workers=len(depths)) as pool:
             requests = [pool.submit(_serve, endpoint, model, 8, depth) for depth in depths]
             results = [request.result() for request in requests]
-        trace_lines = [line for line in trace if "rlt step core " in line]
+        trace_lines = [
+            line
+            for line in trace
+            if "rlt step core " in line or ("rlt step coda " in line and "fused_token=True" in line)
+        ]
 
     outputs = [result["choices"][0]["token_ids"] for result in results]
     assert all(len(tokens) == 8 for tokens in outputs)

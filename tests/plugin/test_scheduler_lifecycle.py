@@ -1,6 +1,6 @@
 import pytest
 
-from tests.plugin._scheduler_helpers import CORE, complete, dispatch, request, seed
+from tests.plugin._scheduler_helpers import CORE, PRE, aborted, complete, dispatch, request, seed
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
@@ -26,10 +26,13 @@ def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(sche
     assert coda.op is LoopOp.CODA and coda.spans[0].sample
     assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
     assert requested.num_computed_tokens == 3
-    complete(scheduler, scheduler.schedule())
     plan = scheduler.schedule()
-    assert plan.op is LoopOp.CORE and plan.spans[0].last_core
+    assert plan.op is LoopOp.CODA and plan.fused_token and plan.core_end_depth == 0
+    assert plan.spans[0].last_core and plan.spans[0].sample
     assert not plan.spans[0].prefill
+    assert scheduler._kv_cache_manager.get_block_ids("a") == blocks
+    assert complete(scheduler, plan)[0].outputs[0].new_token_ids == [42]
+    assert requested.num_computed_tokens == 4
 
 
 def test_waiting_prefill_cannot_preempt_running_request(scheduler_factory, monkeypatch):
@@ -167,3 +170,36 @@ def test_abort_waits_for_chained_core_before_releasing_kv(
     )
     assert pool.get_num_free_blocks() == initial_free
     assert dispatch(s, None).finished_req_ids == {"decode"}
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True), ids=("sync", "async"))
+def test_abort_one_row_of_a_fused_token(batch_scheduler_factory, async_scheduling):
+    s = batch_scheduler_factory(async_scheduling=async_scheduling)
+    free = s._kv_cache_manager.block_pool.get_num_free_blocks()
+    keep, cancel = [
+        seed(s, name, PRE, decode=True, max_tokens=2).request for name in ("keep", "cancel")
+    ]
+    plan = s.schedule()
+    assert plan.fused_token and len(plan.spans) == 2
+    blocks = s._kv_cache_manager.get_block_ids("cancel")
+    assert any(blocks) and s.finish_requests("cancel", aborted()) == [cancel]
+    assert s._kv_cache_manager.get_block_ids("cancel") == blocks and not s.schedule().spans
+    outputs = complete(s, plan)[0].outputs
+    assert [(out.request_id, out.new_token_ids) for out in outputs] == [("keep", [42])]
+    assert list(keep.output_token_ids) == [11, 42] and list(cancel.output_token_ids) == [11]
+    assert (
+        not cancel.num_output_placeholders
+        and not s._request_states
+        and not s._submissions_by_output_id
+    )
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
+    assert s.schedule().finished_req_ids == {"keep", "cancel"}
+
+
+def test_decode_recomputing_known_output_does_not_sample(batch_scheduler_factory):
+    s = batch_scheduler_factory(tokens=1)
+    state = seed(s, "recompute", PRE, decode=True)
+    state.request.append_output_token_ids(12)
+    plan = s.schedule()
+    assert plan.op is PRE and not plan.fused_token and not plan.spans[0].sample
+    assert not state.spans[plan.spans[0].token_start].produces_token

@@ -171,3 +171,15 @@ def test_core_chain_respects_unselected_work_aging_and_policy(
     assert plan.op is (PRE if selected_op is Op.AGING_SUBMIT else CORE)
     assert plan.core_end_depth == end_depth
     assert s._num_dispatches == (5 if end_depth is None else 7)
+
+
+@pytest.mark.parametrize("stage", (PRE, CORE, CODA, "prefill"))
+def test_fused_token_yields_to_other_ready_work(batch_scheduler_factory, stage):
+    s = batch_scheduler_factory(tokens=1)
+    first = seed(s, "first", PRE, decode=True)
+    seed(s, "other", PRE if stage == "prefill" else stage, decode=stage != "prefill")
+    s._num_dispatches = s.options.scheduler_aging_steps
+    first.ready_since_dispatch = 0
+    plan = dispatch(s, Op.AGING_SUBMIT)
+    assert plan.op is PRE and plan.num_scheduled_tokens == {"first": 1}
+    assert not plan.fused_token

@@ -403,10 +403,83 @@ def test_uniform_decode_chains_all_core_depths(batch_scheduler_factory, async_sc
         pytest.param({"data_parallel_size": 2}, True, id="data-parallel"),
     ),
 )
-def test_core_chaining_requires_ordinary_inkling_decode(batch_scheduler_factory, settings, decode):
+@pytest.mark.parametrize("stage", (PRE, CORE))
+def test_chaining_requires_ordinary_inkling_decode(
+    batch_scheduler_factory, settings, decode, stage
+):
     s = batch_scheduler_factory(**settings)
-    seed(s, "row", CORE, decode=decode, depth=1, loops=3)
+    seed(s, "row", stage, decode=decode, depth=1, loops=3)
     plan = s.schedule()
-    assert plan.op is CORE and plan.core_end_depth is None
-    assert plan.spans[0].depth == 1 and not plan.spans[0].last_core
+    assert not plan.fused_token and plan.core_end_depth is None
+    assert plan.op is (CORE if stage is CORE else s.layout.first_op)
+    assert plan.spans[0].depth == int(stage is CORE) and not plan.spans[0].last_core
     assert s._num_dispatches == 1
+
+
+@pytest.mark.parametrize("loops", (1, 2, 3))
+@pytest.mark.parametrize("batch_size", (1, 4))
+@pytest.mark.parametrize("async_scheduling", (False, True), ids=("sync", "async"))
+def test_uniform_decode_fuses_a_whole_token(
+    batch_scheduler_factory, loops, batch_size, async_scheduling
+):
+    s = batch_scheduler_factory(async_scheduling=async_scheduling)
+    free = s._kv_cache_manager.block_pool.get_num_free_blocks()
+    requests = [request(str(i), loops=loops, max_tokens=3) for i in range(batch_size)]
+    for req in requests:
+        s.add_request(req)
+    for op in (PRE, CORE, CORE, CORE, CODA):
+        prefill = s.schedule()
+        assert prefill.op is op and not prefill.fused_token
+        assert len(prefill.spans) == batch_size and all(span.prefill for span in prefill.spans)
+        complete(s, prefill)
+
+    def submit(position):
+        before = s._num_dispatches
+        plan = dispatch(s, Op.PRELUDE_SUBMIT)
+        assert plan.op is CODA and plan.fused_token and plan.core_end_depth == loops - 1
+        assert s._num_dispatches - before == loops + 2
+        assert plan.num_scheduled_tokens == {req.request_id: 1 for req in requests}
+        assert all(
+            span.token_start == position and span.depth == 0 and span.last_core and span.sample
+            for span in plan.spans
+        )
+        work = [s._request_states[req.request_id].spans[position] for req in requests]
+        assert all(item.next_op is None and item.completed_depth == -1 for item in work)
+        return plan, work
+
+    first, first_work = submit(3)
+    if async_scheduling:
+        last, last_work = submit(4)
+        assert all(item.awaiting_coda_at == 3 for item in last_work)
+        assert all(req.num_output_placeholders == 2 for req in requests)
+    assert not s.schedule().spans
+    assert all(req.num_computed_tokens == 3 and req.num_output_tokens == 1 for req in requests)
+
+    assert len(complete(s, first, token=43)[0].outputs) == batch_size
+    assert all(item.completed_depth == loops - 1 for item in first_work)
+    if not async_scheduling:
+        last, last_work = submit(4)
+    assert all(item.awaiting_coda_at is None for item in last_work)
+    assert not s.schedule().spans
+    outputs = complete(s, last, token=44)[0].outputs
+    assert len(outputs) == batch_size and all(str(out.finish_reason) == "length" for out in outputs)
+    assert all(item.completed_depth == loops - 1 for item in last_work)
+    for req in requests:
+        assert list(req.output_token_ids) == [42, 43, 44]
+        assert req.num_computed_tokens == 5 and not req.num_output_placeholders
+    assert (
+        not s._request_states
+        and not s._submissions_by_output_id
+        and s._kv_cache_manager.block_pool.get_num_free_blocks() == free
+    )
+    assert s.schedule().finished_req_ids == {req.request_id for req in requests}
+
+
+@pytest.mark.parametrize("depths", ((1, 3) * 4, (1, 1, 2, 3) * 8), ids=("w6-c8", "mixed-c32"))
+def test_mixed_depth_preludes_remain_one_unfused_cohort(batch_scheduler_factory, depths):
+    s = batch_scheduler_factory()
+    for index, depth in enumerate(depths):
+        seed(s, str(index), PRE, decode=True, loops=depth)
+    plan = s.schedule()
+    assert plan.op is PRE and not plan.fused_token and plan.core_end_depth is None
+    assert len(plan.spans) == len(depths) and not any(span.sample for span in plan.spans)

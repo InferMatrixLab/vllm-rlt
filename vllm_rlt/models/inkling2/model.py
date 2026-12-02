@@ -65,12 +65,20 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             for layer in self.model.layers:
                 bind_uniform_decode_plan(layer.attn)
             self._rlt_uniform_decode_plan = True
-        if step.op is LoopOp.PRELUDE and inputs_embeds is None:
-            inputs_embeds = self.model.embed_input_ids(input_ids)
-        return self._forward_step(step, positions, inputs_embeds)
+        if step.fused_token:
+            try:
+                step.op = LoopOp.PRELUDE
+                return self._forward_step(step, input_ids, positions, inputs_embeds)
+            finally:
+                step.op = LoopOp.CODA
+        return self._forward_step(step, input_ids, positions, inputs_embeds)
 
     def _forward_step(
-        self, step: LoopExecution, positions: torch.Tensor, inputs_embeds: torch.Tensor | None
+        self,
+        step: LoopExecution,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
     ) -> torch.Tensor:
         model = self.model
         # Within the scaling floor the native formula yields exactly 1.
@@ -96,7 +104,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         if prepared is not None and not prepared.keep_model_state:
             prepared = None
         if step.op is LoopOp.PRELUDE:
-            assert inputs_embeds is not None
+            if inputs_embeds is None:
+                inputs_embeds = model.embed_input_ids(input_ids)
             return self._forward_prelude(step, positions, inputs_embeds, scale_tau, plan, prepared)
 
         pending = prepared.packed_state if prepared is not None else None
@@ -122,8 +131,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     ) -> torch.Tensor:
         model = self.model
         core = model.loop_core
-        if prepared is not None:
+        if prepared is not None and not step.fused_token:
             prepared.unpack_state()
+        step.graph_stack = None
         stack = inputs_embeds.new_empty((model._max_loop_blocks() + 1, *inputs_embeds.shape))
         stack[0].copy_(inputs_embeds)
         blocks, inputs = self._execute_layers(
@@ -151,6 +161,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             blocks,
             uses_graph_stack=step.graph_stack is not None,
         )
+        if step.fused_token:
+            step.op = LoopOp.CORE
+            return self._forward_core(step, positions, state, scale_tau, plan, prepared)
         self._save_batch_state(step, state, prepared)
         return state.stack[state.num_blocks]
 
@@ -164,6 +177,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     ) -> torch.Tensor:
         model = self.model
         core = model.loop_core
+        step.graph_stack = None
         _, inputs = self._execute_layers(
             step,
             range(core.stop, len(model.layers)),
@@ -256,6 +270,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                     else:
                         state.store_rows(step.ordered_spans, step.draft_states_by_request)
                 self._prepare_next_core_state(state, prelude_dests)
+        if step.fused_token:
+            step.op = LoopOp.CODA
+            return self._forward_coda(step, positions, state, scale_tau, plan)
         self._save_batch_state(step, state, prepared)
         return state.stack[state.num_blocks]
 
