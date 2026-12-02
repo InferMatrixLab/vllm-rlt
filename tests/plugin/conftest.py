@@ -13,7 +13,7 @@ import torch
 def scheduler_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     from vllm_rlt.config import LoopRuntimeConfig
@@ -38,6 +38,7 @@ def scheduler_factory():
         max_num_batched_tokens=16,
         additional_config=None,
         runtime_overrides=None,
+        sliding_window=None,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -79,7 +80,17 @@ def scheduler_factory():
             },
         )
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+        if sliding_window is not None:
+            groups.append(
+                KVCacheGroup.from_layers(
+                    {
+                        "window": SlidingWindowManager.layer_config(
+                            spec, sliding_window=sliding_window
+                        )
+                    }
+                )
+            )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
@@ -92,7 +103,7 @@ def scheduler_factory():
             LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
         )
         with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
-            return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
+            return scheduler_cls(config, KVCacheConfig(64, [], groups), None, 4, 4)
 
     return make
 

@@ -127,19 +127,21 @@ class LoopBatchBuilder:
     @cached_property
     def coda_pack(self) -> list[ReadyWork]:
         groups = self.queues.coda_by_key
-        if len(groups) <= 1:
-            return self.pack(self.queues.coda.ordered_work)
-        group = min(
-            groups.values(),
-            key=lambda group: (
-                group[0].priority_key,
-                -min(len(group), self.max_num_spans),
-                -min(total_tokens(group), self.max_num_tokens),
-                group[0].ready_since_dispatch,
-                group[0].request_sort_key(),
-            ),
-        )
-        return self.pack(group)
+        group = self.queues.coda.ordered_work
+        if len(groups) > 1:
+            group = min(
+                groups.values(),
+                key=lambda group: (
+                    group[0].priority_key,
+                    -min(len(group), self.max_num_spans),
+                    -min(total_tokens(group), self.max_num_tokens),
+                    group[0].ready_since_dispatch,
+                    group[0].request_sort_key(),
+                ),
+            )
+        # One sampler class and at most the oldest ready CODA per request.
+        work, _ = self._pack_in_order(group)
+        return work
 
     def _count_reserved_decode_slots(
         self, candidates: list[ReadyWork], required_work: ReadyWork | None
@@ -250,13 +252,14 @@ class LoopBatchBuilder:
         keys = set()
         anchor = items[0]
         stage = anchor.op
-        block = block_batch_key(anchor)
+        blockwise = s.speculative_tokens > 1
+        block = block_batch_key(anchor) if blockwise else None
         coda = None
         if stage is LoopOp.CODA:
             assert anchor.progress is not None
             coda = coda_key(anchor, anchor.progress.draft_coda, unified=s._unified_coda)
         mixed_depth = contains_prefill = False
-        ordinary = True
+        ordinary = stage is LoopOp.CORE and cross and s._cross_depth_decode
         deferred: list[ReadyWork] = []
         # A prefill admitted later in the first pass can legalize cross-depth
         # decode num_tokens even when the worker has no pure cross-depth decode path.
@@ -264,7 +267,7 @@ class LoopBatchBuilder:
             for item in source:
                 if not budget or len(chosen) == slots:
                     return chosen
-                owner = item.request_id
+                owner = item.state.request.request_id
                 key = owner, item.depth
                 if key in keys:
                     continue
@@ -280,7 +283,7 @@ class LoopBatchBuilder:
                     continue
                 different = item.depth != anchor.depth
                 if stage is LoopOp.CORE:
-                    if block_batch_key(item) != block:
+                    if blockwise and block_batch_key(item) != block:
                         continue
                     if different:
                         if not cross or block is not None:

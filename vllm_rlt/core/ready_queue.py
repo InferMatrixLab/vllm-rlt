@@ -50,12 +50,11 @@ def block_batch_key(item: ReadyWork) -> tuple[int, bool] | None:
 
 
 def coda_key(item: ReadyWork, draft: bool, *, unified: bool) -> CodaKey:
-    # CORE and CODA block keys both carry their query width. The
-    # successor's sampler can differ even for single-token speculation.
-    block = block_batch_key(item)
+    # The successor's sampler can differ even for single-token speculation.
+    work = item.progress
     return (
         None if unified else item.depth,
-        None if block is None else block[0],
+        item.token_count if work is not None and work.speculative_block is not None else None,
         draft,
     )
 
@@ -78,18 +77,6 @@ class QueueStats:
     num_known_exit_tokens: int = 0
     num_known_exit_spans: int = 0
     oldest_ready_dispatch: int | None = None
-
-    def add(self, item: ReadyWork, known_exit: bool) -> None:
-        self.num_ready_tokens += item.token_count
-        self.num_ready_spans += 1
-        if known_exit:
-            self.num_known_exit_tokens += item.token_count
-            self.num_known_exit_spans += 1
-        if (
-            self.oldest_ready_dispatch is None
-            or item.ready_since_dispatch < self.oldest_ready_dispatch
-        ):
-            self.oldest_ready_dispatch = item.ready_since_dispatch
 
     def combined(self, other: QueueStats) -> QueueStats:
         if not self.num_ready_spans:
@@ -119,12 +106,23 @@ class PrefillDecodeQueue:
         return self.prefill_stats.combined(self.decode_stats)
 
     def add(self, item: ReadyWork, known_exit: bool) -> None:
-        items, stats = (
-            (self.prefill, self.prefill_stats) if item.prefill else (self.decode, self.decode_stats)
-        )
-        items.append(item)
+        if item.prefill:
+            self.prefill.append(item)
+            stats = self.prefill_stats
+        else:
+            self.decode.append(item)
+            stats = self.decode_stats
         self.ordered_work.append(item)
-        stats.add(item, known_exit)
+        stats.num_ready_tokens += item.token_count
+        stats.num_ready_spans += 1
+        if known_exit:
+            stats.num_known_exit_tokens += item.token_count
+            stats.num_known_exit_spans += 1
+        if (
+            stats.oldest_ready_dispatch is None
+            or item.ready_since_dispatch < stats.oldest_ready_dispatch
+        ):
+            stats.oldest_ready_dispatch = item.ready_since_dispatch
 
 
 class ReadyQueueView:
@@ -167,7 +165,6 @@ class ReadyQueueView:
                     if known_exit:
                         key = coda_key(item, draft, unified=scheduler._unified_coda)
                         self.exits_by_coda[key].append(item)
-                self.core_stats.add(item, known_exit)
             elif item.op is LoopOp.CODA:
                 queue = self.coda
                 assert work is not None
@@ -184,6 +181,9 @@ class ReadyQueueView:
                 or item.ready_since_dispatch < self._overdue.ready_since_dispatch
             ):
                 self._overdue = item
+
+        for queue in self.nonempty_core_queues:
+            self.core_stats = self.core_stats.combined(queue.stats)
 
     def oldest_overdue_work(self) -> ReadyWork | None:
         return self._overdue

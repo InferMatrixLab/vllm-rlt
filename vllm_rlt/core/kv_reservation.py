@@ -3,12 +3,73 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.state import _RequestState, _SpanProgress
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+class LoopKVCacheManager(KVCacheManager):
+    def __init__(
+        self,
+        kv_cache_config: KVCacheConfig,
+        max_model_len: int,
+        block_size: int,
+        hash_block_size: int,
+        *,
+        enable_caching: bool,
+        collect_stats: bool,
+    ) -> None:
+        super().__init__(
+            kv_cache_config,
+            max_model_len,
+            block_size,
+            hash_block_size,
+            None,  # max_in_flight_tokens
+            enable_caching,
+            0,  # num_hash_lookahead_tokens
+            collect_stats,  # The preceding vLLM pin called this slot log_stats.
+        )
+        managers = self.coordinator.single_type_managers
+        # Only these exact managers use append-only allocation and at most
+        # leading sliding-window evictions. Other managers own their policy.
+        self._reusable_groups = (
+            tuple(
+                (m, m.num_retained_tokens if type(m) is SlidingWindowManager else None)
+                for m in managers
+            )
+            if all(type(m) in (FullAttentionManager, SlidingWindowManager) for m in managers)
+            else ()
+        )
+
+    def can_reuse_slots(self, request: LoopRequest, num_new_tokens: int) -> bool:
+        """Check for a no-op allocation with delayed caching and no prefix hits."""
+        if not self._reusable_groups or request.status != RequestStatus.RUNNING:
+            return False
+        request_id = request.request_id
+        computed = min(request.num_computed_tokens, self.max_model_len)
+        end = min(computed + num_new_tokens, self.max_model_len)
+        processed = max(0, computed - request.num_in_flight_tokens)
+        null = self.block_pool.null_block
+        for manager, retained in self._reusable_groups:
+            table = manager.req_to_blocks.get(request_id)
+            size = manager.block_size
+            if not table or end > len(table) * size or request_id in manager._partial_hit_reqs:
+                return False
+            if retained is not None:
+                skipped = (processed - retained) // size
+                # Upstream scans backward from the last skipped block and
+                # stops at the first null. Preserve each newly due eviction.
+                if skipped > 0 and table[min(skipped, len(table)) - 1] is not null:
+                    return False
+        return True
 
 
 @dataclass(slots=True)
@@ -90,12 +151,20 @@ def reserve_slots(
 
 
 def commit_reservation(
-    state: _RequestState, work: _SpanProgress, blocks: KVCacheBlocks, hit_count: int
+    kv_cache_manager: KVCacheManager,
+    state: _RequestState,
+    work: _SpanProgress,
+    blocks: KVCacheBlocks,
+    hit_count: int,
 ) -> None:
     request = state.request
     request.num_computed_tokens += hit_count
     request.status = RequestStatus.RUNNING
-    new_blocks = blocks.get_block_ids(allow_none=True)
+    new_blocks = (
+        None
+        if blocks is kv_cache_manager.empty_kv_cache_blocks
+        else blocks.get_block_ids(allow_none=True)
+    )
     if new_blocks is not None:
         if state.new_block_ids is not None:
             new_blocks = tuple(

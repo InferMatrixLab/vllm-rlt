@@ -287,8 +287,8 @@ def test_single_prelude_retains_prompt_extensions(batch_scheduler_factory):
 @pytest.mark.parametrize(
     ("chunk", "budget", "expected"),
     [
-        (1, 2, {(2, 3): (False, False), (4, 5): (True, False)}),
-        (2, 3, {(6, 8): (False, True)}),
+        (1, 2, {(2, 3): (), (4, 5): (True,)}),
+        (2, 3, {(6, 8): (True,)}),
     ],
 )
 def test_cached_prelude_publishes_only_real_block_deltas(
@@ -327,3 +327,32 @@ def test_cached_prelude_publishes_only_real_block_deltas(
         if seen.keys() == expected.keys():
             break
     assert seen == expected
+
+
+@pytest.mark.parametrize(
+    ("stage", "tokens", "slots", "op"),
+    [
+        (PRE, 4, 4, Op.PRELUDE_SUBMIT),
+        (CORE, 2, 4, Op.SAME_DEPTH_CORE_FULL),
+        (CORE, 4, 2, Op.SAME_DEPTH_CORE_FULL),
+        (CORE, 4, 4, Op.CORE_BEST_EFFORT),
+        (CODA, 4, 4, Op.CODA_SUBMIT),
+    ],
+)
+def test_uniform_batch_bypasses_builder_in_request_order(
+    batch_scheduler_factory, monkeypatch, stage, tokens, slots, op
+):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    s = batch_scheduler_factory(tokens=tokens, slots=slots, policy="priority")
+    for name, priority in (("last", 1), ("first", 0)):
+        state = seed(s, name, CODA if stage is PRE else stage, decode=True, priority=priority)
+        state.request.arrival_time = 0
+    if stage is PRE:
+        complete(s, dispatch(s, Op.CODA_SUBMIT))
+
+    def unexpected_builder(*args):
+        pytest.fail("eligible uniform work should bypass batch construction")
+
+    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
+    assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
