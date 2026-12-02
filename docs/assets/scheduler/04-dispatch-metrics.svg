@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="445" viewBox="0 0 800 445" role="img" aria-label="Dispatch estimates and real packing">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
+<rect x="0" y="0" width="800" height="445" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Dispatch estimates and real packing</text>
+<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Capacity-based lower bounds are a screening signal, not actual savings.</text>
+<text x="32" y="90" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">Example A · token budget 64 (span budget nonbinding)</text>
+<text x="32" y="128" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">Separate (3)</text>
+<rect x="185" y="106" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="185" y="106" width="170.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="270.0" y="126.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">64</text>
+<rect x="369" y="106" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="369" y="106" width="42.5" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="390.25" y="126.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">16</text>
+<rect x="553" y="106" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="553" y="106" width="127.5" height="30" rx="3" fill="#15803d" stroke="#15803d" stroke-width="0"/>
+<text x="616.75" y="126.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">48</text>
+<text x="32" y="171" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">Merged (2)</text>
+<rect x="185" y="149" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="185" y="149" width="170.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="270.0" y="169.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">64</text>
+<rect x="369" y="149" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="369" y="149" width="42.5" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="390.25" y="169.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">16</text>
+<rect x="411.5" y="149" width="127.5" height="30" rx="3" fill="#15803d" stroke="#15803d" stroke-width="0"/>
+<text x="475.25" y="169.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">48</text>
+<text x="558" y="171" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#15803d" text-anchor="start">Estimated saving: 1</text>
+<path d="M28 196 L772 196" stroke="#cbd5e1" fill="none"/>
+<text x="32" y="224" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">Example B · token budget 10; indivisible spans</text>
+<text x="32" y="266" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">Ideal (2)</text>
+<rect x="185" y="244" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="185" y="244" width="102.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="236.0" y="264.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">6</text>
+<rect x="287.0" y="244" width="68.0" height="30" rx="3" fill="#15803d" stroke="#15803d" stroke-width="0"/>
+<text x="321.0" y="264.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<rect x="369" y="244" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="369" y="244" width="102.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="420.0" y="264.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">6</text>
+<rect x="471.0" y="244" width="68.0" height="30" rx="3" fill="#15803d" stroke="#15803d" stroke-width="0"/>
+<text x="505.0" y="264.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<text x="32" y="309" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">FCFS first-fit (3)</text>
+<rect x="185" y="287" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="185" y="287" width="68.0" height="30" rx="3" fill="#15803d" stroke="#15803d" stroke-width="0"/>
+<text x="219.0" y="307.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<rect x="253.0" y="287" width="68.0" height="30" rx="3" fill="#15803d" stroke="#15803d" stroke-width="0"/>
+<text x="287.0" y="307.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<rect x="369" y="287" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="369" y="287" width="102.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="420.0" y="307.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">6</text>
+<rect x="553" y="287" width="170" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="553" y="287" width="102.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="604.0" y="307.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">6</text>
+<text x="32" y="349" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">Two 4-token producers arrive before the two 6-token waiting spans.</text>
+<text x="32" y="378" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#b45309" text-anchor="start">Validate whole-span packing before counting a saving.</text>
+<text x="32" y="418" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="start">Blue: ready work     Green: predicted incoming work</text>
+</svg>

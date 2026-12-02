@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="352" viewBox="0 0 800 352" role="img" aria-label="Scheduling abstraction">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
+<rect x="0" y="0" width="800" height="352" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Scheduling abstraction</text>
+<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Separate state, ordering, rule priority and legal batch construction.</text>
+<rect x="140" y="82" width="520" height="45" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+<text x="400.0" y="100.5" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">Request &amp; Span State</text>
+<text x="400.0" y="120.5" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="middle">Authoritative progress and in-flight work</text>
+<path d="M400 127 L400 145" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="140" y="147" width="520" height="45" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="400.0" y="165.5" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">ReadyQueueView</text>
+<text x="400.0" y="185.5" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="middle">Eligibility, FCFS / priority and statistics</text>
+<path d="M400 192 L400 210" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="140" y="212" width="520" height="45" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="400.0" y="230.5" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">Operation Selection</text>
+<text x="400.0" y="250.5" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="middle">Ordered ScheduleOp rules</text>
+<path d="M400 257 L400 275" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="140" y="277" width="520" height="45" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+<text x="400.0" y="295.5" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#7c3aed" text-anchor="middle">Batch Construction</text>
+<text x="400.0" y="315.5" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="middle">Propose compatible spans within token and span budgets</text>
+</svg>

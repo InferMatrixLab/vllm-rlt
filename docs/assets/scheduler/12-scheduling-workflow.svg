@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="538" viewBox="0 0 800 538" role="img" aria-label="Scheduling workflow">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
+<rect x="0" y="0" width="800" height="538" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Scheduling workflow</text>
+<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">A rule proposes work. Dispatch follows validation and any needed KV reservation.</text>
+<rect x="240" y="80" width="320" height="38" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+<text x="400.0" y="104.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">Collect eligible work</text>
+<path d="M400 118 L400 134" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="240" y="135" width="320" height="38" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="400.0" y="159.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Build ready view and statistics</text>
+<path d="M400 173 L400 189" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="240" y="190" width="320" height="38" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+<text x="400.0" y="214.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">Try rule in priority order</text>
+<path d="M400 228 L400 244" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="240" y="245" width="320" height="38" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="400.0" y="269.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">Construct candidate</text>
+<path d="M400 283 L400 299" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="240" y="300" width="320" height="38" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+<text x="400.0" y="324.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">Validate candidate</text>
+<path d="M400 338 L400 354" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="240" y="355" width="320" height="38" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+<text x="400.0" y="379.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">Reserve KV and revalidate</text>
+<rect x="240" y="412" width="320" height="42" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="400.0" y="438.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">Dispatch legal batch</text>
+<path d="M400 393 L400 410" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="20" y="302" width="185" height="55" rx="6" fill="#fffbeb" stroke="#b45309" stroke-width="1.3"/>
+<text x="112.5" y="325.5" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#b45309" text-anchor="middle">Try next candidate</text>
+<text x="112.5" y="345.5" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="middle">or lower rule</text>
+<path d="M240 319 L207 327" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="595" y="357" width="185" height="60" rx="6" fill="#fffbeb" stroke="#b45309" stroke-width="1.3"/>
+<text x="687.5" y="383.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#b45309" text-anchor="middle">Admission failed</text>
+<text x="687.5" y="403.0" font-family="Arial, Helvetica, sans-serif" font-size="13" font-weight="400" fill="#64748b" text-anchor="middle">Exclude entry and rebuild</text>
+<path d="M560 374 L593 379" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<path d="M687 357 V209 H562" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<path d="M111 302 V209 H238" fill="none" stroke="#64748b" stroke-width="1.5" marker-end="url(#arrow)"/>
+<rect x="140" y="478" width="520" height="40" rx="6" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+<text x="400.0" y="503.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#64748b" text-anchor="middle">No rule succeeds: one-token prefill → eligible preemption</text>
+</svg>

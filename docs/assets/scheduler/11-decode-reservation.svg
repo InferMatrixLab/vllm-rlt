@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="275" viewBox="0 0 800 275" role="img" aria-label="Request priority is not batch ownership">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
+<rect x="0" y="0" width="800" height="275" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Request priority is not batch ownership</text>
+<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Illustrative unreserved prefill; capacity = 1,024, sufficient span slots.</text>
+<text x="30" y="91" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">Without reservation</text>
+<rect x="32" y="104" width="540" height="34" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="302.0" y="126.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">A: 1024 prefill</text>
+<text x="590" y="127" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#b45309" text-anchor="start">B, C deferred</text>
+<text x="30" y="170" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">With compatible decode reservation</text>
+<rect x="32" y="183" width="540" height="34" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="302.0" y="205.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">A: 1022 prefill</text>
+<rect x="580" y="183" width="76" height="34" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="618.0" y="205.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">B: 1</text>
+<rect x="664" y="183" width="76" height="34" rx="6" fill="#f5f3ff" stroke="#7c3aed" stroke-width="1.3"/>
+<text x="702.0" y="205.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#7c3aed" text-anchor="middle">C: 1</text>
+<text x="32" y="249" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">A still has 2 tokens remaining. Narrow blocks are enlarged for readability.</text>
+</svg>

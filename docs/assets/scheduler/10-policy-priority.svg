@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="435" viewBox="0 0 800 435" role="img" aria-label="Operation priority and policy conflicts">
+<defs><marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path d="M0 0 L8 4 L0 8Z" fill="#64748b"/></marker></defs>
+<rect x="0" y="0" width="800" height="435" rx="14" fill="#fff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="28" y="34" font-family="Arial, Helvetica, sans-serif" font-size="23" font-weight="700" fill="#172033" text-anchor="start">Operation priority and policy conflicts</text>
+<text x="28" y="58" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">Aging first; basic fallbacks last. Middle rule order differs.</text>
+<text x="30" y="104" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">A (default)</text>
+<rect x="176" y="82" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="221.0" y="102.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">SF</text>
+<path d="M267 97 L285 97" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="288" y="82" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="333.0" y="102.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">CF</text>
+<path d="M379 97 L397 97" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="400" y="82" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="445.0" y="102.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">CM</text>
+<path d="M491 97 L509 97" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="512" y="82" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="557.0" y="102.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PR</text>
+<path d="M603 97 L621 97" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="624" y="82" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="669.0" y="102.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PM</text>
+<text x="30" y="146" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">B</text>
+<rect x="176" y="124" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="221.0" y="144.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">SF</text>
+<path d="M267 139 L285 139" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="288" y="124" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="333.0" y="144.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">CM</text>
+<path d="M379 139 L397 139" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="400" y="124" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="445.0" y="144.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PR</text>
+<path d="M491 139 L509 139" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="512" y="124" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="557.0" y="144.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PM</text>
+<path d="M603 139 L621 139" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="624" y="124" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="669.0" y="144.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">CF</text>
+<text x="30" y="188" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">C</text>
+<rect x="176" y="166" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="221.0" y="186.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">CM</text>
+<path d="M267 181 L285 181" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="288" y="166" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="333.0" y="186.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PR</text>
+<path d="M379 181 L397 181" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="400" y="166" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="445.0" y="186.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PM</text>
+<path d="M491 181 L509 181" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="512" y="166" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="557.0" y="186.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">SF</text>
+<path d="M603 181 L621 181" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="624" y="166" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="669.0" y="186.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">CF</text>
+<text x="30" y="230" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#172033" text-anchor="start">D</text>
+<rect x="176" y="208" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="221.0" y="228.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">SF</text>
+<path d="M267 223 L285 223" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="288" y="208" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="333.0" y="228.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">CM</text>
+<path d="M379 223 L397 223" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="400" y="208" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="445.0" y="228.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PR</text>
+<path d="M491 223 L509 223" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="512" y="208" width="90" height="30" rx="6" fill="#eff6ff" stroke="#2563eb" stroke-width="1.3"/>
+<text x="557.0" y="228.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#2563eb" text-anchor="middle">CF</text>
+<path d="M603 223 L621 223" fill="none" stroke="#64748b" stroke-width="1.6" marker-end="url(#arrow)"/>
+<rect x="624" y="208" width="90" height="30" rx="6" fill="#f0fdf4" stroke="#15803d" stroke-width="1.3"/>
+<text x="669.0" y="228.0" font-family="Arial, Helvetica, sans-serif" font-size="16" font-weight="700" fill="#15803d" text-anchor="middle">PM</text>
+<text x="30" y="265" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="400" fill="#64748b" text-anchor="start">SF / CF: full Core     CM / PR / PM: successor merge</text>
+<path d="M28 281 L772 281" stroke="#cbd5e1" fill="none"/>
+<text x="30" y="309" font-family="Arial, Helvetica, sans-serif" font-size="17" font-weight="700" fill="#172033" text-anchor="start">Conflict example · token capacity 8</text>
+<text x="30" y="334" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="400" fill="#172033" text-anchor="start">Core[0]=4, Core[1]=4, known exits=3, ready Coda=5</text>
+<text x="30" y="369" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="start">A: Core full</text>
+<rect x="210" y="347" width="340" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="210" y="347" width="170.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="295.0" y="367.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<rect x="380.0" y="347" width="170.0" height="30" rx="3" fill="#7c3aed" stroke="#7c3aed" stroke-width="0"/>
+<text x="465.0" y="367.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<text x="568" y="369" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#2563eb" text-anchor="start">8/8 now</text>
+<text x="30" y="408" font-family="Arial, Helvetica, sans-serif" font-size="15" font-weight="700" fill="#172033" text-anchor="start">B/C/D: merge</text>
+<rect x="210" y="386" width="340" height="30" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+<rect x="210" y="386" width="127.5" height="30" rx="3" fill="#b45309" stroke="#b45309" stroke-width="0"/>
+<text x="273.75" y="406.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">3</text>
+<rect x="337.5" y="386" width="170.0" height="30" rx="3" fill="#2563eb" stroke="#2563eb" stroke-width="0"/>
+<text x="422.5" y="406.0" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#fff" text-anchor="middle">4</text>
+<text x="568" y="408" font-family="Arial, Helvetica, sans-serif" font-size="14" font-weight="700" fill="#15803d" text-anchor="start">7/8; Coda 5+3</text>
+</svg>
