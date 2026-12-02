@@ -242,7 +242,7 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
         scheduler.max_num_seqs = 2
 
     plan = scheduler.schedule()
-    if case in ("same_target", "same_graph_width", "lower_priority"):
+    if case in ("same_target", "same_graph_width"):
         producer = "d" if case == "same_graph_width" else "bcd"
         assert plan.op is LoopOp.CORE and set(plan.num_scheduled_tokens) == set(producer)
         complete(scheduler, plan)
@@ -293,9 +293,14 @@ def test_next_core_batch_can_use_newly_ready_rows(scheduler_factory, async_sched
     assert plan.op is LoopOp.CORE
     assert {(span.request_id, span.depth) for span in plan.spans} == {("c", 2), ("d", 0)}
     complete(scheduler, plan)
+    for depth in (1, 2):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        assert [(span.request_id, span.depth) for span in plan.spans] == [("d", depth)]
+        complete(scheduler, plan)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CODA
-    assert set(plan.num_scheduled_tokens) == {"a", "b", "c"}
+    assert set(plan.num_scheduled_tokens) == set("abcd")
 
 
 def test_coda_never_waits_for_an_outstanding_core(scheduler_factory):
