@@ -771,4 +771,5 @@ class LoopInputBuilder:
     def clear_prepared_batch(self) -> None:
         if self.prepared_batch is not None:
             self.prepared_batch.unpack_state()
+            self.prepared_batch.graph_cache = None
             self.prepared_batch = None

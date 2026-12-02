@@ -133,7 +133,7 @@ class LoopInklingModelState(DefaultModelState):
             return prepared.attn_metadata  # type: ignore[union-attr]
         if prepared is not None:
             prepared.attn_metadata = None
-            prepared.attn_metadata_layout = None
+            prepared.graph_cache = None
 
         if getattr(self, "_bound_attn_groups", None) is not attn_groups:
             for groups in attn_groups:
