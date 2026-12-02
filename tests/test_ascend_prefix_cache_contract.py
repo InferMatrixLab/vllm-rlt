@@ -195,3 +195,43 @@ def test_generated_pages_follow_three_real_turns_on_ascend(ouro_checkpoint):
         assert hit == 16
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(
+    "cache_on,paged", [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_cli_keeps_prefix_cache_and_paged_prefill_independent(cache_on, paged):
+    import argparse
+
+    from vllm_rlt.entrypoints.runtime_args import add_runtime_args, runtime_configs
+
+    parser = argparse.ArgumentParser()
+    parser.set_defaults(num_blocks=64, block_size=16)
+    add_runtime_args(parser)
+    flags = []
+    if cache_on:
+        flags.append("--enable-prefix-caching")
+    if paged:
+        flags.append("--ascend-paged-prefill")
+    config = runtime_configs(parser.parse_args(flags))
+    assert config["cache_config"].enable_prefix_caching is cache_on
+    assert config["execution_config"].ascend_paged_prefill is paged
+
+
+@pytest.mark.npu
+@torch.inference_mode()
+def test_paged_prefill_is_used_only_for_the_single_borrowed_suffix(ouro_checkpoint):
+    runtime = engine(
+        ouro_checkpoint,
+        execution_config=replace(SYNC, packed_prefill=True, ascend_paged_prefill=True),
+    )
+    try:
+        strategy = runtime.cache_manager.attention.packed_pool_prefill
+        donor = list(range(10, 42))
+        _, donor_hits = generate(runtime, donor)
+        assert donor_hits == 0 and strategy.calls == 0
+        _, hits = generate(runtime, donor + list(range(64, 81)))
+        assert hits == len(donor)
+        assert strategy.calls == ouro_checkpoint.config.num_hidden_layers * 4
+    finally:
+        runtime.close()

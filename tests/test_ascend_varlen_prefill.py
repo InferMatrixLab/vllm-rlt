@@ -278,3 +278,81 @@ def test_invalid_paged_prefill_configuration(changes):
                 packed_prefill=changes.get("packed", True),
             ),
         )
+
+
+@pytest.mark.parametrize(
+    "hot,expected_hits", [(0, [0] * 4), (1, [0, 0, 0, 32]), (2, [0, 48, 0, 48]), (4, [48] * 4)]
+)
+@torch.inference_mode()
+def test_queued_continuations_use_surviving_pages(monkeypatch, hot, expected_hits):
+    from vllm_rlt import CacheConfig, ExecutionConfig, SamplingParams, SchedulerConfig
+    from vllm_rlt.engine import stage_engine
+    from vllm_rlt.models.ouro import OuroConfig, OuroForCausalLM
+    from vllm_rlt.request import RequestPhase
+
+    model = (
+        OuroForCausalLM(
+            OuroConfig(hidden_size=32, intermediate_size=32, num_hidden_layers=1, vocab_size=128)
+        )
+        .bfloat16()
+        .eval()
+    )
+    strategy = AscendPagedPrefill(cpu_paged)
+    backend = AttentionBackend(
+        AscendAttention(),
+        BackendCapabilities(packed_prefill=True),
+        {"selected_backend": "ascend_eager"},
+        strategy,
+    )
+    monkeypatch.setattr(stage_engine, "create_backend", lambda *args, **kwargs: backend)
+    monkeypatch.setattr(stage_engine, "packed_prefill_eligible", lambda *args, **kwargs: True)
+    engine = stage_engine.StageEngine(
+        model,
+        attention_backend="ascend_eager",
+        cache_config=CacheConfig(num_blocks=60, block_size=16, enable_prefix_caching=True),
+        execution_config=ExecutionConfig(multi_stream=False, use_uva=False, packed_prefill=True),
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=2, max_num_batched_tokens=64, prefill_chunk_size=32
+        ),
+    )
+    params = SamplingParams(max_tokens=2, temperature=0, min_loops=4, max_loops=4, ignore_eos=True)
+    shared = list(range(16, 64))
+    try:
+        engine.add_request("donor", shared + [8] * 16, params)
+        while engine.has_unfinished_requests():
+            engine.step()
+        cache = engine.cache_manager
+        before = cache.prefix_hits
+        for i in range(4):
+            is_hot = (i + 1) * hot // 4 > i * hot // 4
+            tokens = (shared if is_hot else [i] * 48) + [9 + i] * 16
+            engine.add_request(str(i), tokens, params)
+        starts, completions = {}, {}
+        rows = 0
+        while engine.has_unfinished_requests():
+            previous_calls = strategy.calls
+            outputs = engine.step()
+            schedule = engine.last_schedule
+            if schedule and schedule.phase == RequestPhase.PREFILL:
+                for item in schedule.requests:
+                    starts.setdefault(item.request.request_id, item.token_start)
+                    rows += item.token_count
+                if all(starts[item.request.request_id] > 0 for item in schedule.requests):
+                    # Each layer and loop handles the entire borrowed suffix batch in one call.
+                    assert strategy.calls - previous_calls == 4
+            else:
+                assert strategy.calls == previous_calls
+            for out in outputs:
+                if out.finished:
+                    completions[out.request_id] = (
+                        len(out.token_ids),
+                        out.exit_depths,
+                        out.finish_reason,
+                    )
+        assert [starts[str(i)] for i in range(4)] == expected_hits
+        assert cache.prefix_hits - before == sum(expected_hits)
+        assert rows == 256 - sum(expected_hits)
+        assert completions == {str(i): (2, [4, 4], "length") for i in range(4)}
+        assert cache.num_used_blocks == 0
+    finally:
+        engine.close()
