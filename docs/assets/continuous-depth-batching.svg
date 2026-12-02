@@ -1,78 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="316" viewBox="0 0 960 316" role="img" aria-labelledby="title description">
-  <title id="title">Continuous Depth Batching across Core passes</title>
-  <desc id="description">Request A is ready for Core pass one, and request B is ready for Core pass two. The scheduler puts their compatible spans in the same Core batch. A continues to Core pass two, and B reaches Coda. Other ready Prelude and Coda work remains available to the scheduler.</desc>
-
-  <defs>
-    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
-      <path d="M1 1L7 4 1 7" fill="none" stroke="context-stroke" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
-    </marker>
-    <style>
-      text { font-family: system-ui, sans-serif; fill: #182b46; }
-      .heading { font-size: 18px; font-weight: 720; }
-      .label { font-size: 16px; font-weight: 650; }
-      .detail { font-size: 14px; fill: #52657d; }
-      .a-card { fill: #eaf1ff; stroke: #9ab0e0; }
-      .b-card { fill: #e7f5f2; stroke: #8eccc2; }
-      .a-chip { fill: #d3e2ff; }
-      .b-chip { fill: #c9ede5; }
-      .a-text { fill: #2a4ea2; }
-      .b-text { fill: #115c51; }
-      .rail { fill: none; stroke-width: 1.8; marker-end: url(#arrow); }
-    </style>
-  </defs>
-
-  <rect x=".5" y=".5" width="959" height="315" rx="18" fill="#fff" stroke="#d7e1ed"/>
-
-  <text class="heading" x="144" y="42" text-anchor="middle">Ready spans</text>
-  <text class="heading" x="480" y="42" text-anchor="middle">Selected dispatch</text>
-  <text class="heading" x="816" y="42" text-anchor="middle">Next operation</text>
-
-  <rect x="352" y="57" width="256" height="143" rx="12" fill="#f3f7fd" stroke="#a9bbd7"/>
-  <text class="label" x="480" y="83" text-anchor="middle">One Core batch</text>
-
-  <g aria-label="Request A continues from Core pass one to pass two">
-    <rect class="a-card" x="38" y="96" width="212" height="43" rx="9"/>
-    <text class="label" x="54" y="123">Request A</text>
-    <rect class="a-chip" x="194" y="104" width="43" height="27" rx="6"/>
-    <text class="label a-text" x="215.5" y="123" text-anchor="middle">C₁</text>
-
-    <path class="rail" d="M250 117.5H370" stroke="#5279c5"/>
-    <path class="rail" d="M590 117.5H708" stroke="#5279c5"/>
-    <rect class="a-card" x="372" y="96" width="216" height="43" rx="9"/>
-    <text class="label a-text" x="480" y="123" text-anchor="middle">A · C₁</text>
-
-    <rect class="a-card" x="710" y="96" width="212" height="43" rx="9"/>
-    <text class="label" x="726" y="123">A continues</text>
-    <rect class="a-chip" x="866" y="104" width="43" height="27" rx="6"/>
-    <text class="label a-text" x="887.5" y="123" text-anchor="middle">C₂</text>
-  </g>
-
-  <g aria-label="Request B moves from Core pass two to Coda">
-    <rect class="b-card" x="38" y="145" width="212" height="43" rx="9"/>
-    <text class="label" x="54" y="172">Request B</text>
-    <rect class="b-chip" x="194" y="153" width="43" height="27" rx="6"/>
-    <text class="label b-text" x="215.5" y="172" text-anchor="middle">C₂</text>
-
-    <path class="rail" d="M250 166.5H370" stroke="#388b7d"/>
-    <path class="rail" d="M590 166.5H708" stroke="#388b7d"/>
-    <rect class="b-card" x="372" y="145" width="216" height="43" rx="9"/>
-    <text class="label b-text" x="480" y="172" text-anchor="middle">B · C₂</text>
-
-    <rect class="b-card" x="710" y="145" width="212" height="43" rx="9"/>
-    <text class="label" x="726" y="172">B finishes Core</text>
-    <rect class="b-chip" x="866" y="153" width="43" height="27" rx="6"/>
-    <text class="label b-text" x="887.5" y="172" text-anchor="middle">O</text>
-  </g>
-
-  <g aria-label="Other ready spans">
-    <rect x="38" y="220" width="884" height="52" rx="10" fill="#f4f6f9" stroke="#dde5ee"/>
-    <text class="label" x="55" y="252">Other ready spans</text>
-    <rect x="230" y="233" width="69" height="26" rx="6" fill="#e6ebf2"/>
-    <rect x="309" y="233" width="69" height="26" rx="6" fill="#e6ebf2"/>
-    <text class="label" x="264.5" y="252" text-anchor="middle">C · P</text>
-    <text class="label" x="343.5" y="252" text-anchor="middle">D · O</text>
-    <text class="detail" x="396" y="252">Stay available for later dispatches</text>
-  </g>
-
-  <text class="detail" x="38" y="297">P = Prelude   ·   Cₙ = Core pass n   ·   O = Coda</text>
+<svg xmlns="http://www.w3.org/2000/svg" font-family="-apple-system-body, ui-sans-serif, -apple-system, system-ui, &quot;Segoe UI&quot;, Helvetica, &quot;Apple Color Emoji&quot;, Arial, sans-serif, &quot;Segoe UI Emoji&quot;, &quot;Segoe UI Symbol&quot;" font-weight="400" fill="currentColor" style="color:rgb(13, 13, 13)" viewBox="0 0 340 210" width="680" height="420" role="img" aria-labelledby="title description">
+  <title id="title">Token-level scheduling and operation-level batching</title>
+  <desc id="description">Three requests advance through Prelude, Core, and Coda. The lower panel highlights a mixed-depth Core batch containing C1 spans from R1 and R2 and a C0 span from R3.</desc>
+  <rect width="340" height="210" rx="8" fill="#fff" />
+  <text x="8" y="15" font-size="11" font-weight="bold" fill="currentColor">Conventional token-level scheduling</text>
+  <text x="9" y="38" font-size="10" fill="currentColor">R1</text>
+  <rect x="40" y="25" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="64" y="38" font-size="9" fill="currentColor" text-anchor="middle">P</text>
+  <rect x="93" y="25" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="117" y="38" font-size="9" fill="currentColor" text-anchor="middle">C0</text>
+  <rect x="146" y="25" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="170" y="38" font-size="9" fill="currentColor" text-anchor="middle">C1</text>
+  <rect x="199" y="25" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="223" y="38" font-size="9" fill="currentColor" text-anchor="middle">C2</text>
+  <rect x="252" y="25" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="276" y="38" font-size="9" fill="currentColor" text-anchor="middle">O</text>
+  <text x="9" y="61" font-size="10" fill="currentColor">R2</text>
+  <rect x="40" y="48" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="64" y="61" font-size="9" fill="currentColor" text-anchor="middle">P</text>
+  <rect x="93" y="48" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="117" y="61" font-size="9" fill="currentColor" text-anchor="middle">C0</text>
+  <rect x="146" y="48" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="170" y="61" font-size="9" fill="currentColor" text-anchor="middle">C1</text>
+  <rect x="199" y="48" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="223" y="61" font-size="9" fill="currentColor" text-anchor="middle">C2</text>
+  <rect x="252" y="48" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="276" y="61" font-size="9" fill="currentColor" text-anchor="middle">O</text>
+  <text x="9" y="84" font-size="10" fill="currentColor">R3</text>
+  <rect x="40" y="71" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="64" y="84" font-size="9" fill="currentColor" text-anchor="middle">P</text>
+  <rect x="93" y="71" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="117" y="84" font-size="9" fill="currentColor" text-anchor="middle">C0</text>
+  <rect x="146" y="71" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="170" y="84" font-size="9" fill="currentColor" text-anchor="middle">C1</text>
+  <rect x="199" y="71" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="223" y="84" font-size="9" fill="currentColor" text-anchor="middle">C2</text>
+  <rect x="252" y="71" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="276" y="84" font-size="9" fill="currentColor" text-anchor="middle">O</text>
+  <text x="8" y="116" font-size="11" font-weight="bold" fill="currentColor">RLT operation-level scheduling</text>
+  <rect x="40" y="126" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="64" y="139" font-size="9" fill="currentColor" text-anchor="middle">P</text>
+  <rect x="93" y="126" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="117" y="139" font-size="9" fill="currentColor" text-anchor="middle">C0</text>
+  <rect x="146" y="126" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="170" y="139" font-size="9" fill="currentColor" text-anchor="middle">C1</text>
+  <rect x="199" y="126" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="223" y="139" font-size="9" fill="currentColor" text-anchor="middle">O</text>
+  <rect x="93" y="149" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="117" y="162" font-size="9" fill="currentColor" text-anchor="middle">C0</text>
+  <rect x="146" y="149" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="170" y="162" font-size="9" fill="currentColor" text-anchor="middle">C1</text>
+  <rect x="199" y="149" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="223" y="162" font-size="9" fill="currentColor" text-anchor="middle">C2</text>
+  <rect x="252" y="149" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="276" y="162" font-size="9" fill="currentColor" text-anchor="middle">O</text>
+  <rect x="146" y="172" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="170" y="185" font-size="9" fill="currentColor" text-anchor="middle">C0</text>
+  <rect x="199" y="172" width="48" height="19" rx="2" fill="#3b82f6" fill-opacity=".22" stroke="#3b82f6" stroke-opacity=".65" />
+  <text x="223" y="185" font-size="9" fill="currentColor" text-anchor="middle">C1</text>
+  <rect x="252" y="172" width="48" height="19" rx="2" fill="#94a3b8" fill-opacity=".22" stroke="#94a3b8" stroke-opacity=".65" />
+  <text x="276" y="185" font-size="9" fill="currentColor" text-anchor="middle">O</text>
+  <text x="9" y="139" font-size="10" fill="currentColor">R1</text>
+  <text x="9" y="162" font-size="10" fill="currentColor">R2</text>
+  <text x="9" y="185" font-size="10" fill="currentColor">R3</text>
+  <rect x="143" y="123" width="54" height="68" rx="4" fill="none" stroke="#16a34a" stroke-width="1.5" stroke-dasharray="4 2" />
+  <text x="170" y="203" text-anchor="middle" font-size="10" fill="#16a34a">Mixed-depth CORE</text>
 </svg>

@@ -33,10 +33,11 @@ is compatible, one dispatch can advance several requests through a shared
 layer block. Each request retains its own depth, intermediate state, and
 KV entries.
 
-[![Continuous Depth Batching. Core passes one and two from two different requests run in a single batch. The first request continues to Core and the second advances to Coda.](docs/assets/continuous-depth-batching.svg)](docs/assets/continuous-depth-batching.svg)
+[![Token-level and RLT operation-level scheduling. The green outline groups two C1 spans with one C0 span for a mixed-depth Core batch.](docs/assets/continuous-depth-batching.svg)](docs/assets/continuous-depth-batching.svg)
 
-The figure shows one eligible dispatch. The scheduler selects the next
-operation based on dependencies, batch capacity, and dispatch age.
+The green outline marks one eligible Core batch, with R1 and R2 at C1
+and R3 at C0. P is Prelude, C0–C2 are Core passes indexed from zero, and O
+is Coda. The illustration shows relative request progress.
 [Scheduling policy](docs/scheduling-policy.md)
 
 ### Architecture
@@ -46,7 +47,7 @@ The scheduler plans loop operations and commits results, using vLLM for
 physical KV allocation. On the GPU, RLT's worker, runner, and model
 adapters execute the planned spans.
 
-[![vLLM-RLT architecture. EngineCore connects the loop scheduler and GPU execution. Blue shows the RLT extensions, and gray shows the reused vLLM components.](docs/assets/rlt-architecture.svg)](docs/assets/rlt-architecture.svg)
+[![The vLLM-RLT plugin within vLLM. Blue shows RLT components, and gray shows the vLLM entry points and runtime infrastructure.](docs/assets/rlt-architecture.svg)](docs/assets/rlt-architecture.svg)
 
 [Architecture guide](docs/architecture.md)
 
