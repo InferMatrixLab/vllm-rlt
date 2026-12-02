@@ -36,6 +36,8 @@ def scheduler_factory():
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
+        max_model_len=64,
+        num_kv_blocks=64,
         additional_config=None,
         runtime_overrides=None,
         sliding_window=None,
@@ -56,7 +58,7 @@ def scheduler_factory():
                 policy=policy,
                 long_prefill_token_threshold=long_prefill_token_threshold,
             ),
-            model_config=SimpleNamespace(hf_text_config=text, max_model_len=64),
+            model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -103,7 +105,7 @@ def scheduler_factory():
             LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
         )
         with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
-            return scheduler_cls(config, KVCacheConfig(64, [], groups), None, 4, 4)
+            return scheduler_cls(config, KVCacheConfig(num_kv_blocks, [], groups), None, 4, 4)
 
     return make
 
