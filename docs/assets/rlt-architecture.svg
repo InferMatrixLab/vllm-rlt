@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="447" viewBox="0 0 960 447" role="img" aria-labelledby="title description">
+  <title id="title">vLLM-RLT component architecture</title>
+  <desc id="description">vLLM's OpenAI-compatible API feeds EngineCore. EngineCore calls RLT's Loop Scheduler to plan work and commit results, and calls the vLLM GPU executor to run the plan and collect output. The scheduler reuses the vLLM KV Cache Manager. The executor uses RLT's worker and Model Runner V2 extension, which calls the Inkling or Ouro adapter. The adapters reuse vLLM model components.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1L7 4 1 7" fill="none" stroke="#7186a1" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <style>
+      text { font-family: system-ui, sans-serif; fill: #182b46; }
+      .node-title { font-size: 19px; font-weight: 720; }
+      .detail { font-size: 14px; fill: #52657d; }
+      .edge-label { font-size: 14px; font-weight: 620; fill: #4a5e79; }
+      .reused { fill: #f0f3f6; stroke: #b7c3d1; }
+      .extension { fill: #e8f0ff; stroke: #8ca9df; }
+      .node { stroke-width: 1.15; }
+      .rail { fill: none; stroke: #7186a1; stroke-width: 1.6; stroke-linejoin: round; }
+    </style>
+  </defs>
+
+  <rect x=".5" y=".5" width="959" height="446" rx="18" fill="#fff" stroke="#d7e1ed"/>
+
+  <g aria-label="Legend">
+    <rect class="extension" x="694" y="34" width="14" height="14" rx="3"/>
+    <text class="detail" x="718" y="46">RLT extensions</text>
+    <rect class="reused" x="694" y="59" width="14" height="14" rx="3"/>
+    <text class="detail" x="718" y="71">vLLM infrastructure</text>
+  </g>
+
+  <g aria-label="Serving and engine">
+    <rect class="node reused" x="330" y="22" width="300" height="44" rx="10"/>
+    <text class="node-title" x="480" y="50" text-anchor="middle">OpenAI-compatible API</text>
+    <path class="rail" d="M480 66V87" marker-end="url(#arrow)"/>
+    <rect class="node reused" x="330" y="89" width="300" height="47" rx="10"/>
+    <text class="node-title" x="480" y="119" text-anchor="middle">vLLM EngineCore</text>
+  </g>
+
+  <g aria-hidden="true">
+    <path class="rail" d="M480 138V163" marker-start="url(#arrow)"/>
+    <path class="rail" d="M480 163H230V196" marker-end="url(#arrow)"/>
+    <path class="rail" d="M480 163H730V196" marker-end="url(#arrow)"/>
+    <circle cx="480" cy="163" r="3" fill="#7186a1"/>
+    <text class="edge-label" x="355" y="154" text-anchor="middle">Schedule / commit</text>
+    <text class="edge-label" x="605" y="154" text-anchor="middle">Dispatch / collect</text>
+  </g>
+
+  <g aria-label="Scheduling">
+    <rect class="node extension" x="70" y="198" width="320" height="53" rx="10"/>
+    <text class="node-title" x="230" y="220" text-anchor="middle">Loop Scheduler</text>
+    <text class="detail" x="230" y="239" text-anchor="middle">Selects ready spans and commits results</text>
+
+    <path class="rail" d="M230 251V283" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="244" y="272">Reserve / release</text>
+
+    <rect class="node reused" x="70" y="285" width="320" height="53" rx="10"/>
+    <text class="node-title" x="230" y="307" text-anchor="middle">KV Cache Manager</text>
+    <text class="detail" x="230" y="326" text-anchor="middle">Physical blocks and prefix cache</text>
+  </g>
+
+  <g aria-label="GPU execution">
+    <rect class="node reused" x="570" y="198" width="320" height="53" rx="10"/>
+    <text class="node-title" x="730" y="220" text-anchor="middle">GPU Executor</text>
+    <text class="detail" x="730" y="239" text-anchor="middle">vLLM worker lifecycle</text>
+
+    <path class="rail" d="M730 251V283" marker-end="url(#arrow)"/>
+    <rect class="node extension" x="570" y="285" width="320" height="53" rx="10"/>
+    <text class="node-title" x="730" y="307" text-anchor="middle">Loop Worker and Model Runner</text>
+    <text class="detail" x="730" y="326" text-anchor="middle">Model Runner V2 extension</text>
+
+    <path class="rail" d="M730 338V370" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="744" y="360">Loop forward</text>
+
+    <rect class="node extension" x="570" y="372" width="320" height="53" rx="10"/>
+    <text class="node-title" x="730" y="394" text-anchor="middle">Model Adapters</text>
+    <text class="detail" x="730" y="413" text-anchor="middle">Inkling-2 Mini and Ouro</text>
+
+    <path class="rail" d="M570 398H392" marker-end="url(#arrow)"/>
+    <text class="edge-label" x="480" y="389" text-anchor="middle">Reuse</text>
+    <rect class="node reused" x="70" y="372" width="320" height="53" rx="10"/>
+    <text class="node-title" x="230" y="394" text-anchor="middle">vLLM Model Components</text>
+    <text class="detail" x="230" y="413" text-anchor="middle">Model layers and GPU operators</text>
+  </g>
+</svg>

@@ -27,56 +27,27 @@ compatible work to batch across those requests.
 
 ### How RLT Works
 
-The scheduler dispatches one ready operation at a time. A model can have
-Prelude layers before its recurrent Core and Coda layers after it. Each
-request keeps its own span progress, loop depth, and cache entries. With a
-compatible layout, the runner can execute Core rows from different depths
-together and route the results back to their respective requests.
+Continuous Depth Batching (CDB) lets requests at different loop depths share
+a batch. RLT dispatches one ready operation at a time. When the Core layout
+is compatible, one dispatch can advance several requests through a shared
+layer block. Each request retains its own depth, intermediate state, and
+KV entries.
 
-```mermaid
-flowchart LR
-    A["Request A · C at depth 1"]
-    B["Request B · C at depth 2"]
-    C["Request C · P ready"]
-    CORE["One compatible Core batch"]
-    A2["A · next C"]
-    B2["B · O ready"]
-    PRE["Eligible Prelude batch"]
-    A --> CORE
-    B --> CORE
-    CORE --> A2
-    CORE --> B2
-    C --> PRE
-    classDef extension fill:#e5efff,stroke:#4263aa,color:#172f63
-    class CORE,PRE extension
-```
+[![Continuous Depth Batching. Core passes one and two from two different requests run in a single batch. The first request continues to Core and the second advances to Coda.](docs/assets/continuous-depth-batching.svg)](docs/assets/continuous-depth-batching.svg)
 
-This diagram illustrates batch formation. P is Prelude, C is Core, and O
-is Coda. Readiness, resource limits, and policy determine dispatch order.
+The figure shows one eligible dispatch. The scheduler selects the next
+operation based on dependencies, batch capacity, and dispatch age.
 [Scheduling policy](docs/scheduling-policy.md)
 
 ### Architecture
 
-vLLM handles client requests, the engine and worker lifecycle, checkpoint
-loading, and physical KV block allocation. RLT supplies the loop scheduler,
-a Model Runner V2 extension, and recurrent-model adapters.
+vLLM's EngineCore coordinates the RLT scheduler and the GPU executor.
+The scheduler plans loop operations and commits results, using vLLM for
+physical KV allocation. On the GPU, RLT's worker, runner, and model
+adapters execute the planned spans.
 
-```mermaid
-flowchart LR
-    API["vLLM serving API"] --> ENGINE["vLLM EngineCore"]
-    ENGINE <--> SCHED["RLT loop scheduler"]
-    SCHED <--> KV["vLLM KV block manager"]
-    ENGINE --> WORKER["vLLM GPU worker lifecycle"]
-    WORKER --> RUNNER["RLT model runner"]
-    RUNNER --> MODEL["RLT model adapters"]
-    MODEL --> OPS["vLLM layers and operators"]
-    classDef reused fill:#eef0f3,stroke:#66768b,color:#25344a
-    classDef extension fill:#e5efff,stroke:#4263aa,color:#172f63
-    class API,ENGINE,KV,WORKER,OPS reused
-    class SCHED,RUNNER,MODEL extension
-```
+[![vLLM-RLT architecture. EngineCore connects the loop scheduler and GPU execution. Blue shows the RLT extensions, and gray shows the reused vLLM components.](docs/assets/rlt-architecture.svg)](docs/assets/rlt-architecture.svg)
 
-Blue marks RLT extensions and gray marks vLLM infrastructure.
 [Architecture guide](docs/architecture.md)
 
 ## Key Features
