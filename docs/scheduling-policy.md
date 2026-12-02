@@ -66,7 +66,11 @@ target stage. A final Core pass can feed a Coda merge, and a sampling
 Coda with a known continuation can feed a Prelude merge. The combined
 target batch can remain partial.
 
-![Known successors joining ready work in a later Coda or Prelude dispatch](assets/scheduler/stage-merge-overview.svg)
+![Coda and Prelude merge examples, each reducing three total dispatches to two](assets/scheduler/stage-merge-overview.svg)
+
+Each example shows three local dispatches if the target work is submitted
+separately, and two if it is merged. Both sequences include one producer
+dispatch. The target stage itself goes from two dispatches to one.
 
 **Core refill** is a distinct rule. It advances Prelude to add work to a
 later Core[0] batch. It can improve Core width even when the resulting
