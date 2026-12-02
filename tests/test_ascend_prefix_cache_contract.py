@@ -154,3 +154,44 @@ def test_invalid_sampling_does_not_admit_cached_request(ouro_checkpoint):
             assert runtime.stats() == {"requests": 0, "used_blocks": 0}
     finally:
         runtime.close()
+
+
+@pytest.mark.npu
+@torch.inference_mode()
+def test_aligned_donor_tail_on_ascend(ouro_checkpoint):
+    prefix = list(range(10, 138))
+    extended = prefix + list(range(200, 232))
+    results = []
+    for enabled in (False, True):
+        runtime = engine(
+            ouro_checkpoint, cache_config=replace(CACHE, enable_prefix_caching=enabled)
+        )
+        try:
+            generate(runtime, prefix)
+            same, same_hit = generate(runtime, prefix)
+            longer, longer_hit = generate(runtime, extended)
+            assert same_hit == (112 if enabled else 0)
+            assert longer_hit == (128 if enabled else 0)
+            results.append((same, longer))
+        finally:
+            runtime.close()
+    assert results[0] == results[1]
+
+
+@pytest.mark.npu
+@torch.inference_mode()
+def test_generated_pages_follow_three_real_turns_on_ascend(ouro_checkpoint):
+    # Full-page frontiers move 32 -> 48 across turns, although each generates only four tokens.
+    runtime = engine(ouro_checkpoint, cache_config=replace(CACHE, num_blocks=96))
+    prompt = list(range(10, 40))
+    try:
+        for expected in (0, 32, 48):
+            output, hit = generate(runtime, prompt)
+            assert hit == expected
+            prompt = prompt + output + [71] * 12
+        edited = prompt.copy()
+        edited[30] = (edited[30] + 1) % ouro_checkpoint.config.vocab_size
+        _, hit = generate(runtime, edited)
+        assert hit == 16
+    finally:
+        runtime.close()

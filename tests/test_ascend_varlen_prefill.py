@@ -173,7 +173,7 @@ def test_single_hit_across_chunks_and_decode(device_name, prefix_len, chunks, la
     gen = torch.Generator().manual_seed(797543261)
     k, v = [torch.randn(layers, loops, total, 16, 128, generator=gen).bfloat16() for _ in range(2)]
     q = torch.randn(total, 16, 128, generator=gen).bfloat16()
-    assert cache.allocate("donor", prefix_len + 1)
+    assert cache.allocate("donor", prefix_len)
     for layer in range(layers):
         for depth in range(loops):
             cache.write(
@@ -184,7 +184,7 @@ def test_single_hit_across_chunks_and_decode(device_name, prefix_len, chunks, la
                 k[layer, depth, :prefix_len].to(device),
                 v[layer, depth, :prefix_len].to(device),
             )
-    cache.publish_prefix("donor", list(range(prefix_len + 1)), prefix_len)
+    cache.publish_prefix("donor", list(range(prefix_len)), prefix_len)
     cache.free("donor")
     prefix = cache.lookup_prefix(list(range(total)))
     assert len(prefix) == prefix_len // 16 and cache.allocate("target", total, prefix=prefix)

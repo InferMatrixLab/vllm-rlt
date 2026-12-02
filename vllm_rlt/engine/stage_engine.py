@@ -130,6 +130,13 @@ class StageEngine:
                     "synchronous single-stream ascend_eager, "
                     "ordinary prefill, ouro exit mode and fully reserved KV"
                 )
+        # NPU model/execution guards above and per-request loop validation at
+        # admission establish the fixed-depth, synchronous Ouro contract.
+        self._publish_generated_kv = (
+            parameter.device.type == "npu"
+            and cache_config.enable_prefix_caching
+            and cache_config.block_size == 16
+        )
         sliding_window = getattr(model, "requires_sliding_window", False)
         prefer_packed = packed_prefill_eligible(
             self.execution_config,
@@ -989,6 +996,12 @@ class StageEngine:
         self.model_runner.release(request.request_id)
         self.cache_manager.poll_prefixes()
         self._pending_exit_signals.pop(request.request_id, None)
+        if self._publish_generated_kv and reason in (FinishReason.LENGTH, FinishReason.STOP):
+            # The synchronous CODA result was collected after the KV writes.
+            # Take cache references while the request still owns its pages.
+            self.cache_manager.publish_generated_prefix(
+                request.request_id, request.prompt_token_ids, request.generated_token_ids
+            )
         self.scheduler.finish(request, reason)
 
     def _retire_speculative(self, *, wait=False, request_id=None):
