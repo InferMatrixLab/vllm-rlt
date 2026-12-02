@@ -72,6 +72,7 @@ def test_engine_core_accepts_loop_steps_without_sampled_tokens(async_scheduling)
     core = object.__new__(EngineCore)
     core.scheduler = SimpleNamespace(
         has_requests=lambda: bool(pending),
+        should_schedule=lambda: bool(pending),
         schedule=lambda _: pending.popleft(),
         get_grammar_bitmask=lambda _: None,
         update_from_output=update_from_output,
@@ -81,12 +82,13 @@ def test_engine_core_accepts_loop_steps_without_sampled_tokens(async_scheduling)
         observability_config=SimpleNamespace(enable_logging_iteration_details=False),
         gpu_iteration_timing=False,
     )
-    core.log_stats = False
+    core.collect_stats = False
     core.num_executed_steps = 0
     core.prefill_schedule_interval = 1
     core.is_mm_encoder_only = False
     core.is_pooling_model = False
     core.batch_queue_size = 2
+    core._pp_admission = False
     core.batch_queue = deque(maxlen=2)
     core.deferred_step = None
     core.aborts_queue = Queue()

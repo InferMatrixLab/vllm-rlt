@@ -75,7 +75,7 @@ class LoopScheduler(SchedulerInterface):
         hash_block_size: int | None,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
-        log_stats: bool = False,
+        collect_stats: bool = False,
     ) -> None:
         config = vllm_config.scheduler_config
         model_config = vllm_config.model_config
@@ -143,14 +143,14 @@ class LoopScheduler(SchedulerInterface):
             or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
             raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
-        self.log_stats = log_stats
+        self.collect_stats = collect_stats
         self._kv_cache_manager = KVCacheManager(
             kv_cache_config,
             self.max_model_len,
             block_size,
             hash_block_size or block_size,
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
-            log_stats=log_stats,
+            collect_stats=collect_stats,
         )
         self._request_states: dict[str, _RequestState] = {}
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
@@ -1148,7 +1148,7 @@ class LoopScheduler(SchedulerInterface):
         return self._kv_cache_manager.usage
 
     def make_stats(self) -> SchedulerStats | None:
-        if not self.log_stats:
+        if not self.collect_stats:
             return None
         running, waiting = self.get_request_counts()
         return SchedulerStats(

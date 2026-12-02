@@ -11,9 +11,8 @@ from vllm_rlt.core.request import LoopRequest
 def replace_request_class() -> None:
     """Replace the request class and any aliases imported before plugin loading.
 
-    vLLM g3146a9df4 binds Request at module scope in vllm/v1/engine/core.py.
-    Request.from_engine_core_request(request, block_hasher, block_hashes) calls
-    cls(...), so replacing the class preserves the engine's conversion path.
+    EngineCore imports Request at module scope. Its classmethod conversion
+    calls cls(...), so replacing the binding preserves the conversion path.
     """
     original_request = LoopRequest.__base__
     if vllm_request.Request not in (original_request, LoopRequest):

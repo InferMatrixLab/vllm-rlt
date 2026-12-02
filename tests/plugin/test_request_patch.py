@@ -51,7 +51,7 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
                 engine.mm_receiver_cache = None
                 engine.prefix_hash_config = None
                 engine.request_block_hasher = None
-                engine.vllm_config = SimpleNamespace(watermark_config=None)
+                engine.vllm_config = SimpleNamespace(lora_config=None, watermark_config=None)
                 for index, depth in enumerate((1, 3, None)):
                     completion = CompletionRequest(
                         model='inkling', prompt=[1, 2], max_tokens=8, temperature=0,

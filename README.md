@@ -12,12 +12,15 @@ token and backfills the skipped KV depths.
 
 ## Install
 
-Install CUDA-enabled vLLM at Git revision
-`3146a9df41403b8fc30234259444d205974982dd` in a Python 3.11–3.14
-environment. With that environment active, install the plugin:
+Use CUDA-enabled vLLM `0.35.0rc0` in a Python 3.11–3.14 environment.
+This release candidate includes the native Inkling-2 Mini backend. From the
+vLLM-RLT checkout, build the tagged vLLM source with the CUDA toolkit installed
+and the Python environment active.
 
 ```bash
-python -m pip install --no-deps -e .
+git clone --branch v0.35.0rc0 --depth 1 https://github.com/vllm-project/vllm.git ../vllm-0.35.0rc0
+uv pip install --torch-backend=auto ../vllm-0.35.0rc0
+uv pip install --torch-backend=auto -e .
 ```
 
 ## Serve Inkling-2-Mini VarLoop

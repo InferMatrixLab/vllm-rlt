@@ -9,7 +9,7 @@ description = "Loop-level continuous batching for recurrent language models in v
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.11,<3.15"
-dependencies = ["vllm"]
+dependencies = ["vllm==0.35.0rc0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff==0.13.2", "mypy==1.20.2", "clang-format==23.1.3"]
