@@ -14,7 +14,7 @@ depth for each generated token.
 
 ## Serve Ouro
 
-Use the vLLM environment from the [installation guide](../README.md).
+Use the vLLM environment from the [installation guide](getting-started.md).
 
 ```bash
 VLLM_PLUGINS=rlt vllm serve /path/to/ouro \
@@ -26,6 +26,9 @@ VLLM_PLUGINS=rlt vllm serve /path/to/ouro \
   --worker-cls vllm_rlt.worker.gpu_worker.LoopWorker \
   --additional-config '{"rlt_trace_steps":true}' > /path/to/ouro.log 2>&1
 ```
+
+Set per-request loop options in `vllm_xargs`. Ouro accepts
+`rlt_exit_threshold`, `rlt_min_loops`, and `rlt_max_loops`.
 
 ## Evaluate
 

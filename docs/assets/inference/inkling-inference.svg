@@ -1,0 +1,361 @@
+<svg xmlns="http://www.w3.org/2000/svg" id="static" width="960" height="450" viewBox="0 0 960 450" role="img" aria-labelledby="title description">
+  <title id="title">Inkling-2 Mini prefill and decode through a shared core</title>
+  <desc id="description">Input tokens go through embedding and the Prelude blocks, repeat the shared Transformer blocks, and pass through Coda. Coda updates the cache and shows the LM head and sampling when a token is due. Prefill runs two chunks and decode feeds the first sampled token back into the model. The same example runs with per-pass KV and then shared KV, where each pass sweeps over the previous write in the same slot.</desc>
+
+  <defs>
+    <!-- Motion follows the main rail, the Core return, and the sampled-token feedback. -->
+    <path id="main-rail" d="M202 208H865"/>
+    <path id="core-return" d="M714 208V119Q714 107 702 107H410Q398 107 398 119V208"/>
+    <path id="token-feedback" d="M865 208V285Q865 297 853 297H134Q122 297 122 285V208H202"/>
+    <path id="route-chunk-0" d="M202 208H374H714V119Q714 107 702 107H410Q398 107 398 119V208H714V119Q714 107 702 107H410Q398 107 398 119V208H714H738H865"/>
+    <path id="route-chunk-1" d="M202 208H374H714V119Q714 107 702 107H410Q398 107 398 119V208H714V119Q714 107 702 107H410Q398 107 398 119V208H714H738H865V285Q865 297 853 297H134Q122 297 122 285V208H202"/>
+    <path id="route-decode" d="M202 208H374H714V119Q714 107 702 107H410Q398 107 398 119V208H714H738H865"/>
+    <path id="chevron" d="M-5 -4L0 0L-5 4" fill="none" stroke="#7186a1" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <g id="tokens" fill="currentColor">
+      <rect x="1" y="6" width="4" height="4" rx="1"/>
+      <rect x="8" y="6" width="4" height="4" rx="1"/>
+      <rect x="15" y="6" width="4" height="4" rx="1"/>
+    </g>
+    <g id="layers" class="icon">
+      <path d="M2 5L10 1l8 4-8 4-8-4ZM2 9l8 4 8-4M2 13l8 4 8-4"/>
+    </g>
+    <g id="embedding" class="icon">
+      <rect x="1" y="6" width="5" height="5" rx="1" fill="#dbe8ff"/>
+      <path d="M9 8.5h8m-3-3 3 3-3 3"/>
+      <rect x="21" y="1" width="9" height="15" rx="2"/>
+      <path d="M24 5h3m-3 3.5h3m-3 3.5h3"/>
+    </g>
+    <g id="lm-head" class="icon">
+      <path d="M1 15h18M4 15v-4m4 4V8m4 7V3m4 12V6"/>
+    </g>
+    <g id="sample-token" class="icon">
+      <rect x="1" y="5" width="5" height="6" rx="1"/>
+      <rect x="8" y="5" width="5" height="6" rx="1" fill="currentColor"/>
+      <rect x="15" y="5" width="5" height="6" rx="1"/>
+    </g>
+    <g id="sample-flow">
+      <g><title>LM head</title><use href="#lm-head"/></g>
+      <use href="#chevron" transform="translate(30 8)"/>
+      <g><title>Sample a token</title><use href="#sample-token" x="37"/></g>
+    </g>
+    <style>
+      text { font-family: system-ui, sans-serif; fill: #142641; }
+      .title { font-size: 32px; font-weight: 720; letter-spacing: -.5px; }
+      .section { font-size: 19px; font-weight: 720; }
+      .range { font-size: 11px; fill: #4a5e79; font-weight: 630; }
+      .icon { fill: none; stroke: currentColor; stroke-width: 1.35; stroke-linecap: round; stroke-linejoin: round; }
+      .navy-icon { color: #35567e; }
+      .blue-icon { color: #3156ce; }
+      .green-icon { color: #087166; }
+      .pass-label { font-size: 15px; font-weight: 710; }
+      .pass-active { fill: #dce8ff; stroke: #a8bbed; }
+      .label { font-size: 14px; font-weight: 680; }
+      .strong { font-size: 15px; font-weight: 710; }
+      .quiet { font-size: 12px; fill: #4a5e79; }
+      .blue { fill: #3156ce; }
+      .green { fill: #087166; }
+      .white { fill: #fff; }
+      .blue-pale { fill: #edf2ff; }
+      .green-pale { fill: #e8f6f2; }
+      .node { fill: #fff; stroke: #cad7e7; }
+      .rail { fill: none; stroke: #9cadc3; stroke-width: 1.5; stroke-linejoin: round; }
+      .motion { stroke: #fff; stroke-width: 2; animation: var(--step) 15s step-end infinite; }
+      .write, .phase { animation: var(--step) 15s step-end infinite; }
+      .overwrite {
+        animation: var(--step) 15s step-end infinite, overwrite-slot 15s linear var(--write-at) infinite backwards;
+      }
+      .write-pass-2 .chunk-0-fill { fill: #6689e8; }
+      .write-pass-3 .chunk-0-fill { fill: #3d63cc; }
+      .write-pass-2 .chunk-1-fill { fill: #2949b5; }
+      .write-pass-3 .chunk-1-fill { fill: #1c3182; }
+      .write-pass-2 .decode-fill { fill: #064e47; }
+      .run { animation: var(--step) 30s step-end infinite; }
+      .cache-track { fill: #fff; stroke: #e0e8f2; }
+      .chunk-0-fill { fill: #adc1f5; }
+      .chunk-1-fill { fill: #3156ce; }
+      .decode-fill { fill: #087166; }
+      .sr-only { opacity: 0; }
+      .static-only { display: none; }
+      svg:target :is(.motion, .phase, .run) { display: none; }
+      svg:target .static-only { display: inline; }
+      @media (prefers-reduced-motion: reduce) {
+        .motion, .phase, .run { display: none; }
+        .static-only { display: inline; }
+      }
+      @keyframes active-pass-1 {
+        0%, 8.5%, 39%, 75.1%, 100% { opacity: 0; }
+        4.5%, 35%, 70.8% { opacity: 1; }
+      }
+      @keyframes active-pass-2 {
+        0%, 14%, 44.5%, 79.9%, 100% { opacity: 0; }
+        8.5%, 39%, 75.1% { opacity: 1; }
+      }
+      @keyframes active-pass-3 {
+        0%, 19.5%, 49.5%, 100% { opacity: 0; }
+        14%, 44.5% { opacity: 1; }
+      }
+      @keyframes run-per-pass { 0% { opacity: 1; } 50%, 100% { opacity: 0; } }
+      @keyframes run-shared { 0% { opacity: 0; } 50%, 100% { opacity: 1; } }
+      @keyframes move-chunk-0 { 0% { opacity: 1; } 31%, 100% { opacity: 0; } }
+      @keyframes move-chunk-1 { 0% { opacity: 0; } 31% { opacity: 1; } 67%, 100% { opacity: 0; } }
+      @keyframes move-decode { 0% { opacity: 0; } 67% { opacity: 1; } 95%, 100% { opacity: 0; } }
+      @keyframes input-decode { 0% { opacity: 0; } 67%, 100% { opacity: 1; } }
+      @keyframes output-cache { 0% { opacity: 0; } 27.5% { opacity: 1; } 31%, 100% { opacity: 0; } }
+      @keyframes output-first { 0% { opacity: 0; } 56.5% { opacity: 1; } 67%, 100% { opacity: 0; } }
+      @keyframes output-next { 0% { opacity: 0; } 87.2%, 100% { opacity: 1; } }
+      /* The previous write remains visible under the 360 ms sweep. */
+      @keyframes overwrite-slot {
+        0% { clip-path: inset(0 100% 0 0) fill-box; }
+        2.4%, 100% { clip-path: inset(0) fill-box; }
+      }
+      @keyframes keep-chunk-0-1 { 0% { opacity: 0; } 8.5% { opacity: 1; } }
+      @keyframes shared-chunk-0-1 { 0% { opacity: 0; } 8.5% { opacity: 1; } 16.4%, 100% { opacity: 0; } }
+      @keyframes keep-chunk-0-2 { 0% { opacity: 0; } 14% { opacity: 1; } }
+      @keyframes shared-chunk-0-2 { 0% { opacity: 0; } 14% { opacity: 1; } 21.9%, 100% { opacity: 0; } }
+      @keyframes keep-chunk-0-3 { 0% { opacity: 0; } 19.5% { opacity: 1; } }
+      @keyframes shared-chunk-0-3 { 0% { opacity: 0; } 19.5% { opacity: 1; } }
+      @keyframes keep-chunk-1-1 { 0% { opacity: 0; } 39% { opacity: 1; } }
+      @keyframes shared-chunk-1-1 { 0% { opacity: 0; } 39% { opacity: 1; } 46.9%, 100% { opacity: 0; } }
+      @keyframes keep-chunk-1-2 { 0% { opacity: 0; } 44.5% { opacity: 1; } }
+      @keyframes shared-chunk-1-2 { 0% { opacity: 0; } 44.5% { opacity: 1; } 51.9%, 100% { opacity: 0; } }
+      @keyframes keep-chunk-1-3 { 0% { opacity: 0; } 49.5% { opacity: 1; } }
+      @keyframes shared-chunk-1-3 { 0% { opacity: 0; } 49.5% { opacity: 1; } }
+      @keyframes keep-decode-1 { 0% { opacity: 0; } 75.1% { opacity: 1; } }
+      @keyframes shared-decode-1 { 0% { opacity: 0; } 75.1% { opacity: 1; } 82.3%, 100% { opacity: 0; } }
+      @keyframes keep-decode-2 { 0% { opacity: 0; } 79.9% { opacity: 1; } }
+      @keyframes shared-decode-2 { 0% { opacity: 0; } 79.9% { opacity: 1; } }
+    </style>
+  </defs>
+
+  <rect x=".5" y=".5" width="959" height="449" rx="18" fill="#fff" stroke="#d7e1ed"/>
+  <text class="title" x="42" y="52">Inkling-2 Mini inference</text>
+
+  <g aria-label="Shared model path">
+    <rect class="node" x="42" y="161" width="160" height="66" rx="11"/>
+    <g class="phase phase-input" style="--step:move-chunk-0">
+      <text class="label blue" x="122" y="183" text-anchor="middle">Prefill · chunk 0</text>
+      <use class="blue-icon" href="#tokens" x="94" y="187"/><text class="range" x="118" y="198">×16</text>
+    </g>
+    <g class="phase phase-input" style="--step:move-chunk-1">
+      <text class="label blue" x="122" y="183" text-anchor="middle">Prefill · chunk 1</text>
+      <use class="blue-icon" href="#tokens" x="94" y="187"/><text class="range" x="118" y="198">×16</text>
+    </g>
+    <g class="phase phase-input" style="--step:input-decode">
+      <text class="label green" x="122" y="183" text-anchor="middle">Decode · y₀</text>
+      <rect x="119" y="192" width="6" height="6" rx="1.5" class="green"/>
+    </g>
+    <g class="static-only">
+      <text class="strong" x="122" y="183" text-anchor="middle">Input</text>
+      <use class="navy-icon" href="#tokens" x="113" y="187"/>
+    </g>
+
+    <rect class="node" x="246" y="149" width="128" height="78" rx="11"/>
+    <rect x="412" y="149" width="286" height="78" rx="11" fill="#edf3ff" stroke="#a9beed"/>
+    <rect class="node" x="738" y="149" width="180" height="78" rx="11"/>
+
+    <g aria-hidden="true">
+      <use class="rail" href="#main-rail"/>
+      <use class="rail" href="#core-return"/>
+      <use class="rail" href="#token-feedback" stroke-dasharray="4 4"/>
+      <use href="#chevron" transform="translate(239 208)"/>
+      <use href="#chevron" transform="translate(407 208)"/>
+      <use href="#chevron" transform="translate(731 208)"/>
+      <use href="#chevron" transform="translate(398 148)rotate(90)"/>
+      <use href="#chevron" transform="translate(122 236)rotate(-90)"/>
+    </g>
+
+    <text class="strong" x="310" y="170" text-anchor="middle">Prelude</text>
+    <text class="range" x="310" y="222" text-anchor="middle">0–5</text>
+    <g class="navy-icon">
+      <g><title>Embedding</title><use href="#embedding" x="272" y="181"/></g>
+      <use href="#chevron" transform="translate(314 189)"/>
+      <g><title>Transformer blocks</title><use href="#layers" x="325" y="180"/></g>
+    </g>
+
+    <text class="strong" x="555" y="170" text-anchor="middle">Shared Core</text>
+    <text class="range" x="555" y="222" text-anchor="middle">6–17</text>
+    <g class="blue-icon">
+      <title>Shared Transformer blocks</title>
+      <use href="#layers" x="501" y="180"/>
+      <use href="#layers" x="545" y="180"/>
+      <use href="#layers" x="589" y="180"/>
+    </g>
+
+    <g class="static-only">
+      <text class="range" x="556" y="96" text-anchor="middle">Core loop</text>
+    </g>
+    <g class="phase" style="--step:active-pass-1">
+      <rect class="pass-active" x="515" y="78" width="82" height="23" rx="11"/>
+      <text class="label blue" x="556" y="94" text-anchor="middle">Pass 1</text>
+    </g>
+    <g class="phase" style="--step:active-pass-2">
+      <rect class="pass-active" x="515" y="78" width="82" height="23" rx="11"/>
+      <text class="label blue" x="556" y="94" text-anchor="middle">Pass 2</text>
+    </g>
+    <g class="phase" style="--step:active-pass-3">
+      <rect class="pass-active" x="515" y="78" width="82" height="23" rx="11"/>
+      <text class="label blue" x="556" y="94" text-anchor="middle">Pass 3</text>
+    </g>
+    <g aria-label="Coda">
+      <text class="strong" x="828" y="170" text-anchor="middle">Coda</text>
+      <text class="range" x="778" y="222" text-anchor="middle">18–23</text>
+      <g class="navy-icon">
+        <title>Transformer blocks</title>
+        <use href="#layers" x="756" y="180"/>
+        <use href="#layers" x="781" y="180"/>
+      </g>
+      <g class="phase phase-output" style="--step:output-cache">
+        <text class="label blue" x="865" y="191" text-anchor="middle">Cache only</text>
+      </g>
+      <g class="phase phase-output" style="--step:output-first">
+        <text class="strong blue" x="865" y="177" text-anchor="middle">y₀</text>
+        <use class="blue-icon" href="#sample-flow" x="837" y="185"/>
+      </g>
+      <g class="phase phase-output" style="--step:output-next">
+        <text class="strong green" x="865" y="177" text-anchor="middle">y₁</text>
+        <use class="green-icon" href="#sample-flow" x="837" y="185"/>
+      </g>
+      <g class="static-only">
+        <use class="navy-icon" href="#sample-flow" x="837" y="185"/>
+      </g>
+    </g>
+    <text class="quiet" x="494" y="286" text-anchor="middle">Token feedback</text>
+
+    <circle class="motion blue" r="5.5" style="--step:move-chunk-0" aria-hidden="true">
+      <animateMotion dur="15s" repeatCount="indefinite" calcMode="linear"
+        keyTimes="0;0.045;0.085;0.14;0.195;0.235;0.275;1" keyPoints="0;0.07437;0.22136;0.57804;0.93471;0.94509;1;1">
+        <mpath href="#route-chunk-0"/>
+      </animateMotion>
+    </circle>
+    <circle class="motion blue" r="5.5" style="--step:move-chunk-1" aria-hidden="true">
+      <animateMotion dur="15s" repeatCount="indefinite" calcMode="linear"
+        keyTimes="0;0.31;0.35;0.39;0.445;0.495;0.533;0.565;0.67;1" keyPoints="0;0;0.05204;0.15492;0.40454;0.65416;0.66142;0.69985;1;1">
+        <mpath href="#route-chunk-1"/>
+      </animateMotion>
+    </circle>
+    <circle class="motion green" r="5.5" style="--step:move-decode" aria-hidden="true">
+      <animateMotion dur="15s" repeatCount="indefinite" calcMode="linear"
+        keyTimes="0;0.67;0.708;0.751;0.799;0.839;0.872;1" keyPoints="0;0;0.11559;0.34410;0.89852;0.91465;1;1">
+        <mpath href="#route-decode"/>
+      </animateMotion>
+    </circle>
+  </g>
+
+  <g aria-label="KV cache">
+    <path d="M42 321H918" stroke="#e0e8f2"/>
+    <rect x="42" y="338" width="876" height="85" rx="12" fill="#f3f6fc"/>
+    <g class="run" style="--step:run-per-pass">
+      <text class="section" x="56" y="371">Per-pass KV</text>
+      <rect class="chunk-0-fill" x="56" y="390" width="10" height="7" rx="2"/>
+      <text class="range" x="71" y="397">C₀</text>
+      <rect class="chunk-1-fill" x="95" y="390" width="10" height="7" rx="2"/>
+      <text class="range" x="110" y="397">C₁</text>
+      <rect class="decode-fill" x="134" y="390" width="10" height="7" rx="2"/>
+      <text class="range" x="149" y="397">y₀</text>
+      <g class="phase" style="--step:active-pass-1">
+        <rect class="pass-active" x="241" y="351" width="82" height="24" rx="7"/>
+      </g>
+      <text class="pass-label" x="247" y="369">Pass 1</text>
+      <rect class="cache-track" x="247" y="380" width="211" height="28" rx="6"/>
+      <g class="write" style="--step:keep-chunk-0-1">
+        <rect class="chunk-0-fill" x="252" y="384" width="72" height="20" rx="4"/>
+        <text class="quiet blue sr-only" x="288" y="398" text-anchor="middle">Chunk 0</text>
+      </g>
+      <g class="write" style="--step:keep-chunk-1-1">
+        <rect class="chunk-1-fill" x="328" y="384" width="72" height="20" rx="4"/>
+        <text class="quiet white sr-only" x="364" y="398" text-anchor="middle">Chunk 1</text>
+      </g>
+      <g class="write" style="--step:keep-decode-1">
+        <rect class="decode-fill" x="404" y="384" width="46" height="20" rx="4"/>
+        <text class="quiet white sr-only" x="427" y="398" text-anchor="middle">y₀</text>
+      </g>
+      <g class="phase" style="--step:active-pass-2">
+        <rect class="pass-active" x="464" y="351" width="82" height="24" rx="7"/>
+      </g>
+      <text class="pass-label" x="470" y="369">Pass 2</text>
+      <rect class="cache-track" x="470" y="380" width="211" height="28" rx="6"/>
+      <g class="write" style="--step:keep-chunk-0-2">
+        <rect class="chunk-0-fill" x="475" y="384" width="72" height="20" rx="4"/>
+        <text class="quiet blue sr-only" x="511" y="398" text-anchor="middle">Chunk 0</text>
+      </g>
+      <g class="write" style="--step:keep-chunk-1-2">
+        <rect class="chunk-1-fill" x="551" y="384" width="72" height="20" rx="4"/>
+        <text class="quiet white sr-only" x="587" y="398" text-anchor="middle">Chunk 1</text>
+      </g>
+      <g class="write" style="--step:keep-decode-2">
+        <rect class="decode-fill" x="627" y="384" width="46" height="20" rx="4"/>
+        <text class="quiet white sr-only" x="650" y="398" text-anchor="middle">y₀</text>
+      </g>
+      <g class="phase" style="--step:active-pass-3">
+        <rect class="pass-active" x="687" y="351" width="82" height="24" rx="7"/>
+      </g>
+      <text class="pass-label" x="693" y="369">Pass 3</text>
+      <rect class="cache-track" x="693" y="380" width="211" height="28" rx="6"/>
+      <g class="write" style="--step:keep-chunk-0-3">
+        <rect class="chunk-0-fill" x="698" y="384" width="72" height="20" rx="4"/>
+        <text class="quiet blue sr-only" x="734" y="398" text-anchor="middle">Chunk 0</text>
+      </g>
+      <g class="write" style="--step:keep-chunk-1-3">
+        <rect class="chunk-1-fill" x="774" y="384" width="72" height="20" rx="4"/>
+        <text class="quiet white sr-only" x="810" y="398" text-anchor="middle">Chunk 1</text>
+      </g>
+    </g>
+    <g class="run" style="--step:run-shared">
+      <text class="section" x="56" y="371">Shared KV</text>
+      <rect class="chunk-0-fill" x="56" y="390" width="10" height="7" rx="2"/>
+      <text class="range" x="71" y="397">C₀</text>
+      <rect class="chunk-1-fill" x="95" y="390" width="10" height="7" rx="2"/>
+      <text class="range" x="110" y="397">C₁</text>
+      <rect class="decode-fill" x="134" y="390" width="10" height="7" rx="2"/>
+      <text class="range" x="149" y="397">y₀</text>
+      <text class="pass-label" x="247" y="371">Shared cache</text>
+      <rect class="cache-track" x="247" y="380" width="657" height="28" rx="6"/>
+      <g class="write" style="--step:shared-chunk-0-1">
+        <rect class="chunk-0-fill" x="252" y="384" width="247" height="20" rx="4"/>
+        <text class="label" x="375.5" y="398" text-anchor="middle">Pass 1</text>
+      </g>
+      <g class="write overwrite write-pass-2" style="--step:shared-chunk-0-2; --write-at:2.1s">
+        <rect class="chunk-0-fill" x="252" y="384" width="247" height="20" rx="4"/>
+        <text class="label" x="375.5" y="398" text-anchor="middle">Pass 2</text>
+      </g>
+      <g class="write overwrite write-pass-3" style="--step:shared-chunk-0-3; --write-at:2.925s">
+        <rect class="chunk-0-fill" x="252" y="384" width="247" height="20" rx="4"/>
+        <text class="label white" x="375.5" y="398" text-anchor="middle">Pass 3</text>
+      </g>
+      <g class="write" style="--step:shared-chunk-1-1">
+        <rect class="chunk-1-fill" x="506" y="384" width="247" height="20" rx="4"/>
+        <text class="label white" x="629.5" y="398" text-anchor="middle">Pass 1</text>
+      </g>
+      <g class="write overwrite write-pass-2" style="--step:shared-chunk-1-2; --write-at:6.675s">
+        <rect class="chunk-1-fill" x="506" y="384" width="247" height="20" rx="4"/>
+        <text class="label white" x="629.5" y="398" text-anchor="middle">Pass 2</text>
+      </g>
+      <g class="write overwrite write-pass-3" style="--step:shared-chunk-1-3; --write-at:7.425s">
+        <rect class="chunk-1-fill" x="506" y="384" width="247" height="20" rx="4"/>
+        <text class="label white" x="629.5" y="398" text-anchor="middle">Pass 3</text>
+      </g>
+      <g class="write" style="--step:shared-decode-1">
+        <rect class="decode-fill" x="760" y="384" width="139" height="20" rx="4"/>
+        <text class="label white" x="829.5" y="398" text-anchor="middle">Pass 1</text>
+      </g>
+      <g class="write overwrite write-pass-2" style="--step:shared-decode-2; --write-at:11.985s">
+        <rect class="decode-fill" x="760" y="384" width="139" height="20" rx="4"/>
+        <text class="label white" x="829.5" y="398" text-anchor="middle">Pass 2</text>
+      </g>
+    </g>
+
+    <g class="static-only">
+      <text class="section" x="56" y="369">Core KV cache</text>
+      <text class="label" x="235" y="369">Per-pass KV</text>
+      <text class="label" x="697" y="369">Shared KV</text>
+      <rect class="blue-pale" x="235" y="380" width="115" height="27" rx="6"/>
+      <rect class="blue-pale" x="361" y="380" width="115" height="27" rx="6"/>
+      <rect class="blue-pale" x="487" y="380" width="115" height="27" rx="6"/>
+      <rect class="green-pale" x="697" y="380" width="206" height="27" rx="6"/>
+      <text class="pass-label" x="293" y="399" text-anchor="middle">Pass 1</text>
+      <text class="pass-label" x="419" y="399" text-anchor="middle">Pass 2</text>
+      <text class="pass-label" x="545" y="399" text-anchor="middle">Pass 3</text>
+      <text class="quiet" x="800" y="398" text-anchor="middle">Pass 1 → Pass 2 → Pass 3</text>
+    </g>
+  </g>
+</svg>
