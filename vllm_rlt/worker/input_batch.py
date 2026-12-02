@@ -313,6 +313,7 @@ class LoopInputBuilder:
         step.packed_core = can_pack is not None and can_pack()
         if step.packed_core and len(step.spans) == len(scheduler_output.num_scheduled_tokens):
             # update_requests has already published each request's query start.
+            step.core_row_positions = None
             batch, _ = GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
             assert batch is not None
             by_id = {span.request_id: span for span in step.spans}
@@ -340,7 +341,9 @@ class LoopInputBuilder:
         states = runner.req_states
         mapping = np.asarray([states.req_id_to_index[req_id] for req_id in req_ids], dtype=np.intp)
         counts = np.asarray([span.token_count for span in step.ordered_spans], dtype=np.int32)
-        positions = np.asarray([span.token_start for span in step.ordered_spans], dtype=np.int32)
+        positions = step.core_row_positions = np.asarray(
+            [span.token_start for span in step.ordered_spans], dtype=np.int32
+        )
         prefill_lens = states.prefill_len.np[mapping]
         prefilling = positions < prefill_lens
         return BatchReqState(
@@ -503,14 +506,6 @@ class LoopInputBuilder:
         batch_desc: BatchExecutionDescriptor,
     ) -> InputBatch:
         self.clear_prepared_batch()
-        native_rows = step.packed_core and len(step.ordered_spans) == len(
-            scheduler_output.num_scheduled_tokens
-        )
-        positions = (
-            None
-            if native_rows
-            else np.asarray([span.token_start for span in step.ordered_spans], dtype=np.int32)
-        )
         real_tokens = batch_req_state.num_tokens
         graphs = runner._loop_cudagraph_manager
         width = (
@@ -533,7 +528,7 @@ class LoopInputBuilder:
             max_query_len=None,
         )
         return self._get_single_logit_builder(runner).prepare(
-            scheduler_output, batch_req_state, batch_desc, positions=positions
+            scheduler_output, batch_req_state, batch_desc, positions=step.core_row_positions
         )
 
     @staticmethod

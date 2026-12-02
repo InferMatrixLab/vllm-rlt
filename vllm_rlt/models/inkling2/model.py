@@ -40,7 +40,6 @@ CoreRowRoutes = tuple[tuple[list[int], torch.Tensor], tuple[list[int], torch.Ten
 
 class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
     rlt_loop_ops = True
-    rlt_graph_warmup = True
     rlt_partition_core_variants = True
 
     @staticmethod

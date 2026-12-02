@@ -112,7 +112,7 @@ class LoopModelRunner(GPUModelRunner):
             graphs is not None
             and bool(graphs.sizes)
             and not graphs.warmed_up
-            and getattr(self.get_model(), "rlt_graph_warmup", False)
+            and hasattr(self.model_state, "create_loop_graph_capture")
         )
 
     def needs_cudagraph_capture(self) -> bool:
@@ -138,9 +138,7 @@ class LoopModelRunner(GPUModelRunner):
             finally:
                 if profile_only:
                     # vLLM releases the temporary KV cache and graph pool next.
-                    self._loop_cudagraph_manager.entries.clear()
-                    self._loop_cudagraph_manager.compact_core_graphs.clear()
-                    self._loop_cudagraph_manager.packed_core_graphs.clear()
+                    self._loop_cudagraph_manager.discard_profile_captures()
         if not profile_only:
             lock_workspace()
         return memory
@@ -279,8 +277,6 @@ class LoopModelRunner(GPUModelRunner):
             and not any(span.block_start is not None for span in scheduler_output.spans)
             and self._supports_input_layout(scheduler_output.spans)
         )
-        # Partitioned models build real request and attention metadata per MRv2 variant.
-        pack_core = self._prefill_pipeline and not partition_core
         merge_core = (
             op is LoopOp.CORE
             and contains_prefill
@@ -311,19 +307,8 @@ class LoopModelRunner(GPUModelRunner):
             core_samples=core_samples,
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
-            pack_core=pack_core,
             merge_core=merge_core,
         )
-        if self._trace_steps and pack_core and op is LoopOp.CORE:
-            for spans in groups.values():
-                depths = sorted({span.depth for span in spans})
-                if len(depths) > 1:
-                    logger.info(
-                        "rlt packed core depths=%s spans=%d tokens=%d",
-                        depths,
-                        len(spans),
-                        sum(span.token_count for span in spans),
-                    )
         # Worker request/block deltas apply once even when several groups execute.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
@@ -441,22 +426,19 @@ class LoopModelRunner(GPUModelRunner):
         core_samples: bool,
         block_l1: set[LoopSpan],
         merge_block_l1: bool,
-        pack_core: bool,
         merge_core: bool,
     ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
         key: ExecutionGroupKey
         for span in spans:
-            if compact_core:
+            if compact_core or op is LoopOp.PRELUDE:
                 key = 0
-            elif op is LoopOp.PRELUDE:
-                key = 0
-            elif core_samples and not self._prefill_pipeline:
+            elif core_samples:
                 key = span.request_id
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
-            elif op is LoopOp.CORE and not pack_core:
+            elif op is LoopOp.CORE:
                 key = span.depth, span.last_core and not merge_core, span.propose_draft
             elif op is LoopOp.CODA and span.draft_coda and span.block_start is not None:
                 key = "block_draft"

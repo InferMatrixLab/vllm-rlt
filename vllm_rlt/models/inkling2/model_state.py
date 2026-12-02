@@ -23,10 +23,14 @@ from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 if TYPE_CHECKING:
     from vllm.models.inkling2.nvidia.loop import Inkling2LoopDecoderLayer, Inkling2LoopModel
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_rlt.worker.cuda_graph import LoopGraphCapture
+    from vllm_rlt.worker.model_runner import LoopModelRunner
 
 logger = init_logger("vllm_rlt.models.inkling2.model")
 
@@ -34,8 +38,39 @@ logger = init_logger("vllm_rlt.models.inkling2.model")
 class LoopInklingModelState(DefaultModelState):
     """Prepare per-operation state while preserving MRv2 buffer ownership."""
 
+    _packed_loop_cache: PackedInklingCache | None = None
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        self._packed_loop_cache = None
+
+    def create_loop_graph_capture(
+        self, runner: LoopModelRunner, *, has_prefill_shapes: bool
+    ) -> LoopGraphCapture:
+        from vllm_rlt.models.inkling2.packed_core_graph import InklingGraphCapture
+
+        prefill_pipeline = runner._prefill_pipeline
+        packed_cache = None
+        if (
+            prefill_pipeline
+            and has_prefill_shapes
+            and runner.parallel_config.tensor_parallel_size == 1
+            and self.vllm_config.kv_transfer_config is None
+            and self.vllm_config.lora_config is None
+            and runner.fast_prefill is None
+            and runner._supports_input_layout(())
+        ):
+            # Capture only needs the fixed SConv owners from this KV allocation.
+            # Lazily bind the serving view after the model's decode setup.
+            candidate = PackedInklingCache(self.model.model)
+            if candidate.available:
+                packed_cache = candidate
+        return InklingGraphCapture(runner, self.model.model, prefill_pipeline, packed_cache)
+
     def can_pack_core(self) -> bool:
-        cache = getattr(self, "_packed_loop_cache", None)
+        cache = self._packed_loop_cache
         if cache is None:
             cache = self._packed_loop_cache = PackedInklingCache(self.model.model)
             if not cache.available:
@@ -115,9 +150,9 @@ class LoopInklingModelState(DefaultModelState):
         finally:
             sconv_sequence_metadata.reset(sequence_cache)
         if step is not None and step.packed_core:
-            step.packed_core_metadata = self._packed_loop_cache.prepare(
-                step.ordered_spans, metadata, input_batch
-            )
+            cache = self._packed_loop_cache
+            assert cache is not None
+            step.packed_core_metadata = cache.prepare(step.ordered_spans, metadata, input_batch)
         if eligible:
             prepared.attn_metadata = metadata  # type: ignore[union-attr]
         return metadata

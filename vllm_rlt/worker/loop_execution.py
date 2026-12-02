@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Protocol, TypeAlias
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import numpy as np
     import torch
+    from numpy.typing import NDArray
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -69,6 +71,8 @@ class LoopExecution:
     compact_core: bool = field(init=False, default=False)
     packed_core: bool = field(init=False, default=False)
     explicit_positions: bool = field(init=False, default=False)
+    # Absolute starts in physical CORE row order. None uses MRv2's request starts.
+    core_row_positions: NDArray[np.int32] | None = field(init=False, default=None)
     core_groups: tuple[CompactCoreGroup, ...] = field(init=False, default=())
     packed_core_metadata: tuple = field(init=False, default=())
     # Span order follows the physical InputBatch layout.

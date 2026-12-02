@@ -1,9 +1,9 @@
-"""Capture one Inkling loop operation with vLLM's CUDA graph wrappers."""
+"""Capture and replay loop operations with vLLM CUDA Graph wrappers."""
 
 from bisect import bisect_left
-from collections import defaultdict
-from dataclasses import fields, replace
-from functools import partial
+from collections.abc import Callable
+from dataclasses import dataclass, fields, replace
+from typing import Any, Protocol
 
 import torch
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
@@ -15,10 +15,6 @@ from vllm.config.compilation import (
 )
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
-from vllm.models.inkling.nvidia.sconv_swa_attn import (
-    InklingSconvMetadata,
-    InklingSconvMetadataBuilder,
-)
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
@@ -28,8 +24,40 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.loop_graph")
-_SCONV_TOKEN_FIELDS = ("slot_mapping", "seq_idx", "query_start")
 _POSITIONS_INPUT = 3
+
+
+class GraphMetadata(Protocol):
+    """Prepare a replay's metadata for the buffers used during capture."""
+
+    def stage(self, metadata: dict[str, Any]) -> dict[str, Any] | None: ...
+
+
+class PackedCoreReplay(Protocol):
+    def stage_replay_inputs(self, positions: torch.Tensor, execution: Any) -> bool: ...
+
+    def copy_replay_outputs(self, execution: Any) -> None: ...
+
+
+@dataclass(slots=True)
+class CoreGraphCapture:
+    forward: Callable[..., torch.Tensor]
+    workspaces: tuple[torch.Tensor, ...] = ()
+    packed_replay: PackedCoreReplay | None = None
+
+
+class LoopGraphCapture(Protocol):
+    """Model-owned inputs and capabilities for one KV cache generation."""
+
+    def persistent_metadata_storage(self) -> set[int]: ...
+
+    def piecewise_metadata(
+        self, metadata: dict[str, Any], max_reqs: int, persistent_storage: set[int]
+    ) -> GraphMetadata: ...
+
+    def core_graph(self, tokens: int) -> CoreGraphCapture | None: ...
+
+    def supports_verify(self, requests: int, query_len: int) -> bool: ...
 
 
 @triton.jit
@@ -66,7 +94,7 @@ def _graph_input_layout(tensor):
     return shape, tuple(stride for size, stride in zip(shape, tensor.stride()) if size != 1), dtype
 
 
-def _same_view(left, right):
+def same_tensor_view(left, right):
     return (
         isinstance(right, torch.Tensor)
         and left.data_ptr() == right.data_ptr()
@@ -75,19 +103,16 @@ def _same_view(left, right):
     )
 
 
-def _persistent_metadata_storage(runner):
+def _persistent_metadata_storage(runner, capture):
     # These buffers are written by MRv2 on the replay stream and live for the
     # lifetime of the worker. Leave any temporary backend tensors staged.
     inputs = runner.input_buffers
     tables = runner.block_tables
     owners = [inputs.query_start_loc, inputs.seq_lens, tables.slot_mappings]
     owners.extend(tables.input_block_tables)
-    for groups in runner.attn_groups:
-        for group in groups:
-            builder = group.get_metadata_builder()
-            if isinstance(builder, InklingSconvMetadataBuilder):
-                owners.extend((builder.seq_idx_buffer, builder.query_start_buffer))
-    return {tensor.untyped_storage().data_ptr() for tensor in owners}
+    return {
+        tensor.untyped_storage().data_ptr() for tensor in owners
+    } | capture.persistent_metadata_storage()
 
 
 def _metadata_fields(metadata):
@@ -145,7 +170,8 @@ class _FullGraphMetadata:
             ) and all(
                 type(metadata.get(layer)) is type(self.metadata[layer])
                 and all(
-                    _same_view(target, getattr(metadata[layer], name)) for name, target in borrowed
+                    same_tensor_view(target, getattr(metadata[layer], name))
+                    for name, target in borrowed
                 )
                 for layer, _, borrowed in self.bindings
             )
@@ -157,88 +183,6 @@ class _FullGraphMetadata:
         return self.metadata if self.valid else None
 
 
-class _PiecewiseGraphMetadata:
-    """Stage the SConv inputs read by captured segments, keeping attention live."""
-
-    def __init__(self, metadata, max_reqs, persistent_storage=frozenset()):
-        aliases = defaultdict(list)
-        for name, value in metadata.items():
-            if isinstance(value, InklingSconvMetadata):
-                aliases[id(value)].append(name)
-        self.bindings = []
-        self.borrowed = []
-        self.max_reqs = max_reqs
-        self.source = None
-        self.staged = None
-        for names in aliases.values():
-            value = metadata[names[0]]
-            if all(
-                getattr(value, field).untyped_storage().data_ptr() in persistent_storage
-                for field in ("block_table", *_SCONV_TOKEN_FIELDS)
-            ):
-                self.borrowed.append((tuple(names), value))
-                continue
-            target = InklingSconvMetadata(
-                block_table=value.block_table.new_zeros((max_reqs, value.block_table.shape[1])),
-                **{name: getattr(value, name).clone() for name in _SCONV_TOKEN_FIELDS},
-            )
-            self.bindings.append((tuple(names), target))
-
-    def stage(self, metadata):
-        if metadata is self.source:
-            return self.staged
-        for names, target in self.borrowed:
-            source = metadata.get(names[0])
-            if not isinstance(source, InklingSconvMetadata) or any(
-                metadata.get(name) is not source for name in names[1:]
-            ):
-                return None
-            table = source.block_table
-            # SConv specializes on the column count and stride. Its runtime
-            # token-to-request map chooses which rows of the MRv2 table to read.
-            if (
-                table.shape[0] > self.max_reqs
-                or not _same_view(target.block_table[:1], table[:1])
-                or any(
-                    not _same_view(getattr(target, field), getattr(source, field))
-                    for field in _SCONV_TOKEN_FIELDS
-                )
-            ):
-                return None
-        sources = []
-        for names, target in self.bindings:
-            source = metadata.get(names[0])
-            if not isinstance(source, InklingSconvMetadata) or any(
-                metadata.get(name) is not source for name in names[1:]
-            ):
-                return None
-            rows, columns = source.block_table.shape
-            if (
-                rows > target.block_table.shape[0]
-                or columns != target.block_table.shape[1]
-                or source.block_table.dtype != target.block_table.dtype
-                or any(
-                    getattr(source, field).shape != getattr(target, field).shape
-                    or getattr(source, field).dtype != getattr(target, field).dtype
-                    for field in _SCONV_TOKEN_FIELDS
-                )
-            ):
-                return None
-            sources.append(source)
-
-        # Eager attention reads the runtime batch offsets and decode/prefill split.
-        staged = dict(metadata) if self.bindings else metadata
-        for (names, target), source in zip(self.bindings, sources, strict=True):
-            target.block_table[: source.block_table.shape[0]].copy_(source.block_table)
-            for field in _SCONV_TOKEN_FIELDS:
-                getattr(target, field).copy_(getattr(source, field))
-            for name in names:
-                staged[name] = target
-        self.source = metadata
-        self.staged = staged
-        return staged
-
-
 class _GraphEntry:
     def __init__(
         self,
@@ -246,8 +190,7 @@ class _GraphEntry:
         mode,
         function,
         inputs,
-        full_metadata,
-        piecewise_metadata,
+        metadata: GraphMetadata,
         *,
         stack_input_blocks,
         padding,
@@ -255,13 +198,13 @@ class _GraphEntry:
         shared_stack=None,
     ):
         positions = inputs[_POSITIONS_INPUT]
-        self.borrowed_positions = persistent_inputs is not None and _same_view(
+        self.borrowed_positions = persistent_inputs is not None and same_tensor_view(
             positions, persistent_inputs.positions[: positions.numel()]
         )
         self.borrowed_padding = (
             persistent_inputs is not None
             and padding is not None
-            and _same_view(padding, persistent_inputs.is_padding[: padding.numel()])
+            and same_tensor_view(padding, persistent_inputs.is_padding[: padding.numel()])
         )
         self.inputs = (
             shared_stack if shared_stack is not None else inputs[0].clone(),
@@ -272,8 +215,7 @@ class _GraphEntry:
                 for i, tensor in enumerate(inputs[1:], 1)
             ),
         )
-        self.full_metadata = full_metadata
-        self.piecewise_metadata = piecewise_metadata
+        self.metadata = metadata
         self.stack_input_blocks = stack_input_blocks
         self.padding = padding if self.borrowed_padding else None
         if mode is CUDAGraphMode.FULL:
@@ -282,12 +224,6 @@ class _GraphEntry:
             )
         else:
             self.forward = BreakableCUDAGraphWrapper(function, config, mode)
-
-    def stage_metadata(self, metadata):
-        if self.full_metadata is not None:
-            return self.full_metadata.stage(metadata)
-        assert self.piecewise_metadata is not None
-        return self.piecewise_metadata.stage(metadata)
 
     def stage_inputs(self, inputs):
         copies = []
@@ -319,8 +255,8 @@ class _GraphEntry:
     def matches_borrowed_inputs(self, inputs, padding):
         return (
             not self.borrowed_positions
-            or _same_view(self.inputs[_POSITIONS_INPUT], inputs[_POSITIONS_INPUT])
-        ) and (not self.borrowed_padding or _same_view(self.padding, padding))
+            or same_tensor_view(self.inputs[_POSITIONS_INPUT], inputs[_POSITIONS_INPUT])
+        ) and (not self.borrowed_padding or same_tensor_view(self.padding, padding))
 
 
 class LoopCudaGraphManager:
@@ -374,8 +310,7 @@ class LoopCudaGraphManager:
         self.compact_core_graphs = {}
         self.packed_core_graphs = {}
         self.capture_stream = torch.cuda.Stream()
-        self._capture_metadata: _FullGraphMetadata | None = None
-        self._capture_piecewise: _PiecewiseGraphMetadata | None = None
+        self._capture_metadata: GraphMetadata | None = None
         self._capture_inputs = None
         self._capture_stacks = {}
         self.full_decode_sizes: tuple[int, ...] = ()
@@ -386,32 +321,19 @@ class LoopCudaGraphManager:
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
-        # Inkling shares each CORE graph between continuing and terminal rows.
+        # Each CORE graph serves both continuing and terminal rows.
         graphs_per_size = depth + 2
         self.warming_up = True
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
         captured_piecewise_sizes = []
-        prefill_pipeline = getattr(runner, "_prefill_pipeline", False)
         try:
-            packed_cache = None
-            if (
-                prefill_pipeline
-                and self.prefill_sizes
-                and runner.parallel_config.tensor_parallel_size == 1
-                and self.config.kv_transfer_config is None
-                and self.config.lora_config is None
-                and runner.fast_prefill is None
-                and runner._supports_input_layout(())
-            ):
-                from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
-
-                candidate = PackedInklingCache(runner.get_model().model)
-                if candidate.available:
-                    packed_cache = candidate
+            capture: LoopGraphCapture = runner.model_state.create_loop_graph_capture(
+                runner, has_prefill_shapes=bool(self.prefill_sizes)
+            )
             for tokens in reversed(self.decode_sizes):
                 before = len(self.entries)
-                self._warm_shape(runner, tokens, tokens, False, (depth,))
+                self._warm_shape(runner, capture, tokens, tokens, False, (depth,))
                 if full_decode:
                     captured = len(self.entries) - before
                     if captured == graphs_per_size:
@@ -425,39 +347,31 @@ class LoopCudaGraphManager:
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, requests, tokens, True, (depth,))
+                self._warm_shape(runner, capture, requests, tokens, True, (depth,))
                 captured = sum(
                     key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens for key in self.entries
                 )
                 if captured >= graphs_per_size:
                     captured_piecewise_sizes.append(tokens)
-                if prefill_pipeline:
-                    if packed_cache is None:
-                        self._warm_compact_core(runner, tokens)
+                core_capture = capture.core_graph(tokens)
+                if core_capture is not None:
+                    entry = self._capture_core_graph(
+                        runner, tokens, core_capture.forward, *core_capture.workspaces
+                    )
+                    if core_capture.packed_replay is None:
+                        self.compact_core_graphs[tokens] = entry, core_capture.workspaces
                     else:
-                        self._warm_packed_core(runner, tokens, packed_cache)
+                        self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
             verify_sizes = []
             if self.verify_sizes and depth > 1:
-                from vllm.models.inkling2.nvidia.ops.attention import plan_decode_attention
-
-                layers = runner.get_model().model.layers
                 verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
                 verify_steps = graphs_per_size + len(verify_targets) - 1
                 for size in self.verify_sizes:
-                    if all(
-                        plan_decode_attention(
-                            layer.attn.is_local,
-                            size,
-                            self.verify_query_len,
-                            layer.attn.num_heads,
-                            layer.attn.num_kv_heads,
-                            layer.attn.rel_extent,
-                        )
-                        for layer in layers
-                    ):
+                    if capture.supports_verify(size, self.verify_query_len):
                         count = len(self.entries)
                         self._warm_shape(
                             runner,
+                            capture,
                             size,
                             size * self.verify_query_len,
                             False,
@@ -489,6 +403,11 @@ class LoopCudaGraphManager:
             self.warming_up = False
             self._capture_stacks.clear()
 
+    def discard_profile_captures(self) -> None:
+        self.entries.clear()
+        self.compact_core_graphs.clear()
+        self.packed_core_graphs.clear()
+
     def padded_decode_size(self, tokens):
         index = bisect_left(self.full_decode_sizes, tokens)
         if index >= len(self.full_decode_sizes):
@@ -519,14 +438,6 @@ class LoopCudaGraphManager:
             None,
         )
 
-    def _warm_packed_core(self, runner, tokens, cache):
-        from vllm_rlt.models.inkling2.packed_core_graph import PackedCoreGraphBuffers
-
-        inputs = PackedCoreGraphBuffers(runner, runner.get_model().model, cache, tokens)
-        inputs.warm_initial_inputs()
-        graph = self._capture_core_graph(runner, tokens, inputs.forward)
-        self.packed_core_graphs[tokens] = graph, inputs
-
     def replay_packed_core(self, positions, execution):
         tokens = positions.numel()
         captured = self.packed_core_graphs.get(tokens)
@@ -538,20 +449,6 @@ class LoopCudaGraphManager:
         self._replay_core_graph(tokens, graph)
         inputs.copy_replay_outputs(execution)
         return True
-
-    def _warm_compact_core(self, runner, tokens):
-        from vllm_rlt.models.inkling2.compact_core import run_compact_layers
-
-        model = runner.get_model().model
-        prototype = model.layers[model.loop_core.start].attn_norm.weight
-        hidden = prototype.shape[-1]
-        workspaces = (
-            prototype.new_empty((3, tokens, hidden), dtype=runner.model_config.dtype),
-            prototype.new_empty((tokens, hidden), dtype=runner.model_config.dtype),
-        )
-        runnable = partial(run_compact_layers, model)
-        entry = self._capture_core_graph(runner, tokens, runnable, *workspaces)
-        self.compact_core_graphs[tokens] = entry, workspaces
 
     def _capture_core_graph(self, runner, tokens, runnable, *workspaces):
         mode = CUDAGraphMode.PIECEWISE
@@ -593,7 +490,7 @@ class LoopCudaGraphManager:
         finally:
             context.cudagraph_runtime_mode, context.batch_descriptor = previous
 
-    def _warm_shape(self, runner, requests, tokens, prefill, targets):
+    def _warm_shape(self, runner, capture: LoopGraphCapture, requests, tokens, prefill, targets):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -615,28 +512,18 @@ class LoopCudaGraphManager:
             LoopSpan(str(index), 0, query_len + (index >= requests - extra), 0, prefill=prefill)
             for index in range(requests)
         ]
-        if isinstance(attn.attn_metadata, dict):
+        if isinstance(attn.attn_metadata, dict) and mode in (
+            CUDAGraphMode.FULL,
+            CUDAGraphMode.PIECEWISE,
+        ):
+            storage = set()
+            if runner.pcp_manager is None and runner.dcp_size == 1 and runner.ubatch_runner is None:
+                self._capture_inputs = inputs
+                storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
-                storage = frozenset()
-                if (
-                    runner.pcp_manager is None
-                    and runner.dcp_size == 1
-                    and runner.ubatch_runner is None
-                ):
-                    self._capture_inputs = inputs
-                    storage = _persistent_metadata_storage(runner)
                 self._capture_metadata = _FullGraphMetadata(attn.attn_metadata, storage)
-            elif mode is CUDAGraphMode.PIECEWISE:
-                # Every op of this shape reads the same runtime SConv layout.
-                storage = frozenset()
-                if (
-                    runner.pcp_manager is None
-                    and runner.dcp_size == 1
-                    and runner.ubatch_runner is None
-                ):
-                    self._capture_inputs = inputs
-                    storage = _persistent_metadata_storage(runner)
-                self._capture_piecewise = _PiecewiseGraphMetadata(
+            else:
+                self._capture_metadata = capture.piecewise_metadata(
                     attn.attn_metadata,
                     min(tokens, self.config.scheduler_config.max_num_seqs),
                     storage,
@@ -683,7 +570,6 @@ class LoopCudaGraphManager:
                             loop_execution.reset(context)
         finally:
             self._capture_metadata = None
-            self._capture_piecewise = None
             self._capture_inputs = None
 
     def run(self, variant, step, function, *inputs, stack_input_blocks, stack_output_blocks):
@@ -702,7 +588,7 @@ class LoopCudaGraphManager:
         )
         mode = self.mode.decode_mode() if uniform_decode else self.mode.mixed_mode()
         if mode is CUDAGraphMode.FULL and not uniform_decode:
-            # Inkling's full prefill attention chooses its plan with host sequence lengths.
+            # Prefill attention plans use live host sequence lengths.
             mode = CUDAGraphMode.NONE
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return function(*inputs)
@@ -729,6 +615,7 @@ class LoopCudaGraphManager:
         padding = context.is_padding
         is_new = entry is None
         if is_new:
+            assert self._capture_metadata is not None
             stack_layout = _tensor_layout(inputs[0])
             stack = self._capture_stacks.get(stack_layout)
             if stack is None:
@@ -739,7 +626,6 @@ class LoopCudaGraphManager:
                 function,
                 inputs,
                 self._capture_metadata,
-                self._capture_piecewise,
                 stack_input_blocks=stack_input_blocks,
                 padding=padding,
                 persistent_inputs=self._capture_inputs,
@@ -747,7 +633,7 @@ class LoopCudaGraphManager:
             )
         if not entry.matches_borrowed_inputs(inputs, padding):
             return function(*inputs)
-        staged_metadata = entry.stage_metadata(metadata)
+        staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
             return function(*inputs)
         entry.stage_inputs(inputs)

@@ -127,7 +127,7 @@ def test_piecewise_graph_keeps_fixed_conv_addresses_and_live_attention():
     pytest.importorskip("vllm")
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 
-    from vllm_rlt.worker.cuda_graph import _PiecewiseGraphMetadata
+    from vllm_rlt.models.inkling2.metadata import SconvGraphMetadata
 
     def conv(blocks):
         return InklingSconvMetadata(
@@ -138,7 +138,7 @@ def test_piecewise_graph_keeps_fixed_conv_addresses_and_live_attention():
         )
 
     single = conv([[1, 2]])
-    bindings = _PiecewiseGraphMetadata({"conv": single, "alias": single}, max_reqs=3)
+    bindings = SconvGraphMetadata({"conv": single, "alias": single}, max_reqs=3)
     fixed = bindings.stage({"conv": single, "alias": single})["conv"]
 
     mixed = conv([[5, 6], [7, 8]])
@@ -160,7 +160,7 @@ def test_piecewise_graph_borrows_mrv2_table_rows_with_stable_addresses():
 
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
 
-    from vllm_rlt.worker.cuda_graph import _PiecewiseGraphMetadata
+    from vllm_rlt.models.inkling2.metadata import SconvGraphMetadata
 
     table = torch.arange(6).reshape(3, 2)
     offsets = torch.tensor([0, 0, 0, 3])
@@ -170,7 +170,7 @@ def test_piecewise_graph_borrows_mrv2_table_rows_with_stable_addresses():
     storage = frozenset(
         tensor.untyped_storage().data_ptr() for tensor in (table, slots, sequence, offsets)
     )
-    bindings = _PiecewiseGraphMetadata({"conv": captured}, max_reqs=3, persistent_storage=storage)
+    bindings = SconvGraphMetadata({"conv": captured}, max_reqs=3, persistent_storage=storage)
 
     live = replace(captured, block_table=table[:2])
     runtime = {"conv": live, "attn": object()}
@@ -236,7 +236,8 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
     graphs.verify_query_len = 9
     shapes = []
 
-    def warm_shape(runner, requests, tokens, prefill, loop_targets):
+    def warm_shape(runner, model_capture, requests, tokens, prefill, loop_targets):
+        assert model_capture is capture
         shapes.append((requests, tokens, prefill, loop_targets))
         entries = max(loop_targets) + 1 + len(loop_targets)
         if not prefill and tokens in (4, 18):
@@ -246,7 +247,10 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
             graphs.entries[mode, index, tokens] = object()
 
     monkeypatch.setattr(graphs, "_warm_shape", warm_shape)
-    runner = SimpleNamespace(get_model=lambda: SimpleNamespace(model=SimpleNamespace(layers=[])))
+    capture = SimpleNamespace(core_graph=lambda tokens: None, supports_verify=lambda n, q: True)
+    runner = SimpleNamespace(
+        model_state=SimpleNamespace(create_loop_graph_capture=lambda *args, **kwargs: capture)
+    )
     graphs.warmup(runner, LoopLayout(3, True, True, variable))
 
     verify_targets = (3, 2) if variable else (3,)
@@ -262,6 +266,46 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
     assert graphs.padded_piecewise_size(63) == 64
     assert graphs.padded_piecewise_size(65) == 128
     assert graphs.padded_piecewise_size(129) is None
+
+
+def test_packed_graph_capture_leaves_the_serving_kv_view_unbound(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling2 import model_state
+
+    allocations = []
+
+    def packed_cache(model):
+        cache = SimpleNamespace(available=True, model=model)
+        allocations.append(cache)
+        return cache
+
+    monkeypatch.setattr(model_state, "PackedInklingCache", packed_cache)
+    state = object.__new__(model_state.LoopInklingModelState)
+    state.vllm_config = SimpleNamespace(kv_transfer_config=None, lora_config=None)
+    profiling_model = object()
+    state.model = SimpleNamespace(model=profiling_model)
+    runner = SimpleNamespace(
+        _prefill_pipeline=True,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        fast_prefill=None,
+        _supports_input_layout=lambda spans: True,
+    )
+
+    profile = state.create_loop_graph_capture(runner, has_prefill_shapes=True)
+    assert profile.packed_cache.model is profiling_model
+    assert state._packed_loop_cache is None
+
+    live_model = object()
+    state.model.model = live_model
+    state.initialize_kv_cache(None, None)
+    live = state.create_loop_graph_capture(runner, has_prefill_shapes=True)
+    assert live.packed_cache.model is live_model
+    assert state._packed_loop_cache is None
+    assert state.can_pack_core() and len(allocations) == 3
+    assert state._packed_loop_cache is allocations[2]
+    assert state._packed_loop_cache.model is live_model
+    state.initialize_kv_cache(None, None)
+    assert state._packed_loop_cache is None
 
 
 def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
@@ -303,7 +347,7 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
     graphs.config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
     calls = []
 
-    graphs._warm_shape(runner, 2, 11, True, (2,))
+    graphs._warm_shape(runner, None, 2, 11, True, (2,))
 
     assert calls == [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CORE, LoopOp.CODA]
 

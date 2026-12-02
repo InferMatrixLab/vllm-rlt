@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -18,6 +19,7 @@ from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuild
 from vllm.utils.math_utils import cdiv
 from vllm.utils.platform_utils import num_compute_units
 
+from vllm_rlt.worker.cuda_graph import same_tensor_view
 from vllm_rlt.worker.loop_execution import loop_execution
 
 if TYPE_CHECKING:
@@ -113,3 +115,88 @@ def use_attention_metadata(metadata: dict[str, Any]) -> Iterator[None]:
         yield
     finally:
         context.attn_metadata = previous
+
+
+_SCONV_TOKEN_FIELDS = ("slot_mapping", "seq_idx", "query_start")
+
+
+class SconvGraphMetadata:
+    """Stage the SConv inputs read by captured segments, keeping attention live."""
+
+    def __init__(self, metadata, max_reqs, persistent_storage=frozenset()):
+        aliases = defaultdict(list)
+        for name, value in metadata.items():
+            if isinstance(value, InklingSconvMetadata):
+                aliases[id(value)].append(name)
+        self.bindings = []
+        self.borrowed = []
+        self.max_reqs = max_reqs
+        self.source = None
+        self.staged = None
+        for names in aliases.values():
+            value = metadata[names[0]]
+            if all(
+                getattr(value, field).untyped_storage().data_ptr() in persistent_storage
+                for field in ("block_table", *_SCONV_TOKEN_FIELDS)
+            ):
+                self.borrowed.append((tuple(names), value))
+                continue
+            target = InklingSconvMetadata(
+                block_table=value.block_table.new_zeros((max_reqs, value.block_table.shape[1])),
+                **{name: getattr(value, name).clone() for name in _SCONV_TOKEN_FIELDS},
+            )
+            self.bindings.append((tuple(names), target))
+
+    def stage(self, metadata):
+        if metadata is self.source:
+            return self.staged
+        for names, target in self.borrowed:
+            source = metadata.get(names[0])
+            if not isinstance(source, InklingSconvMetadata) or any(
+                metadata.get(name) is not source for name in names[1:]
+            ):
+                return None
+            table = source.block_table
+            # SConv specializes on the column count and stride. Its runtime
+            # token-to-request map chooses which rows of the MRv2 table to read.
+            if (
+                table.shape[0] > self.max_reqs
+                or not same_tensor_view(target.block_table[:1], table[:1])
+                or any(
+                    not same_tensor_view(getattr(target, field), getattr(source, field))
+                    for field in _SCONV_TOKEN_FIELDS
+                )
+            ):
+                return None
+        sources = []
+        for names, target in self.bindings:
+            source = metadata.get(names[0])
+            if not isinstance(source, InklingSconvMetadata) or any(
+                metadata.get(name) is not source for name in names[1:]
+            ):
+                return None
+            rows, columns = source.block_table.shape
+            if (
+                rows > target.block_table.shape[0]
+                or columns != target.block_table.shape[1]
+                or source.block_table.dtype != target.block_table.dtype
+                or any(
+                    getattr(source, field).shape != getattr(target, field).shape
+                    or getattr(source, field).dtype != getattr(target, field).dtype
+                    for field in _SCONV_TOKEN_FIELDS
+                )
+            ):
+                return None
+            sources.append(source)
+
+        # Eager attention reads the runtime batch offsets and decode/prefill split.
+        staged = dict(metadata) if self.bindings else metadata
+        for (names, target), source in zip(self.bindings, sources, strict=True):
+            target.block_table[: source.block_table.shape[0]].copy_(source.block_table)
+            for field in _SCONV_TOKEN_FIELDS:
+                getattr(target, field).copy_(getattr(source, field))
+            for name in names:
+                staged[name] = target
+        self.source = metadata
+        self.staged = staged
+        return staged

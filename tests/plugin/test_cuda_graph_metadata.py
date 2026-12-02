@@ -98,7 +98,6 @@ def test_full_graph_rejects_changed_positions_or_padding_address(monkeypatch):
         lambda *args: None,
         inputs,
         None,
-        None,
         stack_input_blocks=1,
         padding=padding,
         persistent_inputs=owner,

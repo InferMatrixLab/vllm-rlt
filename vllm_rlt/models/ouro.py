@@ -7,13 +7,30 @@ import torch
 from torch import nn
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
 from vllm.platforms import current_platform
 
 from vllm_rlt.ops._extension import try_load_extension
-from vllm_rlt.worker.kv_cache_updates import backfill_kv, mask_slot_mapping
 from vllm_rlt.worker.loop_execution import loop_execution
+
+
+def _backfill_kv(layer, key, value):
+    key = key.view(-1, layer.num_kv_heads, layer.head_size)
+    value = value.view(-1, layer.num_kv_heads, layer.head_size_v)
+    unified_kv_cache_update(key, value, layer.layer_name)
+
+
+def _mask_slot_mapping(slot_mapping, active):
+    """Share masked tensors across layer names attached to the same KV group."""
+    by_tensor = {}
+    result = {}
+    for name, slots in slot_mapping.items():
+        if id(slots) not in by_tensor:
+            by_tensor[id(slots)] = slots.masked_fill(~active, -1)
+        result[name] = by_tensor[id(slots)]
+    return result
 
 
 class _OuroDecoderLayer(LlamaDecoderLayer):
@@ -147,7 +164,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 step.exit_depths[span.request_id] = span.depth
             for layer, (key, value) in zip(self.model.layers, kv):
                 for cache in layer.pass_caches[span.depth :]:
-                    backfill_kv(cache, key, value)
+                    _backfill_kv(cache, key, value)
         else:
             state.hidden_states = hidden_states
             states[span.token_start] = state
@@ -174,7 +191,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             rows = torch.as_tensor(row_ids, device=positions.device)
             active = torch.zeros(size, dtype=torch.bool, device=positions.device)
             active.index_fill_(0, rows, True)
-            return rows, mask_slot_mapping(slots, active)
+            return rows, _mask_slot_mapping(slots, active)
 
         groups = [(depth, *build_slots(rows)) for depth, rows in by_depth.items()]
         hidden_states = torch.cat([state.hidden_states for state in states])
@@ -225,7 +242,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             for depth, row_ids in backfill.items():
                 _, ctx.slot_mapping = build_slots(row_ids)
                 for layer, (key, value) in zip(self.model.layers, kv, strict=True):
-                    backfill_kv(layer._get_attention_for_depth(depth), key, value)
+                    _backfill_kv(layer._get_attention_for_depth(depth), key, value)
         finally:
             ctx.slot_mapping = slots
         return hidden_states

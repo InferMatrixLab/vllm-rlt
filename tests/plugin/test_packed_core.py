@@ -34,6 +34,7 @@ def test_cross_round_core_uses_distinct_positions_for_a_repeated_request_slot(mo
         assert plan is output
         assert batch.idx_mapping_np.tolist() == [3, 3]
         assert batch.num_scheduled_tokens.tolist() == [4, 4]
+        assert positions is step.core_row_positions
         assert positions.tolist() == ([0, 4] if packed else [4, 0])
         assert descriptor.num_reqs is None and descriptor.num_tokens == 8
         return batch

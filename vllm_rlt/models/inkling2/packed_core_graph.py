@@ -1,16 +1,81 @@
-"""Fixed graph inputs for Inkling's cross-pass prefill CORE."""
+"""Inkling's loop graph capture inputs and attention capabilities."""
+
+from functools import partial
 
 import torch
-from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
+from vllm.models.inkling.nvidia.sconv_swa_attn import (
+    InklingSconvMetadata,
+    InklingSconvMetadataBuilder,
+)
 
 from vllm_rlt.models.inkling2.compact_core import (
     finish_packed_layer,
     prepare_packed_mlp,
     prepare_packed_qkv,
     project_core_attention,
+    run_compact_layers,
 )
-from vllm_rlt.models.inkling2.metadata import use_attention_metadata
+from vllm_rlt.models.inkling2.metadata import SconvGraphMetadata, use_attention_metadata
 from vllm_rlt.models.inkling2.state import pack_core_inputs
+from vllm_rlt.worker.cuda_graph import CoreGraphCapture
+
+
+class InklingGraphCapture:
+    """Supply model-specific buffers for one capture pass."""
+
+    def __init__(self, runner, model, prefill_pipeline, packed_cache):
+        self.runner = runner
+        self.model = model
+        self.prefill_pipeline = prefill_pipeline
+        self.packed_cache = packed_cache
+
+    def persistent_metadata_storage(self) -> set[int]:
+        storage = set()
+        for groups in self.runner.attn_groups:
+            for group in groups:
+                builder = group.get_metadata_builder()
+                if isinstance(builder, InklingSconvMetadataBuilder):
+                    storage.update(
+                        tensor.untyped_storage().data_ptr()
+                        for tensor in (builder.seq_idx_buffer, builder.query_start_buffer)
+                    )
+        return storage
+
+    @staticmethod
+    def piecewise_metadata(metadata, max_reqs, persistent_storage) -> SconvGraphMetadata:
+        # Captured short convolution reads fixed buffers and attention reads live metadata.
+        return SconvGraphMetadata(metadata, max_reqs, persistent_storage)
+
+    def core_graph(self, tokens: int) -> CoreGraphCapture | None:
+        if not self.prefill_pipeline:
+            return None
+        if self.packed_cache is not None:
+            inputs = PackedCoreGraphBuffers(self.runner, self.model, self.packed_cache, tokens)
+            inputs.warm_initial_inputs()
+            return CoreGraphCapture(inputs.forward, packed_replay=inputs)
+        prototype = self.model.layers[self.model.loop_core.start].attn_norm.weight
+        hidden = prototype.shape[-1]
+        dtype = self.runner.model_config.dtype
+        workspaces = (
+            prototype.new_empty((3, tokens, hidden), dtype=dtype),
+            prototype.new_empty((tokens, hidden), dtype=dtype),
+        )
+        return CoreGraphCapture(partial(run_compact_layers, self.model), workspaces)
+
+    def supports_verify(self, requests: int, query_len: int) -> bool:
+        from vllm.models.inkling2.nvidia.ops.attention import plan_decode_attention
+
+        return all(
+            plan_decode_attention(
+                layer.attn.is_local,
+                requests,
+                query_len,
+                layer.attn.num_heads,
+                layer.attn.num_kv_heads,
+                layer.attn.rel_extent,
+            )
+            for layer in self.model.layers
+        )
 
 
 class PackedCoreGraphBuffers:
