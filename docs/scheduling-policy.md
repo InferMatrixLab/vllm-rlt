@@ -331,16 +331,42 @@ Each fallback needs a legal nonempty batch. The usual order is
 ## Operation Priority
 
 Several rules can have a legal candidate on the same dispatch. The
-first legal, admitted candidate wins. Aging comes first to give overdue
-work a chance. The default then prefers a full same-depth Core group,
-followed by a full cross-depth group. These rules fill available Core
-capacity immediately. The next three rules look for an immediate successor
-that can share a future batch through Coda merge, Core refill, or Prelude
-merge. Basic submissions remain available when these rules yield.
+scheduler tries them in order and submits the first candidate that
+passes validation and admission.
 
-The alternative orders move merge and refill rules relative to full Core
-candidates. Measured policy comparisons require the same logical work
-and resources.
+### Why the Default Uses This Order
+
+1. **Prevent starvation first.** `AGING_SUBMIT` gives overdue eligible
+   work a chance before a stream of full batches and merge opportunities
+   can displace it again.
+2. **Fill the current Core batch.** Try `SAME_DEPTH_CORE_FULL` before
+   `CROSS_DEPTH_CORE_FULL`. Both can use a full batch budget, and the
+   same-depth direct path can use the pass's existing KV layout. Packed
+   cross-depth execution adds row and KV routing work. Both full-Core
+   rules come before successor rules because policy A favors capacity
+   used in the current dispatch over a saving in a later dispatch.
+3. **Improve a successor batch.** Try `CORE_FOR_CODA_MERGE`, then
+   `PRELUDE_FOR_CORE_REFILL`, then `CODA_FOR_PRELUDE_MERGE`. This order
+   gives the first opportunity to combine downstream Coda work, the next
+   to widen Core[0], and the last to reduce Prelude submissions. A
+   rationale is to consolidate work closest to commit and feed the
+   recurrent compute stage before optimizing input preparation.
+   The fixed order sets the priority between rules. $\Delta N>0$ screens
+   individual candidates at their own target stages. The relative
+   order is a design hypothesis that needs a matched workload comparison.
+4. **Keep work moving when the above rules yield.** The default fallback
+   first submits ready Coda so a completed Core span can commit and
+   produce a token when sampling is due. It then tries a Core batch of
+   any legal width to advance active spans. Prelude comes last because
+   it adds input to Core[0]. A Prelude that can improve an existing
+   Core[0] batch already has a chance to run under the refill rule.
+
+### Alternative Orders
+
+The alternative orders test where to place successor rules relative to
+full Core candidates. All four keep the same relative order among the
+three successor rules. Comparing those three would require varying their
+order on the same workload.
 
 | Abbreviation | Rule |
 | --- | --- |
@@ -358,9 +384,9 @@ and resources.
 | D (`policy_d`) | SF → CM → PR → CF → PM | Allow Coda merge and Core refill before cross-depth full |
 
 All four start with Aging and finish with basic submissions, subject to
-the fallback exceptions described above. The policy order and ablation
-switches are internal. The public `--scheduling-policy` flag controls
-FCFS or request priority. The RLT parser accepts only the trace and
+the [speculation exceptions](#fallback-order-under-speculation). The
+policy order and ablation switches are internal. The public
+`--scheduling-policy` flag controls FCFS or request priority. The RLT parser accepts only the trace and
 self-speculation keys described in [Serving](serving.md#launch-flags).
 [Policy source](../vllm_rlt/core/scheduling_policy.py) ·
 [Runtime configuration](../vllm_rlt/config.py)
