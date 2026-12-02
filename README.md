@@ -33,7 +33,11 @@ is compatible, one dispatch can advance several requests through a shared
 layer block. Each request retains its own depth, intermediate state, and
 KV entries.
 
-[![Token-level and RLT operation-level scheduling. The green outline groups two C1 spans with one C0 span for a mixed-depth Core batch.](docs/assets/continuous-depth-batching.svg)](docs/assets/continuous-depth-batching.svg)
+<p align="center">
+  <a href="docs/assets/continuous-depth-batching.svg">
+    <img src="docs/assets/continuous-depth-batching.svg" alt="Token-level and RLT operation-level scheduling. The green outline groups two C1 spans with one C0 span for a mixed-depth Core batch." width="680">
+  </a>
+</p>
 
 The green outline marks one eligible Core batch, with R1 and R2 at C1
 and R3 at C0. P is Prelude, C0–C2 are Core passes indexed from zero, and O
@@ -47,7 +51,11 @@ The scheduler plans loop operations and commits results, using vLLM for
 physical KV allocation. On the GPU, RLT's worker, runner, and model
 adapters execute the planned spans.
 
-[![The vLLM-RLT plugin within vLLM. Blue shows RLT components, and gray shows the vLLM entry points and runtime infrastructure.](docs/assets/rlt-architecture.svg)](docs/assets/rlt-architecture.svg)
+<p align="center">
+  <a href="docs/assets/rlt-architecture.svg">
+    <img src="docs/assets/rlt-architecture.svg" alt="The vLLM-RLT plugin within vLLM. Blue shows RLT components, and gray shows the vLLM entry points and runtime infrastructure." width="544">
+  </a>
+</p>
 
 [Architecture guide](docs/architecture.md)
 
