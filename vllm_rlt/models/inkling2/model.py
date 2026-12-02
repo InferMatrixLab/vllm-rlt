@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.models.inkling2.nvidia.loop import Inkling2LoopForConditionalGeneration
 from vllm.models.inkling2.nvidia.ops import use_sm100_kernels
@@ -81,8 +82,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             and floor & (floor - 1) == 0
             and step.max_model_len <= floor
         )
-        tau = None if identity_scale else model._log_scaling_tau(positions)
+        scale_tau = floor is not None and not identity_scale
         if step.compact_core:
+            tau = model._log_scaling_tau(positions) if scale_tau else None
             return execute_compact_core(self, step, positions, tau)
         plan = [(False, False)] * 2
         workspace = model.allreduce_workspace
@@ -94,7 +96,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             prepared = None
         if step.op is LoopOp.PRELUDE:
             assert inputs_embeds is not None
-            return self._forward_prelude(step, positions, inputs_embeds, tau, plan, prepared)
+            return self._forward_prelude(step, positions, inputs_embeds, scale_tau, plan, prepared)
 
         pending = prepared.packed_state if prepared is not None else None
         if pending is not None:
@@ -105,15 +107,15 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         else:
             state = self._pop_batch_state(step)
         if step.op is LoopOp.CODA:
-            return self._forward_coda(step, positions, state, tau, plan)
-        return self._forward_core(step, positions, state, tau, plan, prepared)
+            return self._forward_coda(step, positions, state, scale_tau, plan)
+        return self._forward_core(step, positions, state, scale_tau, plan, prepared)
 
     def _forward_prelude(
         self,
         step: LoopExecution,
         positions: torch.Tensor,
         inputs_embeds: torch.Tensor,
-        tau: torch.Tensor | None,
+        scale_tau: bool,
         plan: AllReducePlan,
         prepared: PreparedBatch | None,
     ) -> torch.Tensor:
@@ -134,7 +136,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             core.start,
             0,
             positions,
-            tau,
+            scale_tau,
             plan,
         )
         if step.graph_stack is not None:
@@ -156,7 +158,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         step: LoopExecution,
         positions: torch.Tensor,
         state: _InklingState,
-        tau: torch.Tensor | None,
+        scale_tau: bool,
         plan: AllReducePlan,
     ) -> torch.Tensor:
         model = self.model
@@ -172,7 +174,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             len(model.layers),
             0,
             positions,
-            tau,
+            scale_tau,
             plan,
         )
         return inputs[0]
@@ -182,7 +184,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         step: LoopExecution,
         positions: torch.Tensor,
         state: _InklingState,
-        tau: torch.Tensor | None,
+        scale_tau: bool,
         plan: AllReducePlan,
         prepared: PreparedBatch | None,
     ) -> torch.Tensor:
@@ -219,7 +221,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             core.stop if handoff_to_coda else core.start,
             0 if handoff_to_coda else depth + 1,
             positions,
-            tau,
+            scale_tau,
             plan,
         )
         if step.graph_stack is not None:
@@ -485,12 +487,20 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         next_layer: int,
         next_depth: int,
         positions: torch.Tensor,
-        tau: torch.Tensor | None,
+        scale_tau: bool,
         plan: AllReducePlan,
     ) -> tuple[int, torch.Tensor]:
         coda_padding = self._coda_mlp_padding(step, positions)
 
+        graphs = step.cudagraph_manager
+        mode = graphs.mode_for(step) if graphs is not None else CUDAGraphMode.NONE
+        # FULL graphs can compute the native scaling from their captured position input.
+        full_tau = scale_tau and mode is CUDAGraphMode.FULL
+        tau = self.model._log_scaling_tau(positions) if scale_tau and not full_tau else None
+
         def compute(stack, inputs, bank, positions, tau, coda_padding):
+            if full_tau:
+                tau = self.model._log_scaling_tau(positions)
             _, output = self._run_layers(
                 layers,
                 depth,
@@ -507,7 +517,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             )
             return output
 
-        if step.cudagraph_manager is None:
+        if graphs is None:
             return self._run_layers(
                 layers,
                 depth,
@@ -531,9 +541,10 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             next_layer,
             next_depth,
             tuple(plan),
+            full_tau,
         )
         completed = blocks + sum(i % self.model.block_size == 0 for i in layers)
-        output = step.cudagraph_manager.run(
+        output = graphs.run(
             variant,
             step,
             compute,
@@ -543,6 +554,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             positions,
             tau,
             coda_padding,
+            mode=mode,
             stack_input_blocks=blocks + 1,
             stack_output_blocks=0 if step.op is LoopOp.CODA else completed + 1,
         )

@@ -42,7 +42,7 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork
 from vllm_rlt.core.request import LoopRequest
-from vllm_rlt.core.scheduling_policy import ScheduleOp, policy_order
+from vllm_rlt.core.scheduling_policy import ScheduleOp, is_full, policy_order
 from vllm_rlt.core.state import (
     ScheduledSpans,
     _RequestState,
@@ -149,8 +149,10 @@ class LoopScheduler(SchedulerInterface):
             self.max_model_len,
             block_size,
             hash_block_size or block_size,
-            enable_caching=vllm_config.cache_config.enable_prefix_caching,
-            collect_stats=collect_stats,
+            None,  # max_in_flight_tokens
+            vllm_config.cache_config.enable_prefix_caching,
+            0,  # num_hash_lookahead_tokens
+            collect_stats,  # The preceding vLLM pin called this slot log_stats.
         )
         self._request_states: dict[str, _RequestState] = {}
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
@@ -283,6 +285,12 @@ class LoopScheduler(SchedulerInterface):
         self._last_selected_op = None
         if not ready:
             return [], None
+        if (
+            len(ready) == 1
+            and len(self._request_states) == 1
+            and (single := self._select_single_request(ready[0])) is not None
+        ):
+            return single
         failed: dict[str, ReadyWork] = {}
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
@@ -315,9 +323,58 @@ class LoopScheduler(SchedulerInterface):
                 if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
                     break
 
+        return self._retry_blocked_entries(failed.values())
+
+    def _select_single_request(
+        self, item: ReadyWork
+    ) -> tuple[ScheduledSpans, LoopOp | None] | None:
+        if (
+            not self.layout.has_prelude
+            or self.self_speculation
+            or self.split_prefill_coda
+            or item.ready_since_dispatch
+            <= self._num_dispatches - self.options.scheduler_aging_steps
+            or not 0 < item.token_count <= self.max_num_scheduled_tokens
+        ):
+            return None
+        state, work = item.state, item.progress
+        if item.op is LoopOp.PRELUDE:
+            if work is not None:
+                return None
+            if item.prefill and self._mixed_prefill_core:
+                last = next(reversed(state.spans.values()), None)
+                start = (
+                    last.token_start + last.token_count
+                    if last
+                    else state.request.num_computed_tokens
+                )
+                if start + item.token_count < state.request.num_prompt_tokens:
+                    return None  # The builder may append another prompt chunk.
+            work = self._reserve_span(state, item.token_count, [], allow_preemption=False)
+            if work is None:
+                discard_failed_entry(self._kv_cache_manager, state)
+                # The sole failed entry was the last ordinary policy option.
+                return self._retry_blocked_entries((item,))
+            op = ScheduleOp.PRELUDE_SUBMIT
+        elif work is None:
+            return None
+        elif item.op is LoopOp.CODA:
+            op = ScheduleOp.CODA_SUBMIT
+        elif self.options.scheduler_enable_full_core and is_full(
+            item.token_count, 1, self.max_num_scheduled_tokens, self.max_num_seqs
+        ):
+            op = ScheduleOp.SAME_DEPTH_CORE_FULL
+        else:
+            op = ScheduleOp.CORE_BEST_EFFORT
+        self._last_selected_op = op
+        return [(state, self._make_span(state.request, work, item.op))], item.op
+
+    def _retry_blocked_entries(
+        self, failed: Iterable[ReadyWork]
+    ) -> tuple[ScheduledSpans, LoopOp | None]:
         # A smaller legal entry can make progress under page pressure. Evict
         # only for running requests, after all non-preempting choices failed.
-        blocked = sorted(failed.values(), key=ReadyWork.request_sort_key)
+        blocked = sorted(failed, key=ReadyWork.request_sort_key)
         minimum = ((i, 1, False) for i in blocked if i.prefill and i.token_count > 1)
         reclaim = (
             (i, i.token_count, True)

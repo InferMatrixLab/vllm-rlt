@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from weakref import ref
 
 import pytest
 import torch
@@ -16,7 +17,7 @@ def test_full_op_graphs_refresh_shared_metadata_once(monkeypatch):
     class Metadata:
         seq_lens: torch.Tensor
 
-    monkeypatch.setattr(loop_graph, "_metadata_fields", lambda md: {"seq_lens": md.seq_lens})
+    monkeypatch.setattr(loop_graph, "_metadata_fields", lambda md: (("seq_lens", md.seq_lens),))
     dummy = Metadata(torch.zeros(2, dtype=torch.int32))
     buffers = loop_graph._FullGraphMetadata({"a": dummy, "b": dummy})
     live = Metadata(torch.tensor([11, 22], dtype=torch.int32))
@@ -48,7 +49,7 @@ def test_full_graph_checks_borrowed_metadata_before_staging_temporaries(monkeypa
     monkeypatch.setattr(
         loop_graph,
         "_metadata_fields",
-        lambda md: {"seq_lens": md.seq_lens, "temporary": md.temporary},
+        lambda md: (("seq_lens", md.seq_lens), ("temporary", md.temporary)),
     )
     owner = torch.zeros(4, dtype=torch.int32)
     dummy = Metadata(owner[:2], torch.zeros(2))
@@ -522,3 +523,78 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     assert shared.block_table is next_group.block_table_tensor
     assert separate.seq_idx is not shared.seq_idx
     assert second.build(0, next_group).seq_idx is not shared.seq_idx
+
+
+def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
+
+    from vllm_rlt.worker import cuda_graph as loop_graph
+
+    class CudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    def cuda_tensor(*shape, dtype=torch.int32):
+        return torch.empty(shape, dtype=dtype).as_subclass(CudaTensor)
+
+    attention = Inkling2AttentionMetadata(
+        num_actual_tokens=2,
+        max_query_len=1,
+        query_start_loc=cuda_tensor(3),
+        max_seq_len=16,
+        seq_lens=cuda_tensor(2),
+        block_table=cuda_tensor(2, 6)[:, ::2],
+        slot_mapping=cuda_tensor(2, dtype=torch.int64),
+    )
+    conv = InklingSconvMetadata(
+        attention.block_table, attention.slot_mapping, cuda_tensor(2), cuda_tensor(2)
+    )
+    fields_calls = []
+    original = loop_graph.fields
+
+    def track_fields(cls):
+        fields_calls.append(cls)
+        return original(cls)
+
+    loop_graph._metadata_field_names.cache_clear()
+    monkeypatch.setattr(loop_graph, "fields", track_fields)
+    layers = {"conv": conv, "attn": attention, "conv_alias": conv}
+    layout = loop_graph._metadata_layout(layers)
+    assert [kind for kind, _ in layout] == [InklingSconvMetadata, Inkling2AttentionMetadata]
+    assert [name for name, _ in layout[0][1]] == [
+        "block_table",
+        "slot_mapping",
+        "seq_idx",
+        "query_start",
+    ]
+    assert [name for name, _ in layout[1][1]] == [
+        "query_start_loc",
+        "seq_lens",
+        "block_table",
+        "slot_mapping",
+    ]
+    assert dict(layout[1][1])["block_table"] == ((2, 3), (6, 2), torch.int32)
+
+    attention.scheduler_metadata = torch.empty(2, 2)
+    assert loop_graph._metadata_layout(layers) == layout
+    attention.scheduler_metadata = cuda_tensor(2, 4, dtype=torch.int64)[:, ::2]
+    changed = loop_graph._metadata_layout(layers)
+    assert changed[1][1][-1] == ("scheduler_metadata", ((2, 2), (4, 2), torch.int64))
+    second = replace(attention, scheduler_metadata=cuda_tensor(1, 2))
+    changed_aliases = loop_graph._metadata_layout(
+        {"attn": attention, "other": second, "conv": conv}
+    )
+    assert [kind for kind, _ in changed_aliases] == [
+        Inkling2AttentionMetadata,
+        Inkling2AttentionMetadata,
+        InklingSconvMetadata,
+    ]
+    assert changed_aliases[1][1][-1] == ("scheduler_metadata", ((1, 2), (2, 1), torch.int32))
+    assert fields_calls == [InklingSconvMetadata, Inkling2AttentionMetadata]
+    original_attention = ref(attention)
+    ephemeral_tensor = ref(attention.scheduler_metadata)
+    del attention, layers
+    assert original_attention() is None and ephemeral_tensor() is None

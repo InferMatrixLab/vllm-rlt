@@ -157,6 +157,8 @@ class SingleLogitInputBuilder:
         self.logit_counts = torch.arange(size + 1, device=device, dtype=torch.int32)
         self.local_pos = torch.zeros(size, device=device, dtype=torch.int32)
         self.cpu_counts = np.arange(size + 1, dtype=np.int32)
+        self._decode_pack: tuple[tuple[int, np.dtype, bytes], np.ndarray, torch.Tensor] | None
+        self._decode_pack = None
 
     def prepare(
         self,
@@ -177,23 +179,44 @@ class SingleLogitInputBuilder:
         buf = self.buffers
         req = self.requests
 
-        cpu_offsets = np.empty(buf.max_num_reqs + 1, dtype=np.int32)
-        cpu_offsets[0] = 0
-        np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
-        cpu_offsets[num_reqs + 1 :] = num_tokens
-        pack = np.empty(
-            (2 + int(positions is not None) + int(draft_inputs is not None), buf.max_num_reqs + 1),
-            dtype=np.int64,
-        )
-        pack[0, :num_reqs] = mapping
-        pack[0, num_reqs:] = 0
-        pack[1] = cpu_offsets
-        if positions is not None:
-            pack[2, :num_reqs] = positions
-        if draft_inputs is not None:
-            draft_tokens, draft_columns = draft_inputs
-            pack[-1, :num_reqs] = draft_columns
-        staged = async_tensor_h2d(pack, device=buf.device)
+        decode_key = None
+        if (
+            positions is None
+            and draft_inputs is None
+            and not state.has_prefill
+            and num_tokens == num_reqs
+        ):
+            # Scheduled rows are positive. Unit query lengths fix the offsets,
+            # and the kernel reads current computed positions by slot.
+            decode_key = (num_reqs, mapping.dtype, mapping.tobytes())
+        cached = self._decode_pack
+        if decode_key is not None and cached is not None and decode_key == cached[0]:
+            _, cpu_offsets, staged = cached
+        else:
+            # Cache only adjacent eligible builds. Replace the allocation on a
+            # miss so any older InputBatch can keep using its original views.
+            self._decode_pack = None
+            cpu_offsets = np.empty(buf.max_num_reqs + 1, dtype=np.int32)
+            cpu_offsets[0] = 0
+            np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
+            cpu_offsets[num_reqs + 1 :] = num_tokens
+            pack = np.empty(
+                (
+                    2 + int(positions is not None) + int(draft_inputs is not None),
+                    buf.max_num_reqs + 1,
+                ),
+                dtype=np.int64,
+            )
+            pack[0, :num_reqs] = mapping
+            pack[0, num_reqs:] = 0
+            pack[1] = cpu_offsets
+            if positions is not None:
+                pack[2, :num_reqs] = positions
+            if draft_inputs is not None:
+                pack[-1, :num_reqs] = draft_inputs[1]
+            staged = async_tensor_h2d(pack, device=buf.device)
+            if decode_key is not None:
+                self._decode_pack = (decode_key, cpu_offsets, staged)
         indices, offsets = staged[0], staged[1]
         token_tile = 256
         max_length = max(int(counts.max()), padded - num_tokens)
@@ -217,7 +240,7 @@ class SingleLogitInputBuilder:
             req.prefill_len.gpu,
             req.all_token_ids.gpu,
             req.last_sampled_tokens,
-            req.last_sampled_tokens if draft_inputs is None else draft_tokens,
+            req.last_sampled_tokens if draft_inputs is None else draft_inputs[0],
             indices if draft_inputs is None else staged[-1],
             req.next_prefill_tokens,
             buf.input_ids,
@@ -243,7 +266,7 @@ class SingleLogitInputBuilder:
             tables.slot_mappings.shape[1] if groups else 0,
             PAD_SLOT_ID,
             positions is not None,
-            0 if draft_inputs is None else draft_tokens.stride(0),
+            0 if draft_inputs is None else draft_inputs[0].stride(0),
         )
 
         computed = req.num_computed_tokens_np[mapping] if positions is None else positions

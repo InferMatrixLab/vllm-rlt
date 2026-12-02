@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass, fields, replace
+from functools import cache
 from typing import Any, Protocol
 
 import torch
@@ -115,12 +116,16 @@ def _persistent_metadata_storage(runner, capture):
     } | capture.persistent_metadata_storage()
 
 
+@cache
+def _metadata_field_names(metadata_type):
+    return tuple(field.name for field in fields(metadata_type))
+
+
 def _metadata_fields(metadata):
-    return {
-        field.name: tensor
-        for field in fields(metadata)
-        if isinstance(tensor := getattr(metadata, field.name), torch.Tensor) and tensor.is_cuda
-    }
+    for name in _metadata_field_names(type(metadata)):
+        tensor = getattr(metadata, name)
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            yield name, tensor
 
 
 def _metadata_layout(metadata):
@@ -129,10 +134,7 @@ def _metadata_layout(metadata):
         if id(value) not in layout:
             layout[id(value)] = (
                 type(value),
-                tuple(
-                    (name, _tensor_layout(tensor))
-                    for name, tensor in _metadata_fields(value).items()
-                ),
+                tuple((name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)),
             )
     return tuple(layout.values())
 
@@ -149,7 +151,7 @@ class _FullGraphMetadata:
             if id(value) not in by_source:
                 buffers = {}
                 borrowed = {}
-                for name, tensor in _metadata_fields(value).items():
+                for name, tensor in _metadata_fields(value):
                     if tensor.untyped_storage().data_ptr() in persistent_storage:
                         borrowed[name] = tensor
                     else:
@@ -572,24 +574,27 @@ class LoopCudaGraphManager:
             self._capture_metadata = None
             self._capture_inputs = None
 
-    def run(self, variant, step, function, *inputs, stack_input_blocks, stack_output_blocks):
-        context = get_forward_context()
-        metadata = context.attn_metadata
-        prepared = step.prepared_batch
+    def mode_for(self, step):
         uniform_decode = step.is_uniform_decode
         if uniform_decode is None:
             uniform_decode = all(
                 not span.prefill and span.token_count == 1 for span in step.ordered_spans
             )
+        if uniform_decode:
+            return self.mode.decode_mode()
+        mode = self.mode.mixed_mode()
+        # Prefill attention plans use live host sequence lengths.
+        return CUDAGraphMode.NONE if mode is CUDAGraphMode.FULL else mode
+
+    def run(self, variant, step, function, *inputs, mode, stack_input_blocks, stack_output_blocks):
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        prepared = step.prepared_batch
         tokens = step.num_tokens_after_padding or (
             prepared.input_batch.num_tokens
             if prepared is not None
             else sum(span.token_count for span in step.ordered_spans)
         )
-        mode = self.mode.decode_mode() if uniform_decode else self.mode.mixed_mode()
-        if mode is CUDAGraphMode.FULL and not uniform_decode:
-            # Prefill attention plans use live host sequence lengths.
-            mode = CUDAGraphMode.NONE
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return function(*inputs)
 

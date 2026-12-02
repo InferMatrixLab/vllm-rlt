@@ -95,12 +95,13 @@ def commit_reservation(
     request = state.request
     request.num_computed_tokens += hit_count
     request.status = RequestStatus.RUNNING
-    new_blocks = blocks.get_block_ids()
-    if state.new_block_ids is not None:
-        new_blocks = tuple(
-            old + new for old, new in zip(state.new_block_ids, new_blocks, strict=True)
-        )
-    state.new_block_ids = new_blocks
+    new_blocks = blocks.get_block_ids(allow_none=True)
+    if new_blocks is not None:
+        if state.new_block_ids is not None:
+            new_blocks = tuple(
+                old + new for old, new in zip(state.new_block_ids, new_blocks, strict=True)
+            )
+        state.new_block_ids = new_blocks
     state.spans[work.token_start] = work
     state.ready_since_dispatch = None
     state.next_chunk_id += 1
