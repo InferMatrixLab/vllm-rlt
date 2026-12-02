@@ -811,8 +811,16 @@ class LoopScheduler(SchedulerInterface):
             draft_coda=work.draft_coda,
             input_token=work.input_token,
             chunk_id=work.chunk_id,
+            # Another fragment can advance this request's device cursor before
+            # an earlier CORE pass resumes, even at the host's committed position.
             explicit_position=block is not None
-            or (work.prefill and work.token_start != request.num_computed_tokens),
+            or (
+                work.prefill
+                and (
+                    work.token_count < request.num_prompt_tokens
+                    or work.token_start != request.num_computed_tokens
+                )
+            ),
             block_start=block.token_start if block is not None else None,
         )
 
