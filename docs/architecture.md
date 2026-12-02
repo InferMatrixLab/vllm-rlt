@@ -26,11 +26,7 @@ using the vLLM serve parser and frontend.
 
 ## Runtime Architecture
 
-<p align="center">
-  <a href="assets/rlt-runtime-architecture.svg">
-    <img src="assets/rlt-runtime-architecture.svg" alt="EngineCore connects RLT scheduling and vLLM's GPU executor. The scheduler manages physical KV blocks through vLLM, while the loop runner and model adapters use the worker block table to access GPU KV buffers." width="960">
-  </a>
-</p>
+[![Runtime architecture with EngineCore, loop scheduling, GPU execution, and KV ownership.](./assets/rlt-runtime-architecture.svg)](./assets/rlt-runtime-architecture.svg)
 
 Blue denotes RLT extensions and gray denotes reused vLLM components.
 The scheduler builds a `LoopSchedulerOutput` with the operation, ordered

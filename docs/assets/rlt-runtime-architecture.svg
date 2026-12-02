@@ -122,7 +122,7 @@
     <text class="edge-label" x="793" y="558">Loop forward</text>
     <rect class="extension" x="574" y="567" width="412" height="56" rx="9"/>
     <text class="title" x="780" y="591" text-anchor="middle">Model Adapters</text>
-    <text class="detail" x="780" y="611" text-anchor="middle">Inkling-2 Mini and Ouro</text>
+    <text class="detail" x="780" y="611" text-anchor="middle">Loop execution and model state</text>
 
     <path class="rail" d="M780 623V649H671V675" marker-end="url(#arrow)"/>
     <path class="rail" d="M780 649H889V675" marker-end="url(#arrow)"/>
