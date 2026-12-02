@@ -294,7 +294,8 @@ class LoopModelRunner(GPUModelRunner):
                 and self.ubatch_runner is None
                 and not getattr(self.model, "rlt_core_samples", False)
             ):
-                # The Inkling model state signals after enqueuing the input readers.
+                # Inkling signals after enqueuing the UVA readers. Each CORE
+                # depth then reads device positions and attention buffers.
                 step.release_uva_inputs = self._record_uva_completion
         return super().execute_model(scheduler_output, *args, **kwargs)
 
@@ -313,7 +314,12 @@ class LoopModelRunner(GPUModelRunner):
         if not getattr(self.model, "rlt_loop_ops", False):
             raise RuntimeError("the rlt worker loaded a model without the loop plugin adapter")
         if self._trace_steps:
-            logger.info("rlt step %s %s", op.value, scheduler_output.spans)
+            chain = (
+                f" core_end_depth={scheduler_output.core_end_depth}"
+                if scheduler_output.core_end_depth is not None
+                else ""
+            )
+            logger.info("rlt step %s %s%s", op.value, scheduler_output.spans, chain)
         if self._pending_loop_output is not None:
             raise RuntimeError("a loop completion is still waiting to be collected")
 
@@ -377,15 +383,20 @@ class LoopModelRunner(GPUModelRunner):
             merge_block_l1=merge_block_l1,
             merge_core=merge_core,
         )
-        # Worker request/block deltas apply once even when several groups execute.
+        end_depth = scheduler_output.core_end_depth if op is LoopOp.CORE else None
+        split_chain = end_depth is not None and (
+            len(groups) != 1 or compact_core or not getattr(self.model, "rlt_chained_core", False)
+        )
+        forwards = self._expand_chain(scheduler_output, groups) if split_chain else groups.items()
+        # Worker request/block deltas apply once across forwards in a dispatch.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
-        for index, (key, spans) in enumerate(groups.items()):
+        for index, (key, spans) in enumerate(forwards):
             group_output = (
                 scheduler_output
-                if len(groups) == 1
+                if len(groups) == 1 and not split_chain
                 else self._build_group_scheduler_output(scheduler_output, spans, first=index == 0)
             )
             step = LoopExecution(
@@ -395,6 +406,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._draft_states,
                 self._loop_cudagraph_manager,
             )
+            step.core_end_depth = group_output.core_end_depth
             step.explicit_positions = (
                 mixed_prefill
                 or (compact_core and mixed_decode)
@@ -520,6 +532,22 @@ class LoopModelRunner(GPUModelRunner):
         return groups
 
     @staticmethod
+    def _expand_chain(
+        output: LoopSchedulerOutput, groups: dict[ExecutionGroupKey, list[LoopSpan]]
+    ) -> Iterator[tuple[ExecutionGroupKey, list[LoopSpan]]]:
+        end_depth = output.core_end_depth
+        assert end_depth is not None
+        for depth in range(output.spans[0].depth, end_depth + 1):
+            for key, spans in groups.items():
+                yield (
+                    key,
+                    [
+                        replace(span, depth=depth, last_core=depth == end_depth and span.last_core)
+                        for span in spans
+                    ],
+                )
+
+    @staticmethod
     def _build_group_scheduler_output(
         scheduler_output: LoopSchedulerOutput, spans: list[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
@@ -530,6 +558,7 @@ class LoopModelRunner(GPUModelRunner):
         return replace(
             scheduler_output,
             spans=tuple(spans),
+            core_end_depth=None,
             num_scheduled_tokens=dict(counts),
             total_num_scheduled_tokens=sum(span.token_count for span in spans),
             scheduled_new_reqs=scheduler_output.scheduled_new_reqs if first else [],
@@ -537,6 +566,8 @@ class LoopModelRunner(GPUModelRunner):
                 scheduler_output.scheduled_cached_reqs if first else CachedRequestData.make_empty()
             ),
             finished_req_ids=scheduler_output.finished_req_ids if first else set(),
+            preempted_req_ids=scheduler_output.preempted_req_ids if first else None,
+            free_encoder_mm_hashes=scheduler_output.free_encoder_mm_hashes if first else [],
             new_block_ids_to_zero=(scheduler_output.new_block_ids_to_zero if first else None),
             kv_cache_block_copies=(scheduler_output.kv_cache_block_copies if first else None),
         )

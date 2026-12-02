@@ -290,14 +290,13 @@ def test_next_core_batch_can_use_newly_ready_rows(scheduler_factory, async_sched
 
     newcomer.next_op = LoopOp.CORE
     plan = scheduler.schedule()
-    assert plan.op is LoopOp.CORE
+    assert plan.op is LoopOp.CORE and plan.core_end_depth is None
     assert {(span.request_id, span.depth) for span in plan.spans} == {("c", 2), ("d", 0)}
     complete(scheduler, plan)
-    for depth in (1, 2):
-        plan = scheduler.schedule()
-        assert plan.op is LoopOp.CORE
-        assert [(span.request_id, span.depth) for span in plan.spans] == [("d", depth)]
-        complete(scheduler, plan)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.CORE and plan.core_end_depth == 2
+    assert [(span.request_id, span.depth) for span in plan.spans] == [("d", 1)]
+    complete(scheduler, plan)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CODA
     assert set(plan.num_scheduled_tokens) == set("abcd")

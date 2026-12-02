@@ -1,7 +1,8 @@
 import pytest
 
-from tests.plugin._scheduler_helpers import complete, request
+from tests.plugin._scheduler_helpers import CORE, complete, dispatch, request, seed
 from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
 def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(scheduler_factory):
@@ -132,3 +133,37 @@ def test_final_op_preserves_generation_logprobs(scheduler_factory, grouped):
     assert result.new_token_ids == [42]
     assert result.new_logprobs is not None
     assert result.new_logprobs.logprobs.tolist() == [[-0.5]]
+
+
+@pytest.mark.parametrize(
+    "async_scheduling,coda_in_flight", ((False, False), (True, False), (True, True))
+)
+def test_abort_waits_for_chained_core_before_releasing_kv(
+    batch_scheduler_factory, async_scheduling, coda_in_flight
+):
+    from vllm.v1.request import RequestStatus
+
+    s = batch_scheduler_factory(async_scheduling=async_scheduling)
+    pool = s._kv_cache_manager.block_pool
+    initial_free = pool.get_num_free_blocks()
+    state = seed(s, "decode", CORE, decode=True, loops=3, max_tokens=2)
+    chain = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert chain.core_end_depth == 2 and state.num_in_flight_spans == 1
+    coda = dispatch(s, Op.CODA_SUBMIT) if coda_in_flight else None
+
+    allocated_free = pool.get_num_free_blocks()
+    assert allocated_free < initial_free
+    assert s.finish_requests("decode", RequestStatus.FINISHED_ABORTED) == [state.request]
+    assert s.has_request("decode") and pool.get_num_free_blocks() == allocated_free
+    assert not dispatch(s, None).finished_req_ids
+    assert not complete(s, chain)
+    if coda is not None:
+        assert s.has_request("decode") and state.num_in_flight_spans == 1
+        assert pool.get_num_free_blocks() == allocated_free
+        assert not complete(s, coda)
+
+    assert (
+        state.num_in_flight_spans == 0 and not s._request_states and not s._submissions_by_output_id
+    )
+    assert pool.get_num_free_blocks() == initial_free
+    assert dispatch(s, None).finished_req_ids == {"decode"}

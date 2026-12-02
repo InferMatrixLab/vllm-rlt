@@ -34,6 +34,7 @@ def scheduler_factory():
         policy="fcfs",
         split_prefill_coda=False,
         decode_graph_sizes=(),
+        data_parallel_size=1,
         max_num_seqs=4,
         max_num_batched_tokens=16,
         max_model_len=64,
@@ -62,6 +63,7 @@ def scheduler_factory():
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
+                data_parallel_size=data_parallel_size,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
                 use_ubatching=False,
