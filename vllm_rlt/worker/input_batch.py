@@ -550,9 +550,18 @@ class LoopInputBuilder:
             uniform_token_count=None,
             max_query_len=None,
         )
-        return self._get_single_logit_builder(runner).prepare(
+        inputs = self._get_single_logit_builder(runner).prepare(
             scheduler_output, batch_req_state, batch_desc, positions=step.core_row_positions
         )
+        if step.packed_core and step.decode_slot_capacity:
+            rows = tuple(
+                (span.request_id, int(slot), span.token_start, 1, False)
+                for span, slot in zip(
+                    step.ordered_spans, batch_req_state.idx_mapping_np, strict=True
+                )
+            )
+            step.prepared_batch = PreparedBatch(rows, batch_desc, inputs, keep_model_state=False)
+        return inputs
 
     @staticmethod
     def _order_core_variants(step: LoopExecution, batch_req_state: BatchReqState) -> BatchReqState:

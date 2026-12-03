@@ -179,7 +179,8 @@ def test_cross_depth_core_keeps_one_logical_receipt(
     assert runner.sample_tokens(None).req_ids == expected_req_ids
 
 
-def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch):
+@pytest.mark.parametrize("prefill", (False, True), ids=("decode", "mixed-prefill-decode"))
+def test_same_depth_terminal_and_continuing_rows_share_one_core(monkeypatch, prefill):
     pytest.importorskip("vllm")
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import loop_execution
@@ -195,13 +196,14 @@ def test_same_depth_prefill_decode_stays_in_one_direct_core(monkeypatch):
     monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: True)
     spans = (
         LoopSpan("decode", 24, 1, 1, last_core=True),
-        LoopSpan("prompt", 0, 8, 1, prefill=True),
+        LoopSpan("continue", 0, 8 if prefill else 1, 1, prefill=prefill),
     )
     submitted = []
 
     def submit(output):
         step = loop_execution.get()
         assert step.merged_core and not step.compact_core
+        assert step.decode_slot_capacity == (0 if prefill else runner.max_num_reqs)
         submitted.append(output.spans)
 
     monkeypatch.setattr(runner, "_submit_forward", submit)

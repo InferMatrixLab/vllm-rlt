@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
@@ -446,10 +446,9 @@ def _execute_packed_core(
     positions: torch.Tensor,
     tau: torch.Tensor | None,
 ) -> torch.Tensor:
-    states = [
-        cast("_InklingState", step.states_by_request[span.request_id].pop(span.token_start))
-        for span in step.ordered_spans
-    ]
+    pool = adapter._get_decode_state_pool(step)
+    # The packed inputs are copied before any of the request slots are written.
+    states = adapter._pop_core_states(step, step.ordered_spans, copy_slots=pool is None)
     first = states[0]
     live = sum(span.token_count for span in step.ordered_spans)
     stack = first.stack.new_empty((first.stack.shape[0], live, first.stack.shape[2]))
@@ -485,6 +484,9 @@ def _execute_packed_core(
         rows[len(later_rows) :],
     )
     _run_compact_core_layers(adapter.model, step, positions, execution)
+    if pool is not None:
+        adapter._store_packed_decode(step, pool, states, execution)
+        return stack[execution.num_blocks]
 
     offset = 0
     for span, state in zip(step.ordered_spans, states, strict=True):
@@ -517,10 +519,7 @@ def execute_compact_core(
         return _execute_packed_core(adapter, step, positions, tau)
     groups = step.core_groups
     for group in groups:
-        states = [
-            cast("_InklingState", step.states_by_request[span.request_id].pop(span.token_start))
-            for span in group.spans
-        ]
+        states = adapter._pop_core_states(step, group.spans)
         group.state = type(states[0]).concatenate(states)
     stack = torch.cat([group.state.stack for group in groups], dim=1)
     execution = _CompactCoreExecution(groups, positions, tau, stack, groups[0].state.num_blocks)

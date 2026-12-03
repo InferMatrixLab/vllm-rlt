@@ -75,6 +75,7 @@ class LoopExecution:
     core_row_positions: NDArray[np.int32] | None = field(init=False, default=None)
     core_groups: tuple[CompactCoreGroup, ...] = field(init=False, default=())
     packed_core_metadata: tuple = field(init=False, default=())
+    decode_slot_capacity: int = field(init=False, default=0)
     # Span order follows the physical InputBatch layout.
     ordered_spans: tuple[LoopSpan, ...] = field(init=False, default=())
     exit_depths: dict[str, int] = field(init=False, default_factory=dict)

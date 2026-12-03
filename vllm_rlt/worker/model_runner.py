@@ -18,6 +18,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 from vllm.v1.worker.gpu import buffer_utils
@@ -345,12 +346,25 @@ class LoopModelRunner(GPUModelRunner):
             and not any(span.block_start is not None for span in scheduler_output.spans)
             and self._supports_input_layout(scheduler_output.spans)
         )
-        merge_core = (
-            op is LoopOp.CORE
-            and contains_prefill
-            and self._prefill_pipeline
+        ordinary_decode = (
+            self._prefill_pipeline
             and partition_core
+            and not contains_prefill
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and all(
+                span.token_count == 1 and not span.check_exit and span.block_start is None
+                for span in scheduler_output.spans
+            )
             and self._supports_input_layout(scheduler_output.spans)
+        )
+        merge_core = op is LoopOp.CORE and (
+            (ordinary_decode and not mixed_depth)
+            or (
+                contains_prefill
+                and self._prefill_pipeline
+                and partition_core
+                and self._supports_input_layout(scheduler_output.spans)
+            )
         )
         if merge_core and mixed_prefill:
             # The same request can appear at several depths with different
@@ -409,6 +423,8 @@ class LoopModelRunner(GPUModelRunner):
                 and merge_core
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
+            if ordinary_decode:
+                step.decode_slot_capacity = self.max_num_reqs
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
@@ -612,7 +628,26 @@ class LoopModelRunner(GPUModelRunner):
         output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )
-        return output, mask_draft_samples(loop_execution.get(), num_sampled), num_rejected
+        step = loop_execution.get()
+        if (
+            step is not None
+            and step.op is LoopOp.CORE
+            and getattr(self.model, "rlt_core_samples", False)
+        ):
+            # A prefill chunk on its last loop can advance without emitting a token.
+            pending = [
+                i
+                for i, span in enumerate(step.ordered_spans)
+                if not span.last_core
+                and not span.sample
+                and span.request_id not in step.exit_depths
+            ]
+            if pending:
+                rows = async_tensor_h2d(pending, device=num_sampled.device, dtype=torch.long)
+                step.uncommitted_row_ids = rows
+                num_sampled = num_sampled.clone()
+                num_sampled.index_fill_(0, rows, 0)
+        return output, mask_draft_samples(step, num_sampled), num_rejected
 
     def postprocess_sampled(
         self,
