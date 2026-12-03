@@ -80,7 +80,7 @@ def mask_draft_samples(step: LoopExecution | None, num_sampled: torch.Tensor) ->
         and any(span.draft_coda for span in step.ordered_spans)
     ):
         rows = [i for i, span in enumerate(step.ordered_spans) if span.draft_coda]
-        row_ids = torch.as_tensor(rows, device=num_sampled.device)
+        row_ids = async_tensor_h2d(rows, device=num_sampled.device, dtype=torch.long)
         step.uncommitted_row_ids = row_ids
         num_sampled = num_sampled.clone()
         num_sampled.index_fill_(0, row_ids, 0)
