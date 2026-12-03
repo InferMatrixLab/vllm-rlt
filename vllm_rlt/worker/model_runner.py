@@ -14,6 +14,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.core.sched.output import CachedRequestData, GrammarOutput, SchedulerOutput
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsLists, ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -544,7 +545,23 @@ class LoopModelRunner(GPUModelRunner):
         output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )
-        return output, mask_draft_samples(loop_execution.get(), num_sampled), num_rejected
+        step = loop_execution.get()
+        if (
+            step is not None
+            and step.op is LoopOp.CORE
+            and getattr(self.model, "rlt_core_samples", False)
+        ):
+            pending = [
+                i
+                for i, span in enumerate(step.ordered_spans)
+                if not span.sample and span.request_id not in step.exit_depths
+            ]
+            if pending:
+                rows = async_tensor_h2d(pending, device=num_sampled.device, dtype=torch.long)
+                step.uncommitted_row_ids = rows
+                num_sampled = num_sampled.clone()
+                num_sampled.index_fill_(0, rows, 0)
+        return output, mask_draft_samples(step, num_sampled), num_rejected
 
     def postprocess_sampled(
         self,
