@@ -83,7 +83,6 @@ def test_staggered_spec4_c16_verifies_as_one_cohort(batch_scheduler_factory):
         4,
         4,
         enable_caching=False,
-        collect_stats=False,
     )
     requests = [request(str(index), prompt=[1] * 128, max_tokens=64) for index in range(16)]
     for index, req in enumerate(requests):

@@ -122,3 +122,25 @@ def test_aging_coda_shares_spare_slots_without_splitting_a_reserved_prompt(batch
     step = dispatch(s, Op.AGING_SUBMIT)
     assert step.num_scheduled_tokens == {"aged": 2, "decode": 1}
     assert next(iter(other.spans.values())).token_count == 6
+
+
+@pytest.mark.parametrize("aging", (None, 4), ids=("default16", "explicit4"))
+@pytest.mark.parametrize("overdue", (False, True))
+def test_single_core_preserves_full_and_aging_selection(
+    batch_scheduler_factory, monkeypatch, aging, overdue
+):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    settings = {} if aging is None else {"scheduler_aging_steps": aging}
+    s = batch_scheduler_factory(slots=1, runtime_overrides=settings)
+    state = seed(s, "decode", CORE, decode=True)
+    next(iter(state.spans.values())).ready_since_dispatch = 0
+    s._num_dispatches = (16 if aging is None else aging) - int(not overdue)
+    if not overdue:
+
+        def unexpected_builder(*args):
+            pytest.fail("a sole non-overdue CORE should bypass batch construction")
+
+        monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
+    op = Op.AGING_SUBMIT if overdue else Op.SAME_DEPTH_CORE_FULL
+    assert dispatch(s, op).num_scheduled_tokens == {"decode": 1}

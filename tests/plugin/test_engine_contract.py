@@ -82,7 +82,7 @@ def test_engine_core_accepts_loop_steps_without_sampled_tokens(async_scheduling)
         observability_config=SimpleNamespace(enable_logging_iteration_details=False),
         gpu_iteration_timing=False,
     )
-    core.collect_stats = False
+    core.collect_stats = core.log_stats = False
     core.num_executed_steps = 0
     core.prefill_schedule_interval = 1
     core.is_mm_encoder_only = False

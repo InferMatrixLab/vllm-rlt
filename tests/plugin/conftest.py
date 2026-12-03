@@ -1,6 +1,7 @@
-"""Fixtures shared by the plugin scheduler tests."""
+"""Fixtures shared by plugin tests."""
 
 from dataclasses import replace
+from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -12,7 +13,7 @@ import torch
 def scheduler_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     from vllm_rlt.config import LoopRuntimeConfig
@@ -35,12 +36,16 @@ def scheduler_factory():
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
+        max_model_len=64,
+        num_kv_blocks=64,
         additional_config=None,
         runtime_overrides=None,
+        sliding_window=None,
+        num_loops=3,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
-            num_loop_passes=3,
+            num_loop_passes=num_loops,
             loop_config={"is_varloop": True},
             loop_share_cache=shared_kv,
         )
@@ -54,7 +59,7 @@ def scheduler_factory():
                 policy=policy,
                 long_prefill_token_threshold=long_prefill_token_threshold,
             ),
-            model_config=SimpleNamespace(hf_text_config=text, max_model_len=64),
+            model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -78,7 +83,17 @@ def scheduler_factory():
             },
         )
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        group = KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+        if sliding_window is not None:
+            groups.append(
+                KVCacheGroup.from_layers(
+                    {
+                        "window": SlidingWindowManager.layer_config(
+                            spec, sliding_window=sliding_window
+                        )
+                    }
+                )
+            )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
@@ -91,7 +106,7 @@ def scheduler_factory():
             LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
         )
         with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
-            return scheduler_cls(config, KVCacheConfig(64, [], [group]), None, 4, 4)
+            return scheduler_cls(config, KVCacheConfig(num_kv_blocks, [], groups), None, 4, 4)
 
     return make
 
@@ -102,3 +117,16 @@ def batch_scheduler_factory(scheduler_factory):
         return scheduler_factory(max_num_seqs=slots, max_num_batched_tokens=tokens, **kwargs)
 
     return make
+
+
+@pytest.fixture(scope="session", autouse=True)
+def inkling_cpu_imports():
+    with pytest.MonkeyPatch.context() as patch:
+        if find_spec("vllm") is not None:
+            from vllm.triton_utils import HAS_TRITON, gl, gluon, triton
+
+            if not HAS_TRITON and not hasattr(gl, "nvidia"):
+                # Pinned Inkling resolves these symbols at import in CPU graph tests.
+                patch.setattr(gl, "nvidia", SimpleNamespace(blackwell=object()), raising=False)
+                patch.setattr(gluon, "jit", triton.jit, raising=False)
+        yield

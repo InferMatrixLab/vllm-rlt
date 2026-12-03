@@ -1,5 +1,7 @@
 """Operation-driven scheduler regressions with real KV reservations."""
 
+import pytest
+
 from tests.plugin._scheduler_helpers import (
     CODA,
     CORE,
@@ -13,13 +15,14 @@ from tests.plugin._scheduler_helpers import (
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
+@pytest.mark.parametrize("chunk", [2, 4], ids=["reuse-page", "grow-table"])
 def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(
-    batch_scheduler_factory, monkeypatch
+    batch_scheduler_factory, monkeypatch, chunk
 ):
-    s = batch_scheduler_factory(tokens=16, long_prefill_token_threshold=4)
+    s = batch_scheduler_factory(tokens=16, long_prefill_token_threshold=chunk)
     # The second chunk cannot enter CORE[0] before the first chunk completes CORE[0].
-    state = seed(s, "live", CORE, 4, prompt=[1] * 8)
-    blocked = seed(s, "witness", PRE, 4)
+    state = seed(s, "live", CORE, chunk, prompt=[1] * (2 * chunk))
+    blocked = seed(s, "witness", PRE, chunk)
     original = next(iter(state.spans.values()))
     initial_blocks = s._kv_cache_manager.get_block_ids("live")
     initial_free = s._kv_cache_manager.block_pool.get_num_free_blocks()
@@ -34,8 +37,8 @@ def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(
 
     monkeypatch.setattr(s._kv_cache_manager, "allocate_slots", fail_witness)
     plan = dispatch(s, Op.CORE_BEST_EFFORT)
-    assert attempts == ["live", "witness"]
-    assert plan.num_scheduled_tokens == {"live": 4}
+    assert attempts == (["witness"] if chunk == 2 else ["live", "witness"])
+    assert plan.num_scheduled_tokens == {"live": chunk}
     assert list(state.spans.values()) == [original] and state.next_chunk_id == 1
     assert s._kv_cache_manager.get_block_ids("live") == initial_blocks
     assert not blocked.spans and blocked.next_chunk_id == 0
@@ -85,25 +88,31 @@ def test_c16_all_kv_blocked_or_alternate_same_stage_entry(batch_scheduler_factor
     assert s._request_states["large"].ready_since_dispatch == 0
 
 
-def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_factory):
+@pytest.mark.parametrize("rows", [3, 4], ids=["reuse-page", "preempt-for-page"])
+def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_factory, rows):
     from vllm.v1.request import RequestStatus
 
     s = batch_scheduler_factory(tokens=8, slots=2)
     pool = s._kv_cache_manager.block_pool
     initial_free = pool.get_num_free_blocks()
     for name in ("a", "b"):
-        seed(s, name, CODA, 4, depth=2, max_tokens=4)
+        seed(s, name, CODA, rows, depth=2, max_tokens=4)
     complete(s, dispatch(s, Op.CODA_SUBMIT))
-    # Both requests are at a page boundary. Pin the rest of the real page
-    # pool, so neither can issue another token until a request releases KV.
+    # With the rest of the real pool pinned, only a decode crossing the page
+    # boundary needs a victim.
     held = pool.get_new_blocks(pool.get_num_free_blocks())
     try:
         step = dispatch(s, Op.PRELUDE_SUBMIT)
-        assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
         victim = s._request_states["b"]
-        assert victim.request.status == RequestStatus.PREEMPTED
-        assert victim.request.num_preemptions == 1 and not victim.spans
-        assert not any(s._kv_cache_manager.get_block_ids("b"))
+        if rows == 4:
+            assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
+            assert victim.request.status == RequestStatus.PREEMPTED
+            assert victim.request.num_preemptions == 1 and not victim.spans
+            assert not any(s._kv_cache_manager.get_block_ids("b"))
+        else:
+            assert step.num_scheduled_tokens == {"a": 1, "b": 1} and not step.finished_req_ids
+            assert victim.request.status == RequestStatus.RUNNING
+            assert victim.request.num_preemptions == 0
         complete(s, step)
         s.finish_requests(None, aborted())
     finally:
@@ -147,3 +156,64 @@ def test_c16_one_available_page_can_advance_a_larger_entry(batch_scheduler_facto
     finally:
         pool.free_blocks(held)
     assert pool.get_num_free_blocks() == free
+
+
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("sliding_window", [None, 6], ids=["full", "hybrid"])
+def test_slot_reuse_matches_upstream_with_prefix_hits_and_window_eviction(
+    scheduler_factory, monkeypatch, prefix, sliding_window
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256) if prefix else None
+    reference = scheduler_factory(prefix=prefix, sliding_window=sliding_window)
+    candidate = scheduler_factory(prefix=prefix, sliding_window=sliding_window)
+    monkeypatch.setattr(reference._kv_cache_manager, "can_reuse_slots", lambda *_: False)
+    allocate = candidate._kv_cache_manager.allocate_slots
+    allocations = []
+
+    def record_allocation(req, count, **kwargs):
+        blocks = allocate(req, count, **kwargs)
+        allocations.append((req.num_computed_tokens, kwargs["num_new_computed_tokens"], blocks))
+        return blocks
+
+    monkeypatch.setattr(candidate._kv_cache_manager, "allocate_slots", record_allocation)
+
+    def kv_state(kv):
+        pool = kv.block_pool
+        return (
+            kv.get_block_ids("a"),
+            tuple((b.ref_cnt, b.block_hash, b.block_hash_num_tokens) for b in pool.blocks),
+            [b.block_id for b in pool.free_block_queue.get_all_free_blocks()],
+            [manager.num_cached_block.copy() for manager in kv.coordinator.single_type_managers],
+        )
+
+    for repeat in (False, True):
+        for scheduler in (reference, candidate):
+            scheduler.add_request(
+                request("a", prompt=list(range(5)), block_hasher=hasher, max_tokens=9)
+            )
+        allocations.clear()
+        while reference.has_request("a"):
+            baseline = reference.schedule()
+            plan = candidate.schedule()
+            assert plan == baseline
+            assert candidate.last_selected_op == reference.last_selected_op
+            assert kv_state(candidate._kv_cache_manager) == kv_state(reference._kv_cache_manager)
+            expected = complete(reference, baseline)
+            actual = complete(candidate, plan)
+            assert [o.outputs for o in actual.values()] == [o.outputs for o in expected.values()]
+            assert kv_state(candidate._kv_cache_manager) == kv_state(reference._kv_cache_manager)
+        assert not candidate.has_request("a")
+        expected_hits = 4 if prefix and repeat else 0
+        expected_allocations = [(0, expected_hits, True), (8, 0, True)]
+        if sliding_window is not None:
+            # The first window eviction falls inside an already allocated page.
+            expected_allocations.append((9, 0, False))
+        expected_allocations.append((12, 0, True))
+        assert [
+            (start, hit, blocks is not candidate._kv_cache_manager.empty_kv_cache_blocks)
+            for start, hit, blocks in allocations
+        ] == expected_allocations

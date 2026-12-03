@@ -46,6 +46,14 @@ class LoopInklingModelState(DefaultModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         self._packed_loop_cache = None
 
+    def _splits_kv_storage_after_capture(self, runner: LoopModelRunner) -> bool:
+        if runner.extensible_kv_cache is None:
+            return False
+        layout = self.vllm_config.cache_config.get_resolved_kv_cache_layout()
+        # The extensible cache commits layer-local storage views after capture.
+        # Packed CORE needs one storage spanning all passes of each loop layer.
+        return layout.is_block_compact and not layout.is_block_outermost
+
     def create_loop_graph_capture(
         self, runner: LoopModelRunner, *, has_prefill_shapes: bool
     ) -> LoopGraphCapture:
@@ -61,6 +69,7 @@ class LoopInklingModelState(DefaultModelState):
             and self.vllm_config.lora_config is None
             and runner.fast_prefill is None
             and runner._supports_input_layout(())
+            and not self._splits_kv_storage_after_capture(runner)
         ):
             # Capture only needs the fixed SConv owners from this KV allocation.
             # Lazily bind the serving view after the model's decode setup.
@@ -124,7 +133,7 @@ class LoopInklingModelState(DefaultModelState):
             return prepared.attn_metadata  # type: ignore[union-attr]
         if prepared is not None:
             prepared.attn_metadata = None
-            prepared.attn_metadata_layout = None
+            prepared.graph_cache = None
 
         if getattr(self, "_bound_attn_groups", None) is not attn_groups:
             for groups in attn_groups:

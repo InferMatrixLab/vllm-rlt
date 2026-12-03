@@ -256,3 +256,103 @@ def test_same_owner_dependency_and_contiguous_preludes(batch_scheduler_factory):
     complete(s, pair)
     triple = dispatch(s, Op.CROSS_DEPTH_CORE_FULL)
     assert {(i.chunk_id, i.depth) for i in triple.spans} == {(0, 2), (1, 1), (2, 0)}
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_single_prelude_reuses_failed_admission_recovery(
+    batch_scheduler_factory, monkeypatch, async_scheduling
+):
+    s = batch_scheduler_factory(async_scheduling=async_scheduling)
+    s.add_request(request("prompt", prompt=list(range(9))))
+    allocate = s._kv_cache_manager.allocate_slots
+    attempts = []
+
+    def only_one(req, count, *args, **kwargs):
+        attempts.append(count)
+        return allocate(req, count, *args, **kwargs) if count == 1 else None
+
+    monkeypatch.setattr(s._kv_cache_manager, "allocate_slots", only_one)
+    plan = dispatch(s, Op.PRELUDE_SUBMIT)
+    assert plan.num_scheduled_tokens == {"prompt": 1}
+    assert attempts == [9, 1]
+
+
+def test_single_prelude_retains_prompt_extensions(batch_scheduler_factory):
+    s = batch_scheduler_factory(tokens=16, slots=4, long_prefill_token_threshold=4)
+    s.add_request(request("prompt", prompt=list(range(20))))
+    plan = dispatch(s, Op.PRELUDE_SUBMIT)
+    assert [(span.token_start, span.token_count) for span in plan.spans] == [(0, 4), (4, 4), (8, 4)]
+
+
+@pytest.mark.parametrize(
+    ("chunk", "budget", "expected"),
+    [
+        (1, 2, {(2, 3): (), (4, 5): (True,)}),
+        (2, 3, {(6, 8): (True,)}),
+    ],
+)
+def test_cached_prelude_publishes_only_real_block_deltas(
+    scheduler_factory, monkeypatch, chunk, budget, expected
+):
+    scheduler = scheduler_factory(
+        long_prefill_token_threshold=chunk, max_num_seqs=2, max_num_batched_tokens=budget
+    )
+    scheduler.add_request(request("a", prompt=list(range(24))))
+    allocate = scheduler._kv_cache_manager.allocate_slots
+    allocations = []
+
+    def record_allocation(*args, **kwargs):
+        blocks = allocate(*args, **kwargs)
+        assert blocks is not None
+        allocations.append(any(blocks.blocks))
+        return blocks
+
+    monkeypatch.setattr(scheduler._kv_cache_manager, "allocate_slots", record_allocation)
+    seen = {}
+    for _ in range(20):
+        allocations.clear()
+        before = scheduler._kv_cache_manager.get_block_ids("a")
+        plan = scheduler.schedule()
+        after = scheduler._kv_cache_manager.get_block_ids("a")
+        if plan.scheduled_new_reqs:
+            (new,) = plan.scheduled_new_reqs
+            assert new.block_ids == after
+        if plan.op is PRE and plan.scheduled_cached_reqs.req_ids:
+            starts = tuple(span.token_start for span in plan.spans)
+            if starts in expected:
+                seen[starts] = tuple(allocations)
+                delta = tuple(new[len(old) :] for old, new in zip(before, after, strict=True))
+                assert plan.scheduled_cached_reqs.new_block_ids == [delta if any(delta) else None]
+        complete(scheduler, plan)
+        if seen.keys() == expected.keys():
+            break
+    assert seen == expected
+
+
+@pytest.mark.parametrize(
+    ("stage", "tokens", "slots", "op"),
+    [
+        (PRE, 4, 4, Op.PRELUDE_SUBMIT),
+        (CORE, 2, 4, Op.SAME_DEPTH_CORE_FULL),
+        (CORE, 4, 2, Op.SAME_DEPTH_CORE_FULL),
+        (CORE, 4, 4, Op.CORE_BEST_EFFORT),
+        (CODA, 4, 4, Op.CODA_SUBMIT),
+    ],
+)
+def test_uniform_batch_bypasses_builder_in_request_order(
+    batch_scheduler_factory, monkeypatch, stage, tokens, slots, op
+):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    s = batch_scheduler_factory(tokens=tokens, slots=slots, policy="priority")
+    for name, priority in (("last", 1), ("first", 0)):
+        state = seed(s, name, CODA if stage is PRE else stage, decode=True, priority=priority)
+        state.request.arrival_time = 0
+    if stage is PRE:
+        complete(s, dispatch(s, Op.CODA_SUBMIT))
+
+    def unexpected_builder(*args):
+        pytest.fail("eligible uniform work should bypass batch construction")
+
+    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
+    assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]

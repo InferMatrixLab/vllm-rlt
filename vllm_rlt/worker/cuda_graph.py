@@ -2,7 +2,8 @@
 
 from bisect import bisect_left
 from collections.abc import Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, field, fields, replace
+from functools import cache, cached_property
 from typing import Any, Protocol
 
 import torch
@@ -85,6 +86,8 @@ def _tensor_layout(tensor):
 
 
 def _graph_input_layout(tensor):
+    if tensor is None:
+        return None
     # Packing a single request out of a batch can leave arbitrary strides on
     # singleton axes. Staging copies logical elements into the captured inputs.
     shape = tensor.shape
@@ -95,11 +98,32 @@ def _graph_input_layout(tensor):
 
 
 def same_tensor_view(left, right):
-    return (
+    return left is right or (
         isinstance(right, torch.Tensor)
         and left.data_ptr() == right.data_ptr()
         and left.device == right.device
-        and _tensor_layout(left) == _tensor_layout(right)
+        and left.shape == right.shape
+        and left.stride() == right.stride()
+        and left.dtype == right.dtype
+    )
+
+
+def _view_signature(tensor):
+    if tensor is None:
+        return None
+    return tensor.data_ptr(), tensor.shape, tensor.stride(), tensor.dtype, tensor.device
+
+
+def _matches_view(tensor, signature):
+    if tensor is None or signature is None:
+        return tensor is signature
+    ptr, shape, stride, dtype, device = signature
+    return (
+        tensor.data_ptr() == ptr
+        and tensor.shape == shape
+        and tensor.stride() == stride
+        and tensor.dtype == dtype
+        and tensor.device == device
     )
 
 
@@ -115,12 +139,16 @@ def _persistent_metadata_storage(runner, capture):
     } | capture.persistent_metadata_storage()
 
 
+@cache
+def _metadata_field_names(metadata_type):
+    return tuple(field.name for field in fields(metadata_type))
+
+
 def _metadata_fields(metadata):
-    return {
-        field.name: tensor
-        for field in fields(metadata)
-        if isinstance(tensor := getattr(metadata, field.name), torch.Tensor) and tensor.is_cuda
-    }
+    for name in _metadata_field_names(type(metadata)):
+        tensor = getattr(metadata, name)
+        if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+            yield name, tensor
 
 
 def _metadata_layout(metadata):
@@ -129,10 +157,7 @@ def _metadata_layout(metadata):
         if id(value) not in layout:
             layout[id(value)] = (
                 type(value),
-                tuple(
-                    (name, _tensor_layout(tensor))
-                    for name, tensor in _metadata_fields(value).items()
-                ),
+                tuple((name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)),
             )
     return tuple(layout.values())
 
@@ -149,7 +174,7 @@ class _FullGraphMetadata:
             if id(value) not in by_source:
                 buffers = {}
                 borrowed = {}
-                for name, tensor in _metadata_fields(value).items():
+                for name, tensor in _metadata_fields(value):
                     if tensor.untyped_storage().data_ptr() in persistent_storage:
                         borrowed[name] = tensor
                     else:
@@ -160,12 +185,12 @@ class _FullGraphMetadata:
             if layer != original_layer:
                 self.aliases.append((layer, original_layer))
         self.source = metadata
-        self.valid = True
+        self.staged = self.metadata
 
     def stage(self, metadata):
         if metadata is not self.source:
             self.source = metadata
-            self.valid = all(
+            valid = all(
                 metadata.get(layer) is metadata.get(original) for layer, original in self.aliases
             ) and all(
                 type(metadata.get(layer)) is type(self.metadata[layer])
@@ -175,12 +200,13 @@ class _FullGraphMetadata:
                 )
                 for layer, _, borrowed in self.bindings
             )
-            if self.valid:
+            self.staged = self.metadata if valid else None
+            if valid:
                 for layer, fields, _ in self.bindings:
                     value = metadata[layer]
                     for name, target in fields:
                         target.copy_(getattr(value, name))
-        return self.metadata if self.valid else None
+        return self.staged
 
 
 class _GraphEntry:
@@ -218,6 +244,8 @@ class _GraphEntry:
         self.metadata = metadata
         self.stack_input_blocks = stack_input_blocks
         self.padding = padding if self.borrowed_padding else None
+        self.positions_view = _view_signature(positions) if self.borrowed_positions else None
+        self.padding_view = _view_signature(self.padding)
         if mode is CUDAGraphMode.FULL:
             self.forward = CUDAGraphWrapper(
                 function, config, mode, CUDAGraphOptions(gc_disable=True)
@@ -225,17 +253,22 @@ class _GraphEntry:
         else:
             self.forward = BreakableCUDAGraphWrapper(function, config, mode)
 
+    @cached_property
+    def copy_targets(self):
+        return tuple(
+            (index, buffer)
+            for index, buffer in enumerate(self.inputs[1:], 1)
+            if buffer is not None and (index != _POSITIONS_INPUT or not self.borrowed_positions)
+        )
+
     def stage_inputs(self, inputs):
         copies = []
         if self.inputs[0] is not inputs[0]:
             blocks = self.stack_input_blocks
             copies.append((self.inputs[0][:blocks], inputs[0][:blocks]))
-        for index, (buffer, source) in enumerate(zip(self.inputs[1:], inputs[1:], strict=True), 1):
-            if (
-                buffer is not None
-                and buffer is not source
-                and (index != _POSITIONS_INPUT or not self.borrowed_positions)
-            ):
+        for index, buffer in self.copy_targets:
+            source = inputs[index]
+            if buffer is not source:
                 copies.append((buffer, source))
         if 2 <= len(copies) <= 3 and all(
             dst.is_cuda and dst.is_contiguous() and src.is_contiguous() for dst, src in copies
@@ -255,8 +288,38 @@ class _GraphEntry:
     def matches_borrowed_inputs(self, inputs, padding):
         return (
             not self.borrowed_positions
-            or same_tensor_view(self.inputs[_POSITIONS_INPUT], inputs[_POSITIONS_INPUT])
-        ) and (not self.borrowed_padding or same_tensor_view(self.padding, padding))
+            or _matches_view(inputs[_POSITIONS_INPUT], self.positions_view)
+        ) and (not self.borrowed_padding or _matches_view(padding, self.padding_view))
+
+
+@dataclass(slots=True)
+class _PreparedGraphCache:
+    source: dict
+    full_layout_id: int | None = None
+    hits: dict = field(default_factory=dict)
+
+    def match(self, key, inputs, padding):
+        hit = self.hits.get(key)
+        if hit is not None:
+            entry, views, padding_view = hit
+            if (
+                _matches_view(padding, padding_view)
+                and len(inputs) == len(views)
+                and all(map(_matches_view, inputs, views))
+            ):
+                return entry
+        return None
+
+    def remember(self, key, entry, inputs, padding):
+        # Keep addresses and geometry. Retaining source tensors here would pin activations.
+        views = tuple(
+            entry.positions_view
+            if index == _POSITIONS_INPUT and entry.borrowed_positions
+            else _view_signature(tensor)
+            for index, tensor in enumerate(inputs)
+        )
+        padding_view = entry.padding_view if entry.borrowed_padding else _view_signature(padding)
+        self.hits[key] = entry, views, padding_view
 
 
 class LoopCudaGraphManager:
@@ -307,6 +370,7 @@ class LoopCudaGraphManager:
             + tuple(size * self.verify_query_len for size in self.verify_sizes)
         )
         self.entries = {}
+        self._full_layout_ids = {}
         self.compact_core_graphs = {}
         self.packed_core_graphs = {}
         self.capture_stream = torch.cuda.Stream()
@@ -405,6 +469,7 @@ class LoopCudaGraphManager:
 
     def discard_profile_captures(self) -> None:
         self.entries.clear()
+        self._full_layout_ids.clear()
         self.compact_core_graphs.clear()
         self.packed_core_graphs.clear()
 
@@ -572,70 +637,104 @@ class LoopCudaGraphManager:
             self._capture_metadata = None
             self._capture_inputs = None
 
-    def run(self, variant, step, function, *inputs, stack_input_blocks, stack_output_blocks):
-        context = get_forward_context()
-        metadata = context.attn_metadata
-        prepared = step.prepared_batch
+    def mode_for(self, step):
         uniform_decode = step.is_uniform_decode
         if uniform_decode is None:
             uniform_decode = all(
                 not span.prefill and span.token_count == 1 for span in step.ordered_spans
             )
+        if uniform_decode:
+            return self.mode.decode_mode()
+        mode = self.mode.mixed_mode()
+        # Prefill attention plans use live host sequence lengths.
+        return CUDAGraphMode.NONE if mode is CUDAGraphMode.FULL else mode
+
+    def _entry_key(self, mode, variant, tokens, inputs, padding, metadata, cache):
+        layout = None
+        if mode is CUDAGraphMode.FULL:
+            layout = cache.full_layout_id if cache is not None else None
+            if layout is None:
+                # Resolve the full backend layout once for all variants in this batch.
+                # Only capture registers layouts. Runtime misses cannot grow the table.
+                metadata_layout = _metadata_layout(metadata)
+                if self.warming_up:
+                    layout = self._full_layout_ids.setdefault(
+                        metadata_layout, len(self._full_layout_ids)
+                    )
+                else:
+                    layout = self._full_layout_ids.get(metadata_layout)
+                    if layout is None:
+                        return None
+                if cache is not None:
+                    cache.full_layout_id = layout
+        return (
+            mode,
+            variant,
+            tokens,
+            tuple(map(_graph_input_layout, inputs)),
+            layout,
+            _tensor_layout(padding) if padding is not None else None,
+        )
+
+    def _new_entry(self, mode, function, inputs, padding, tokens, stack_input_blocks):
+        assert self._capture_metadata is not None
+        stack_layout = _tensor_layout(inputs[0])
+        stack = self._capture_stacks.get(stack_layout)
+        if stack is None:
+            stack = self._capture_stacks[stack_layout] = torch.empty_like(inputs[0])
+        entry = _GraphEntry(
+            self.config,
+            mode,
+            function,
+            inputs,
+            self._capture_metadata,
+            stack_input_blocks=stack_input_blocks,
+            padding=padding,
+            persistent_inputs=self._capture_inputs,
+            shared_stack=stack,
+        )
+        entry.batch_descriptor = BatchDescriptor(num_tokens=tokens)
+        return entry
+
+    def run(self, variant, step, function, *inputs, mode, stack_input_blocks, stack_output_blocks):
+        context = get_forward_context()
+        metadata = context.attn_metadata
+        prepared = step.prepared_batch
         tokens = step.num_tokens_after_padding or (
             prepared.input_batch.num_tokens
             if prepared is not None
             else sum(span.token_count for span in step.ordered_spans)
         )
-        mode = self.mode.decode_mode() if uniform_decode else self.mode.mixed_mode()
-        if mode is CUDAGraphMode.FULL and not uniform_decode:
-            # Prefill attention plans use live host sequence lengths.
-            mode = CUDAGraphMode.NONE
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return function(*inputs)
 
-        layout = None
-        if mode is CUDAGraphMode.FULL:
-            if prepared is not None and prepared.attn_metadata is metadata:
-                if prepared.attn_metadata_layout is None:
-                    prepared.attn_metadata_layout = _metadata_layout(metadata)
-                layout = prepared.attn_metadata_layout
-            else:
-                layout = _metadata_layout(metadata)
-        key = (
-            mode,
-            variant,
-            tokens,
-            tuple(_graph_input_layout(tensor) if tensor is not None else None for tensor in inputs),
-            layout,
-            _tensor_layout(context.is_padding) if context.is_padding is not None else None,
-        )
-        entry = self.entries.get(key)
-        if entry is None and not self.warming_up:
-            return function(*inputs)
         padding = context.is_padding
-        is_new = entry is None
-        if is_new:
-            assert self._capture_metadata is not None
-            stack_layout = _tensor_layout(inputs[0])
-            stack = self._capture_stacks.get(stack_layout)
-            if stack is None:
-                stack = self._capture_stacks[stack_layout] = torch.empty_like(inputs[0])
-            entry = _GraphEntry(
-                self.config,
-                mode,
-                function,
-                inputs,
-                self._capture_metadata,
-                stack_input_blocks=stack_input_blocks,
-                padding=padding,
-                persistent_inputs=self._capture_inputs,
-                shared_stack=stack,
-            )
-        if not entry.matches_borrowed_inputs(inputs, padding):
-            return function(*inputs)
+        cache = entry = None
+        is_new = False
+        if prepared is not None and prepared.attn_metadata is metadata and not self.warming_up:
+            cache = prepared.graph_cache
+            if cache is None or cache.source is not metadata:
+                cache = prepared.graph_cache = _PreparedGraphCache(metadata)
+            variant_key = mode, variant, tokens
+            entry = cache.match(variant_key, inputs, padding)
+        cache_miss = entry is None
+        if cache_miss:
+            key = self._entry_key(mode, variant, tokens, inputs, padding, metadata, cache)
+            entry = self.entries.get(key)
+            if entry is None:
+                if not self.warming_up:
+                    return function(*inputs)
+                is_new = True
+                entry = self._new_entry(mode, function, inputs, padding, tokens, stack_input_blocks)
+            if not entry.matches_borrowed_inputs(inputs, padding):
+                return function(*inputs)
+        # Even a cached entry can share metadata buffers with an intervening forward.
+        # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
             return function(*inputs)
+        if cache_miss and cache is not None:
+            cache.remember(variant_key, entry, inputs, padding)
         entry.stage_inputs(inputs)
         previous = context.cudagraph_runtime_mode, context.batch_descriptor
         if padding is not None and not entry.borrowed_padding:
@@ -645,7 +744,7 @@ class LoopCudaGraphManager:
                 entry.padding.copy_(padding)
         context.attn_metadata = staged_metadata
         context.is_padding = entry.padding
-        context.batch_descriptor = BatchDescriptor(num_tokens=tokens)
+        context.batch_descriptor = entry.batch_descriptor
         try:
             if is_new:
                 context.cudagraph_runtime_mode = CUDAGraphMode.NONE
