@@ -138,6 +138,134 @@ def test_gather_state_rows_reorders_live_rows_and_clears_padding(device, with_in
         assert inputs is None and bank is None
 
 
+def test_mixed_core_retains_owned_rows_from_a_decode_slot():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
+    from vllm_rlt.models.inkling2.state import _InklingState, _InklingStateSlot
+
+    rows = torch.arange(12).reshape(3, 4, 1)
+    backing = _InklingState(rows, rows[0], rows[:1], rows[1:2], 0, 2)
+    prefill = backing.slice_rows(0, 2)
+    spans = (LoopSpan("decode", 8, 1, 1), LoopSpan("prompt", 0, 2, 0, prefill=True))
+    step = SimpleNamespace(
+        states_by_request={
+            "decode": {8: _InklingStateSlot(backing, 2)},
+            "prompt": {0: prefill},
+        }
+    )
+
+    decode, prompt = LoopInklingForConditionalGeneration._pop_core_states(step, spans)
+    rows.zero_()
+
+    assert decode.stack[:, 0, 0].tolist() == [2, 6, 10]
+    assert decode.inputs.flatten().tolist() == [2]
+    assert decode.bank.flatten().tolist() == [6]
+    assert prompt is prefill
+    assert not any(step.states_by_request.values())
+
+
+@pytest.mark.parametrize(
+    "device",
+    (
+        "cpu",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(
+                not torch.cuda.is_available(),
+                reason="requires CUDA state movement",
+            ),
+        ),
+    ),
+)
+def test_decode_state_slots_gather_by_mrv2_order_and_preserve_live_positions(device):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling2.state import _InklingDecodeStatePool, _InklingState
+
+    source = torch.tensor([10, 20], device=device, dtype=torch.bfloat16)
+    source = source.reshape(1, 2, 1).expand(4, 2, 1)
+    first = _InklingState(source, source[0], source[:1].float(), source[1:3], 1, 2)
+    pool = _InklingDecodeStatePool(4)
+    store = {}
+    spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 11, 1, 0))
+    pool.store(first, spans, store, (2, 0), torch.tensor([2, 0], device=device))
+
+    slab = store["a"][8].state
+    gathered = slab.select_rows(torch.tensor([0, 2], device=device), padded_tokens=3)
+    assert gathered.stack[:3, :, 0].tolist() == [[20, 10, 0]] * 3
+    assert gathered.prelude[:, 0].tolist() == [20, 10, 0]
+    assert gathered.inputs.dtype == torch.float32
+    assert gathered.inputs[0, :, 0].tolist() == [20, 10, 0]
+    assert gathered.bank[:, :, 0].tolist() == [[20, 10, 0]] * 2
+
+    next_state = _InklingState(
+        first.stack[:, :1] + 5,
+        first.prelude[:1],
+        first.inputs[:, :1],
+        first.bank[:, :1],
+        1,
+        2,
+    )
+    pool.store(next_state, (LoopSpan("a", 9, 1, 0),), store, (2,), torch.tensor([2], device=device))
+    assert store["a"][8].stack[:3, 0, 0].tolist() == [10, 10, 10]
+    assert slab.stack[:3, 2, 0].tolist() == [15, 15, 15]
+
+
+def test_packed_decode_writes_terminal_and_continuing_slots_in_request_order(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.inkling2 import model as inkling_plugin
+    from vllm_rlt.models.inkling2.state import _InklingDecodeStatePool, _InklingState
+
+    state_cls = _InklingState
+    scheduler_state = {}
+    slots = (2, 0, 3, 1)
+    spans = (
+        LoopSpan("a", 8, 1, 1, last_core=True),
+        LoopSpan("b", 11, 1, 0),
+        LoopSpan("c", 7, 1, 1),
+        LoopSpan("d", 13, 1, 2, last_core=True),
+    )
+    step = SimpleNamespace(
+        ordered_spans=spans,
+        states_by_request=scheduler_state,
+        prepared_batch=SimpleNamespace(
+            row_keys=tuple(
+                (span.request_id, slot) for span, slot in zip(spans, slots, strict=True)
+            ),
+            input_batch=SimpleNamespace(idx_mapping=torch.tensor(slots)),
+        ),
+    )
+    stack = torch.arange(12).reshape(3, 4, 1)
+    execution = SimpleNamespace(stack=stack, num_blocks=2, coda_inputs=stack[:1] + 100)
+    states = []
+    for index, span in enumerate(spans):
+        row = stack[:, index : index + 1]
+        states.append(state_cls(row, row[0], row[:1] + 20, row[1:2] if span.depth else None, 0, 0))
+    monkeypatch.setattr(
+        inkling_plugin,
+        "async_tensor_h2d",
+        lambda values, *, device, dtype: torch.tensor(values, device=device, dtype=dtype),
+    )
+
+    def continue_core(state, previous):
+        state.inputs = previous if previous is not None else state.prelude.unsqueeze(0)
+        state.bank = state.stack[1:2].clone()
+        state.num_blocks = 0
+
+    pool = _InklingDecodeStatePool(4)
+    adapter = SimpleNamespace(_prepare_next_core_state=continue_core)
+    inkling_plugin.LoopInklingForConditionalGeneration._store_packed_decode(
+        adapter,
+        step,
+        pool,
+        states,
+        execution,
+    )
+    for span, slot, expected in zip(spans, slots, (100, 1, 22, 103), strict=True):
+        stored = scheduler_state[span.request_id][span.token_start]
+        assert stored.index == slot
+        assert stored.get_row_state().inputs.item() == expected
+
+
 @pytest.mark.parametrize("prefill_count", (1, 4))
 def test_merged_core_stages_both_routes_in_one_transfer(monkeypatch, prefill_count):
     pytest.importorskip("vllm")

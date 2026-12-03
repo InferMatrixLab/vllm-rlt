@@ -278,12 +278,25 @@ class LoopModelRunner(GPUModelRunner):
             and not any(span.block_start is not None for span in scheduler_output.spans)
             and self._supports_input_layout(scheduler_output.spans)
         )
-        merge_core = (
-            op is LoopOp.CORE
-            and contains_prefill
-            and self._prefill_pipeline
+        ordinary_decode = (
+            self._prefill_pipeline
             and partition_core
+            and not contains_prefill
+            and not scheduler_output.scheduled_spec_decode_tokens
+            and all(
+                span.token_count == 1 and not span.check_exit and span.block_start is None
+                for span in scheduler_output.spans
+            )
             and self._supports_input_layout(scheduler_output.spans)
+        )
+        merge_core = op is LoopOp.CORE and (
+            (ordinary_decode and not mixed_depth)
+            or (
+                contains_prefill
+                and self._prefill_pipeline
+                and partition_core
+                and self._supports_input_layout(scheduler_output.spans)
+            )
         )
         if merge_core and mixed_prefill:
             # The same request can appear at several depths with different
@@ -342,6 +355,8 @@ class LoopModelRunner(GPUModelRunner):
                 and merge_core
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
+            if ordinary_decode:
+                step.decode_slot_capacity = self.max_num_reqs
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result

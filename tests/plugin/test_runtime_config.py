@@ -14,6 +14,7 @@ def test_runtime_options_share_vllm_config_without_consuming_other_keys():
 def test_aging_tracks_the_internal_mode(speculate, aging):
     options = LoopRuntimeConfig.from_additional_config({"rlt_self_speculation": speculate})
     assert options.scheduler_aging_steps == aging
+    assert options.async_prefill_lookahead is not speculate
 
 
 @pytest.mark.parametrize(

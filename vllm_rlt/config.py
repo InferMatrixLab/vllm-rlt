@@ -17,7 +17,7 @@ class LoopRuntimeConfig:
     # Internal execution choices. The public parser accepts only the settings above.
     prefill_window: int | None = None
     decode_pipeline: bool = False
-    async_prefill_lookahead: bool = False
+    async_prefill_lookahead: bool = True
     unified_coda: bool = True
     cross_depth_decode: bool = True
     split_prefill_coda: bool = False
@@ -55,6 +55,7 @@ class LoopRuntimeConfig:
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
+            async_prefill_lookahead=not self_speculation,
             scheduler_aging_steps=4 if self_speculation else 16,
         )
 
