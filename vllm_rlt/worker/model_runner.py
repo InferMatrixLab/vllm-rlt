@@ -551,10 +551,13 @@ class LoopModelRunner(GPUModelRunner):
             and step.op is LoopOp.CORE
             and getattr(self.model, "rlt_core_samples", False)
         ):
+            # A prefill chunk on its last loop can advance without emitting a token.
             pending = [
                 i
                 for i, span in enumerate(step.ordered_spans)
-                if not span.sample and span.request_id not in step.exit_depths
+                if not span.last_core
+                and not span.sample
+                and span.request_id not in step.exit_depths
             ]
             if pending:
                 rows = async_tensor_h2d(pending, device=num_sampled.device, dtype=torch.long)
