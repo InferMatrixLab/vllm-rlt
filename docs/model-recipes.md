@@ -11,6 +11,7 @@ chosen loop depth.
 | Inkling-2 Mini Fixed Loop | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVIDIA CUDA, smoke-tested on B300 | Three passes |
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
+| Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 
 ## Adaptive Computation
 
@@ -115,6 +116,36 @@ same checkpoint, task protocol, and generation limits when comparing
 depth and accuracy. Inspect committed depth rather than inferring it
 from the configured cap. [Ouro evaluation recipe](accuracy.md) ·
 [Ouro KV backfill](kv-cache.md#ouro-early-exit)
+
+## Nemotron-Labs-Dory1.0-4B
+
+Dory runs a fixed `n_recurrent_loops` count between Prelude and Coda
+(`2` by default for the 4B BF16 checkpoint, with `16` input, `40` recurrent,
+and `16` output layers). It has no per-request variable depth or learned
+early-exit gate, and supports `per_loop` (default) and `last_loop` KV cache
+modes via upstream `DoryAttention`.
+
+```bash
+hf download nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 \
+  --revision ee517dd388a9b348890ae1e00dacc5eb4d0c750d --local-dir ./dory-4b
+vllm-rlt serve ./dory-4b --served-model-name dory --dtype bfloat16 --enforce-eager
+```
+
+Current support scope (stage-1 adapter and correctness scope; no performance
+recipe yet):
+
+- **Parallelism:** Single-GPU only (`TP=1` enforced by upstream
+  `DoryForCausalLM`; `DP=1` and `PP=1` enforced by `LoopWorker`).
+- **Loop depth and KV modes:** Fixed `n_recurrent_loops` only; tested against
+  native vLLM for `per_loop` (depths `1`, `2`, `4`) and synchronous `last_loop`
+  (depth `2`).
+- **Asynchronous chunked prefill:** Default `vllm-rlt serve` enables
+  `--async-scheduling`; async chunked prefill lookahead requires the
+  `LoopModelRunner` lookahead position-pool allocation fix (pass
+  `--no-async-scheduling` when running without that fix).
+- **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
+  (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
+  startup compilation while loop execution remains eager).
 
 ## Choosing a Runtime Configuration
 
