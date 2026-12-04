@@ -64,6 +64,22 @@ def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
     assert plan.num_scheduled_tokens == {"a": 4 * chunks_per_request, "b": 4 * chunks_per_request}
 
 
+def test_overlapping_prompt_fragments_carry_their_own_position(scheduler_factory):
+    scheduler = scheduler_factory(long_prefill_token_threshold=4)
+    scheduler.add_request(request("p", prompt=[1] * 8))
+    seen = []
+    for _ in range(12):
+        plan = scheduler.schedule()
+        for span in plan.spans:
+            if span.prefill:
+                assert span.explicit_position
+                seen.append((plan.op, span.token_start, span.depth))
+        complete(scheduler, plan)
+        if (LoopOp.CORE, 0, 2) in seen:
+            break
+    assert seen.index((LoopOp.PRELUDE, 4, 0)) < seen.index((LoopOp.CORE, 0, 2))
+
+
 def test_prelude_uses_other_candidates_after_a_kv_allocation_fails(
     scheduler_factory,
     monkeypatch,
