@@ -55,3 +55,24 @@ accepted tokens per target as workload-dependent measurements.
 The experimental `decode_pipeline` path is disabled by default and is an
 internal setting. The supported launch controls are the flags above.
 [Scheduling policy](scheduling-policy.md#operation-selection) · [CUDA Graphs](cuda-graphs.md)
+
+## Historical experiment: drafting an alternate suffix
+
+In the standalone Ouro-1.4B runtime, [PR #59](https://github.com/InferMatrixLab/vllm-rlt/pull/59)
+tested drafting a second suffix when the two most likely draft tokens had
+similar probabilities (`p1 - p2 <= 0.2`). A tighter gate also required
+`p1 + p2 >= 0.4`. The verifier checked both suffixes. The alternate could
+be used only if the first rejection landed at the fork and the target chose
+the second candidate.
+
+On L40S and B300, end-to-end throughput improved only at concurrency 1.
+On B300 at draft depth 1 and concurrency 8, the original gate reduced the
+number of rounds from 2,109 to 1,983, but increased the number of token rows
+verified from 10,396 to 12,568. Throughput fell from 393.05 to 361.17 tokens/s.
+The tighter gate raised the branch hit rate from 21.1% to 29.7%, yet fewer
+alternates were used (131 vs. 193). The implementation stayed out of the runtime.
+
+On L40S, the plain and branching runs had the same GSM8K and HumanEval scores.
+Only 5 of 164 HumanEval tasks triggered a fork at draft depth 1, and only 1 at
+depth 2. The GSM8K runs did not record per-task fork counts.
+[L40S results](https://github.com/InferMatrixLab/vllm-rlt/pull/59#issuecomment-6096514596) · [B300 results](https://github.com/InferMatrixLab/vllm-rlt/pull/59#issuecomment-6139829875) · [Raw runs and profiles](https://github.com/prettygirlisnotme/vllm-rlt/releases/tag/pr59-review-evidence-20261010)
