@@ -1,0 +1,294 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from tests.plugin._scheduler_helpers import complete, request
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+
+class _ReferenceAttention(nn.Module):
+    """Per-request causal GQA with sliding window, keyed by sequence index."""
+
+    def __init__(self, num_heads, head_size, scale, num_kv_heads, **kwargs):
+        super().__init__()
+        self.num_heads, self.num_kv_heads = num_heads, num_kv_heads
+        self.head_size, self.scale = head_size, scale
+        self.window = kwargs["per_layer_sliding_window"]
+        self.history: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.active_slices: list[tuple[int, int, int]] = []
+
+    def forward(self, q, k, v):
+        q = q.view(-1, self.num_heads, self.head_size).transpose(0, 1)
+        k = k.view(-1, self.num_kv_heads, self.head_size).transpose(0, 1)
+        v = v.view(-1, self.num_kv_heads, self.head_size).transpose(0, 1)
+        outputs = []
+        row = 0
+        for req_key, start_pos, count in self.active_slices:
+            end = row + count
+            k_slice, v_slice = k[:, row:end], v[:, row:end]
+            prev = self.history.get(req_key)
+            if prev is None:
+                keys, values = k_slice, v_slice
+            else:
+                keys = torch.cat((prev[0][:, :start_pos], k_slice), dim=1)
+                values = torch.cat((prev[1][:, :start_pos], v_slice), dim=1)
+            self.history[req_key] = (keys, values)
+            key_pos = torch.arange(keys.shape[1])
+            query_pos = torch.arange(start_pos, start_pos + count)[:, None]
+            mask = key_pos <= query_pos
+            if self.window is not None:
+                mask &= key_pos > query_pos - self.window
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q[:, row:end],
+                keys,
+                values,
+                attn_mask=mask,
+                scale=self.scale,
+                enable_gqa=True,
+            )
+            outputs.append(out.transpose(0, 1).reshape(count, self.num_heads * self.head_size))
+            row = end
+        return torch.cat(outputs, dim=0)
+
+
+def _dory_model(monkeypatch, **overrides):
+    pytest.importorskip("vllm")
+    from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.models import dory as upstream_dory
+    from vllm.transformers_utils.configs.dory import DoryConfig
+
+    from vllm_rlt.models.dory import LoopDoryForCausalLM
+
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(upstream_dory, "Attention", _ReferenceAttention)
+    kwargs = dict(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=24,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        num_hidden_layers=8,
+        n_input_layers=2,
+        n_recurrent_layers=4,
+        n_output_layers=2,
+        n_recurrent_loops=2,
+        max_position_embeddings=32,
+        layer_types=["sliding_attention", "mlp"] * 3 + ["full_attention", "mlp"],
+        sliding_window=3,
+        rope_parameters={
+            kind: {"rope_type": "default", "rope_theta": theta, "partial_rotary_factor": 1.0}
+            for kind, theta in (("sliding_attention", 100.0), ("full_attention", 10000.0))
+        },
+    )
+    kwargs.update(overrides)
+    cfg = DoryConfig(**kwargs)
+    vc = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),
+    )
+    vc.model_config = SimpleNamespace(hf_config=cfg, head_dtype=None, dtype=torch.float32)
+    with set_current_vllm_config(vc):
+        model = LoopDoryForCausalLM(vllm_config=vc)
+    torch.manual_seed(0)
+    for param in model.parameters():
+        param.normal_(std=0.02)
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, QuantizeMethodBase):
+            quant_method.process_weights_after_loading(module)
+    return model
+
+
+def _set_active_slices(model, slices):
+    for module in model.modules():
+        if isinstance(module, _ReferenceAttention):
+            module.active_slices = slices
+
+
+def _run_step(model, op, spans, states, input_ids, positions):
+    step = LoopExecution(op, spans, states, {})
+    step.ordered_spans = spans
+    token = loop_execution.set(step)
+    try:
+        return model(input_ids, positions)
+    finally:
+        loop_execution.reset(token)
+
+
+def _run_span(model, states, req_id, req_key, tokens, start_pos, *, prefill):
+    count = tokens.numel()
+    positions = torch.arange(start_pos, start_pos + count, dtype=torch.long)
+    span = LoopSpan(req_id, start_pos, count, 0, prefill=prefill)
+    _set_active_slices(model, [(req_key, start_pos, count)])
+    if model.config.n_input_layers > 0:
+        _run_step(model, LoopOp.PRELUDE, (span,), states, tokens, positions)
+    for depth in range(model.config.n_recurrent_loops):
+        core_span = LoopSpan(
+            req_id,
+            start_pos,
+            count,
+            depth,
+            prefill=prefill,
+            last_core=depth + 1 == model.config.n_recurrent_loops,
+        )
+        hidden = _run_step(
+            model, LoopOp.CORE, (core_span,), states, tokens if depth == 0 else None, positions
+        )
+    if model.config.n_output_layers > 0:
+        coda_span = LoopSpan(
+            req_id, start_pos, count, model.config.n_recurrent_loops - 1, prefill=prefill
+        )
+        hidden = _run_step(model, LoopOp.CODA, (coda_span,), states, None, positions)
+    return hidden
+
+
+def test_dory_loop_layout():
+    assert LoopLayout.from_model_config(
+        SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="dory",
+                n_recurrent_loops=2,
+                n_input_layers=16,
+                n_output_layers=16,
+            )
+        )
+    ) == LoopLayout(2, True, True, False, False)
+    assert LoopLayout.from_model_config(
+        SimpleNamespace(
+            hf_text_config=SimpleNamespace(
+                model_type="dory",
+                n_recurrent_loops=4,
+                n_input_layers=0,
+                n_output_layers=0,
+            )
+        )
+    ) == LoopLayout(4, False, False, False, False)
+
+
+@pytest.mark.parametrize("cache_mode", ["per_loop", "last_loop"])
+@pytest.mark.parametrize("num_loops", [1, 2, 4])
+@torch.inference_mode()
+def test_loop_dory_matches_native_forward(monkeypatch, cache_mode, num_loops):
+    native = _dory_model(
+        monkeypatch, n_recurrent_loops=num_loops, recurrent_kv_cache_mode=cache_mode
+    )
+    looped = _dory_model(
+        monkeypatch, n_recurrent_loops=num_loops, recurrent_kv_cache_mode=cache_mode
+    )
+    tokens = torch.arange(7)
+    positions = torch.arange(7)
+    chunks = ((0, 3, True), (3, 5, True), (5, 6, False), (6, 7, False))
+
+    native_out = []
+    for start, end, _ in chunks:
+        _set_active_slices(native, [(0, start, end - start)])
+        native_out.append(native(tokens[start:end], positions[start:end]))
+
+    states: dict[str, dict[int, object]] = {}
+    looped_out = [
+        _run_span(looped, states, "r0", 0, tokens[start:end], start, prefill=prefill)
+        for start, end, prefill in chunks
+    ]
+    assert states == {"r0": {}}
+    torch.testing.assert_close(torch.cat(looped_out), torch.cat(native_out), atol=2e-6, rtol=2e-5)
+
+
+@torch.inference_mode()
+def test_loop_dory_batched_spans_and_edge_stages(monkeypatch):
+    model = _dory_model(monkeypatch, n_recurrent_loops=2)
+    ref_a = _dory_model(monkeypatch, n_recurrent_loops=2)
+    ref_b = _dory_model(monkeypatch, n_recurrent_loops=2)
+
+    tok_a = torch.tensor([1, 2, 3, 4])
+    tok_b = torch.tensor([5, 6])
+    expected_a = _run_span(ref_a, {}, "a", 0, tok_a, 0, prefill=True)
+    expected_b = _run_span(ref_b, {}, "b", 1, tok_b, 0, prefill=True)
+
+    states: dict[str, dict[int, object]] = {}
+    spans = (LoopSpan("a", 0, 4, 0, prefill=True), LoopSpan("b", 0, 2, 0, prefill=True))
+    positions = torch.cat((torch.arange(4), torch.arange(2)))
+    _set_active_slices(model, [(0, 0, 4), (1, 0, 2)])
+
+    _run_step(model, LoopOp.PRELUDE, spans, states, torch.cat((tok_a, tok_b)), positions)
+
+    for depth in range(2):
+        core_spans = tuple(
+            LoopSpan(s.request_id, 0, s.token_count, depth, prefill=True, last_core=depth == 1)
+            for s in spans
+        )
+        _run_step(model, LoopOp.CORE, core_spans, states, None, positions)
+
+    coda_spans = tuple(LoopSpan(s.request_id, 0, s.token_count, 1, prefill=True) for s in spans)
+    actual = _run_step(model, LoopOp.CODA, coda_spans, states, None, positions)
+
+    assert states == {"a": {}, "b": {}}
+    torch.testing.assert_close(actual[:4], expected_a, atol=2e-6, rtol=2e-5)
+    torch.testing.assert_close(actual[4:], expected_b, atol=2e-6, rtol=2e-5)
+
+    no_prelude_coda = _dory_model(
+        monkeypatch, n_input_layers=0, n_recurrent_layers=8, n_output_layers=0, n_recurrent_loops=2
+    )
+    assert no_prelude_coda.rlt_core_samples is True
+    tokens = torch.arange(4)
+    _set_active_slices(no_prelude_coda, [(0, 0, 4)])
+    expected = no_prelude_coda(tokens, torch.arange(4))
+    _set_active_slices(no_prelude_coda, [(0, 0, 4)])
+    states = {}
+    actual_no_outer = _run_span(no_prelude_coda, states, "x", 0, tokens, 0, prefill=True)
+    assert states == {"x": {}}
+    torch.testing.assert_close(actual_no_outer, expected, atol=2e-6, rtol=2e-5)
+
+
+def test_dory_scheduler_lifecycle_and_validation(scheduler_factory):
+    from vllm.exceptions import VLLMValidationError
+
+    scheduler = scheduler_factory(sliding_window=4)
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    scheduler.layout = LoopLayout(2, True, True, False, False)
+    assert isinstance(scheduler, LoopScheduler)
+
+    bad_target = request("bad-target", loops=1)
+    with pytest.raises(VLLMValidationError, match="fixed loop depth"):
+        scheduler._validate_request(bad_target)
+
+    bad_exit = request("bad-exit", threshold=0.5)
+    with pytest.raises(VLLMValidationError, match="adaptive exit"):
+        scheduler._validate_request(bad_exit)
+
+    req = request("dory-req")
+    scheduler.add_request(req)
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE and plan.spans[0].prefill
+    complete(scheduler, plan)
+    for depth in range(2):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        assert plan.spans[0].last_core == (depth == 1)
+        complete(scheduler, plan)
+    coda = scheduler.schedule()
+    assert coda.op is LoopOp.CODA and coda.spans[0].sample
+    assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
+    assert req.num_computed_tokens == 3
+
+
+def test_plugin_registers_dory(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.model_executor.models import ModelRegistry
+
+    import vllm_rlt.plugin as plugin
+
+    registered = {}
+    monkeypatch.setattr(
+        ModelRegistry,
+        "register_model",
+        lambda name, target: registered.__setitem__(name, target),
+    )
+    plugin.register()
+    assert registered["DoryForCausalLM"] == "vllm_rlt.models.dory:LoopDoryForCausalLM"

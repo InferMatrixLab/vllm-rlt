@@ -27,6 +27,13 @@ class LoopLayout:
         text = model_config.hf_text_config
         if text.model_type == "ouro":
             return cls(text.total_ut_steps, False, False, True, early_exit=True)
+        if text.model_type == "dory":
+            return cls(
+                text.n_recurrent_loops,
+                text.n_input_layers > 0,
+                text.n_output_layers > 0,
+                False,
+            )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(text.num_loop_passes, True, True, loop["is_varloop"])
