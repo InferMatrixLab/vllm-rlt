@@ -160,14 +160,18 @@ def main():
         seed=args.seed,
         ignore_eos=args.toy,
     )
+    profile_status = None
     try:
         if profiling is not None:
             llm.start_profile(profiling, scheduled=True)
         outputs = llm.generate([[1, 2, 3], [4, 5]] if args.toy else args.prompt, params)
+        if profiling is not None:
+            llm.stop_profile()
+            profile_status = llm.wait_for_profile_artifacts()
     finally:
         llm.close()
-    if profiling is not None:
-        print(json.dumps(llm.profile_status()), file=sys.stderr)
+    if profile_status is not None:
+        print(json.dumps(profile_status), file=sys.stderr)
     for output in outputs:
         print(json.dumps(asdict(output), ensure_ascii=False))
 

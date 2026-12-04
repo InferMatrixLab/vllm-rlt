@@ -706,3 +706,34 @@ def test_worker_shared_control_validates_profile_session():
     assert stopped == [True]
     assert all(reply["kind"] == "reply" for reply in replies)
     assert replies[-1]["session_id"] == "current"
+
+
+def test_cli_toy_profile_emits_completed_status_before_close(tmp_path, monkeypatch, capsys):
+    import sys
+
+    from vllm_rlt.entrypoints import cli
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "vllm-rlt",
+            "--toy",
+            "--dtype",
+            "float32",
+            "--max-tokens",
+            "2",
+            "--profile",
+            "--profile-dir",
+            str(tmp_path),
+        ],
+    )
+    cli.main()
+    captured = capsys.readouterr()
+    outputs = [json.loads(line) for line in captured.out.strip().splitlines()]
+    status = json.loads(captured.err.strip().splitlines()[-1])
+    assert len(outputs) == 2
+    assert status["artifacts_complete"] is True
+    assert status["recording"] is False
+    assert status["success"] is True
+    assert list(tmp_path.rglob("*.tar.gz"))
