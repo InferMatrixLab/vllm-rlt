@@ -574,6 +574,7 @@ def test_engine_yields_while_waiting_for_remote_kv(async_scheduling):
     from vllm_rlt.worker.output import ModelRunnerOutput
 
     engine = object.__new__(LLMEngine)
+    engine._publish_generated_kv = False
     engine.async_speculative = False
     engine.pipeline_speculative = False
     engine.speculative_runner = None
@@ -616,6 +617,7 @@ def test_engine_yields_while_waiting_for_remote_kv(async_scheduling):
         outputs = engine.step()
         assert len(outputs) == 1 and outputs[0].finished
         assert outputs[0].token_ids == [3]
+        engine.cache_manager.publish_generated_prefix.assert_not_called()
         assert list(engine.scheduler.requests) == ["remote"]
     # A lost runnable request must still trigger the original invariant.
     receiving.phase = RequestPhase.RECURRENT

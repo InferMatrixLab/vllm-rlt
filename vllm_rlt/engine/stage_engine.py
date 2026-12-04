@@ -93,6 +93,9 @@ class StageEngine:
                 )
             if self.exit_config.mode != "ouro":
                 raise ValueError("Inkling 2 Mini runs the configured number of passes")
+        staged_prefill = requires_staged_prefill(
+            scheduler_config, produces_tokens=self.stage_config.produces_tokens
+        )
         if parameter.device.type == "npu":
             if config.to_dict()["model_type"] != "ouro" or config.total_ut_steps != 4:
                 raise ValueError("NPU currently supports Ouro with four loops")
@@ -106,16 +109,33 @@ class StageEngine:
                 or speculative_config is not None
                 or self.stage_config.role != "prefill_decode"
                 or scheduler_config.enable_preemption
-                or cache_config.enable_prefix_caching
                 or cache_config.layout != "last_exited"
                 or self.exit_config.mode not in ("ouro", "ouro_delayed")
             ):
                 raise ValueError(
                     "NPU Ouro requires local execution, ouro/ouro_delayed exit mode and "
-                    "last_exited KV without speculation, graphs, preemption or prefix caching"
+                    "last_exited KV without speculation, graphs or preemption"
                 )
-        staged_prefill = requires_staged_prefill(
-            scheduler_config, produces_tokens=self.stage_config.produces_tokens
+            if cache_config.enable_prefix_caching and (
+                attention_backend != "ascend_eager"
+                or self.execution_config.async_scheduling
+                or self.execution_config.multi_stream
+                or self.execution_config.static_buffers
+                or staged_prefill
+                or cache_config.incremental_allocation
+                or self.exit_config.mode != "ouro"
+            ):
+                raise ValueError(
+                    "NPU Ouro requires local execution. Prefix caching requires "
+                    "synchronous single-stream ascend_eager, "
+                    "ordinary prefill, ouro exit mode and fully reserved KV"
+                )
+        # NPU model/execution guards above and per-request loop validation at
+        # admission establish the fixed-depth, synchronous Ouro contract.
+        self._publish_generated_kv = (
+            parameter.device.type == "npu"
+            and cache_config.enable_prefix_caching
+            and cache_config.block_size == 16
         )
         sliding_window = getattr(model, "requires_sliding_window", False)
         prefer_packed = packed_prefill_eligible(
@@ -128,6 +148,23 @@ class StageEngine:
             speculative=speculative_config is not None,
             preemption=scheduler_config.enable_preemption,
         )
+        if self.execution_config.ascend_paged_prefill and (
+            parameter.device.type != "npu"
+            or attention_backend != "ascend_eager"
+            or not prefer_packed
+            or staged_prefill
+            or sliding_window
+            or self.execution_config.async_scheduling
+            or self.execution_config.multi_stream
+            or self.execution_config.static_buffers
+            or cache_config.block_size != 16
+            or (config.num_attention_heads, config.num_key_value_heads, config.head_dim)
+            != (16, 16, 128)
+        ):
+            raise ValueError(
+                "Ascend paged prefill requires synchronous single-stream ascend_eager, ordinary "
+                "packed prefill, 16-token pages and Ouro MHA with 16 heads of width 128"
+            )
         ordered_pipeline = (
             speculative_config is not None
             and speculative_config.mode == "pipeline"
@@ -301,6 +338,13 @@ class StageEngine:
             packed_window_shape=packed_window_shape,
             allow_fp8_calibration=True,
         )
+        if self.execution_config.ascend_paged_prefill:
+            from torch_npu import npu_fused_infer_attention_score
+
+            from vllm_rlt.kernels.ascend_attention import AscendPagedPrefill
+
+            attention.packed_pool_prefill = AscendPagedPrefill(npu_fused_infer_attention_score)
+            attention.info["ascend_paged_prefill"] = True
         fp8_scale = None
         if cache_config.kv_cache_dtype == "fp8_e4m3" and not attention.capabilities.fp8_kv:
             fp8_scale = calibrate_fp8_scale(model, cache_config, attention)
@@ -952,6 +996,12 @@ class StageEngine:
         self.model_runner.release(request.request_id)
         self.cache_manager.poll_prefixes()
         self._pending_exit_signals.pop(request.request_id, None)
+        if self._publish_generated_kv and reason in (FinishReason.LENGTH, FinishReason.STOP):
+            # The synchronous CODA result was collected after the KV writes.
+            # Take cache references while the request still owns its pages.
+            self.cache_manager.publish_generated_prefix(
+                request.request_id, request.prompt_token_ids, request.generated_token_ids
+            )
         self.scheduler.finish(request, reason)
 
     def _retire_speculative(self, *, wait=False, request_id=None):

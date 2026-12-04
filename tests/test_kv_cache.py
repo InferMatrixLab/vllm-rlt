@@ -356,3 +356,92 @@ def test_snapshot_refuses_leased_allocations():
     cache.pin_transfer("a", "t")
     with pytest.raises(RuntimeError, match="transfer"):
         cache.snapshot("a")
+
+
+@pytest.mark.parametrize(
+    "length, published",
+    [(15, 0), (16, 16), (17, 16), (31, 16), (32, 32), (33, 32), (3072, 3072), (3073, 3072)],
+)
+def test_publish_prompt_tail_for_longer_consumer(length, published):
+    cache = make_cache(
+        num_blocks=4 * ((length + 15) // 16),
+        block_size=16,
+        max_loops=4,
+        enable_prefix_caching=True,
+    )
+    tokens = list(range(length))
+    assert cache.allocate("donor", length)
+    cache.mark_imported_prefix("donor", length)
+    cache.publish_prefix("donor", tokens, length)
+    cache.free("donor")
+    assert len(cache.lookup_prefix(tokens + [-1])) * 16 == published
+    assert len(cache.lookup_prefix(tokens)) * 16 == (length - 1) // 16 * 16
+    branched = tokens.copy()
+    branched[-1] = -1
+    assert len(cache.lookup_prefix(branched + [-2])) * 16 == (length - 1) // 16 * 16
+
+
+@pytest.mark.parametrize(
+    "missing_depth, missing_layer", [(depth, layer) for depth in range(4) for layer in range(2)]
+)
+def test_tail_with_a_write_hole_waits_for_every_layer_and_depth(missing_depth, missing_layer):
+    cache = make_cache(block_size=16, max_loops=4, enable_prefix_caching=True)
+    tokens = list(range(32))
+    assert cache.allocate("donor", 32)
+    for depth in range(4):
+        for layer in range(2):
+            positions = list(range(32))
+            if (depth, layer) == (missing_depth, missing_layer):
+                positions.remove(30)
+            k = torch.ones(len(positions), 1, 4)
+            cache.write(layer, ["donor"] * len(k), [depth] * len(k), positions, k, k)
+    cache.publish_prefix("donor", tokens, 32)
+    assert len(cache.lookup_prefix(tokens + [32])) == 1
+    k = torch.ones(1, 1, 4)
+    cache.write(missing_layer, ["donor"], [missing_depth], [30], k, k)
+    cache.publish_prefix("donor", tokens, 31)
+    assert len(cache.lookup_prefix(tokens + [32])) == 1
+    cache.publish_prefix("donor", tokens, 32)
+    assert len(cache.lookup_prefix(tokens + [32])) == 2
+
+
+def test_deferred_tail_lifetime_and_reused_request_id():
+    class Event:
+        ready = False
+
+        def query(self):
+            return self.ready
+
+    event = Event()
+    cache = make_cache(num_blocks=8, block_size=16, max_loops=4, enable_prefix_caching=True)
+    tokens = list(range(16))
+    assert cache.allocate("donor", 16)
+    cache.mark_imported_prefix("donor", 16)
+    cache.publish_prefix("donor", tokens, 16, event)
+    assert not cache.lookup_prefix(tokens + [16])
+    cache.free("donor")
+    assert cache.allocate("donor", 16)
+    event.ready = True
+    assert not cache.lookup_prefix(tokens + [16])
+    cache.mark_imported_prefix("donor", 16)
+    event.ready = False
+    cache.publish_prefix("donor", tokens, 16, event)
+    assert not cache.lookup_prefix(tokens + [16])
+    event.ready = True
+    (tail,) = cache.lookup_prefix(tokens + [16])
+    cache.publish_prefix("donor", tokens, 16)
+    assert all(cache._refs[b] == 2 for b in tail)
+    cache.free("donor")
+    assert all(cache._refs[b] == 1 for b in tail)
+    assert cache.allocate("reader", 17, prefix=(tail,))
+    assert all(cache._refs[b] == 2 for b in tail)
+    assert [cache.get_block_table("reader", d)[0] for d in range(4)] == list(tail)
+    with pytest.raises(ValueError, match="shared prefix"):
+        cache.truncate_suffix("reader", 15)
+    assert not cache.allocate("pressure", 16)
+    assert cache.lookup_prefix(tokens + [16]) == (tail,)
+    cache.free("reader")
+    assert cache.allocate("pressure", 32)
+    assert not cache.lookup_prefix(tokens + [16])
+    cache.free("pressure")
+    assert all(ref == 0 for ref in cache._refs)
