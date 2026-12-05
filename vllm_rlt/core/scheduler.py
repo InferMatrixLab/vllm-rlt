@@ -19,6 +19,7 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.utils import check_stop
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.metrics.stats import SchedulerStats
 from vllm.v1.outputs import DraftTokenIds, LogprobsLists, ModelRunnerOutput
@@ -151,6 +152,15 @@ class LoopScheduler(SchedulerInterface):
             hash_block_size or block_size,
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             collect_stats=collect_stats,
+        )
+        groups = kv_cache_config.kv_cache_groups
+        self._generated_prefix_block_size = (
+            block_size
+            if self._kv_cache_manager.enable_caching
+            and self.layout.supports_generated_kv_caching
+            and len(groups) == 1
+            and groups[0].manager_cls is FullAttentionManager
+            else None
         )
         self._request_states: dict[str, _RequestState] = {}
         # Count queued and in-flight prefill spans until commit, rollback or release.
@@ -1149,11 +1159,22 @@ class LoopScheduler(SchedulerInterface):
                     )
             else:
                 request.num_computed_tokens = span.token_end
+            cache_end = 0
             if work.prefill:
-                self._kv_cache_manager.cache_blocks(
-                    request, min(span.token_end, request.num_prompt_tokens)
-                )
+                cache_end = min(span.token_end, request.num_prompt_tokens)
                 self._num_active_prefill_spans -= 1
+            if (
+                (block_size := self._generated_prefix_block_size) is not None
+                and request.num_computed_tokens > request.num_prompt_tokens
+                and not state.has_shallow_decode
+            ):
+                if span.depth + 1 < self.layout.num_loops:
+                    # Later tokens at full depth can still depend on backfilled KV.
+                    state.has_shallow_decode = True
+                elif span.token_start // block_size < request.num_computed_tokens // block_size:
+                    cache_end = request.num_computed_tokens
+            if cache_end:
+                self._kv_cache_manager.cache_blocks(request, cache_end)
             del state.spans[span.token_start]
             if work.produces_token:
                 tokens = token_rows.get(span.request_id, [])

@@ -43,6 +43,7 @@ class _RequestState:
     new_block_ids: tuple[list[int], ...] | None = None
     next_chunk_id: int = 0
     ready_since_dispatch: int | None = None
+    has_shallow_decode: bool = False
 
 
 @dataclass(slots=True)
