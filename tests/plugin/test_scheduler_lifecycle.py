@@ -132,3 +132,17 @@ def test_final_op_preserves_generation_logprobs(scheduler_factory, grouped):
     assert result.new_token_ids == [42]
     assert result.new_logprobs is not None
     assert result.new_logprobs.logprobs.tolist() == [[-0.5]]
+
+
+@pytest.mark.parametrize(
+    ("loops", "replayable"), [(None, True), (3, True), (1, False)], ids=["default", "full", "short"]
+)
+def test_only_full_depth_decode_can_replay(scheduler_factory, loops, replayable):
+    scheduler = scheduler_factory()
+    requested = request("a", loops=loops)
+    scheduler.add_request(requested)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    assert requested.num_output_tokens == 1
+    assert scheduler.reset_prefix_cache(reset_running_requests=True) is replayable
+    assert (requested.num_computed_tokens == 0) is replayable
