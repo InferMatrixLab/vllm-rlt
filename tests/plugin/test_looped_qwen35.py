@@ -1,4 +1,4 @@
-"""Unit and synthetic integration tests for Looped Qwen3.8-27B in vLLM-RLT."""
+"""Unit and synthetic integration tests for Looped Qwen3.8-27B (v3.1) in vLLM-RLT."""
 
 from __future__ import annotations
 
@@ -25,7 +25,6 @@ from vllm_rlt.models.looped_qwen35.layers import (
     SlicedLoRALinear,
     apply_loopcd_hidden,
     fold_lora_pair,
-    riccati_damp_step,
 )
 from vllm_rlt.models.looped_qwen35.model import (
     LoopQwen3_5ForCausalLM,
@@ -116,7 +115,7 @@ def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path, monkeypatch
     assert cfg.loop_cd_omega == pytest.approx(0.15)
 
 
-def test_sliced_lora_linear_fused_matches_fp32_fallback():
+def test_sliced_lora_linear_fused_matches_reference():
     torch.manual_seed(0)
     base = nn.Linear(16, 24, bias=False, dtype=torch.bfloat16)
     a0 = torch.randn(16, 4, dtype=torch.bfloat16) * 0.1
@@ -125,15 +124,17 @@ def test_sliced_lora_linear_fused_matches_fp32_fallback():
     b1 = torch.randn(4, 10, dtype=torch.bfloat16) * 0.1
     slices = [(0, 8, a0, b0), (12, 22, a1, b1)]
 
-    fast = SlicedLoRALinear(base, slices, fp32_eval=False)
-    ref = SlicedLoRALinear(base, slices, fp32_eval=True)
+    fast = SlicedLoRALinear(base, slices)
     assert fast._has_fused
 
     x = torch.randn(5, 16, dtype=torch.bfloat16)
-    torch.testing.assert_close(fast(x), ref(x), atol=2e-2, rtol=2e-2)
+    expected = base(x).float().clone()
+    expected[:, 0:8] += (x.float() @ a0.float()) @ b0.float()
+    expected[:, 12:22] += (x.float() @ a1.float()) @ b1.float()
+    torch.testing.assert_close(fast(x), expected.to(torch.bfloat16), atol=2e-2, rtol=2e-2)
 
 
-def test_fold_lora_pair_and_guards():
+def test_fold_lora_pair_and_loopcd():
     tensors = {
         "k.lora_a": torch.ones(4, 8),
         "k.lora_b": torch.ones(6, 4),
@@ -146,7 +147,6 @@ def test_fold_lora_pair_and_guards():
         lora_alpha=8.0,
         p_idx=1,
         rem_idx=0,
-        per_pass=True,
         dtype=torch.float32,
     )
     assert pair is not None
@@ -159,21 +159,10 @@ def test_fold_lora_pair_and_guards():
     m_prev = torch.randn(4, 16)
     m_ref = torch.randn(4, 16)
     mask = torch.tensor([True, False, True, False])
-    out = apply_loopcd_hidden(m_prev, m_ref, omega=0.15, rms_match_enabled=True, token_mask=mask)
+    out = apply_loopcd_hidden(m_prev, m_ref, omega=0.15, token_mask=mask)
     assert torch.equal(out[1], m_prev[1])
     assert torch.equal(out[3], m_prev[3])
     assert not torch.equal(out[0], m_prev[0])
-
-    damped = riccati_damp_step(
-        torch.zeros(2, 8),
-        torch.ones(2, 8) * 10.0,
-        torch.ones(2, 8),
-        pass_idx=3,
-        rho_guard=0.5,
-    )
-    step_norm = torch.linalg.vector_norm(damped, dim=-1)
-    prev_norm = torch.linalg.vector_norm(torch.ones(2, 8), dim=-1)
-    assert torch.all(step_norm <= 0.5 * prev_norm + 1e-4)
 
 
 class _DummyDecoderLayer(nn.Module):
@@ -192,10 +181,7 @@ class _DummyDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            residual = hidden_states
-        else:
-            residual = hidden_states + residual
+        residual = hidden_states if residual is None else hidden_states + residual
         pos_bias = (positions[-1] if positions.ndim == 2 else positions).to(hidden_states.dtype)
         delta = self.proj(residual) + pos_bias.unsqueeze(-1) * 1e-3
         return delta, residual
@@ -220,9 +206,6 @@ def _build_synthetic_loop_qwen(*, hidden: int = 16, num_passes: int = 3) -> Loop
         mixer_rank=4,
         entry_rank=4,
         loop_cd_omega=0.15 if num_passes >= 3 else 0.0,
-        loop_cd_ref="prev",
-        loop_cd_rms_match=True,
-        loop_cd_thinking=True,
     )
     model = object.__new__(LoopQwen3_5Model)
     nn.Module.__init__(model)
@@ -302,7 +285,6 @@ def test_mixed_dynamic_depths_in_shared_coda_batch():
     pos_a = torch.tensor([4], dtype=torch.long)
     pos_b = torch.tensor([4], dtype=torch.long)
 
-    # Reference for req_b (full T=3 with LoopCD)
     ref_b = model(ids_b, pos_b)
 
     states: dict[str, dict[int, object]] = {}
@@ -321,11 +303,9 @@ def test_mixed_dynamic_depths_in_shared_coda_batch():
     sp_b0 = LoopSpan("req-b", 4, 1, 0)
     _run(LoopOp.PRELUDE, (sp_a0, sp_b0), torch.cat([ids_a, ids_b]), torch.cat([pos_a, pos_b]))
     _run(LoopOp.CORE, (sp_a0, sp_b0), torch.cat([ids_a, ids_b]), torch.cat([pos_a, pos_b]))
-    # Only req-b executes passes 1 and 2; req-a targets depth=1.
     _run(LoopOp.CORE, (LoopSpan("req-b", 4, 1, 1),), ids_b, pos_b)
     _run(LoopOp.CORE, (LoopSpan("req-b", 4, 1, 2),), ids_b, pos_b)
 
-    # Shared CODA batch containing req-a (1 pass, no LoopCD) and req-b (3 passes, with LoopCD).
     coda_out = _run(
         LoopOp.CODA,
         (LoopSpan("req-a", 4, 1, 0), LoopSpan("req-b", 4, 1, 2)),
@@ -339,29 +319,14 @@ def test_mixed_dynamic_depths_in_shared_coda_batch():
 def test_real_v31_adapter_weights_load_into_modules():
     ckpt = Path("/home/wangfuyin/hub/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors")
     if not ckpt.is_file():
-        pytest.skip("local Looped-Qwen3.8-27B adapter checkpoint not present")
+        pytest.skip("local Looped-Qwen3.8-27B v3.1 adapter checkpoint not present")
     tensors = st_torch.load_file(str(ckpt), device="cpu")
     we = PreFoldedWorkspaceEntry(5120, 128)
-    we.load_from_ckpt(
-        tensors,
-        p_idx=0,
-        rem_idx=1,
-        per_pass=True,
-        dev=torch.device("cpu"),
-        max_slot=2,
-    )
+    we.load_from_ckpt(tensors, p_idx=0, rem_idx=1, dev=torch.device("cpu"), max_slot=2)
     assert torch.isfinite(we.gs_eff).all()
     assert we.gs_eff.abs().sum().item() > 0.0
 
     mx = PreFoldedCrossPassMixer(5120, 128)
-    mx.load_from_ckpt(
-        tensors,
-        step_idx=0,
-        p_idx=0,
-        rem_idx=1,
-        per_pass=True,
-        dev=torch.device("cpu"),
-        max_slot=2,
-    )
+    mx.load_from_ckpt(tensors, step_idx=0, p_idx=0, rem_idx=1, dev=torch.device("cpu"), max_slot=2)
     assert torch.isfinite(mx.g_eff).all()
     assert mx.mix_a_t.abs().sum().item() > 0.0
