@@ -330,3 +330,92 @@ def test_real_v31_adapter_weights_load_into_modules():
     mx.load_from_ckpt(tensors, step_idx=0, p_idx=0, rem_idx=1, dev=torch.device("cpu"), max_slot=2)
     assert torch.isfinite(mx.g_eff).all()
     assert mx.mix_a_t.abs().sum().item() > 0.0
+
+
+def test_prepared_batch_packed_state_matches_unpacked_and_unpacks_cleanly():
+    from vllm_rlt.models.looped_qwen35.model_state import LoopQwen3_5ModelState
+    from vllm_rlt.worker.loop_execution import PreparedBatch
+
+    assert LoopQwen3_5ForCausalLM.get_model_state_cls() is LoopQwen3_5ModelState
+
+    model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
+    input_ids = torch.tensor([3, 7, 11, 15], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+    expected = model(input_ids, positions)
+
+    states: dict[str, dict[int, object]] = {}
+    drafts: dict[str, dict[int, object]] = {}
+    prepared = PreparedBatch(
+        row_keys=(("req-1", 0, 0, 4, True),),
+        descriptor=SimpleNamespace(),  # type: ignore[arg-type]
+        input_batch=SimpleNamespace(),  # type: ignore[arg-type]
+        keep_model_state=True,
+    )
+
+    for op, depth in (
+        (LoopOp.PRELUDE, 0),
+        (LoopOp.CORE, 0),
+        (LoopOp.CORE, 1),
+        (LoopOp.CORE, 2),
+        (LoopOp.CODA, 2),
+    ):
+        cur_span = LoopSpan("req-1", token_start=0, token_count=4, depth=depth, prefill=True)
+        step = LoopExecution(op, (cur_span,), states, drafts)
+        step.ordered_spans = (cur_span,)
+        step.prepared_batch = prepared
+        tok = loop_execution.set(step)
+        try:
+            out = model(input_ids, positions)
+        finally:
+            loop_execution.reset(tok)
+        if op is LoopOp.CORE and depth == 1:
+            # Simulate a mid-flight batch change that forces unpacking into states_by_request.
+            prepared.unpack_state()
+            assert "req-1" in states
+
+    torch.testing.assert_close(out, expected, atol=1e-6, rtol=1e-6)
+    assert states == {}
+
+
+def test_packed_batch_state_reuse_and_unpack_matches_full_forward():
+    from vllm_rlt.worker.loop_execution import PreparedBatch
+
+    model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
+    input_ids = torch.tensor([3, 7, 11, 15], dtype=torch.long)
+    positions = torch.arange(4, dtype=torch.long)
+    expected = model(input_ids, positions)
+
+    states: dict[str, dict[int, object]] = {}
+    drafts: dict[str, dict[int, object]] = {}
+    prepared = PreparedBatch(
+        row_keys=(),
+        descriptor=SimpleNamespace(),  # type: ignore[arg-type]
+        input_batch=SimpleNamespace(),  # type: ignore[arg-type]
+        keep_model_state=True,
+    )
+
+    def _run_with_prepared(op: LoopOp, depth: int, use_prepared: bool) -> torch.Tensor:
+        cur_span = LoopSpan("req-1", token_start=0, token_count=4, depth=depth, prefill=True)
+        step = LoopExecution(op, (cur_span,), states, drafts)
+        step.ordered_spans = (cur_span,)
+        step.prepared_batch = prepared if use_prepared else None
+        tok = loop_execution.set(step)
+        try:
+            return model(input_ids, positions)
+        finally:
+            loop_execution.reset(tok)
+
+    _run_with_prepared(LoopOp.PRELUDE, 0, True)
+    assert prepared.packed_state is not None
+    assert states == {}
+    _run_with_prepared(LoopOp.CORE, 0, True)
+    assert prepared.packed_state is not None
+    # Simulate a batch change mid-loop: unpack into per-request store, then resume without prepared.
+    prepared.unpack_state()
+    assert prepared.packed_state is None
+    assert "req-1" in states
+    _run_with_prepared(LoopOp.CORE, 1, False)
+    _run_with_prepared(LoopOp.CORE, 2, False)
+    out = _run_with_prepared(LoopOp.CODA, 2, False)
+    torch.testing.assert_close(out, expected, atol=1e-6, rtol=1e-6)
+    assert states == {}
