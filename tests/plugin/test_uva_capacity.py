@@ -248,3 +248,48 @@ def test_runner_allocates_position_pools_for_async_prefill_lookahead(monkeypatch
     assert not runner._prefill_pipeline
     assert hasattr(runner, "_loop_position_slots") is async_scheduling
     assert hasattr(runner, "_loop_positions") is async_scheduling
+
+
+def test_runner_update_requests_writes_explicit_position_pools(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
+
+    from vllm_rlt.worker.loop_execution import loop_execution
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    _patch_cpu_runner(monkeypatch, buffer_utils, model_runner)
+    monkeypatch.setattr(model_runner.GPUModelRunner, "update_requests", lambda self, output: None)
+    shared_coda = SimpleNamespace(
+        model_type="inkling2",
+        num_loop_passes=3,
+        loop_config={"is_varloop": True},
+        loop_share_cache=True,
+    )
+    runner = LoopModelRunner(
+        _config(shared_coda, 2, optional_pools=False, async_scheduling=True),
+        torch.device("cpu"),
+        graph_mode=None,
+    )
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"r0": 1},
+        num_computed_tokens_np=[0, 0],
+        num_computed_prefill_tokens=[0, 0],
+        prefill_len=SimpleNamespace(np=[0, 8]),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32)),
+    )
+    step = SimpleNamespace(
+        explicit_positions=True,
+        spans=[
+            SimpleNamespace(request_id="r0", token_start=4),
+            SimpleNamespace(request_id="r0", token_start=6),
+        ],
+    )
+    token = loop_execution.set(step)
+    try:
+        runner.update_requests(Mock())
+    finally:
+        loop_execution.reset(token)
+
+    assert runner.req_states.num_computed_tokens_np[1] == 4
+    assert runner.req_states.num_computed_prefill_tokens[1] == 4
+    assert int(runner.req_states.num_computed_tokens.gpu[1]) == 4
