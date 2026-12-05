@@ -243,6 +243,13 @@ class LoopScheduler(SchedulerInterface):
             if previous is None:
                 counts[request_id] = span.token_count
                 if not state.known_to_worker:
+                    if request.prefill_stats is not None and request.num_preemptions == 0:
+                        # On first dispatch, the reservation has advanced only by the cache hit.
+                        request.prefill_stats.set(
+                            num_prompt_tokens=request.num_prompt_tokens,
+                            num_local_cached_tokens=request.num_computed_tokens,
+                            num_external_cached_tokens=0,
+                        )
                     output.scheduled_new_reqs.append(
                         NewRequestData.from_request(
                             request,
@@ -1233,6 +1240,9 @@ class LoopScheduler(SchedulerInterface):
             accepted.append(token)
             if check_stop(request, self.max_model_len):
                 break
+        prefill_stats = request.take_prefill_stats()
+        if prefill_stats is not None and self._kv_cache_manager.enable_caching:
+            prefill_stats.finalize(self._kv_cache_manager.estimate_cached_tokens(request))
         grouped[request.client_index].append(
             EngineCoreOutput(
                 request.request_id,
@@ -1242,6 +1252,7 @@ class LoopScheduler(SchedulerInterface):
                 ),
                 finish_reason=request.get_finished_reason(),
                 stop_reason=request.stop_reason,
+                prefill_stats=prefill_stats,
             )
         )
 
