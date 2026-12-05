@@ -113,6 +113,88 @@ python benchmarks/ascend_pd_2p2d.py \
 The qualified scope excludes FP8 KV, prefix caching, preemption, speculation,
 CUDA graphs, WCPB, chunked prefill and cross-host transport.
 
+## Reuse shared prompt prefixes on a single NPU
+
+For repeated system prompts or documents, opt in with
+`--enable-prefix-caching`. Ouro can reuse complete KV pages from a previous
+request, including a request that has already finished. A continuation
+computes the remaining prompt tokens. Each of the four loops uses its own KV
+pages. Prefix caching is off by default.
+
+Use synchronous, single-stream `ascend_eager` execution with BF16 weights,
+the `ouro` exit mode, ordinary prefill and fully reserved `last_exited` KV.
+The following example allows two concurrent requests. Keep each prompt within
+128 tokens for this example and send the fixed-depth greedy sampling parameters
+shown above.
+
+```bash
+python -m vllm_rlt.entrypoints.serve \
+  --model "$MODEL" --tokenizer "$MODEL" --served-model-name ouro \
+  --device npu --dtype bfloat16 --attention-backend ascend_eager \
+  --mode refill --exit-mode ouro --single-stream --no-uva \
+  --enable-prefix-caching --block-size 16 --num-blocks 128 \
+  --max-num-seqs 2 --max-num-batched-tokens 256 --prefill-chunk-size 128 \
+  --host 127.0.0.1 --port 8123
+```
+
+**BF16 output can change on a cache hit.** Tests on Ascend 910B3 and 910B4
+found prompts for which enabling reuse changed a greedy output token, even
+though page and mask checks passed. Keep caching disabled when the application
+requires token-for-token agreement with uncached inference. Latency depends on
+the suffix length and on the other requests in the same batch.
+
+The producer can publish a complete 16-token page at the end of its prompt
+once every layer and loop has written it. A consumer still evaluates its last
+prompt token for logits. On normal stop or length completion, a 16-token
+Ascend engine also retains complete pages of processed generation history.
+To reuse them on the next turn, submit the same token IDs through the point
+where the conversations diverge. The last sampled token enters the cache only
+after a later forward pass writes its KV.
+
+For eligible packed batches, add `--packed-prefill --ascend-paged-prefill`.
+The second flag is optional and defaults to off. It selects fused infer
+attention with 16-token pages for mixed-length prefill or a single
+multi-token suffix that borrowed a prefix. It uses the existing pool and
+per-request page tables. Equal-length cold batches starting at zero, single
+cold requests, and one-token decode keep their existing paths. The two flags
+`--enable-prefix-caching` and `--ascend-paged-prefill` can be tested
+independently.
+
+### Reproduce the fixed-pool comparison
+
+With the checkpoint, CANN environment and one assigned NPU described above,
+run each arm in a fresh process on the same card. W4 submits 32 inputs of
+4,096 tokens, requests 128 output tokens and shares a 3,072-token prefix.
+Both arms use 5,280 physical blocks, allow 32 resident requests and cap
+each scheduler step at 1,024 tokens. The primed arm first submits the shared
+prefix with an output budget of one. This is a benchmark request.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+for arm in off primed; do
+  python -m benchmarks.ascend_prefix_cache --checkpoint "$MODEL" --case W4 \
+    --arm "$arm" --output "results/w4-$arm.json" || exit 1
+done
+python - <<'PY'
+import json
+from pathlib import Path
+
+off, primed = [json.loads(Path(f"results/w4-{a}.json").read_text()) for a in ("off", "primed")]
+assert off["input_sha256"] == primed["input_sha256"]
+print("Equal complete outputs:", off["token_ids"] == primed["token_ids"])
+for key in ("hits", "prefill_rows", "resident_peak", "ttft_p50_ms", "tpot_p50_ms",
+            "output_tok_s", "inclusive_output_tok_s"):
+    print(key, off[key], primed[key])
+PY
+```
+
+The timed run excludes warmup and records the primer separately. Inclusive
+throughput charges its full time to the primed arm. Compare full outputs
+before quoting a throughput change. Repeat on the same card in reverse order
+with fresh result paths for paired timing. The historical four-round,
+four-arm comparison and its separate KV audits are available in the
+[pinned acceptance protocol](https://github.com/NEMOyota/vllm-rlt/blob/adbb3c3702eb2cfcd9038ce844864579a9c8bd56/docs/ascend-prefix-phase2.md).
+
 <a id="6-fixed-depth-asynchronous-engine-plan"></a>
 ## Fixed-depth asynchronous engine plan
 
@@ -193,7 +275,8 @@ With an assigned NPU visible and `MODEL` set as above:
 VLLM_RLT_OURO_CHECKPOINT="$MODEL" python -m pytest -q --run-npu \
   tests/test_ascend_eager.py tests/test_ascend_kv.py \
   tests/test_ascend_decode_scheduling.py \
-  tests/test_ascend_checkpoint.py tests/test_ascend_serving.py
+  tests/test_ascend_checkpoint.py tests/test_ascend_serving.py \
+  tests/test_ascend_prefix_cache_contract.py tests/test_ascend_varlen_prefill.py
 ```
 
 For broader evaluation, see [accuracy](../accuracy.md) and

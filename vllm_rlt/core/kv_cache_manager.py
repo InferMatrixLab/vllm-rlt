@@ -11,6 +11,7 @@ write and dequantized by the attention backends on read.
 """
 
 import hashlib
+import heapq
 import struct
 import weakref
 from collections import OrderedDict
@@ -31,7 +32,12 @@ from vllm_rlt.attention import (
 from vllm_rlt.device import resolve_device
 from vllm_rlt.request import ExecutionBatch
 from vllm_rlt.worker.buffers import stage_metadata
-from vllm_rlt.worker.metadata import DeviceKVMetadata, KVMetadata, MetadataBuilder
+from vllm_rlt.worker.metadata import (
+    DeviceKVMetadata,
+    KVMetadata,
+    MetadataBuilder,
+    MixedRecurrentKVMetadata,
+)
 
 KV_CACHE_DTYPES = ("auto", "fp8_e4m3")
 FP8_E4M3_MAX = 448.0
@@ -108,6 +114,29 @@ class _Allocation:
     written: list[list[_WrittenPositions]]
     transfer_leases: set[str] = field(default_factory=set)
     release_requested: bool = False
+    # Frontier borrowed at admission; later chunk writes do not change it.
+    reused_prefix_tokens: int = 0
+    # Confirmed pages of this allocation's append-only, processed token history.
+    prefix_keys: list[bytes] | None = None
+    prefix_epoch: int = 0
+    # Deferred writers need stable token IDs even if the caller mutates its list.
+    prefix_snapshot: list[int] | None = None
+
+
+@dataclass
+class _PendingPrefix:
+    owner: _Allocation
+    length: int
+    events: list
+
+
+def _history_slice(prompt, generated, start, end):
+    """Take only the requested span, including a page straddling the prompt end."""
+    if end <= len(prompt):
+        return prompt[start:end]
+    if start >= len(prompt):
+        return generated[start - len(prompt) : end - len(prompt)]
+    return [*prompt[start:], *generated[: end - len(prompt)]]
 
 
 @dataclass(frozen=True)
@@ -194,6 +223,8 @@ class KVCacheManager:
         attention: AttentionBackend | None = None,
         kv_cache_dtype: str = "auto",
         fp8_scale: float | None = None,
+        auxiliary_width: int = 0,
+        interleaved_kv: bool = False,
     ):
         for name, value in (
             ("num_layers", num_layers),
@@ -260,8 +291,24 @@ class KVCacheManager:
             )
         shape = (num_blocks, num_layers, block_size, num_kv_heads, head_dim)
         storage = torch.float8_e4m3fn if kv_cache_dtype == "fp8_e4m3" else dtype
-        self.key_cache = torch.empty(shape, device=self.device, dtype=storage)
-        self.value_cache = torch.empty_like(self.key_cache)
+        if interleaved_kv:
+            # The relative decode kernel reads K and V from one row per head.
+            combined = torch.empty(
+                (num_layers, num_blocks, num_kv_heads, block_size, 2 * head_dim),
+                device=self.device,
+                dtype=storage,
+            )
+            self.key_cache, self.value_cache = combined.permute(1, 0, 3, 2, 4).split(
+                head_dim, dim=-1
+            )
+        else:
+            self.key_cache = torch.empty(shape, device=self.device, dtype=storage)
+            self.value_cache = torch.empty_like(self.key_cache)
+        self.auxiliary_cache = (
+            torch.empty((*shape[:3], auxiliary_width), device=self.device, dtype=dtype)
+            if auxiliary_width
+            else None
+        )
         # One scale per stored vector; None for an unquantized pool.
         self.key_scale = self.value_scale = None
         if kv_cache_dtype == "fp8_e4m3":
@@ -294,7 +341,18 @@ class KVCacheManager:
         self.watermark_blocks = int(watermark_ratio * num_blocks) if incremental_allocation else 0
         self._refs = [0] * num_blocks
         self._prefixes = OrderedDict()
-        self._pending_prefixes = []
+        # Prefix keys chain: each page's digest covers every page before it, so
+        # a cached entry is reachable only while its ancestors are cached too.
+        self._prefix_parents = {}
+        self._prefix_child_counts = {}
+        # Chain tails, heapped by use time so eviction takes the oldest one
+        # without scanning the entries that have successors. Reuse and new
+        # successors leave stale heap entries, which eviction skips.
+        self._prefix_leaves = []
+        self._prefix_used = {}
+        self._prefix_clock = 0
+        self._prefix_epoch = 0
+        self._pending_prefixes: dict[str, _PendingPrefix] = {}
         self.prefix_hits = self.prefix_queries = 0
         if enable_prefix_caching and layout != "last_exited":
             raise ValueError("prefix caching requires last_exited KV")
@@ -315,7 +373,7 @@ class KVCacheManager:
 
     @property
     def bytes_per_block(self) -> int:
-        return kv_bytes_per_block(
+        size = kv_bytes_per_block(
             self.num_layers,
             self.block_size,
             self.num_kv_heads,
@@ -323,6 +381,9 @@ class KVCacheManager:
             self.key_cache.element_size(),
             self.kv_cache_dtype,
         )
+        if self.auxiliary_cache is not None:
+            size += self.auxiliary_cache.stride(0) * self.auxiliary_cache.element_size()
+        return size
 
     def required_blocks(self, max_tokens: int) -> int:
         if not isinstance(max_tokens, Integral) or isinstance(max_tokens, bool) or max_tokens <= 0:
@@ -348,8 +409,7 @@ class KVCacheManager:
         if len(self._free_blocks) < count and self.num_free_blocks < count:
             return None
         while len(self._free_blocks) < count and self._prefixes:
-            _, blocks = self._prefixes.popitem(last=False)
-            self._drop_refs(blocks)
+            self._drop_refs(self._evict_prefix())
         if len(self._free_blocks) < count:
             return None
         blocks = [self._free_blocks.pop() for _ in range(count)]
@@ -358,41 +418,113 @@ class KVCacheManager:
             self._refs[b] = 1
         return blocks
 
-    def _prefix_keys(self, tokens):
-        digest = b""
+    def _touch_prefix(self, key):
+        """Record a publication or hit, queueing the entry while it is a tail."""
+        self._prefix_clock += 1
+        self._prefix_used[key] = self._prefix_clock
+        if not self._prefix_child_counts.get(key):
+            heapq.heappush(self._prefix_leaves, (self._prefix_clock, key))
+            # Repeated hits supersede their own records; rebuild once they
+            # outnumber the cache instead of holding them until eviction.
+            if len(self._prefix_leaves) > 2 * len(self._prefixes) + 8:
+                self._prefix_leaves = [
+                    (used, cached)
+                    for cached, used in self._prefix_used.items()
+                    if not self._prefix_child_counts.get(cached)
+                ]
+                heapq.heapify(self._prefix_leaves)
+
+    def _evict_prefix(self):
+        """Drop the least recently used entry that no cached entry extends.
+
+        Evicting an entry strands every page chained behind it: lookup stops
+        at the first missing page, so those pages hold memory no request can
+        reuse. Taking a chain's tail keeps its leading pages reachable, and
+        each tail is evicted by its own use time.
+        """
+        while self._prefix_leaves:
+            used, key = heapq.heappop(self._prefix_leaves)
+            # Reused or extended since it was queued; a current entry follows.
+            if self._prefix_used.get(key) != used or self._prefix_child_counts.get(key):
+                continue
+            return self._pop_prefix(key)
+        return self._pop_prefix(next(iter(self._prefixes)))
+
+    def _pop_prefix(self, key):
+        """Remove one entry, re-queueing the tail its removal exposes."""
+        blocks = self._prefixes.pop(key)
+        self._prefix_epoch += 1
+        self._prefix_child_counts.pop(key, None)
+        self._prefix_used.pop(key, None)
+        parent = self._prefix_parents.pop(key, None)
+        if parent is not None:
+            remaining = self._prefix_child_counts.get(parent, 0) - 1
+            if remaining > 0:
+                self._prefix_child_counts[parent] = remaining
+            else:
+                self._prefix_child_counts.pop(parent, None)
+                # The exposed tail keeps its own use time.
+                heapq.heappush(self._prefix_leaves, (self._prefix_used.get(parent, 0), parent))
+        return blocks
+
+    def _prefix_keys(self, tokens, digest=b""):
         for start in range(0, len(tokens) // self.block_size * self.block_size, self.block_size):
             values = tokens[start : start + self.block_size]
             digest = hashlib.sha256(digest + struct.pack(f"<{len(values)}q", *values)).digest()
             yield digest
 
     def poll_prefixes(self):
-        pending, self._pending_prefixes = self._pending_prefixes, []
-        for request_id, allocation, tokens, length, event in pending:
-            if self._allocations.get(request_id) is not allocation:
-                continue
-            if event is not None and not event.query():
-                self._pending_prefixes.append((request_id, allocation, tokens, length, event))
-                continue
-            self.publish_prefix(request_id, tokens, length)
+        if not self._pending_prefixes:
+            return
+        for rid, pending in list(self._pending_prefixes.items()):
+            if self._allocations.get(rid) is pending.owner:
+                pending.events[:] = [event for event in pending.events if not event.query()]
+                if pending.events:
+                    continue
+                self._index_prefix(pending.owner, pending.owner.prefix_snapshot, (), pending.length)
+            del self._pending_prefixes[rid]
 
     def publish_prefix(self, request_id, tokens, length, event=None):
-        """Index complete prompt pages for reuse without copying their KV.
+        """Index processed full pages once every outstanding writer has completed."""
+        if self.enable_prefix_caching:
+            self._publish_history(request_id, tokens, (), min(length, len(tokens)), event)
 
-        length is the prefilled extent; len(tokens) is the full prompt length.
-        A supplied event defers publication until the GPU writes complete.
-        """
-        if not self.enable_prefix_caching:
-            return
+    def _publish_history(self, request_id, prompt, generated, length, event=None):
         allocation = self._get_allocation(request_id)
-        if event is not None:
-            self._pending_prefixes.append((request_id, allocation, tuple(tokens), length, event))
+        pending = self._pending_prefixes.get(request_id)
+        if event is not None and not event.query():
+            if pending is None:
+                pending = self._pending_prefixes[request_id] = _PendingPrefix(allocation, 0, [])
+            pending.events.append(event)
+        if pending is not None:
+            # A later event can complete first. Keep one extensible snapshot and
+            # all unfinished writers, including when finish adds generated IDs.
+            if allocation.prefix_snapshot is None:
+                allocation.prefix_snapshot = []
+            snapshot = allocation.prefix_snapshot
+            if length > len(snapshot):
+                snapshot.extend(_history_slice(prompt, generated, len(snapshot), length))
+            pending.length = max(pending.length, length)
             return
-        # Prefix entries retain KV, not the final hidden state needed by CODA.
-        # Leave at least the last prompt token to recompute on a cache hit;
-        # full-page alignment may leave additional tokens to recompute.
-        publishable_tokens = min(length, len(tokens) - 1)
-        for index, key in enumerate(self._prefix_keys(tokens[:publishable_tokens])):
+        self._index_prefix(allocation, prompt, generated, length)
+
+    def _index_prefix(self, allocation, prompt, generated, length):
+        if length < self.block_size:
+            return
+        keys = allocation.prefix_keys
+        if keys is None or allocation.prefix_epoch != self._prefix_epoch:
+            keys = allocation.prefix_keys = []
+            allocation.prefix_epoch = self._prefix_epoch
+        start = len(keys)
+        stop = length // self.block_size * self.block_size
+        if start * self.block_size >= stop:
+            return
+        parent = keys[-1] if keys else b""
+        tail = _history_slice(prompt, generated, start * self.block_size, stop)
+        for index, key in enumerate(self._prefix_keys(tail, parent), start=start):
             if key in self._prefixes:
+                keys.append(key)
+                parent = key
                 continue
             end = (index + 1) * self.block_size
             # Every depth and layer must have a contiguous written prefix.
@@ -403,17 +535,36 @@ class KVCacheManager:
             for b in blocks:
                 self._refs[b] += 1
             self._prefixes[key] = blocks
+            if index:
+                self._prefix_parents[key] = parent
+                self._prefix_child_counts[parent] = self._prefix_child_counts.get(parent, 0) + 1
+            self._touch_prefix(key)
+            keys.append(key)
+            parent = key
+
+    def publish_generated_prefix(self, request_id, prompt, generated):
+        """Publish full pages completed by decode before releasing the allocation."""
+        # The final sampled token has never been forwarded. The first extra
+        # page can contain both prompt tokens and generated tokens.
+        processed = len(prompt) + len(generated) - 1
+        if (
+            self.enable_prefix_caching
+            and processed // self.block_size > len(prompt) // self.block_size
+        ):
+            self._publish_history(request_id, prompt, generated, processed)
 
     def lookup_prefix(self, tokens):
         if not self.enable_prefix_caching:
             return ()
         self.poll_prefixes()
         found = []
+        # We cache KV, so the consumer must still compute its final hidden state.
         for key in self._prefix_keys(tokens[:-1]):
             blocks = self._prefixes.get(key)
             if blocks is None:
                 break
             self._prefixes.move_to_end(key)
+            self._touch_prefix(key)
             found.append(blocks)
         return tuple(found)
 
@@ -454,6 +605,7 @@ class KVCacheManager:
                 [_WrittenPositions(prefix=length) for _ in range(self.num_layers)]
                 for _ in range(self.storage_depths)
             ],
+            reused_prefix_tokens=length,
         )
         self._allocation_epoch += 1
         self.prefix_queries += 1
@@ -493,6 +645,12 @@ class KVCacheManager:
         for table in allocation.block_tables:
             if any(self._refs[b] > 1 for b in table[frontier // self.block_size :]):
                 raise ValueError("cannot truncate shared prefix pages")
+        if allocation.prefix_keys is not None:
+            del allocation.prefix_keys[frontier // self.block_size :]
+        if allocation.prefix_snapshot is not None:
+            del allocation.prefix_snapshot[frontier:]
+        if pending := self._pending_prefixes.get(request_id):
+            pending.length = min(pending.length, frontier)
         for plane in allocation.written:
             for written in plane:
                 written.prefix = min(written.prefix, frontier)
@@ -505,6 +663,7 @@ class KVCacheManager:
             return
         allocation = self._allocations.pop(request_id, None)
         if allocation is not None:
+            self._pending_prefixes.pop(request_id, None)
             self._allocation_epoch += 1
             self._drop_refs(b for table in allocation.block_tables for b in reversed(table))
 
@@ -877,7 +1036,27 @@ class KVCacheManager:
         if not rows:
             return
         self._store_layer(layer, batch.write_blocks, batch.write_offsets, k[:rows], v[:rows])
-        if coverage is None:
+        self._mark_prepared_write(layer, batch, coverage)
+
+    def record_external_kv(self, layer, batch):
+        """Record host coverage after a fused backend has enqueued its KV writes."""
+        self._validate_layer(layer)
+        coverage = self._require_live_batch(batch)
+        if isinstance(batch, MixedRecurrentKVMetadata):
+            batch = batch.prompt
+            coverage = self._require_live_batch(batch)
+        if isinstance(batch, DeviceKVMetadata):
+            return
+        if not batch.writable:
+            raise ValueError("a read-only prepared KV batch cannot be written")
+        self._mark_prepared_write(layer, batch, coverage)
+
+    def _mark_prepared_write(self, layer, batch, coverage):
+        if batch.packed_ranges is not None:
+            for seq in batch.packed_ranges:
+                written = seq.allocation.written[self._plane(seq.depth)][layer]
+                written.add_range(seq.start, seq.end)
+        elif coverage is None:
             for allocation, depth, position in batch.rows:
                 allocation.written[self._plane(depth)][layer].add(position)
         else:
@@ -1000,7 +1179,15 @@ class KVCacheManager:
             )
         if not batch.rows:
             return torch.empty_like(q)
-        if coverage is None:
+        if batch.packed_ranges is not None:
+            for seq in batch.packed_ranges:
+                self._require_prefix(seq.allocation, layer, seq.depth, seq.end)
+            packed_kernel = getattr(self.attention, "packed_pool_prefill", None)
+            if packed_kernel is not None and window is None:
+                output = packed_kernel(q, self.key_cache, self.value_cache, layer, batch)
+                if output is not None:
+                    return output
+        elif coverage is None:
             for allocation, depth, position in batch.rows:
                 self._require_prefix(allocation, layer, depth, position + 1)
         else:
