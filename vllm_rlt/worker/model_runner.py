@@ -245,6 +245,11 @@ class LoopModelRunner(GPUModelRunner):
             )
             slots.append(slot)
             positions.append(start)
+        if not hasattr(self, "_loop_position_slots"):
+            self._loop_position_slots = UvaBufferPool(
+                self.max_num_reqs, torch.int64, self._uva_capacity
+            )
+            self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
         req_states.num_computed_tokens.gpu.index_copy_(
             0,
             self._loop_position_slots.copy_to_uva(slots),
