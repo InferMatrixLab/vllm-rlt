@@ -1,4 +1,4 @@
-"""Loop-level Prelude/Core/Coda execution for Looped Qwen3.8-27B in vLLM-RLT."""
+"""Loop-level Prelude/Core/Coda execution for Looped Qwen3.8-27B (v3.1) in vLLM-RLT."""
 
 from __future__ import annotations
 
@@ -35,7 +35,6 @@ from vllm_rlt.models.looped_qwen35.layers import (
     SlicedLoRALinear,
     apply_loopcd_hidden,
     fold_lora_pair,
-    riccati_damp_step,
 )
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -59,10 +58,8 @@ class _LoopedQwenState:
     """Per-span recurrent state retained between Prelude, Core passes, and Coda."""
 
     anchor: torch.Tensor
-    m0: torch.Tensor | None = None
     m_prev: torch.Tensor | None = None
     m_penult: torch.Tensor | None = None
-    prev_m_before: torch.Tensor | None = None
     executed_passes: int = 0
 
 
@@ -71,9 +68,8 @@ def _share_layer_base_modules(
 ) -> None:
     """Share frozen weight-bearing submodules by reference across extra Core passes.
 
-    Each extra pass retains its own ``Attention`` and ``QwenGatedDeltaNetAttention``
-    cache/state instances (registered under distinct layer prefixes), while reusing
-    pass-0 trunk weights for zero extra base-weight VRAM.
+    Each extra pass keeps its own ``Attention`` and ``QwenGatedDeltaNetAttention``
+    cache/state instances under distinct layer prefixes while reusing pass-0 trunk weights.
     """
     dst_layer.input_layernorm = src_layer.input_layernorm
     dst_layer.post_attention_layernorm = src_layer.post_attention_layernorm
@@ -145,8 +141,6 @@ def _attach_layer_loras(
     lora_alpha: float,
     p_idx: int | None,
     rem_idx: int | None,
-    per_pass: bool,
-    fp32_eval: bool,
     dtype: torch.dtype,
     device: torch.device,
     config: Any,
@@ -162,13 +156,10 @@ def _attach_layer_loras(
             lora_alpha=lora_alpha,
             p_idx=p_idx,
             rem_idx=rem_idx,
-            per_pass=per_pass,
             dtype=dtype,
             max_slot=max_slot,
         )
-        if pair is None:
-            return None
-        return pair[0].to(device=device), pair[1].to(device=device)
+        return None if pair is None else (pair[0].to(device=device), pair[1].to(device=device))
 
     def _wrap(
         owner: nn.Module,
@@ -178,7 +169,7 @@ def _attach_layer_loras(
         mod = getattr(owner, attr)
         if isinstance(mod, SlicedLoRALinear):
             mod = mod.base
-        setattr(owner, attr, SlicedLoRALinear(mod, slices, fp32_eval=fp32_eval))
+        setattr(owner, attr, SlicedLoRALinear(mod, slices))
 
     if layer.layer_type == "linear_attention":
         la = layer.linear_attn
@@ -187,24 +178,20 @@ def _attach_layer_loras(
         qkv_dim = key_dim + key_dim + val_dim
         num_v_heads = config.linear_num_value_heads
 
-        pair = _fold("linear_attn.in_proj_qkv")
-        if pair is not None:
+        if (pair := _fold("linear_attn.in_proj_qkv")) is not None:
             _wrap(la, "in_proj_qkvz", [(0, qkv_dim, pair[0], pair[1])])
             n_attached += 1
 
         ba_slices: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
-        pb = _fold("linear_attn.in_proj_b")
-        if pb is not None:
+        if (pb := _fold("linear_attn.in_proj_b")) is not None:
             ba_slices.append((0, num_v_heads, pb[0], pb[1]))
-        pa = _fold("linear_attn.in_proj_a")
-        if pa is not None:
+        if (pa := _fold("linear_attn.in_proj_a")) is not None:
             ba_slices.append((num_v_heads, 2 * num_v_heads, pa[0], pa[1]))
         if ba_slices:
             _wrap(la, "in_proj_ba", ba_slices)
             n_attached += len(ba_slices)
 
-        po = _fold("linear_attn.out_proj")
-        if po is not None:
+        if (po := _fold("linear_attn.out_proj")) is not None:
             _wrap(la, "out_proj", [(0, config.hidden_size, po[0], po[1])])
             n_attached += 1
     else:
@@ -214,32 +201,25 @@ def _attach_layer_loras(
         kv_dim = config.num_key_value_heads * config.head_dim
 
         qkv_slices: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
-        pq = _fold("self_attn.q_proj")
-        if pq is not None:
+        if (pq := _fold("self_attn.q_proj")) is not None:
             qkv_slices.append((0, q_dim, pq[0], pq[1]))
-        pk = _fold("self_attn.k_proj")
-        if pk is not None:
+        if (pk := _fold("self_attn.k_proj")) is not None:
             qkv_slices.append((q_dim, q_dim + kv_dim, pk[0], pk[1]))
-        pv = _fold("self_attn.v_proj")
-        if pv is not None:
+        if (pv := _fold("self_attn.v_proj")) is not None:
             qkv_slices.append((q_dim + kv_dim, q_dim + 2 * kv_dim, pv[0], pv[1]))
         if qkv_slices:
             _wrap(sa, "qkv_proj", qkv_slices)
             n_attached += len(qkv_slices)
 
-        po = _fold("self_attn.o_proj")
-        if po is not None:
+        if (po := _fold("self_attn.o_proj")) is not None:
             _wrap(sa, "o_proj", [(0, config.hidden_size, po[0], po[1])])
             n_attached += 1
 
     inter = config.intermediate_size
-    pu = _fold("mlp.up_proj")
-    if pu is not None:
+    if (pu := _fold("mlp.up_proj")) is not None:
         _wrap(layer.mlp, "gate_up_proj", [(inter, 2 * inter, pu[0], pu[1])])
         n_attached += 1
-
-    pd = _fold("mlp.down_proj")
-    if pd is not None:
+    if (pd := _fold("mlp.down_proj")) is not None:
         _wrap(layer.mlp, "down_proj", [(0, config.hidden_size, pd[0], pd[1])])
         n_attached += 1
 
@@ -256,7 +236,7 @@ def _pad_rows(tensor: torch.Tensor, target_rows: int) -> torch.Tensor:
 
 
 class LoopQwen3_5Model(Qwen3_5Model):
-    """Frozen Qwen3.8-27B trunk wrapped with per-pass recurrent workspace adapters."""
+    """Frozen Qwen3.8-27B trunk wrapped with v3.1 per-pass recurrent workspace adapters."""
 
     def __init__(
         self,
@@ -290,11 +270,10 @@ class LoopQwen3_5Model(Qwen3_5Model):
                 pass_mixers = nn.ModuleList()
                 for i in range(ce - cs):
                     lid = cs + i
-                    extra_prefix = f"{prefix}.loop_pass_{pass_tag}.layers.{lid}"
                     extra_layer = Qwen3_5DecoderLayer(
                         vllm_config,
                         layer_type=layer_types[lid],
-                        prefix=extra_prefix,
+                        prefix=f"{prefix}.loop_pass_{pass_tag}.layers.{lid}",
                     )
                     _share_layer_base_modules(
                         extra_layer, cast(Qwen3_5DecoderLayer, self.layers[lid])
@@ -312,12 +291,11 @@ class LoopQwen3_5Model(Qwen3_5Model):
         self._loop_adapters_loaded = False
 
     def load_loop_adapters(self) -> None:
-        """Load the local adapter checkpoint and pre-fold per-pass gates and LoRAs."""
+        """Load the local v3.1 adapter checkpoint and pre-fold per-pass gates and LoRAs."""
         if self._loop_adapters_loaded or self.loop_cfg.num_passes <= 1:
             return
         embed_weight = cast(torch.Tensor, self.embed_tokens.weight)
-        dev = embed_weight.device
-        dtype = embed_weight.dtype
+        dev, dtype = embed_weight.device, embed_weight.dtype
         ckpt_path = self.loop_cfg.ckpt_path
 
         if not ckpt_path:
@@ -347,15 +325,7 @@ class LoopQwen3_5Model(Qwen3_5Model):
             p_idx = p - 1
             rem_idx = num_passes - 1 - p
             we = cast(PreFoldedWorkspaceEntry, self.workspace_entries[p - 1])
-            we.load_from_ckpt(
-                tensors,
-                p_idx=p_idx,
-                rem_idx=rem_idx,
-                per_pass=self.loop_cfg.per_pass_conditioning,
-                dev=dev,
-                max_slot=max_slot,
-                delta_rms_match=self.loop_cfg.delta_rms_match,
-            )
+            we.load_from_ckpt(tensors, p_idx=p_idx, rem_idx=rem_idx, dev=dev, max_slot=max_slot)
             pass_mixers = cast(nn.ModuleList, self.cross_pass_mixers[p - 1])
             pass_layers = cast(nn.ModuleList, self.loop_pass_layers[p - 1])
             for i in range(ce - cs):
@@ -365,10 +335,8 @@ class LoopQwen3_5Model(Qwen3_5Model):
                     step_idx=i,
                     p_idx=p_idx,
                     rem_idx=rem_idx,
-                    per_pass=self.loop_cfg.per_pass_conditioning,
                     dev=dev,
                     max_slot=max_slot,
-                    delta_rms_match=self.loop_cfg.delta_rms_match,
                 )
                 total_loras += _attach_layer_loras(
                     cast(Qwen3_5DecoderLayer, pass_layers[i]),
@@ -377,8 +345,6 @@ class LoopQwen3_5Model(Qwen3_5Model):
                     lora_alpha=self.loop_cfg.lora_alpha,
                     p_idx=p_idx,
                     rem_idx=rem_idx,
-                    per_pass=self.loop_cfg.per_pass_conditioning,
-                    fp32_eval=self.loop_cfg.fp32_lora_eval,
                     dtype=dtype,
                     device=dev,
                     config=self.config,
@@ -394,8 +360,6 @@ class LoopQwen3_5Model(Qwen3_5Model):
                 lora_alpha=self.loop_cfg.lora_alpha,
                 p_idx=None,
                 rem_idx=None,
-                per_pass=False,
-                fp32_eval=self.loop_cfg.fp32_lora_eval,
                 dtype=dtype,
                 device=dev,
                 config=self.config,
@@ -403,7 +367,7 @@ class LoopQwen3_5Model(Qwen3_5Model):
 
         self._loop_adapters_loaded = True
         logger.info(
-            "Loaded Looped Qwen3.8 adapters from %s (T=%d, %d LoRA wrappers, omega=%.3f)",
+            "Loaded Looped Qwen3.8 v3.1 adapters from %s (T=%d, %d LoRA wrappers, omega=%.3f)",
             ckpt_path,
             num_passes,
             total_loras,
@@ -426,7 +390,6 @@ class LoopQwen3_5Model(Qwen3_5Model):
         depth: int,
         anchor: torch.Tensor,
         m_prev: torch.Tensor | None = None,
-        prev_delta: torch.Tensor | None = None,
     ) -> torch.Tensor:
         cs, ce = self.loop_cfg.core_start, self.loop_cfg.core_end
         if depth == 0:
@@ -452,14 +415,6 @@ class LoopQwen3_5Model(Qwen3_5Model):
                 residual=None,
             )
             x = h_out if res_out is None else h_out + res_out
-        if self.loop_cfg.riccati_rho_guard > 0.0 and depth >= 3 and prev_delta is not None:
-            x = riccati_damp_step(
-                m_prev,
-                x,
-                prev_delta,
-                pass_idx=depth,
-                rho_guard=self.loop_cfg.riccati_rho_guard,
-            )
         return x
 
     def forward_coda(
@@ -470,14 +425,11 @@ class LoopQwen3_5Model(Qwen3_5Model):
         cd_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden_states = m_prev
-        omega = self.loop_cfg.loop_cd_omega if self.loop_cfg.loop_cd_thinking else 0.0
-        if omega != 0.0 and m_ref is not None:
+        if self.loop_cfg.loop_cd_omega != 0.0 and m_ref is not None:
             hidden_states = apply_loopcd_hidden(
                 hidden_states,
                 m_ref,
-                omega=omega,
-                rms_match_enabled=self.loop_cfg.loop_cd_rms_match,
-                outlier_rms_thresh=self.loop_cfg.loop_cd_outlier_thresh,
+                omega=self.loop_cfg.loop_cd_omega,
                 token_mask=cd_mask,
             )
 
@@ -508,21 +460,16 @@ class LoopQwen3_5Model(Qwen3_5Model):
             assert input_ids is not None
             hidden_states = self.embed_input_ids(input_ids)
         anchor = self.forward_prelude(positions, hidden_states)
-        m0 = self.forward_core_pass(positions, 0, anchor)
-        m_prev = m0
-        m_penult = m0
-        prev_m_before = m0
+        m_prev = self.forward_core_pass(positions, 0, anchor)
+        m_penult = m_prev
         for p in range(1, num_passes):
             m_penult = m_prev
-            prev_delta = (m_prev - prev_m_before) if p >= 2 else None
-            prev_m_before = m_prev
-            m_prev = self.forward_core_pass(positions, p, anchor, m_prev, prev_delta)
-        m_ref = m0 if self.loop_cfg.loop_cd_ref == "first" else m_penult
-        return self.forward_coda(positions, m_prev, m_ref)
+            m_prev = self.forward_core_pass(positions, p, anchor, m_prev)
+        return self.forward_coda(positions, m_prev, m_penult)
 
 
 class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
-    """Text-only Looped Qwen3.8-27B integrated with the vLLM-RLT loop scheduler."""
+    """Text-only Looped Qwen3.8-27B (v3.1) integrated with the vLLM-RLT loop scheduler."""
 
     rlt_loop_ops = True
     model: LoopQwen3_5Model
@@ -631,7 +578,6 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
         states: list[_LoopedQwenState] = []
         anchors: list[torch.Tensor] = []
         prevs: list[torch.Tensor] = []
-        deltas: list[torch.Tensor] = []
 
         for span in spans:
             state = step.states_by_request[span.request_id][span.token_start]
@@ -641,34 +587,17 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
             if depth > 0:
                 assert state.m_prev is not None
                 prevs.append(state.m_prev)
-                if depth >= 2 and state.prev_m_before is not None:
-                    deltas.append(state.m_prev - state.prev_m_before)
 
         anchor_cat = _pad_rows(torch.cat(anchors, dim=0), num_tokens)
         m_prev_cat = _pad_rows(torch.cat(prevs, dim=0), num_tokens) if depth > 0 else None
-        prev_delta_cat = (
-            _pad_rows(torch.cat(deltas, dim=0), num_tokens)
-            if (depth >= 2 and len(deltas) == len(spans))
-            else None
-        )
-
-        m_next = self.model.forward_core_pass(
-            positions, depth, anchor_cat, m_prev_cat, prev_delta_cat
-        )
+        m_next = self.model.forward_core_pass(positions, depth, anchor_cat, m_prev_cat)
 
         offset = 0
         for span, state in zip(spans, states, strict=True):
             end = offset + span.token_count
             out_slice = m_next[offset:end].clone()
-            if depth == 0:
-                state.m0 = out_slice
-                state.m_prev = out_slice
-                state.m_penult = out_slice
-                state.prev_m_before = out_slice
-            else:
-                state.m_penult = state.m_prev
-                state.prev_m_before = state.m_prev
-                state.m_prev = out_slice
+            state.m_penult = out_slice if depth == 0 else state.m_prev
+            state.m_prev = out_slice
             state.executed_passes = depth + 1
             offset = end
         return m_next
@@ -688,11 +617,8 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
                 step.states_by_request.pop(span.request_id, None)
             assert isinstance(state, _LoopedQwenState)
             assert state.m_prev is not None
-            ref = state.m0 if self.model.loop_cfg.loop_cd_ref == "first" else state.m_penult
-            if ref is None:
-                ref = state.m_prev
             prevs.append(state.m_prev)
-            refs.append(ref)
+            refs.append(state.m_penult if state.m_penult is not None else state.m_prev)
             cd_flags.extend([state.executed_passes >= min_cd_passes] * span.token_count)
 
         m_prev_cat = _pad_rows(torch.cat(prevs, dim=0), num_tokens)

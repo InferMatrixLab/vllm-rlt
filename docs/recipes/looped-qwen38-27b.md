@@ -67,6 +67,6 @@ Verified offline with `vllm==0.35.0rc0`, `Qwen/Qwen3.8-27B`, and `Looped-Qwen3.8
 
 ## Current Scope & Limitations
 
-- Single-GPU (`tensor_parallel_size == 1`, `pipeline_parallel_size == 1`) text-only inference (`LoopedQwen3_5ForCausalLM`).
-- Offline-first adapter loading: `VLLM_LOOPED_CKPT` / `looped_qwen.ckpt_path` resolves local files or directories and never initiates implicit network downloads.
+- Single-GPU (`tensor_parallel_size == 1`, `pipeline_parallel_size == 1`) text-only inference (`LoopedQwen3_5ForCausalLM`) targeting the `v3.1` (`gated_workspace`, `per_pass_conditioning=True`) adapter checkpoint (`v3.1/ckpt_200.safetensors`).
+- Offline-first adapter loading: `VLLM_LOOPED_CKPT` / `looped_qwen.ckpt_path` resolves a local `.safetensors` file or adapter directory containing `v3.1/ckpt_200.safetensors` and never initiates implicit network downloads.
 - Pre-folded per-pass gates (`p_idx`, `rem_idx`) are folded for the server's configured `num_passes`; dynamic `rlt_target_loops < num_passes` reuses the pre-folded pass weights up to the requested depth and gates `LoopCD-Hidden` per token.
