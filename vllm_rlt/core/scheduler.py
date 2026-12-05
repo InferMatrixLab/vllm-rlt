@@ -1029,9 +1029,14 @@ class LoopScheduler(SchedulerInterface):
             return True
         return False
 
-    @staticmethod
-    def _can_replay(request: LoopRequest) -> bool:
-        return not request.num_output_tokens or request.loop_params == type(request.loop_params)()
+    def _can_replay(self, request: LoopRequest) -> bool:
+        # Replay may prefill generated tokens at full depth, so decode must have run at full depth.
+        if not request.num_output_tokens:
+            return True
+        params = request.loop_params
+        depth_limit = params.target_loops or params.max_loops or self.layout.num_loops
+        adaptive = params.exit_threshold is not None and params.exit_threshold < 1.0
+        return depth_limit == self.layout.num_loops and not adaptive
 
     def _preempt_request(self, state: _RequestState) -> None:
         request = state.request
