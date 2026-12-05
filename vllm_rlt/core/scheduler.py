@@ -243,11 +243,14 @@ class LoopScheduler(SchedulerInterface):
             if previous is None:
                 counts[request_id] = span.token_count
                 if not state.known_to_worker:
+                    # On dispatch, the reservation has succeeded and advanced only by
+                    # the cache hit. The response's prefill stats use the first admission.
+                    hit = request.num_computed_tokens
+                    self._kv_cache_manager.record_prefix_cache_stats(request, hit)
                     if request.prefill_stats is not None and request.num_preemptions == 0:
-                        # On first dispatch, the reservation has advanced only by the cache hit.
                         request.prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
-                            num_local_cached_tokens=request.num_computed_tokens,
+                            num_local_cached_tokens=hit,
                             num_external_cached_tokens=0,
                         )
                     output.scheduled_new_reqs.append(
@@ -1223,6 +1226,12 @@ class LoopScheduler(SchedulerInterface):
             for client in clients
         }
         self._finished_req_ids_by_client.clear()
+        if (stats := self.make_stats()) is not None:
+            # Report stats through one front-end, even when no request has output.
+            if (first := next(iter(results.values()), None)) is None:
+                results[0] = first = EngineCoreOutputs()
+            stats.iteration_records = model_runner_output.iteration_records
+            first.scheduler_stats = stats
         return results
 
     def _commit_tokens(
@@ -1325,10 +1334,14 @@ class LoopScheduler(SchedulerInterface):
         pass
 
     def get_request_counts(self) -> tuple[int, int]:
-        running = sum(
-            state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
-        )
-        return running, self.get_num_unfinished_requests() - running
+        running = waiting = 0
+        for state in self._request_states.values():
+            request = state.request
+            if request.status == RequestStatus.RUNNING:
+                running += 1
+            elif not request.is_finished():
+                waiting += 1
+        return running, waiting
 
     def get_kv_cache_usage(self) -> float:
         return self._kv_cache_manager.usage
@@ -1336,11 +1349,14 @@ class LoopScheduler(SchedulerInterface):
     def make_stats(self) -> SchedulerStats | None:
         if not self.collect_stats:
             return None
+        prefix_cache_stats = self._kv_cache_manager.make_prefix_cache_stats()
+        assert prefix_cache_stats is not None
         running, waiting = self.get_request_counts()
         return SchedulerStats(
             num_running_reqs=running,
             num_waiting_reqs=waiting,
             kv_cache_usage=self._kv_cache_manager.usage,
+            prefix_cache_stats=prefix_cache_stats,
         )
 
     def get_grammar_bitmask(self, scheduler_output: SchedulerOutput) -> None:

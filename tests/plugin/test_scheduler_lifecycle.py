@@ -191,3 +191,55 @@ def test_final_op_preserves_generation_logprobs(scheduler_factory, grouped):
     assert result.new_token_ids == [42]
     assert result.new_logprobs is not None
     assert result.new_logprobs.logprobs.tolist() == [[-0.5]]
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_scheduler_stats_count_prefix_hits_once_per_admission(scheduler_factory, async_scheduling):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(
+        ouro=True,
+        prefix=True,
+        async_scheduling=async_scheduling,
+        long_prefill_token_threshold=4,
+        collect_stats=True,
+    )
+    prompt = list(range(12))
+    cases = (
+        ("cold", prompt, False),
+        ("repeat", prompt, True),
+        ("different_suffix", prompt[:6] + list(range(20, 26)), False),
+    )
+    fields = ("requests", "queries", "hits", "preempted_requests", "preempted_queries")
+    totals = dict.fromkeys(fields + ("preempted_hits",), 0)
+
+    def finish_step(plan):
+        stats = complete(scheduler, plan)[0].scheduler_stats
+        for key in totals:
+            totals[key] += getattr(stats.prefix_cache_stats, key)
+
+    for name, tokens, reset_during_prefill in cases:
+        scheduler.add_request(request(name, prompt=tokens, block_hasher=hasher, max_tokens=2))
+        plan = scheduler.schedule()
+        if reset_during_prefill:
+            finish_step(plan)
+            assert scheduler.reset_prefix_cache(reset_running_requests=True)
+            plan = scheduler.schedule()
+        while True:
+            finish_step(plan)
+            if not scheduler.has_request(name):
+                break
+            plan = scheduler.schedule()
+    # Each admission counts once: cold misses, repeat hits 8 and the new suffix hits 4.
+    # The repeat's readmission after the reset counts as a preempted lookup.
+    assert totals == {
+        "requests": 3,
+        "queries": 36,
+        "hits": 12,
+        "preempted_requests": 1,
+        "preempted_queries": 12,
+        "preempted_hits": 0,
+    }

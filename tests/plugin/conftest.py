@@ -42,6 +42,7 @@ def scheduler_factory():
         runtime_overrides=None,
         sliding_window=None,
         num_loops=3,
+        collect_stats=False,
     ):
         text = SimpleNamespace(
             model_type="inkling2_model",
@@ -106,7 +107,14 @@ def scheduler_factory():
             LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
         )
         with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
-            return scheduler_cls(config, KVCacheConfig(num_kv_blocks, [], groups), None, 4, 4)
+            return scheduler_cls(
+                config,
+                KVCacheConfig(num_kv_blocks, [], groups),
+                None,
+                4,
+                4,
+                collect_stats=collect_stats,
+            )
 
     return make
 
