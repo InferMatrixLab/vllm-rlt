@@ -17,6 +17,7 @@ class LoopLayout:
     has_coda: bool
     variable_depth: bool
     early_exit: bool = False
+    supports_generated_kv_caching: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -26,7 +27,14 @@ class LoopLayout:
     def from_model_config(cls, model_config) -> "LoopLayout":
         text = model_config.hf_text_config
         if text.model_type == "ouro":
-            return cls(text.total_ut_steps, False, False, True, early_exit=True)
+            return cls(
+                text.total_ut_steps,
+                False,
+                False,
+                True,
+                early_exit=True,
+                supports_generated_kv_caching=True,
+            )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(text.num_loop_passes, True, True, loop["is_varloop"])

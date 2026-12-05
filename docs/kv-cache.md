@@ -49,6 +49,13 @@ block hashes and allocates references when enabled. A provisional or
 partially executed entry does not publish cache state. Worker bookkeeping
 carries new and cached block IDs to MRv2.
 
+Ouro with a single full-attention KV group also publishes complete blocks
+that contain generated tokens. Every token in the published prefix must
+have completed all recurrent passes. Once a decode token exits or stops
+at a shorter depth, later tokens can depend on its backfilled KV and the
+published prefix stops growing. A sampled token becomes eligible only
+after it has passed through the model.
+
 ## Ouro Early Exit
 
 Ouro evaluates the exit gate on decode. At the selected exit depth, the
