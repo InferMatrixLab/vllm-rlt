@@ -17,6 +17,7 @@ class LoopLayout:
     has_coda: bool
     variable_depth: bool
     early_exit: bool = False
+    self_speculation: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -36,7 +37,13 @@ class LoopLayout:
             )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
-            return cls(text.num_loop_passes, True, True, loop["is_varloop"])
+            return cls(
+                text.num_loop_passes,
+                True,
+                True,
+                loop["is_varloop"],
+                self_speculation=True,
+            )
         raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
 
 

@@ -128,7 +128,7 @@ modes via upstream `DoryAttention`.
 ```bash
 hf download nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16 \
   --revision ee517dd388a9b348890ae1e00dacc5eb4d0c750d --local-dir ./dory-4b
-vllm-rlt serve ./dory-4b --served-model-name dory --dtype bfloat16 --enforce-eager
+vllm-rlt serve ./dory-4b --served-model-name dory --dtype bfloat16 --enforce-eager --no-async-scheduling
 ```
 
 Current support scope (stage-1 adapter and correctness scope; no performance
@@ -139,10 +139,14 @@ recipe yet):
 - **Loop depth and KV modes:** Fixed `n_recurrent_loops` only; tested against
   native vLLM for `per_loop` (depths `1`, `2`, `4`) and synchronous `last_loop`
   (depth `2`).
+- **Prefix caching:** Default `vllm-rlt serve` keeps prefix caching enabled,
+  which is not covered by the existing GPU parity evidence (the parity runs used
+  `enable_prefix_caching=False`; pass `--no-enable-prefix-caching` to match the
+  tested parity setup).
 - **Asynchronous chunked prefill:** Default `vllm-rlt serve` enables
   `--async-scheduling`; async chunked prefill lookahead requires the
-  `LoopModelRunner` lookahead position-pool allocation fix (pass
-  `--no-async-scheduling` when running without that fix).
+  `LoopModelRunner` lookahead position-pool allocation fix, so the standalone
+  command above passes `--no-async-scheduling`.
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
