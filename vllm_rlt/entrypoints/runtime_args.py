@@ -5,6 +5,7 @@ from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 from vllm_rlt.config import LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
+    "packed-kv": "Store KV in packed pages when the model supports it (Ouro-1.4B).",
     "trace-steps": "Log loop steps and Ouro's committed depths.",
     "self-speculation": "Enable Inkling greedy self-speculation.",
 }

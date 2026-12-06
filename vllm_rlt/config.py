@@ -13,6 +13,7 @@ class LoopRuntimeConfig:
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
+    packed_kv: bool = False
 
     # Internal execution choices. The public parser accepts only the settings above.
     prefill_window: int | None = None
@@ -31,7 +32,7 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        trace_steps = self_speculation = False
+        trace_steps = self_speculation = packed_kv = False
         speculative_tokens = 1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
@@ -40,13 +41,15 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
-            elif key in ("rlt_trace_steps", "rlt_self_speculation"):
+            elif key in ("rlt_trace_steps", "rlt_self_speculation", "rlt_packed_kv"):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
                 if key == "rlt_trace_steps":
                     trace_steps = value
-                else:
+                elif key == "rlt_self_speculation":
                     self_speculation = value
+                else:
+                    packed_kv = value
             else:
                 raise ValueError(f"Unknown RLT runtime option {key!r}")
         if speculative_tokens > 1 and not self_speculation:
@@ -55,6 +58,7 @@ class LoopRuntimeConfig:
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
+            packed_kv=packed_kv,
             async_prefill_lookahead=not self_speculation,
             scheduler_aging_steps=4 if self_speculation else 16,
         )

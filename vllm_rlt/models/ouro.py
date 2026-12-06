@@ -10,8 +10,10 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.model_executor.models.utils import extract_layer_index
 from vllm.platforms import current_platform
 
+from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.ops._extension import try_load_extension
 from vllm_rlt.worker.loop_execution import loop_execution
 
@@ -50,6 +52,15 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
         self.input_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         owner = self.self_attn.attn
+        if LoopRuntimeConfig.from_additional_config(vllm_config.additional_config).packed_kv:
+            from vllm_rlt.models.ouro_kv import PackedOuroAttention
+
+            del vllm_config.compilation_config.static_forward_context[owner.layer_name]
+            self.self_attn.attn = PackedOuroAttention(
+                owner, vllm_config.cache_config, extract_layer_index(prefix)
+            )
+            self.pass_caches = nn.ModuleList()
+            return
         self.pass_caches = nn.ModuleList(
             Attention(
                 owner.num_heads,
@@ -82,7 +93,9 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
         )
 
     def _get_attention_for_depth(self, depth):
-        return self.pass_caches[depth - 1] if depth else self.self_attn.attn
+        return (
+            self.pass_caches[depth - 1] if depth and len(self.pass_caches) else self.self_attn.attn
+        )
 
     def forward(self, positions, hidden_states, depth):
         query, key, value = self._project_qkv(positions, hidden_states)
@@ -117,6 +130,15 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_core_samples = True
 
     def __init__(self, *, vllm_config, prefix=""):
+        options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
+        self._packed_kv_enabled = options.packed_kv
+        self._packed_kv = None
+        # Packed attention reads one depth for every span in a forward.
+        self.rlt_core_depth_groups = options.packed_kv
+        if options.packed_kv:
+            from vllm_rlt.models.ouro_kv import validate_packed_kv
+
+            validate_packed_kv(vllm_config, options)
         config = vllm_config.model_config.hf_config
         if getattr(config, "rope_parameters", None) is None:
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
@@ -133,6 +155,8 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
             return hidden_states
 
+        if step.packed_kv_batch is not None:
+            return self._forward_packed(step, input_ids, positions)
         if len(step.ordered_spans) > 1:
             return self._forward_mixed(step, input_ids, positions)
 
@@ -168,6 +192,55 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         else:
             state.hidden_states = hidden_states
             states[span.token_start] = state
+        return hidden_states
+
+    def rlt_reserve_kv_memory(self, available: int, max_num_reqs: int, max_model_len: int) -> int:
+        if not self._packed_kv_enabled:
+            return available
+        from vllm_rlt.models.ouro_kv import available_packed_kv_bytes
+
+        return available_packed_kv_bytes(
+            available, len(self.model.layers), max_num_reqs, max_model_len
+        )
+
+    def rlt_bind_kv_cache(self, kernel_block_sizes, max_num_reqs, max_model_len, device) -> None:
+        if not self._packed_kv_enabled:
+            return
+        from vllm_rlt.models.ouro_kv import TILE, PackedOuroKV
+
+        if tuple(kernel_block_sizes) != (TILE,):
+            raise RuntimeError("Ouro packed KV requires an unsplit 64-token block table")
+        for decoder in self.model.layers:
+            decoder.self_attn.attn.bind_packed_pages()
+        self._packed_kv = PackedOuroKV(len(self.model.layers), max_num_reqs, max_model_len, device)
+
+    def rlt_prepare_spans(self, step) -> None:
+        if self._packed_kv is not None:
+            step.packed_kv_batch = self._packed_kv.prepare(step.ordered_spans)
+
+    def rlt_release_kv_generations(self, released: dict[str, int]) -> None:
+        if self._packed_kv is not None:
+            for request_id, generation in released.items():
+                self._packed_kv.release(request_id, generation)
+
+    def _forward_packed(self, step, input_ids, positions):
+        spans = step.ordered_spans
+        depth = spans[0].depth
+        if depth == 0:
+            hidden_states = self.model.embed_input_ids(input_ids)
+        else:
+            rows = [
+                step.states_by_request[span.request_id].pop(span.token_start).hidden_states
+                for span in spans
+            ]
+            hidden_states = rows[0] if len(rows) == 1 else torch.cat(rows)
+        hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
+        if depth + 1 < self.config.total_ut_steps:
+            rows = hidden_states.split([span.token_count for span in spans])
+            for span, hidden in zip(spans, rows, strict=True):
+                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                    _OuroState(hidden)
+                )
         return hidden_states
 
     def _forward_mixed(self, step, input_ids, positions):

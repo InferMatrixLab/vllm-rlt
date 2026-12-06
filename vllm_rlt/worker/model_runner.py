@@ -110,7 +110,10 @@ class LoopModelRunner(GPUModelRunner):
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
-        layout = LoopLayout.from_model_config(vllm_config.model_config)
+        options = LoopRuntimeConfig.from_additional_config(
+            cast(Mapping[str, object], vllm_config.additional_config)
+        )
+        layout = LoopLayout.from_model_config(vllm_config.model_config, packed_kv=options.packed_kv)
         stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
         with _loop_uva_defaults(self._uva_capacity):
@@ -127,9 +130,6 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_pending_events: deque[torch.cuda.Event] = deque()
         self._uva_current_event: torch.cuda.Event | None = None
         self._uva_current_event_recorded = False
-        options = LoopRuntimeConfig.from_additional_config(
-            cast(Mapping[str, object], vllm_config.additional_config)
-        )
         self._early_uva_release = (
             self.parallel_config.world_size == 1
             and vllm_config.kv_transfer_config is None
@@ -173,7 +173,10 @@ class LoopModelRunner(GPUModelRunner):
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().initialize_kv_cache(*args, **kwargs)
+            super().initialize_kv_cache(*args, **kwargs)
+        bind = getattr(self.model, "rlt_bind_kv_cache", None)
+        if bind is not None:
+            bind(self.kernel_block_sizes, self.max_num_reqs, self.max_model_len, self.device)
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -253,9 +256,14 @@ class LoopModelRunner(GPUModelRunner):
         batch_desc: BatchExecutionDescriptor,
         num_active_loras: int,
     ) -> InputBatch:
-        return self._loop_input_builder.prepare_inputs(
+        batch = self._loop_input_builder.prepare_inputs(
             self, scheduler_output, batch_req_state, batch_desc, num_active_loras
         )
+        step = loop_execution.get()
+        prepare = getattr(self.model, "rlt_prepare_spans", None)
+        if prepare is not None and step is not None:
+            prepare(step)
+        return batch
 
     def prepare_attn(
         self, input_batch: InputBatch
@@ -476,6 +484,9 @@ class LoopModelRunner(GPUModelRunner):
         return None
 
     def _update_loop_requests(self, scheduler_output: LoopSchedulerOutput) -> None:
+        release = getattr(self.model, "rlt_release_kv_generations", None)
+        if release is not None and scheduler_output.released_kv_generations:
+            release(scheduler_output.released_kv_generations)
         if (
             scheduler_output.finished_req_ids
             or scheduler_output.preempted_req_ids
@@ -514,12 +525,13 @@ class LoopModelRunner(GPUModelRunner):
     ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
+        depth_groups = getattr(self.model, "rlt_core_depth_groups", False)
         key: ExecutionGroupKey
         for span in spans:
             if compact_core or op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                key = span.request_id
+                key = (span.depth, False, False) if depth_groups else span.request_id
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:

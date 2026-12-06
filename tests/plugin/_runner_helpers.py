@@ -7,5 +7,6 @@ def _make_runner():
 
     runner = object.__new__(LoopModelRunner)
     runner.max_num_reqs = 32
+    runner.model = None
     runner._loop_input_builder = LoopInputBuilder()
     return runner

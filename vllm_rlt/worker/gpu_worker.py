@@ -26,3 +26,12 @@ class LoopWorker(Worker):
         self.compilation_config = graph_config
         with set_current_vllm_config(worker_config):
             return LoopModelRunner(worker_config, self.device, graph_mode)
+
+    def determine_available_memory(self) -> int:
+        available = super().determine_available_memory()
+        runner = self.model_runner
+        # Models that store KV outside the pool reserve it before vLLM sizes the pool.
+        reserve = getattr(runner.model, "rlt_reserve_kv_memory", None)
+        if reserve is not None:
+            available = reserve(available, runner.max_num_reqs, runner.max_model_len)
+        return available

@@ -15,6 +15,7 @@ class LoopSchedulerOutput(SchedulerOutput):
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    released_kv_generations: dict[str, int] = field(default_factory=dict)
 
     if TYPE_CHECKING:
         # vLLM constructs using cls even though its return type names the base class.

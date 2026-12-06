@@ -78,6 +78,8 @@ class LoopExecution:
     decode_slot_capacity: int = field(init=False, default=0)
     # Span order follows the physical InputBatch layout.
     ordered_spans: tuple[LoopSpan, ...] = field(init=False, default=())
+    # Model-owned attention metadata for spans whose KV the model stores itself.
+    packed_kv_batch: object | None = field(init=False, default=None)
     exit_depths: dict[str, int] = field(init=False, default_factory=dict)
     uncommitted_row_ids: torch.Tensor | None = field(init=False, default=None)
 
