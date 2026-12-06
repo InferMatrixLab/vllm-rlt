@@ -64,20 +64,27 @@ def test_prelude_revisits_each_request_and_numbers_chunks_from_zero(
     assert plan.num_scheduled_tokens == {"a": 4 * chunks_per_request, "b": 4 * chunks_per_request}
 
 
-def test_overlapping_prompt_fragments_carry_their_own_position(scheduler_factory):
-    scheduler = scheduler_factory(long_prefill_token_threshold=4)
-    scheduler.add_request(request("p", prompt=[1] * 8))
+@pytest.mark.parametrize("prefill_pipeline", [True, False], ids=["pipelined", "sequential"])
+def test_prompt_fragments_carry_their_own_position_when_pipelined(
+    scheduler_factory, prefill_pipeline
+):
+    scheduler = scheduler_factory(shared_kv=not prefill_pipeline, long_prefill_token_threshold=4)
+    req = request("p", prompt=[1] * 8, max_tokens=1)
+    scheduler.add_request(req)
     seen = []
     for _ in range(12):
         plan = scheduler.schedule()
         for span in plan.spans:
             if span.prefill:
-                assert span.explicit_position
+                assert span.explicit_position is prefill_pipeline
                 seen.append((plan.op, span.token_start, span.depth))
         complete(scheduler, plan)
-        if (LoopOp.CORE, 0, 2) in seen:
+        if req.is_finished():
             break
-    assert seen.index((LoopOp.PRELUDE, 4, 0)) < seen.index((LoopOp.CORE, 0, 2))
+    assert req.is_finished()
+    later_prelude = seen.index((LoopOp.PRELUDE, 4, 0))
+    earlier_core = seen.index((LoopOp.CORE, 0, 2))
+    assert (later_prelude < earlier_core) is prefill_pipeline
 
 
 def test_prelude_uses_other_candidates_after_a_kv_allocation_fails(
