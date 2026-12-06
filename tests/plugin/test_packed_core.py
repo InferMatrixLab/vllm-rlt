@@ -248,3 +248,27 @@ def test_packed_core_inputs_blend_dtypes_and_zero_capture_padding():
     assert torch.equal(out[:, 1], later[:, 0])
     torch.testing.assert_close(out[:, 2], first_expected[1].expand(3, -1), rtol=1 / 128, atol=0)
     assert torch.count_nonzero(out[:, 3:]).item() == 0
+
+
+def test_sampling_core_groups_requests_by_depth():
+    pytest.importorskip("vllm")
+    runner = _make_runner()
+    spans = (
+        LoopSpan("a", 9, 1, 3, last_core=True),
+        LoopSpan("b", 7, 1, 1),
+        LoopSpan("c", 5, 1, 3, last_core=True),
+        LoopSpan("d", 0, 8, 1, prefill=True),
+    )
+    groups = runner._build_execution_groups(
+        spans,
+        LoopOp.CORE,
+        compact_core=False,
+        core_samples=True,
+        block_l1=set(),
+        merge_block_l1=False,
+        merge_core=False,
+    )
+    assert [[span.request_id for span in group] for group in groups.values()] == [
+        ["a", "c"],
+        ["b", "d"],
+    ]
