@@ -116,6 +116,18 @@ depth and accuracy. Inspect committed depth rather than inferring it
 from the configured cap. [Ouro evaluation recipe](accuracy.md) ·
 [Ouro KV backfill](kv-cache.md#ouro-early-exit)
 
+To serve fixed four-round Ouro-1.4B with packed KV, use the same checkpoint:
+
+```bash
+vllm-rlt serve ./ouro --served-model-name ouro --trust-remote-code \
+  --dtype bfloat16 --attention-backend TRITON_ATTN --block-size 64 \
+  --no-async-scheduling --enforce-eager --no-enable-prefix-caching \
+  --no-enable-extensible-kv-cache --max-model-len 16384 --max-num-seqs 32 \
+  --rlt-packed-kv
+```
+
+[Packed KV configuration](serving.md#ouro-packed-kv)
+
 ## Choosing a Runtime Configuration
 
 For reproducible validation, start with full-depth eager on the target

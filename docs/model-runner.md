@@ -47,7 +47,7 @@ configuration. [Feature compatibility](compatibility.md#feature-gates)
 | --- | --- |
 | Direct | Homogeneous groups can use their regular stage input and metadata. Core groups can be keyed by depth, terminal variant, and draft status. |
 | Packed/compact Core | The Inkling adapter gathers and partitions compatible mixed-depth rows, executes shared layer work, applies the appropriate per-depth attention, and scatters row results. |
-| Grouped | If an eligible packed layout cannot be built, the runner processes separate execution groups. Ouro Core groups by request because its outputs can exit independently. |
+| Grouped | If an eligible packed layout cannot be built, the runner processes separate execution groups. Ouro with packed KV groups Core spans by depth. BF16 Ouro groups Core spans by request to support independent exits. |
 
 A logical dispatch therefore can lead to more than one physical forward.
 For example, a mixed-depth Core plan with unsupported explicit positions

@@ -21,16 +21,38 @@ explicitly when invoking upstream `vllm serve` directly.
 | `--rlt-trace-steps` | False | Log loop spans, stages, and applicable exits or verification results. |
 | `--rlt-self-speculation` | False | Enable greedy self-speculation for Inkling. |
 | `--rlt-speculative-tokens` | 1 | Maximum candidates per block. Values above one require self-speculation. |
+| `--rlt-packed-kv` | False | Store KV in mixed INT4 G64 pages. Supported for Ouro-1.4B. |
 
-The two boolean flags also accept their `--no-rlt-...` forms. With
+The boolean flags also accept their `--no-rlt-...` forms. With
 upstream `vllm serve`, pass the corresponding keys `rlt_trace_steps`,
-`rlt_self_speculation`, and `rlt_speculative_tokens` via
+`rlt_self_speculation`, `rlt_speculative_tokens`, and `rlt_packed_kv` via
 `--additional-config`. RLT's CLI flags override those values if supplied.
 Unrecognized keys with the `rlt_` prefix are rejected. The ordinary
 vLLM flags for serving, capacity, and request ordering still apply.
 The runtime picks its internal batch, layout, and prefill policy from
 readiness and compatibility.
 [CLI mapping](../vllm_rlt/entrypoints/runtime_args.py) · [Scheduling policy](scheduling-policy.md)
+
+### Ouro Packed KV
+
+Use fixed four-round Ouro-1.4B, BF16 activations, 64-token KV pages, and
+TRITON_ATTN on one NVIDIA CUDA GPU (SM80 or newer). Select synchronous eager
+execution and leave prefix caching, sleep mode, speculative decoding, KV
+transfer, KV offloading, extensible KV cache, and `VLLM_BATCH_INVARIANT`
+disabled. Leave `num_gpu_blocks_override` unset so the pool fits after
+workspace reservation.
+Set `--max-model-len` to a fixed length and `--max-num-seqs` explicitly;
+`--max-model-len auto` is rejected. Packed KV preallocates one BF16 tail page
+per layer for every `--max-num-seqs` slot, including idle ones. The decode
+workspace grows with both limits, and the prefill workspace grows with the
+context limit. The checkpoint limit of 65,536 tokens and the default of 256
+sequences reserve about 14.5 GiB before any packed pages, while 16,384 tokens
+and 32 sequences reserve about 1.7 GiB.
+With upstream `vllm serve`, select `LoopScheduler` and `LoopWorker` explicitly.
+
+For workloads that mix long prompts with active decodes, set
+`--long-prefill-token-threshold` to bound the size of each prefill span.
+[Ouro launch command](model-recipes.md#ouro-14b)
 
 ## API and Streaming
 
