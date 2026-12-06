@@ -62,6 +62,9 @@ class InklingGraphCapture:
         )
         return CoreGraphCapture(partial(run_compact_layers, self.model), workspaces)
 
+    def captures_prefill(self) -> bool:
+        return True
+
     def supports_verify(self, requests: int, query_len: int) -> bool:
         from vllm.models.inkling2.nvidia.ops.attention import plan_decode_attention
 

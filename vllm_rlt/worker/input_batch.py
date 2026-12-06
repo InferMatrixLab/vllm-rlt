@@ -615,6 +615,10 @@ class LoopInputBuilder:
             tokens = graphs.padded_piecewise_size(real_tokens)
         else:
             tokens = None
+        can_replay = getattr(runner.model, "rlt_can_replay_decode_graph", None)
+        if tokens == real_tokens and can_replay is not None and can_replay(step):
+            # The model replays its own graph, so an unpadded batch still needs FULL metadata.
+            step.cudagraph_mode_override = mode
         if tokens is not None and (tokens > real_tokens or verify_requests is not None):
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
@@ -681,11 +685,16 @@ class LoopInputBuilder:
         )
 
     def supports_layout(
-        self, runner: LoopModelRunner, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
+        self,
+        runner: LoopModelRunner,
+        spans: tuple[LoopSpan, ...],
+        *,
+        allow_drafts: bool = False,
+        allow_core_samples: bool = False,
     ) -> bool:
         return (
             not runner._decode_pipeline
-            and not getattr(runner.model, "rlt_core_samples", False)
+            and (allow_core_samples or not getattr(runner.model, "rlt_core_samples", False))
             and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None
@@ -712,12 +721,25 @@ class LoopInputBuilder:
             or num_active_loras
             or batch_req_state.num_draft_tokens_np is not None
             or (batch_req_state.has_prefill and runner.fast_prefill is not None)
-            or not self.supports_layout(runner, step.spans, allow_drafts=allow_drafts)
             or (
                 step.op is LoopOp.CORE
                 and not step.merged_core
                 and len({(span.depth, span.last_core) for span in step.spans}) > 1
             )
+        ):
+            return None
+        graphs = step.cudagraph_manager
+        can_replay = getattr(runner.model, "rlt_can_replay_decode_graph", None)
+        graph_core_samples = (
+            graphs is not None
+            and graphs.padded_decode_size(batch_req_state.num_tokens) is not None
+            and not step.explicit_positions
+            and not batch_req_state.has_prefill
+            and can_replay is not None
+            and can_replay(step)
+        )
+        if not self.supports_layout(
+            runner, step.spans, allow_drafts=allow_drafts, allow_core_samples=graph_core_samples
         ):
             return None
         # MRv2 uses one input row for a contiguous prelude, when the

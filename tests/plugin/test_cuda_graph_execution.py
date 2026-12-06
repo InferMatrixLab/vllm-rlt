@@ -237,7 +237,7 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
     graphs.verify_query_len = 9
     shapes = []
 
-    def warm_shape(runner, model_capture, requests, tokens, prefill, loop_targets):
+    def warm_shape(runner, model_capture, layout, requests, tokens, prefill, loop_targets):
         assert model_capture is capture
         shapes.append((requests, tokens, prefill, loop_targets))
         entries = max(loop_targets) + 1 + len(loop_targets)
@@ -248,7 +248,11 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
             graphs.entries[mode, index, tokens] = object()
 
     monkeypatch.setattr(graphs, "_warm_shape", warm_shape)
-    capture = SimpleNamespace(core_graph=lambda tokens: None, supports_verify=lambda n, q: True)
+    capture = SimpleNamespace(
+        core_graph=lambda tokens: None,
+        supports_verify=lambda n, q: True,
+        captures_prefill=lambda: True,
+    )
     runner = SimpleNamespace(
         model_state=SimpleNamespace(create_loop_graph_capture=lambda *args, **kwargs: capture)
     )
@@ -349,7 +353,7 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch):
     graphs.config = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32))
     calls = []
 
-    graphs._warm_shape(runner, None, 2, 11, True, (2,))
+    graphs._warm_shape(runner, None, LoopLayout(2, True, True, False), 2, 11, True, (2,))
 
     assert calls == [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CORE, LoopOp.CODA]
 

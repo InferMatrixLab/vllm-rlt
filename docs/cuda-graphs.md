@@ -31,6 +31,13 @@ then compact graph execution, then eager compact execution. Those graph
 paths have model-specific gather, staging, and scatter hooks.
 [Inkling capture hooks](../vllm_rlt/models/inkling2/packed_core_graph.py)
 
+Ouro captures one FULL graph per decode bucket and loop depth. Eligible
+CORE batches have one token per request, a common depth, and no adaptive
+exit or shallow-terminal KV backfill. Graphs borrow the worker's block
+tables and slot mappings and require a fixed KV pool. Prefill and other
+CORE batches run eagerly.
+[Ouro capture hook](../vllm_rlt/models/ouro_state.py)
+
 ## Capture, Warmup, and Replay
 
 During setup the manager derives bounded buckets from the compilation

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 
 import torch
 from torch import nn
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
@@ -12,8 +13,10 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
 from vllm.platforms import current_platform
 
+from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.models.ouro_state import LoopOuroModelState
 from vllm_rlt.ops._extension import try_load_extension
-from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 
 def _backfill_kv(layer, key, value):
@@ -116,12 +119,31 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
 
+    @staticmethod
+    def get_model_state_cls() -> type[LoopOuroModelState]:
+        return LoopOuroModelState
+
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config
         if getattr(config, "rope_parameters", None) is None:
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
+
+    def rlt_can_replay_decode_graph(self, step: LoopExecution) -> bool:
+        if step.op is not LoopOp.CORE:
+            return False
+        depth = step.spans[0].depth
+        last_pass = depth == self.config.total_ut_steps - 1
+        # A shallow last pass backfills deeper KV, which the graph does not write.
+        return all(
+            span.depth == depth
+            and not span.prefill
+            and span.token_count == 1
+            and not span.check_exit
+            and span.last_core == last_pass
+            for span in step.spans
+        )
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
@@ -132,6 +154,15 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             for depth in range(self.config.total_ut_steps):
                 hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
             return hidden_states
+
+        graphs = step.cudagraph_manager
+        if (
+            graphs is not None
+            and (step.cudagraph_mode_override is CUDAGraphMode.FULL or graphs.warming_up)
+            and self.rlt_can_replay_decode_graph(step)
+        ):
+            depth = step.ordered_spans[0].depth
+            return self._forward_uniform_decode(step, input_ids, positions, depth)
 
         if len(step.ordered_spans) > 1:
             return self._forward_mixed(step, input_ids, positions)
@@ -169,6 +200,42 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             state.hidden_states = hidden_states
             states[span.token_start] = state
         return hidden_states
+
+    def _forward_uniform_decode(self, step, input_ids, positions, depth):
+        spans = step.ordered_spans
+        if depth == 0:
+            hidden = self.model.embed_input_ids(input_ids)
+        else:
+            rows = [
+                step.states_by_request[span.request_id].pop(span.token_start).hidden_states
+                for span in spans
+            ]
+            hidden = rows[0] if len(rows) == 1 else torch.cat(rows)
+            if len(spans) < positions.numel():
+                hidden = torch.nn.functional.pad(hidden, (0, 0, 0, positions.numel() - len(spans)))
+
+        def run_pass(hidden, positions):
+            return self._run_pass(positions, hidden, depth, capture_kv=False)[0]
+
+        output = step.cudagraph_manager.run(
+            (LoopOp.CORE, depth),
+            step,
+            run_pass,
+            hidden,
+            positions,
+            mode=CUDAGraphMode.FULL,
+            stack_input_blocks=positions.numel(),
+            stack_output_blocks=0,
+            positions_input_index=1,
+        )
+        if not spans[0].last_core:
+            # A later replay of this depth can overwrite the graph output.
+            saved = output[: len(spans)].clone()
+            for row, span in enumerate(spans):
+                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                    _OuroState(saved[row : row + 1])
+                )
+        return output
 
     def _forward_mixed(self, step, input_ids, positions):
         ctx = get_forward_context()

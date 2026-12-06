@@ -94,3 +94,12 @@ vllm-rlt serve ./inkling-varloop --served-model-name inkling --language-model-on
 These bucket sizes are an example, with prefill measured in tokens and
 decode measured in requests. The runtime can use eager execution for
 incompatible shapes. [Graph modes and fallback](cuda-graphs.md)
+
+Ouro supports FULL decode graphs on a single CUDA device with TRITON_ATTN.
+Decode capture sizes count requests. Prefill and adaptive exit run eagerly.
+
+```bash
+vllm-rlt serve ./Ouro-1.4B --served-model-name ouro --attention-backend TRITON_ATTN \
+  --no-enable-extensible-kv-cache \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16]}'
+```
