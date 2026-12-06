@@ -10,48 +10,47 @@ import torch
 
 
 @pytest.fixture
-def scheduler_factory():
+def scheduler_config_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
-
-    from vllm_rlt.config import LoopRuntimeConfig
-    from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
-    from vllm_rlt.core.scheduler import LoopScheduler
 
     def make(
         async_scheduling=False,
         *,
         prefix=False,
         ouro=False,
-        speculate=False,
-        pipeline=False,
-        prefill_lookahead=False,
+        text_config=None,
+        speculate=None,
         shared_kv=False,
         long_prefill_token_threshold=0,
-        prefill_window=None,
         policy="fcfs",
-        split_prefill_coda=False,
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
         max_model_len=64,
         num_kv_blocks=64,
         additional_config=None,
-        runtime_overrides=None,
         sliding_window=None,
         num_loops=3,
-        collect_stats=False,
     ):
-        text = SimpleNamespace(
-            model_type="inkling2_model",
-            num_loop_passes=num_loops,
-            loop_config={"is_varloop": True},
-            loop_share_cache=shared_kv,
-        )
-        if ouro:
+        if text_config is not None and ouro:
+            raise ValueError("pass either text_config or ouro=True")
+        if text_config is not None:
+            text = text_config
+        elif ouro:
             text = SimpleNamespace(model_type="ouro", total_ut_steps=4)
+        else:
+            text = SimpleNamespace(
+                model_type="inkling2_model",
+                num_loop_passes=num_loops,
+                loop_config={"is_varloop": True},
+                loop_share_cache=shared_kv,
+            )
+        merged_additional = dict(additional_config or {})
+        if speculate is not None:
+            merged_additional = {"rlt_self_speculation": speculate, **merged_additional}
         config = SimpleNamespace(
             scheduler_config=SimpleNamespace(
                 max_num_seqs=max_num_seqs,
@@ -78,10 +77,7 @@ def scheduler_factory():
                 max_cudagraph_capture_size=max(decode_graph_sizes, default=0),
                 max_decode_cudagraph_capture_tokens=None,
             ),
-            additional_config={
-                "rlt_self_speculation": speculate,
-                **(additional_config or {}),
-            },
+            additional_config=merged_additional,
         )
         spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
         groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
@@ -95,6 +91,60 @@ def scheduler_factory():
                     }
                 )
             )
+        return config, KVCacheConfig(num_kv_blocks, [], groups)
+
+    return make
+
+
+@pytest.fixture
+def scheduler_factory(scheduler_config_factory):
+    from vllm_rlt.config import LoopRuntimeConfig
+    from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    def make(
+        async_scheduling=False,
+        *,
+        prefix=False,
+        ouro=False,
+        text_config=None,
+        speculate=False,
+        pipeline=False,
+        prefill_lookahead=False,
+        shared_kv=False,
+        long_prefill_token_threshold=0,
+        prefill_window=None,
+        policy="fcfs",
+        split_prefill_coda=False,
+        decode_graph_sizes=(),
+        max_num_seqs=4,
+        max_num_batched_tokens=16,
+        max_model_len=64,
+        num_kv_blocks=64,
+        additional_config=None,
+        runtime_overrides=None,
+        sliding_window=None,
+        num_loops=3,
+        collect_stats=False,
+    ):
+        config, kv_cache_config = scheduler_config_factory(
+            async_scheduling=async_scheduling,
+            prefix=prefix,
+            ouro=ouro,
+            text_config=text_config,
+            speculate=speculate,
+            shared_kv=shared_kv,
+            long_prefill_token_threshold=long_prefill_token_threshold,
+            policy=policy,
+            decode_graph_sizes=decode_graph_sizes,
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            max_model_len=max_model_len,
+            num_kv_blocks=num_kv_blocks,
+            additional_config=additional_config,
+            sliding_window=sliding_window,
+            num_loops=num_loops,
+        )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
@@ -109,7 +159,7 @@ def scheduler_factory():
         with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
             return scheduler_cls(
                 config,
-                KVCacheConfig(num_kv_blocks, [], groups),
+                kv_cache_config,
                 None,
                 4,
                 4,

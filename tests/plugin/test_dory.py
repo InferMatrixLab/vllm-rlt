@@ -148,29 +148,24 @@ def _run_span(model, states, req_id, req_key, tokens, start_pos, *, prefill):
     return hidden
 
 
+def _dory_text_config(*, loops=2, input_layers=16, output_layers=16):
+    return SimpleNamespace(
+        model_type="dory",
+        n_recurrent_loops=loops,
+        n_input_layers=input_layers,
+        n_output_layers=output_layers,
+    )
+
+
 def test_dory_loop_layout():
     dory_with_coda = LoopLayout.from_model_config(
-        SimpleNamespace(
-            hf_text_config=SimpleNamespace(
-                model_type="dory",
-                n_recurrent_loops=2,
-                n_input_layers=16,
-                n_output_layers=16,
-            )
-        )
+        SimpleNamespace(hf_text_config=_dory_text_config())
     )
     assert dory_with_coda == LoopLayout(2, True, True, False, False, False)
     assert dory_with_coda.self_speculation is False
 
     dory_core_only = LoopLayout.from_model_config(
-        SimpleNamespace(
-            hf_text_config=SimpleNamespace(
-                model_type="dory",
-                n_recurrent_loops=4,
-                n_input_layers=0,
-                n_output_layers=0,
-            )
-        )
+        SimpleNamespace(hf_text_config=_dory_text_config(loops=4, input_layers=0, output_layers=0))
     )
     assert dory_core_only == LoopLayout(4, False, False, False, False, False)
     assert dory_core_only.self_speculation is False
@@ -264,11 +259,9 @@ def test_loop_dory_batched_spans_and_edge_stages(monkeypatch):
 def test_dory_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
-    scheduler = scheduler_factory(sliding_window=4)
-    from vllm_rlt.core.scheduler import LoopScheduler
-
-    scheduler.layout = LoopLayout(2, True, True, False, False)
-    assert isinstance(scheduler, LoopScheduler)
+    scheduler = scheduler_factory(text_config=_dory_text_config(), sliding_window=4)
+    assert scheduler.layout == LoopLayout(2, True, True, False, False, False)
+    assert not scheduler._mixed_prefill_core
 
     bad_target = request("bad-target", loops=1)
     with pytest.raises(VLLMValidationError, match="fixed loop depth"):
@@ -319,53 +312,27 @@ def test_plugin_registers_dory(monkeypatch):
     ],
     ids=["single-candidate", "block-speculation"],
 )
-def test_dory_cli_rejects_self_speculation(monkeypatch, async_flag, flags, match):
-    pytest.importorskip("vllm")
+def test_dory_cli_rejects_self_speculation(
+    monkeypatch, scheduler_config_factory, async_flag, flags, match
+):
     import sys
     from importlib import import_module
 
     from vllm.entrypoints.cli.serve import ServeSubcommand
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 
     from vllm_rlt.entrypoints.cli import main
 
     def check_scheduler_rejects(args):
         module_name, cls_name = args.scheduler_cls.rsplit(".", 1)
         scheduler_cls = getattr(import_module(module_name), cls_name)
-        config = SimpleNamespace(
-            scheduler_config=SimpleNamespace(
-                max_num_seqs=4,
-                max_num_batched_tokens=16,
-                async_scheduling=args.async_scheduling,
-                policy="fcfs",
-                long_prefill_token_threshold=0,
-            ),
-            model_config=SimpleNamespace(
-                hf_text_config=SimpleNamespace(
-                    model_type="dory",
-                    n_recurrent_loops=2,
-                    n_input_layers=16,
-                    n_output_layers=16,
-                ),
-                max_model_len=64,
-            ),
-            cache_config=SimpleNamespace(enable_prefix_caching=False),
-            parallel_config=SimpleNamespace(
-                tensor_parallel_size=1,
-                prefill_context_parallel_size=1,
-                decode_context_parallel_size=1,
-                use_ubatching=False,
-            ),
-            kv_transfer_config=None,
-            lora_config=None,
-            speculative_config=None,
+        config, kv_cache_config = scheduler_config_factory(
+            async_scheduling=args.async_scheduling,
+            text_config=_dory_text_config(),
+            num_kv_blocks=16,
             additional_config=args.additional_config,
         )
-        spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
-        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
         with pytest.raises(ValueError, match=match):
-            scheduler_cls(config, KVCacheConfig(16, [], groups), None, 4, 4)
+            scheduler_cls(config, kv_cache_config, None, 4, 4)
 
     monkeypatch.setattr(sys, "argv", ["vllm-rlt", "serve", "dory-model", async_flag, *flags])
     monkeypatch.setattr(ServeSubcommand, "cmd", staticmethod(check_scheduler_rejects))
