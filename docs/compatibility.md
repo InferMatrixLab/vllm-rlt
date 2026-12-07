@@ -17,14 +17,14 @@ of the checks available for it.
 
 ## Model and Feature Matrix
 
-| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B |
-| --- | --- | --- | --- | --- |
-| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) |
-| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only |
-| Learned per-token early exit | No | No | Yes, for decode | No |
-| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path |
-| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe | Not qualified (no loop capture hooks; runs eager) |
-| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation | Not qualified (rejected by scheduler validation) |
+| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen4-35B-A3B |
+| --- | --- | --- | --- | --- | --- |
+| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) |
+| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | Configured depth only |
+| Learned per-token early exit | No | No | Yes, for decode | No | No |
+| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path |
+| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe | Not qualified (no loop capture hooks; runs eager) | Not qualified (runs eager) |
+| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) |
 
 Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
 with the pinned vLLM build. Graph, batching, and speculation entries describe
@@ -54,6 +54,11 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   compilation/warmup and still executes loop operations eagerly), and
   asynchronous chunked prefill requires the `LoopModelRunner` lookahead
   position-pool allocation fix.
+- `LoopedQwen4ExpForCausalLM` (`Looped Qwen4-35B-A3B`) runs at fixed
+  configured depth (`variable_depth=False`, `early_exit=False`) with `TP=1` and
+  `PP=1` enforced by the model and `DP=1` by `LoopWorker`. Multimodal image
+  inputs, prefix caching parity, and RLT loop CUDA Graphs are not yet
+  qualified for this adapter.
 
 The complete request validation rules are in [Serving](serving.md).
 [Runtime configuration](../vllm_rlt/config.py) ·
