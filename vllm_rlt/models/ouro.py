@@ -113,12 +113,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         spans = step.ordered_spans
         first = spans[0]
         depth = first.depth
-        counts = [span.token_count for span in spans]
-        adaptive = any(span.check_exit for span in spans)
+        needs_exit_check = any(span.check_exit for span in spans)
         states = None
         # Only adaptive decode can later visit a depth skipped for this token.
         # The scheduler publishes only the full-depth prompt to the prefix cache.
-        adaptive_kv = adaptive and depth + 1 < self.config.total_ut_steps
+        adaptive_kv = needs_exit_check and depth + 1 < self.config.total_ut_steps
         if depth == 0:
             hidden_states = self.model.embed_input_ids(input_ids)
         else:
@@ -131,13 +130,16 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 else torch.cat([state.hidden_states for state in states])
             )
         hidden_states, kv = self._run_pass(positions, hidden_states, depth, capture_kv=adaptive_kv)
-        if not adaptive and all(span.last_core for span in spans):
+        if not needs_exit_check and all(span.last_core for span in spans):
             return hidden_states
 
+        counts = [span.token_count for span in spans]
         hidden_rows = hidden_states.split(counts)
         if states is None:
             states = [_OuroState(rows) for rows in hidden_rows]
-        adaptive_exits = self._adaptive_exits(spans, states, hidden_rows)
+        adaptive_exits = (
+            self._adaptive_exits(spans, states, hidden_rows) if needs_exit_check else ()
+        )
         finished = [span.last_core or span.request_id in adaptive_exits for span in spans]
         for span, state, rows, terminal in zip(spans, states, hidden_rows, finished, strict=True):
             if terminal:

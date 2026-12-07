@@ -27,8 +27,12 @@ def test_ouro_only_separates_prefill_when_a_decode_row_checks_the_gate(has_gate)
     assert list(groups.values()) == ([[prefill], [decode]] if has_gate else [[prefill, decode]])
 
 
-@pytest.mark.parametrize("has_gate", [False, True])
-def test_ouro_only_backfills_learned_exits(monkeypatch, has_gate):
+@pytest.mark.parametrize(
+    ("has_gate", "continues"),
+    [(False, False), (False, True), (True, False)],
+    ids=["fixed-terminal", "fixed-continuing", "learned-exit"],
+)
+def test_ouro_only_backfills_learned_exits(monkeypatch, has_gate, continues):
     pytest.importorskip("vllm")
     from vllm_rlt.models import ouro
 
@@ -52,12 +56,16 @@ def test_ouro_only_backfills_learned_exits(monkeypatch, has_gate):
             4,
             1,
             0,
-            last_core=not has_gate,
+            last_core=not has_gate and not continues,
             exit_threshold=0.4 if has_gate else None,
             min_loops=1,
         ),
     )
     if not has_gate:
+        monkeypatch.setattr(
+            model, "_adaptive_exits", Mock(side_effect=AssertionError("No gate check is needed"))
+        )
+    if not has_gate and not continues:
         state_factory = Mock(side_effect=AssertionError("No intermediate state is needed"))
         monkeypatch.setattr(ouro, "_OuroState", state_factory)
     step = LoopExecution(LoopOp.CORE, spans, {}, {})
@@ -68,7 +76,11 @@ def test_ouro_only_backfills_learned_exits(monkeypatch, has_gate):
     finally:
         loop_execution.reset(ctx)
     assert run_pass.call_args.kwargs["capture_kv"] is has_gate
-    assert not step.states_by_request
+    if continues:
+        assert list(step.states_by_request) == ["other"]
+        torch.testing.assert_close(step.states_by_request["other"][4].hidden_states, hidden[1:])
+    else:
+        assert not step.states_by_request
     if has_gate:
         backfill.assert_called_once_with(0, kv, [False, True], [1, 1])
         assert step.exit_depths == {"other": 0}
