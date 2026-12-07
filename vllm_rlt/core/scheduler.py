@@ -127,11 +127,10 @@ class LoopScheduler(SchedulerInterface):
             raise ValueError(
                 "Decode pipelining requires async single-draft speculation and per-pass KV"
             )
-        if self.self_speculation and not self.layout.has_coda:
-            raise ValueError("rlt self-speculation requires Inkling's Coda")
+        if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
+            raise ValueError("This model does not support RLT self-speculation.")
         if self.speculative_tokens > 1 and (
-            not self.layout.has_coda
-            or vllm_config.parallel_config.tensor_parallel_size != 1
+            vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
             or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
             or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
