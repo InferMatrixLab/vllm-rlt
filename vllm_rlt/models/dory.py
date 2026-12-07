@@ -100,10 +100,7 @@ class LoopDoryForCausalLM(DoryForCausalLM):
         offset = 0
         for span in spans:
             end = offset + span.token_count
-            state = step.states_by_request.setdefault(span.request_id, {}).pop(
-                span.token_start, None
-            )
-            if state is None:
+            if self.config.n_input_layers == 0 and span.depth == 0:
                 if embedded is None:
                     if inputs_embeds is not None:
                         embedded = inputs_embeds
@@ -116,7 +113,10 @@ class LoopDoryForCausalLM(DoryForCausalLM):
                     else embedded[offset:end].clone()
                 )
                 state = _DoryState(part, part)
-            assert isinstance(state, _DoryState)
+            else:
+                saved = step.states_by_request[span.request_id].pop(span.token_start)
+                assert isinstance(saved, _DoryState)
+                state = saved
             states.append(state)
             offset = end
         injections: list[torch.Tensor] = []

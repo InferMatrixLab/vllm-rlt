@@ -300,7 +300,7 @@ def test_dory_pop_core_states_reuses_first_pass_injection(monkeypatch):
     assert injection_0 is hidden_0
     assert next_inj_0[0] is h_a and next_inj_0[1] is h_b
 
-    # First CORE pass without PRELUDE (state is None) also reuses a single torch.cat.
+    # First CORE pass without PRELUDE (n_input_layers == 0, depth == 0) also reuses one torch.cat.
     no_prelude = _dory_model(
         monkeypatch, n_input_layers=0, n_recurrent_layers=8, n_output_layers=0, n_recurrent_loops=2
     )
@@ -353,6 +353,69 @@ def test_dory_pop_core_states_reuses_first_pass_injection(monkeypatch):
     torch.testing.assert_close(hidden_m, real_cat([h_a, s_b], dim=0))
     torch.testing.assert_close(injection_m, real_cat([h_a, h_b], dim=0))
     assert next_inj_m[0] is h_a and next_inj_m[1] is h_b
+
+
+@torch.inference_mode()
+def test_dory_pop_core_states_handoff_and_missing_state(monkeypatch):
+    from vllm_rlt.models.dory import _DoryState
+
+    # No-prelude model: depth == 0 embeds inputs_embeds at the span's offset; depth > 0 pops state.
+    no_prelude = _dory_model(
+        monkeypatch, n_input_layers=0, n_recurrent_layers=8, n_output_layers=0, n_recurrent_loops=2
+    )
+    embeds = torch.arange(5 * no_prelude.config.hidden_size, dtype=torch.float32).view(5, -1)
+    single_span = (LoopSpan("solo", 0, 5, 0, prefill=True),)
+    single_step = LoopExecution(LoopOp.CORE, single_span, {}, {})
+    single_step.ordered_spans = single_span
+    h_solo, inj_solo, _ = no_prelude._pop_core_states(single_step, None, embeds)
+    assert h_solo is embeds and inj_solo is embeds
+
+    s_a = torch.full((2, no_prelude.config.hidden_size), 3.0)
+    h_a = torch.full((2, no_prelude.config.hidden_size), 1.0)
+    mixed_states: dict[str, dict[int, object]] = {"a": {0: _DoryState(s_a, h_a)}}
+    mixed_spans = (
+        LoopSpan("a", 0, 2, 1, prefill=True, last_core=True),
+        LoopSpan("b", 0, 3, 0, prefill=True),
+    )
+    mixed_step = LoopExecution(LoopOp.CORE, mixed_spans, mixed_states, {})
+    mixed_step.ordered_spans = mixed_spans
+    h_mix, inj_mix, next_mix = no_prelude._pop_core_states(mixed_step, None, embeds)
+    assert mixed_states == {"a": {}}
+    torch.testing.assert_close(h_mix, torch.cat([s_a, embeds[2:5]], dim=0))
+    torch.testing.assert_close(inj_mix, torch.cat([h_a, embeds[2:5]], dim=0))
+    assert next_mix[0] is None
+    torch.testing.assert_close(next_mix[1], embeds[2:5])
+
+    # Normal handoff with PRELUDE pops saved state for depth == 0 and subsequent depths.
+    with_prelude = _dory_model(monkeypatch, n_recurrent_loops=2)
+    handoff_states: dict[str, dict[int, object]] = {}
+    span_d0 = (LoopSpan("r", 0, 3, 0, prefill=True),)
+    _set_active_slices(with_prelude, [(0, 0, 3)])
+    _run_step(
+        with_prelude,
+        LoopOp.PRELUDE,
+        span_d0,
+        handoff_states,
+        torch.tensor([1, 2, 3]),
+        torch.arange(3),
+    )
+    saved_h0 = handoff_states["r"][0].hidden_states
+    step_d0 = LoopExecution(LoopOp.CORE, span_d0, handoff_states, {})
+    step_d0.ordered_spans = span_d0
+    h0, inj0, next0 = with_prelude._pop_core_states(step_d0, None, None)
+    assert handoff_states == {"r": {}}
+    assert h0 is saved_h0 and inj0 is saved_h0 and next0 == [saved_h0]
+
+    # Missing prior state raises KeyError instead of silently falling back to embeddings.
+    for model, missing_states, span in (
+        (with_prelude, {}, LoopSpan("missing-req", 0, 2, 0, prefill=True)),
+        (with_prelude, {"missing-pos": {}}, LoopSpan("missing-pos", 0, 2, 0, prefill=True)),
+        (no_prelude, {}, LoopSpan("missing-d1", 0, 2, 1, prefill=True)),
+    ):
+        missing_step = LoopExecution(LoopOp.CORE, (span,), missing_states, {})
+        missing_step.ordered_spans = (span,)
+        with pytest.raises(KeyError):
+            model._pop_core_states(missing_step, torch.tensor([1, 2]), None)
 
 
 def test_dory_scheduler_lifecycle_and_validation(scheduler_factory):
