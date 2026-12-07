@@ -1,3 +1,5 @@
+from unittest.mock import Mock
+
 import pytest
 
 from tests.plugin._scheduler_helpers import complete, request
@@ -85,6 +87,63 @@ def test_prefix_hit_requires_the_final_op(scheduler_factory):
     assert scheduler._kv_cache_manager.get_computed_blocks(other)[1] == 4
 
 
+@pytest.mark.parametrize(
+    ("prefix", "reset_during_prefill"),
+    [(False, False), (True, False), (True, True)],
+    ids=["disabled", "enabled", "preempted"],
+)
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_prefill_stats_report_prompt_reuse_once(
+    scheduler_factory, monkeypatch, prefix, reset_during_prefill, async_scheduling
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(
+        ouro=True, prefix=prefix, async_scheduling=async_scheduling, long_prefill_token_threshold=4
+    )
+    kv_cache = scheduler._kv_cache_manager
+    estimate = Mock(wraps=kv_cache.estimate_cached_tokens)
+    monkeypatch.setattr(kv_cache, "estimate_cached_tokens", estimate)
+    prompt = list(range(12))
+    cases = (
+        ("cold", prompt, 0),
+        ("repeat", prompt, 8),
+        ("different_suffix", prompt[:6] + list(range(20, 26)), 4),
+    )
+    for name, tokens, hit in cases:
+        scheduler.add_request(request(name, prompt=tokens, block_hasher=hasher, max_tokens=2))
+        expected_hit = hit if prefix else 0
+        plan = scheduler.schedule()
+        assert plan.scheduled_new_reqs[0].num_computed_tokens == expected_hit
+        if reset_during_prefill and name == "repeat":
+            assert not complete(scheduler, plan)
+            assert scheduler.reset_prefix_cache(reset_running_requests=True)
+            plan = scheduler.schedule()
+            assert plan.scheduled_new_reqs[0].num_computed_tokens == 0
+        outputs = []
+        while True:
+            result = complete(scheduler, plan)
+            if 0 in result:
+                outputs.extend(result[0].outputs)
+            if not scheduler.has_request(name):
+                break
+            plan = scheduler.schedule()
+            assert plan.spans
+        first, later = outputs
+        stats = first.prefill_stats
+        assert stats is not None
+        assert stats.num_prompt_tokens == len(tokens)
+        assert stats.num_computed_tokens == len(tokens) - expected_hit
+        assert stats.num_cached_tokens == stats.num_local_cached_tokens == expected_hit
+        assert stats.num_external_cached_tokens == 0
+        assert stats.num_cache_creation_tokens == (len(tokens) - expected_hit if prefix else 0)
+        assert later.prefill_stats is None
+    assert estimate.call_count == (len(cases) if prefix else 0)
+
+
 def test_adaptive_decode_does_not_issue_a_deeper_step_before_exit(scheduler_factory):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
@@ -146,3 +205,55 @@ def test_only_full_depth_decode_can_replay(scheduler_factory, loops, replayable)
     assert requested.num_output_tokens == 1
     assert scheduler.reset_prefix_cache(reset_running_requests=True) is replayable
     assert (requested.num_computed_tokens == 0) is replayable
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])
+def test_scheduler_stats_count_prefix_hits_once_per_admission(scheduler_factory, async_scheduling):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    scheduler = scheduler_factory(
+        ouro=True,
+        prefix=True,
+        async_scheduling=async_scheduling,
+        long_prefill_token_threshold=4,
+        collect_stats=True,
+    )
+    prompt = list(range(12))
+    cases = (
+        ("cold", prompt, False),
+        ("repeat", prompt, True),
+        ("different_suffix", prompt[:6] + list(range(20, 26)), False),
+    )
+    fields = ("requests", "queries", "hits", "preempted_requests", "preempted_queries")
+    totals = dict.fromkeys(fields + ("preempted_hits",), 0)
+
+    def finish_step(plan):
+        stats = complete(scheduler, plan)[0].scheduler_stats
+        for key in totals:
+            totals[key] += getattr(stats.prefix_cache_stats, key)
+
+    for name, tokens, reset_during_prefill in cases:
+        scheduler.add_request(request(name, prompt=tokens, block_hasher=hasher, max_tokens=2))
+        plan = scheduler.schedule()
+        if reset_during_prefill:
+            finish_step(plan)
+            assert scheduler.reset_prefix_cache(reset_running_requests=True)
+            plan = scheduler.schedule()
+        while True:
+            finish_step(plan)
+            if not scheduler.has_request(name):
+                break
+            plan = scheduler.schedule()
+    # Each admission counts once: cold misses, repeat hits 8 and the new suffix hits 4.
+    # The repeat's readmission after the reset counts as a preempted lookup.
+    assert totals == {
+        "requests": 3,
+        "queries": 36,
+        "hits": 12,
+        "preempted_requests": 1,
+        "preempted_queries": 12,
+        "preempted_hits": 0,
+    }
