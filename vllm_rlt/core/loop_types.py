@@ -2,6 +2,15 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
+from types import SimpleNamespace
+
+_LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
+_LOOPED_QWEN4_ARCHS = (
+    "LoopedQwen4ExpForCausalLM",
+    "LoopedQwen4ExpForConditionalGeneration",
+    "LoopedQwen4MoeForCausalLM",
+    "LoopedQwen4MoeForConditionalGeneration",
+)
 
 
 class LoopOp(StrEnum):
@@ -44,6 +53,29 @@ class LoopLayout:
                 loop["is_varloop"],
                 self_speculation=True,
             )
+        if text.model_type in _LOOPED_QWEN4_MODEL_TYPES:
+            hf_config = getattr(model_config, "hf_config", None)
+            looped = getattr(text, "looped_qwen", None)
+            if looped is None and hf_config is not None:
+                looped = getattr(hf_config, "looped_qwen", None)
+            if looped is None:
+                arch = getattr(model_config, "architecture", None)
+                archs = (
+                    getattr(model_config, "architectures", None)
+                    or getattr(hf_config, "architectures", None)
+                    or getattr(text, "architectures", None)
+                    or ()
+                )
+                if (isinstance(arch, str) and arch in _LOOPED_QWEN4_ARCHS) or any(
+                    isinstance(item, str) and item in _LOOPED_QWEN4_ARCHS for item in archs
+                ):
+                    looped = {}
+            if looped is not None:
+                # Resolve exactly the same overrides as the model, including CONTROL_T1.
+                from vllm_rlt.models.looped_qwen_layers import resolve_looped_qwen_config
+
+                cfg = resolve_looped_qwen_config(SimpleNamespace(model_config=model_config))
+                return cls(cfg.num_passes, True, True, False)
         raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
 
 
