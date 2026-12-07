@@ -128,7 +128,12 @@ class LoopDoryForCausalLM(DoryForCausalLM):
             injection = injections[0]
         else:
             hidden_states = torch.cat([s.hidden_states for s in states], dim=0)
-            injection = torch.cat(injections, dim=0)
+            # First-pass CORE states alias hidden_states and injection, so skip the duplicate cat.
+            injection = (
+                hidden_states
+                if all(s.hidden_states is s.injection for s in states)
+                else torch.cat(injections, dim=0)
+            )
         next_injections = [
             None if span.last_core else state.injection
             for span, state in zip(spans, states, strict=True)

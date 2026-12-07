@@ -256,6 +256,105 @@ def test_loop_dory_batched_spans_and_edge_stages(monkeypatch):
     torch.testing.assert_close(actual_no_outer, expected, atol=2e-6, rtol=2e-5)
 
 
+@torch.inference_mode()
+def test_dory_pop_core_states_reuses_first_pass_injection(monkeypatch):
+    from vllm_rlt.models.dory import _DoryState
+
+    model = _dory_model(monkeypatch, n_recurrent_loops=2)
+    spans = (
+        LoopSpan("a", 0, 2, 0, prefill=True),
+        LoopSpan("b", 0, 3, 0, prefill=True),
+    )
+    states: dict[str, dict[int, object]] = {}
+
+    real_cat = torch.cat
+    cat_calls = 0
+
+    def spy_cat(tensors, dim=0):
+        nonlocal cat_calls
+        cat_calls += 1
+        return real_cat(tensors, dim=dim)
+
+    monkeypatch.setattr(torch, "cat", spy_cat)
+
+    # First CORE pass after PRELUDE: all spans share hidden_states is injection -> single torch.cat.
+    _set_active_slices(model, [(0, 0, 2), (1, 0, 3)])
+    _run_step(
+        model,
+        LoopOp.PRELUDE,
+        spans,
+        states,
+        torch.tensor([1, 2, 3, 4, 5]),
+        real_cat((torch.arange(2), torch.arange(3))),
+    )
+    h_a = states["a"][0].hidden_states
+    h_b = states["b"][0].hidden_states
+    assert h_a is states["a"][0].injection
+    assert h_b is states["b"][0].injection
+
+    cat_calls = 0
+    first_step = LoopExecution(LoopOp.CORE, spans, states, {})
+    first_step.ordered_spans = spans
+    hidden_0, injection_0, next_inj_0 = model._pop_core_states(first_step, None, None)
+    assert cat_calls == 1
+    assert injection_0 is hidden_0
+    assert next_inj_0[0] is h_a and next_inj_0[1] is h_b
+
+    # First CORE pass without PRELUDE (state is None) also reuses a single torch.cat.
+    no_prelude = _dory_model(
+        monkeypatch, n_input_layers=0, n_recurrent_layers=8, n_output_layers=0, n_recurrent_loops=2
+    )
+    no_prelude_states: dict[str, dict[int, object]] = {}
+    no_prelude_step = LoopExecution(LoopOp.CORE, spans, no_prelude_states, {})
+    no_prelude_step.ordered_spans = spans
+    cat_calls = 0
+    hidden_np, injection_np, _ = no_prelude._pop_core_states(
+        no_prelude_step, torch.tensor([1, 2, 3, 4, 5]), None
+    )
+    assert cat_calls == 1
+    assert injection_np is hidden_np
+
+    # Subsequent CORE pass: recurrent states differ from injections -> separate torch.cat calls.
+    s_a = h_a + 1.0
+    s_b = h_b + 2.0
+    later_spans = (
+        LoopSpan("a", 0, 2, 1, prefill=True, last_core=True),
+        LoopSpan("b", 0, 3, 1, prefill=True, last_core=True),
+    )
+    later_states = {
+        "a": {0: _DoryState(s_a, h_a)},
+        "b": {0: _DoryState(s_b, h_b)},
+    }
+    later_step = LoopExecution(LoopOp.CORE, later_spans, later_states, {})
+    later_step.ordered_spans = later_spans
+    cat_calls = 0
+    hidden_1, injection_1, next_inj_1 = model._pop_core_states(later_step, None, None)
+    assert cat_calls == 2
+    assert injection_1 is not hidden_1
+    torch.testing.assert_close(hidden_1, real_cat([s_a, s_b], dim=0))
+    torch.testing.assert_close(injection_1, real_cat([h_a, h_b], dim=0))
+    assert next_inj_1 == [None, None]
+
+    # Mixed-depth batch (one first-pass span, one advanced span) -> separate torch.cat calls.
+    mixed_spans = (
+        LoopSpan("a", 0, 2, 0, prefill=True),
+        LoopSpan("b", 0, 3, 1, prefill=True),
+    )
+    mixed_states = {
+        "a": {0: _DoryState(h_a, h_a)},
+        "b": {0: _DoryState(s_b, h_b)},
+    }
+    mixed_step = LoopExecution(LoopOp.CORE, mixed_spans, mixed_states, {})
+    mixed_step.ordered_spans = mixed_spans
+    cat_calls = 0
+    hidden_m, injection_m, next_inj_m = model._pop_core_states(mixed_step, None, None)
+    assert cat_calls == 2
+    assert injection_m is not hidden_m
+    torch.testing.assert_close(hidden_m, real_cat([h_a, s_b], dim=0))
+    torch.testing.assert_close(injection_m, real_cat([h_a, h_b], dim=0))
+    assert next_inj_m[0] is h_a and next_inj_m[1] is h_b
+
+
 def test_dory_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
