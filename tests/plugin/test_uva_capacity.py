@@ -13,7 +13,7 @@ INKLING = SimpleNamespace(
 OURO = SimpleNamespace(model_type="ouro", total_ut_steps=4)
 
 
-def _config(text, batch_depth, *, optional_pools):
+def _config(text, batch_depth, *, optional_pools, async_scheduling=False):
     return Mock(
         model_config=Mock(
             hf_text_config=text,
@@ -53,7 +53,9 @@ def _config(text, batch_depth, *, optional_pools):
             enable_eplb=False,
             enable_batch_sharded_sampling=False,
         ),
-        scheduler_config=Mock(max_num_seqs=64, max_num_batched_tokens=128),
+        scheduler_config=Mock(
+            max_num_seqs=64, max_num_batched_tokens=128, async_scheduling=async_scheduling
+        ),
         cache_config=Mock(cache_dtype="auto", kv_sharing_fast_prefill=False),
         compilation_config=Mock(static_forward_context={}),
         max_concurrent_batches=batch_depth,
@@ -76,25 +78,7 @@ def _config(text, batch_depth, *, optional_pools):
     )
 
 
-@pytest.mark.parametrize(
-    ("text", "batch_depth", "capacity", "groups", "optional_pools"),
-    [
-        (INKLING, 2, 10, 12, False),
-        (OURO, 2, 8, 1, True),
-        (OURO, 1, 8, 1, False),
-        (INKLING, 4, 20, 12, False),
-    ],
-    ids=["inkling-wave1", "ouro-optional-pools", "sync-floor", "async-depth-four"],
-)
-def test_runner_allocates_every_uva_slot(
-    monkeypatch, text, batch_depth, capacity, groups, optional_pools
-):
-    pytest.importorskip("vllm")
-    from vllm.v1.worker.gpu import buffer_utils, model_runner
-    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-
-    from vllm_rlt.worker.model_runner import LoopModelRunner
-
+def _patch_cpu_runner(monkeypatch, buffer_utils, model_runner):
     # Use MRv2's actual constructors and storage shapes on its pageable CPU path.
     monkeypatch.setattr(buffer_utils, "is_uva_available", lambda: False)
     monkeypatch.setattr(buffer_utils, "is_pin_memory_available", lambda: False)
@@ -115,6 +99,28 @@ def test_runner_allocates_every_uva_slot(
     monkeypatch.setattr(model_runner, "init_attn_backend", Mock(return_value=([], Mock(), [])))
     monkeypatch.setattr(model_runner, "init_kv_cache", Mock(return_value={}))
     monkeypatch.setattr(model_runner, "ModelCudaGraphManager", Mock())
+
+
+@pytest.mark.parametrize(
+    ("text", "batch_depth", "capacity", "groups", "optional_pools"),
+    [
+        (INKLING, 2, 10, 12, False),
+        (OURO, 2, 8, 1, True),
+        (OURO, 1, 8, 1, False),
+        (INKLING, 4, 20, 12, False),
+    ],
+    ids=["inkling-wave1", "ouro-optional-pools", "sync-floor", "async-depth-four"],
+)
+def test_runner_allocates_every_uva_slot(
+    monkeypatch, text, batch_depth, capacity, groups, optional_pools
+):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    _patch_cpu_runner(monkeypatch, buffer_utils, model_runner)
 
     pools, writers = [], []
 
@@ -218,3 +224,72 @@ def test_overlapping_model_loads_keep_their_own_uva_default(monkeypatch):
     with pytest.raises(ValueError, match="Unsupported dtype"):
         load(10)
     assert buffer_utils.UvaBufferPool(1, torch.int32).max_concurrency == 6
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_runner_allocates_position_pools_for_async_prefill_lookahead(monkeypatch, async_scheduling):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
+
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    _patch_cpu_runner(monkeypatch, buffer_utils, model_runner)
+    shared_coda = SimpleNamespace(
+        model_type="inkling2",
+        num_loop_passes=3,
+        loop_config={"is_varloop": True},
+        loop_share_cache=True,
+    )
+    runner = LoopModelRunner(
+        _config(shared_coda, 2, optional_pools=False, async_scheduling=async_scheduling),
+        torch.device("cpu"),
+        graph_mode=None,
+    )
+    assert not runner._prefill_pipeline
+    assert hasattr(runner, "_loop_position_slots") is async_scheduling
+    assert hasattr(runner, "_loop_positions") is async_scheduling
+
+
+def test_runner_update_requests_writes_explicit_position_pools(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu import buffer_utils, model_runner
+
+    from vllm_rlt.worker.loop_execution import loop_execution
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    _patch_cpu_runner(monkeypatch, buffer_utils, model_runner)
+    monkeypatch.setattr(model_runner.GPUModelRunner, "update_requests", lambda self, output: None)
+    shared_coda = SimpleNamespace(
+        model_type="inkling2",
+        num_loop_passes=3,
+        loop_config={"is_varloop": True},
+        loop_share_cache=True,
+    )
+    runner = LoopModelRunner(
+        _config(shared_coda, 2, optional_pools=False, async_scheduling=True),
+        torch.device("cpu"),
+        graph_mode=None,
+    )
+    runner.req_states = SimpleNamespace(
+        req_id_to_index={"r0": 1},
+        num_computed_tokens_np=[0, 0],
+        num_computed_prefill_tokens=[0, 0],
+        prefill_len=SimpleNamespace(np=[0, 8]),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(4, dtype=torch.int32)),
+    )
+    step = SimpleNamespace(
+        explicit_positions=True,
+        spans=[
+            SimpleNamespace(request_id="r0", token_start=4),
+            SimpleNamespace(request_id="r0", token_start=6),
+        ],
+    )
+    token = loop_execution.set(step)
+    try:
+        runner.update_requests(Mock())
+    finally:
+        loop_execution.reset(token)
+
+    assert runner.req_states.num_computed_tokens_np[1] == 4
+    assert runner.req_states.num_computed_prefill_tokens[1] == 4
+    assert int(runner.req_states.num_computed_tokens.gpu[1]) == 4

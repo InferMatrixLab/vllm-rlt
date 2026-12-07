@@ -158,7 +158,17 @@ class LoopModelRunner(GPUModelRunner):
             self._block_draft_token_ids = torch.empty(
                 (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
             )
-        if self._prefill_pipeline or self._decode_pipeline or options.speculative_tokens > 1:
+        prefill_lookahead = (
+            layout.has_coda
+            and options.async_prefill_lookahead
+            and bool(vllm_config.scheduler_config.async_scheduling)
+        )
+        if (
+            self._prefill_pipeline
+            or self._decode_pipeline
+            or prefill_lookahead
+            or options.speculative_tokens > 1
+        ):
             # MRv2 already uses its own write pool when admitting requests.
             # These pools rotate at most once per physical forward, matching
             # the lifetime tracked by _submit_forward.
