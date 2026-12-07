@@ -519,7 +519,8 @@ class LoopModelRunner(GPUModelRunner):
             if compact_core or op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                key = span.request_id
+                # The model splits attention by depth, so one forward can hold every request.
+                key = span.depth, False, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
