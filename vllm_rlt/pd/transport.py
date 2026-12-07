@@ -160,6 +160,11 @@ def partition_segments(source, target, byte_limit, descriptor_limit, *, coalesce
 
 
 class NixlConnector:
+    # NIXL receives are driven by completion notifications. These explicit
+    # capabilities keep the connector command protocol identical to HCCL.
+    preserve_segments = False
+    serialize_transfers = False
+
     def __init__(self, name, cache, hidden, config):
         from nixl._api import nixl_agent, nixl_agent_config
 
@@ -207,6 +212,7 @@ class NixlConnector:
         self.bytes_sent = 0
         self.transfers = 0
         self.transfer_seconds = 0.0
+        self.transfer_stats = {}
 
     def connect(self, peer):
         strides = ("block_bytes", "layer_bytes", "token_bytes")
@@ -279,6 +285,17 @@ class NixlConnector:
 
     def busy(self, transfer_id):
         return any(t.transfer_id == transfer_id for t in self.pending)
+
+    def prepare_receive(
+        self, transfer_id, peer, target_tables, target_slot, start, end, final
+    ):
+        """Reserve no receive-side resources for notification-driven NIXL writes."""
+
+    def start_receive(self, transfer_id, sequence=None):
+        """NIXL posts receives implicitly when the matching write is submitted."""
+
+    def cancel(self, transfer_id):
+        """NIXL has no posted receive to cancel on the destination side."""
 
     def close(self):
         if self.pending:
@@ -582,9 +599,9 @@ class HcclTransport:
         # HCCL's Ascend irecv call waits until the matching isend is launched.
         # Register one planned receive at a time after the coordinator has sent
         # the reservation acknowledgement, which lets P compute and enqueue it.
-        receive_plans = getattr(self, "receive_plans", {})
+        receive_plans = self.receive_plans
         for key, plan in list(receive_plans.items()):
-            if key not in getattr(self, "receive_started", set()):
+            if key not in self.receive_started:
                 continue
             if now - plan["submitted"] > self.config.request_timeout:
                 _account_error(self.transfer_stats, plan["transfer_id"], "timeout")
@@ -637,20 +654,19 @@ class HcclTransport:
             any(ticket.transfer_id == transfer_id for ticket in self.sends)
             or any(receive.transfer_id == transfer_id for receive in self.receives.values())
             or any(
-                plan["transfer_id"] == transfer_id
-                for plan in getattr(self, "receive_plans", {}).values()
+                plan["transfer_id"] == transfer_id for plan in self.receive_plans.values()
             )
         )
 
     def cancel(self, transfer_id):
         """Drop receive buffers that have not been posted to HCCL yet."""
-        for key, plan in list(getattr(self, "receive_plans", {}).items()):
+        for key, plan in list(self.receive_plans.items()):
             if plan["transfer_id"] == transfer_id:
                 del self.receive_plans[key]
         self.receive_started = {
-            key for key in getattr(self, "receive_started", set()) if key[0] != transfer_id
+            key for key in self.receive_started if key[0] != transfer_id
         }
 
     def close(self):
-        if self.sends or getattr(self, "receive_plans", {}) or self.receives:
+        if self.sends or self.receive_plans or self.receives:
             raise RuntimeError("cannot close HCCL transport with in-flight transfers")

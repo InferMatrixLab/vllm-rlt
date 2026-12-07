@@ -45,6 +45,8 @@ def engine(model, **changes):
         dict(scheduler_config=SchedulerConfig(enable_preemption=True)),
         dict(exit_config=ExitConfig(mode="ouro_delayed")),
         dict(stage_config=StageConfig(role="prefill")),
+        dict(stage_config=StageConfig(role="prefill"), distributed_stage=True),
+        dict(stage_config=StageConfig(role="decode"), distributed_stage=True),
     ],
 )
 def test_unsupported_prefix_configuration_rejected_before_backend(monkeypatch, changes):

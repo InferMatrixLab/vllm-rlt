@@ -44,7 +44,6 @@ class RequestTransfer:
     compute_done: bool = False
     last_event: object = None
     acknowledged: bool = False
-    wire_started: bool = False
     started: float = field(default_factory=time.monotonic)
 
 
@@ -159,7 +158,7 @@ class PDStageConnector:
             bytes_sent=self.transport.bytes_sent,
             transfers=self.transport.transfers,
             transfer_seconds=self.transport.transfer_seconds,
-            transfer_stats=getattr(self.transport, "transfer_stats", {}),
+            transfer_stats=self.transport.transfer_stats,
         )
 
     def _remove(self, transfer):
@@ -219,13 +218,13 @@ class PDStageConnector:
         if not progress.chunk_complete:
             transfer.last_event = event
             return
-        if getattr(self.transport, "preserve_segments", False) and not progress.prompt_complete:
+        if self.transport.preserve_segments and not progress.prompt_complete:
             # Ascend HCCL receives are registered against the complete prompt
             # geometry. Defer intermediate recurrent boundaries until the full
             # prefill has produced the final hidden state.
             transfer.last_event = event
             return
-        device_ops = stream_module(self.cache.device) or torch.cuda
+        device_ops = stream_module(self.cache.device)
         stream = stream or device_ops.current_stream(self.cache.device)
         with device_ops.stream(stream):
             if event is not None:
@@ -236,12 +235,12 @@ class PDStageConnector:
             ready.record(stream)
         transfer.last_event = ready
         self.prefill_tokens += request.num_prefilled_tokens - start
-        if getattr(self.transport, "preserve_segments", False):
+        if self.transport.preserve_segments:
             start = transfer.target_cached_tokens
             end = len(request.prompt_token_ids)
         queue_end = (
             end
-            if getattr(self.transport, "preserve_segments", False)
+            if self.transport.preserve_segments
             else request.num_prefilled_tokens
         )
         self.queue_chunk(
@@ -276,8 +275,8 @@ class PDStageConnector:
             )
             target.append((peer["hidden_ptr"] + transfer.target_slot * size, size, peer["device"]))
         partitions = []
-        if getattr(self.transport, "preserve_segments", False) and final and start < end:
-            kv_count = len(source) - 1 if final else len(source)
+        if self.transport.preserve_segments and final and start < end:
+            kv_count = len(source) - 1
             partitions.extend(
                 partition_segments(
                     source[:kv_count],
@@ -302,7 +301,7 @@ class PDStageConnector:
                 target,
                 self.config.transfer_chunk_bytes,
                 self.config.max_transfer_descriptors,
-                coalesce=not getattr(self.transport, "preserve_segments", False),
+                coalesce=not self.transport.preserve_segments,
             )
         for local, remote, size in partitions:
             transfer.chunks.append((event, transfer.next_sequence, local, remote, size))
@@ -358,21 +357,20 @@ class PDStageConnector:
                 slot=transfer.slot,
                 cached_tokens=hit,
             )
-            if hasattr(self.transport, "prepare_receive"):
-                self.transport.prepare_receive(
-                    tid,
-                    peer,
-                    self.cache.plane_block_tables(tid),
-                    transfer.slot,
-                    hit,
-                    len(tokens),
-                    True,
-                )
+            self.transport.prepare_receive(
+                tid,
+                peer,
+                self.cache.plane_block_tables(tid),
+                transfer.slot,
+                hit,
+                len(tokens),
+                True,
+            )
         else:
             transfer.target_tables, transfer.target_slot = target_tables, target_slot
             transfer.target_cached_tokens = target_cached_tokens
             if hit > transfer.target_cached_tokens:
-                device_ops = stream_module(self.cache.device) or torch.cuda
+                device_ops = stream_module(self.cache.device)
                 event = device_ops.Event()
                 event.record(device_ops.current_stream(self.cache.device))
                 self.queue_chunk(transfer, transfer.target_cached_tokens, hit, event, False)
@@ -395,7 +393,7 @@ class PDStageConnector:
             self.engine.suspend_transfer(transfer.request)
         elif transfer.ready:
             self._remove(transfer)  # Complete receipt proves all remote writes have ended.
-        elif hasattr(self.transport, "cancel"):
+        else:
             self.transport.cancel(transfer_id)
 
     def cancel_safe(self, transfer_id):
@@ -432,7 +430,7 @@ class PDStageConnector:
     def progress(self):
         self.cache.poll_prefixes()
         _, notifications = self.transport.poll()
-        if getattr(self.transport, "serialize_transfers", False) and self.wire_owner is not None:
+        if self.transport.serialize_transfers and self.wire_owner is not None:
             owner = self.transfers.get(self.wire_owner)
             if owner is None or (not owner.chunks and not self.transport.busy(self.wire_owner)):
                 self.wire_owner = None
@@ -534,7 +532,7 @@ class PDStageConnector:
         """Submit the transfer's next ready chunk; True when one went out."""
         if not transfer.chunks:
             return False
-        if getattr(self.transport, "serialize_transfers", False):
+        if self.transport.serialize_transfers:
             if self.wire_owner is None:
                 self.wire_owner = transfer.tid
             elif self.wire_owner != transfer.tid:
@@ -545,8 +543,6 @@ class PDStageConnector:
         ):
             transfer.chunks.popleft()
             transfer.submitted_since_compute = True
-            transfer.wire_started = True
-            if hasattr(self.transport, "start_receive"):
-                self.notify("transfer_started", tid=transfer.tid, sequence=seq)
+            self.notify("transfer_started", tid=transfer.tid, sequence=seq)
             return True
         return False

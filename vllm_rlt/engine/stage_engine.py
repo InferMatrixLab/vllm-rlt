@@ -137,6 +137,7 @@ class StageEngine:
                 or staged_prefill
                 or cache_config.incremental_allocation
                 or self.exit_config.mode != "ouro"
+                or self.stage_config.role != "prefill_decode"
             ):
                 raise ValueError(
                     "NPU Ouro requires local execution. Prefix caching requires "

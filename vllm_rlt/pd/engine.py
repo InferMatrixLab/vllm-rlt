@@ -113,6 +113,10 @@ class PDEngine:
             raise ValueError("P and D must use the same KV layout and block size")
         if p_cache.kv_cache_dtype != d_cache.kv_cache_dtype:
             raise ValueError("P and D must use the same KV cache dtype")
+        if self.config.device_type == "npu" and (
+            p_cache.enable_prefix_caching or d_cache.enable_prefix_caching
+        ):
+            raise ValueError("Ascend HCCL PD does not support prefix caching")
         allowed_attention = (
             ("ascend_eager",)
             if self.config.device_type == "npu"

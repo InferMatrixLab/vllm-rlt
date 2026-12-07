@@ -9,11 +9,15 @@ from tests.helpers import RecordingConnector, make_stage_engine
 from vllm_rlt import SamplingParams
 from vllm_rlt.pd.config import PDConfig
 from vllm_rlt.pd.connector import PDStageConnector
+from vllm_rlt.pd.transport import NixlConnector
 from vllm_rlt.request import RequestPhase
 
 
 def make_connector(engine, slots=4):
     transport = Mock(inflight_bytes=0, pending=[])
+    transport.preserve_segments = False
+    transport.serialize_transfers = False
+    transport.transfer_stats = {}
     transport.poll.return_value = ([], [])
     transport.busy.return_value = False
     connector = PDStageConnector(
@@ -25,6 +29,12 @@ def make_connector(engine, slots=4):
     )
     engine.connector = connector
     return connector
+
+
+def test_nixl_accepts_start_receive_command():
+    connector = PDStageConnector.__new__(PDStageConnector)
+    connector.transport = NixlConnector.__new__(NixlConnector)
+    assert connector.command({"kind": "start_receive", "tid": "tid"})
 
 
 def reserve(connector, tid, *, receiving=True):

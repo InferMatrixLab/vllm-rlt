@@ -469,6 +469,9 @@ def cpu_connector(engine, *, notify):
         bytes_sent=0,
         transfers=0,
         transfer_seconds=0,
+        preserve_segments=False,
+        serialize_transfers=False,
+        transfer_stats={},
     )
     transport.poll.return_value = ([], [])
     return PDStageConnector(
