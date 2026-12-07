@@ -53,16 +53,14 @@ class LoopDoryForCausalLM(DoryForCausalLM):
             return hidden_states
 
         if step.op is LoopOp.CORE:
-            state, injection, next_injections = self._pop_core_states(
-                step, input_ids, inputs_embeds
-            )
+            state, injection, injections = self._pop_core_states(step, input_ids, inputs_embeds)
             depth = step.ordered_spans[0].depth
             hidden_states = justnorm(state + injection)
             for layer in layers[n_in : n_in + n_rec]:
                 hidden_states = layer(positions, hidden_states, loop_idx=depth)
             hidden_states = justnorm(hidden_states)
             if not (self.rlt_core_samples and all(span.last_core for span in step.ordered_spans)):
-                self._save_states(step, hidden_states, next_injections)
+                self._save_states(step, hidden_states, injections)
             return hidden_states
 
         hidden_states = self._pop_coda_states(step)
@@ -74,7 +72,7 @@ class LoopDoryForCausalLM(DoryForCausalLM):
     def _save_states(
         step: LoopExecution,
         hidden_states: torch.Tensor,
-        injections: list[torch.Tensor | None] | None = None,
+        injections: list[torch.Tensor] | None = None,
     ) -> None:
         spans = step.ordered_spans
         single = len(spans) == 1 and hidden_states.shape[0] == spans[0].token_count
@@ -82,7 +80,9 @@ class LoopDoryForCausalLM(DoryForCausalLM):
         for index, span in enumerate(spans):
             end = offset + span.token_count
             part = hidden_states if single else hidden_states[offset:end].clone()
-            injection = part if injections is None else injections[index]
+            injection = (
+                part if injections is None else (None if span.last_core else injections[index])
+            )
             step.states_by_request.setdefault(span.request_id, {})[span.token_start] = _DoryState(
                 part, injection
             )
@@ -93,7 +93,7 @@ class LoopDoryForCausalLM(DoryForCausalLM):
         step: LoopExecution,
         input_ids: torch.Tensor | None,
         inputs_embeds: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor | None]]:
+    ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         spans = step.ordered_spans
         embedded: torch.Tensor | None = None
         states: list[_DoryState] = []
@@ -134,11 +134,7 @@ class LoopDoryForCausalLM(DoryForCausalLM):
                 if all(s.hidden_states is s.injection for s in states)
                 else torch.cat(injections, dim=0)
             )
-        next_injections = [
-            None if span.last_core else state.injection
-            for span, state in zip(spans, states, strict=True)
-        ]
-        return hidden_states, injection, next_injections
+        return hidden_states, injection, injections
 
     @staticmethod
     def _pop_coda_states(step: LoopExecution) -> torch.Tensor:

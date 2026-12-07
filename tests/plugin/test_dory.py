@@ -328,12 +328,12 @@ def test_dory_pop_core_states_reuses_first_pass_injection(monkeypatch):
     later_step = LoopExecution(LoopOp.CORE, later_spans, later_states, {})
     later_step.ordered_spans = later_spans
     cat_calls = 0
-    hidden_1, injection_1, next_inj_1 = model._pop_core_states(later_step, None, None)
+    hidden_1, injection_1, inj_1 = model._pop_core_states(later_step, None, None)
     assert cat_calls == 2
     assert injection_1 is not hidden_1
     torch.testing.assert_close(hidden_1, real_cat([s_a, s_b], dim=0))
     torch.testing.assert_close(injection_1, real_cat([h_a, h_b], dim=0))
-    assert next_inj_1 == [None, None]
+    assert inj_1 == [h_a, h_b]
 
     # Mixed-depth batch (one first-pass span, one advanced span) -> separate torch.cat calls.
     mixed_spans = (
@@ -379,12 +379,34 @@ def test_dory_pop_core_states_handoff_and_missing_state(monkeypatch):
     )
     mixed_step = LoopExecution(LoopOp.CORE, mixed_spans, mixed_states, {})
     mixed_step.ordered_spans = mixed_spans
-    h_mix, inj_mix, next_mix = no_prelude._pop_core_states(mixed_step, None, embeds)
+    h_mix, inj_mix, inj_list_mix = no_prelude._pop_core_states(mixed_step, None, embeds)
     assert mixed_states == {"a": {}}
     torch.testing.assert_close(h_mix, torch.cat([s_a, embeds[2:5]], dim=0))
     torch.testing.assert_close(inj_mix, torch.cat([h_a, embeds[2:5]], dim=0))
-    assert next_mix[0] is None
-    torch.testing.assert_close(next_mix[1], embeds[2:5])
+    assert inj_list_mix[0] is h_a
+    torch.testing.assert_close(inj_list_mix[1], embeds[2:5])
+
+    # _save_states covers PRELUDE (part alias), continuing CORE, and last_core (None).
+    save_states: dict[str, dict[int, object]] = {}
+    prelude_spans = (
+        LoopSpan("p1", 0, 2, 0, prefill=True),
+        LoopSpan("p2", 0, 3, 0, prefill=True),
+    )
+    prelude_step = LoopExecution(LoopOp.PRELUDE, prelude_spans, save_states, {})
+    prelude_step.ordered_spans = prelude_spans
+    prelude_out = torch.arange(5 * no_prelude.config.hidden_size, dtype=torch.float32).view(5, -1)
+    no_prelude._save_states(prelude_step, prelude_out)
+    assert save_states["p1"][0].injection is save_states["p1"][0].hidden_states
+    assert save_states["p2"][0].injection is save_states["p2"][0].hidden_states
+
+    core_save_states: dict[str, dict[int, object]] = {}
+    core_save_step = LoopExecution(LoopOp.CORE, mixed_spans, core_save_states, {})
+    core_save_step.ordered_spans = mixed_spans
+    core_out = prelude_out + 10.0
+    inj_keep = torch.full((3, no_prelude.config.hidden_size), 7.0)
+    no_prelude._save_states(core_save_step, core_out, [h_a, inj_keep])
+    assert core_save_states["a"][0].injection is None
+    assert core_save_states["b"][0].injection is inj_keep
 
     # Normal handoff with PRELUDE pops saved state for depth == 0 and subsequent depths.
     with_prelude = _dory_model(monkeypatch, n_recurrent_loops=2)
