@@ -305,15 +305,15 @@ def test_plugin_registers_dory(monkeypatch):
 
 @pytest.mark.parametrize("async_flag", ["--no-async-scheduling", "--async-scheduling"])
 @pytest.mark.parametrize(
-    ("flags", "match"),
+    "flags",
     [
-        (["--rlt-self-speculation"], "Inkling's Coda"),
-        (["--rlt-self-speculation", "--rlt-speculative-tokens", "4"], "single-GPU Inkling"),
+        ["--rlt-self-speculation"],
+        ["--rlt-self-speculation", "--rlt-speculative-tokens", "4"],
     ],
     ids=["single-candidate", "block-speculation"],
 )
 def test_dory_cli_rejects_self_speculation(
-    monkeypatch, scheduler_config_factory, async_flag, flags, match
+    monkeypatch, scheduler_config_factory, async_flag, flags
 ):
     import sys
     from importlib import import_module
@@ -331,7 +331,9 @@ def test_dory_cli_rejects_self_speculation(
             num_kv_blocks=16,
             additional_config=args.additional_config,
         )
-        with pytest.raises(ValueError, match=match):
+        with pytest.raises(
+            ValueError, match=r"^This model does not support RLT self-speculation\.$"
+        ):
             scheduler_cls(config, kv_cache_config, None, 4, 4)
 
     monkeypatch.setattr(sys, "argv", ["vllm-rlt", "serve", "dory-model", async_flag, *flags])

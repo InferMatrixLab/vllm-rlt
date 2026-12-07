@@ -127,9 +127,10 @@ class LoopScheduler(SchedulerInterface):
             raise ValueError(
                 "Decode pipelining requires async single-draft speculation and per-pass KV"
             )
+        if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
+            raise ValueError("This model does not support RLT self-speculation.")
         if self.speculative_tokens > 1 and (
-            not (self.layout.has_coda and self.layout.self_speculation)
-            or vllm_config.parallel_config.tensor_parallel_size != 1
+            vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
             or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
             or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
@@ -141,8 +142,6 @@ class LoopScheduler(SchedulerInterface):
             or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
             raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
-        if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
-            raise ValueError("rlt self-speculation requires Inkling's Coda")
         self.collect_stats = collect_stats
         self._kv_cache_manager: KVCacheManager = LoopKVCacheManager(
             kv_cache_config,
