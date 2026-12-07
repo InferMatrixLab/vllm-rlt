@@ -1,6 +1,5 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
-from collections import defaultdict
 from dataclasses import dataclass
 
 import torch
@@ -10,9 +9,7 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
-from vllm.platforms import current_platform
 
-from vllm_rlt.ops._extension import try_load_extension
 from vllm_rlt.worker.loop_execution import loop_execution
 
 
@@ -37,16 +34,6 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
     def __init__(self, vllm_config, prefix):
         super().__init__(vllm_config, prefix)
         config = vllm_config.model_config.hf_config
-        if (
-            vllm_config.quant_config is None
-            and current_platform.is_cuda()
-            and vllm_config.device_config.device_type == "cuda"
-            and vllm_config.model_config.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and try_load_extension()
-        ):
-            from vllm_rlt.ops.silu_and_mul import RltSiluAndMul
-
-            self.mlp.act_fn = RltSiluAndMul()
         self.input_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm_2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         owner = self.self_attn.attn
@@ -64,46 +51,36 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
             for depth in range(1, config.total_ut_steps)
         )
 
-    def _project_qkv(self, positions, hidden_states):
+    def _project_qkv(self, positions, hidden_states, residual):
+        if residual is None:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
+        else:
+            hidden_states, residual = self.input_layernorm(hidden_states, residual)
         attention = self.self_attn
-        normalized = self.input_layernorm(hidden_states)
-        qkv, _ = attention.qkv_proj(normalized)
+        qkv, _ = attention.qkv_proj(hidden_states)
         query, key, value = qkv.split(
             [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
         )
         query, key = attention.rotary_emb(positions, query, key)
-        return query, key, value
+        return query, key, value, residual
 
-    def _apply_attention_output_and_mlp(self, hidden_states, attention_output):
+    def _apply_attention_output_and_mlp(self, attention_output, residual):
         projected, _ = self.self_attn.o_proj(attention_output)
-        hidden_states = hidden_states + self.input_layernorm_2(projected)
-        return hidden_states + self.post_attention_layernorm_2(
-            self.mlp(self.post_attention_layernorm(hidden_states))
+        hidden_states, residual = self.post_attention_layernorm(
+            self.input_layernorm_2(projected), residual
         )
+        return self.post_attention_layernorm_2(self.mlp(hidden_states)), residual
 
     def _get_attention_for_depth(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn
 
-    def forward(self, positions, hidden_states, depth):
-        query, key, value = self._project_qkv(positions, hidden_states)
-        hidden_states = self._apply_attention_output_and_mlp(
-            hidden_states, self._get_attention_for_depth(depth)(query, key, value)
+    def forward(self, positions, hidden_states, residual, depth):
+        query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
+        hidden_states, residual = self._apply_attention_output_and_mlp(
+            self._get_attention_for_depth(depth)(query, key, value), residual
         )
-        return hidden_states, key, value
-
-    def forward_mixed(self, positions, hidden_states, groups):
-        query, key, value = self._project_qkv(positions, hidden_states)
-        attention = torch.empty_like(query)
-        context = get_forward_context()
-        original = context.slot_mapping
-        try:
-            for depth, rows, slots in groups:
-                context.slot_mapping = slots
-                output = self._get_attention_for_depth(depth)(query, key, value)
-                attention.index_copy_(0, rows, output.index_select(0, rows))
-        finally:
-            context.slot_mapping = original
-        return self._apply_attention_output_and_mlp(hidden_states, attention), key, value
+        return hidden_states, residual, key, value
 
 
 @dataclass(slots=True)
@@ -133,124 +110,102 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
             return hidden_states
 
-        if len(step.ordered_spans) > 1:
-            return self._forward_mixed(step, input_ids, positions)
-
-        (span,) = step.ordered_spans
-        states = step.states_by_request.setdefault(span.request_id, {})
-        state = states.pop(span.token_start, None)
-        if state is None:
-            state = _OuroState(self.model.embed_input_ids(input_ids))
-        hidden_states, kv = self._run_pass(
-            positions,
-            state.hidden_states,
-            span.depth,
-            capture_kv=not span.prefill and span.depth + 1 < self.config.total_ut_steps,
-        )
-        adaptive_exit = False
-        if span.exit_threshold is not None and not span.last_core:
-            hazard = self.model.early_exit_gate(hidden_states).float().sigmoid().squeeze(-1)
-            survival_probability = state.survival_probability
-            state.survival_probability = (
-                (1.0 - hazard)
-                if survival_probability is None
-                else survival_probability * (1.0 - hazard)
-            )
-            adaptive_exit = span.depth + 1 >= span.min_loops and bool(
-                (1.0 - state.survival_probability >= span.exit_threshold).item()
-            )
-        if adaptive_exit or span.last_core:
-            if span.check_exit:
-                step.exit_depths[span.request_id] = span.depth
-            for layer, (key, value) in zip(self.model.layers, kv):
-                for cache in layer.pass_caches[span.depth :]:
-                    _backfill_kv(cache, key, value)
+        spans = step.ordered_spans
+        first = spans[0]
+        depth = first.depth
+        counts = [span.token_count for span in spans]
+        adaptive = any(span.check_exit for span in spans)
+        states = None
+        # Only adaptive decode can later visit a depth skipped for this token.
+        # The scheduler publishes only the full-depth prompt to the prefix cache.
+        adaptive_kv = adaptive and depth + 1 < self.config.total_ut_steps
+        if depth == 0:
+            hidden_states = self.model.embed_input_ids(input_ids)
         else:
-            state.hidden_states = hidden_states
-            states[span.token_start] = state
+            states = [
+                step.states_by_request[span.request_id].pop(span.token_start) for span in spans
+            ]
+            hidden_states = (
+                states[0].hidden_states
+                if len(states) == 1
+                else torch.cat([state.hidden_states for state in states])
+            )
+        hidden_states, kv = self._run_pass(positions, hidden_states, depth, capture_kv=adaptive_kv)
+        if not adaptive and all(span.last_core for span in spans):
+            return hidden_states
+
+        hidden_rows = hidden_states.split(counts)
+        if states is None:
+            states = [_OuroState(rows) for rows in hidden_rows]
+        adaptive_exits = self._adaptive_exits(spans, states, hidden_rows)
+        finished = [span.last_core or span.request_id in adaptive_exits for span in spans]
+        for span, state, rows, terminal in zip(spans, states, hidden_rows, finished, strict=True):
+            if terminal:
+                if span.check_exit:
+                    step.exit_depths[span.request_id] = depth
+            else:
+                state.hidden_states = rows
+                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
+        if kv and adaptive_kv:
+            backfill = [
+                terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
+            ]
+            if any(backfill):
+                self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
-    def _forward_mixed(self, step, input_ids, positions):
-        ctx = get_forward_context()
-        slots = ctx.slot_mapping
-        assert isinstance(slots, dict)
-        size = positions.numel()
-        embedded = self.model.embed_input_ids(input_ids)
-        states, ranges, by_depth = [], [], defaultdict(list)
-        start = 0
-        for span in step.ordered_spans:
-            end = start + span.token_count
-            stash = step.states_by_request.setdefault(span.request_id, {})
-            state = stash.pop(span.token_start, None) or _OuroState(embedded[start:end])
-            states.append(state)
-            ranges.append((start, end))
-            by_depth[span.depth].extend(range(start, end))
-            start = end
-
-        def build_slots(row_ids):
-            rows = torch.as_tensor(row_ids, device=positions.device)
-            active = torch.zeros(size, dtype=torch.bool, device=positions.device)
-            active.index_fill_(0, rows, True)
-            return rows, _mask_slot_mapping(slots, active)
-
-        groups = [(depth, *build_slots(rows)) for depth, rows in by_depth.items()]
-        hidden_states = torch.cat([state.hidden_states for state in states])
-        kv = []
-        for layer in self.model.layers:
-            hidden_states, key, value = layer.forward_mixed(positions, hidden_states, groups)
-            kv.append((key, value))
-        hidden_states = self.model.norm(hidden_states)
-
+    def _adaptive_exits(self, spans, states, hidden_rows):
         checked = [
-            (span, state, start)
-            for span, state, (start, _) in zip(step.ordered_spans, states, ranges, strict=True)
+            (span, state, rows)
+            for span, state, rows in zip(spans, states, hidden_rows, strict=True)
             if span.check_exit and not span.last_core
         ]
-        exit_ids = set()
-        if checked:
-            hazards = self.model.early_exit_gate(hidden_states).float().sigmoid().squeeze(-1)
-            results = []
-            for span, state, start in checked:
-                pass_survival_probability = 1.0 - hazards[start : start + 1]
-                state.survival_probability = (
-                    pass_survival_probability
-                    if state.survival_probability is None
-                    else state.survival_probability * pass_survival_probability
-                )
-                results.append(
-                    (1.0 - state.survival_probability >= span.exit_threshold)
-                    & (span.depth + 1 >= span.min_loops)
-                )
-            exit_ids.update(
-                span.request_id
-                for (span, _, _), reached in zip(checked, torch.cat(results).tolist(), strict=True)
-                if reached
+        if not checked:
+            return set()
+        gate_input = (
+            checked[0][2] if len(checked) == 1 else torch.cat([row for _, _, row in checked])
+        )
+        hazards = self.model.early_exit_gate(gate_input).float().sigmoid().squeeze(-1)
+        reached = []
+        for (span, state, _), hazard in zip(checked, hazards, strict=True):
+            survival = 1.0 - hazard
+            if state.survival_probability is not None:
+                survival = state.survival_probability * survival
+            state.survival_probability = survival
+            reached.append(
+                (1.0 - survival >= span.exit_threshold) & (span.depth + 1 >= span.min_loops)
             )
+        return {
+            span.request_id
+            for (span, _, _), done in zip(checked, torch.stack(reached).tolist(), strict=True)
+            if done
+        }
 
-        backfill = defaultdict(list)
-        for span, state, (start, end) in zip(step.ordered_spans, states, ranges, strict=True):
-            if span.last_core or span.request_id in exit_ids:
-                if span.check_exit:
-                    step.exit_depths[span.request_id] = span.depth
-                if not span.prefill:
-                    for depth in range(span.depth + 1, self.config.total_ut_steps):
-                        backfill[depth].extend(range(start, end))
-            else:
-                state.hidden_states = hidden_states[start:end].clone()
-                step.states_by_request[span.request_id][span.token_start] = state
+    def _backfill(self, depth, kv, backfill, counts):
+        context = get_forward_context()
+        slots = context.slot_mapping
         try:
-            for depth, row_ids in backfill.items():
-                _, ctx.slot_mapping = build_slots(row_ids)
-                for layer, (key, value) in zip(self.model.layers, kv, strict=True):
-                    _backfill_kv(layer._get_attention_for_depth(depth), key, value)
+            if not all(backfill):
+                key = kv[0][0]
+                rows = [
+                    terminal
+                    for terminal, count in zip(backfill, counts, strict=True)
+                    for _ in range(count)
+                ]
+                active = torch.as_tensor(rows, device=key.device)
+                context.slot_mapping = _mask_slot_mapping(slots, active)
+            for layer, (key, value) in zip(self.model.layers, kv, strict=True):
+                for cache in layer.pass_caches[depth:]:
+                    _backfill_kv(cache, key, value)
         finally:
-            ctx.slot_mapping = slots
-        return hidden_states
+            context.slot_mapping = slots
 
     def _run_pass(self, positions, hidden_states, depth, *, capture_kv):
+        residual = None
         kv = []
         for layer in self.model.layers:
-            hidden_states, key, value = layer(positions, hidden_states, depth)
+            hidden_states, residual, key, value = layer(positions, hidden_states, residual, depth)
             if capture_kv:
                 kv.append((key, value))
-        return self.model.norm(hidden_states), kv
+        hidden_states, _ = self.model.norm(hidden_states, residual)
+        return hidden_states, kv
