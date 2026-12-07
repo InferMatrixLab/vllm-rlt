@@ -257,7 +257,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
                                 span.token_start
                             ] = state.slice_rows(row, row + 1)
                 else:
-                    state.store_rows(step.ordered_spans, step.draft_states_by_request)
+                    state.store_draft_rows(step.ordered_spans, step.draft_states_by_request)
             self._prepare_next_core_state(state, prelude_dests)
         self._save_batch_state(step, state, prepared)
         return state.stack[state.num_blocks]

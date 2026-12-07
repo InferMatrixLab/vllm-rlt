@@ -67,6 +67,16 @@ class _InklingState:
         if keep_frame:
             self.live_tokens = start
 
+    def store_draft_rows(self, spans: tuple[LoopSpan, ...], store: LoopStateStore) -> None:
+        if len(spans) == 1:
+            self.store_rows(spans, store)
+            return
+        # The continuing CORE mutates its stack, and graph replay can replace
+        # the buffers. One owned snapshot serves all rows of this draft CODA.
+        live = sum(span.token_count for span in spans)
+        snapshot = self.slice_rows(0, live)
+        snapshot.store_rows(spans, store, copy=False, keep_frame=True)
+
     def select_rows(self, indices: torch.Tensor, padded_tokens: int | None = None) -> _InklingState:
         return _InklingState(
             *gather_state_rows(
