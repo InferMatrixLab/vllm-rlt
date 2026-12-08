@@ -12,6 +12,7 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.outputs import RequestError
+from vllm.v1.core.kv_cache_utils import is_mamba_group
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     IterationDetails,
@@ -150,6 +151,10 @@ class LoopScheduler(SchedulerInterface):
             hash_block_size or block_size,
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             collect_stats=collect_stats,
+        )
+        # Mamba publishes from its cursor on free and tracks one pending range per request.
+        self._publish_generated_prefix = not any(
+            is_mamba_group(group) for group in kv_cache_config.kv_cache_groups
         )
         self._request_states: dict[str, _RequestState] = {}
         # Count queued and in-flight prefill spans until commit, rollback or release.
@@ -1172,9 +1177,10 @@ class LoopScheduler(SchedulerInterface):
             else:
                 request.num_computed_tokens = span.token_end
             if work.prefill:
-                self._kv_cache_manager.cache_blocks(
-                    request, min(span.token_end, request.num_prompt_tokens)
-                )
+                cache_end = request.num_computed_tokens
+                if not self._publish_generated_prefix:
+                    cache_end = min(span.token_end, request.num_prompt_tokens)
+                self._kv_cache_manager.cache_blocks(request, cache_end)
                 self._num_active_prefill_spans -= 1
             del state.spans[span.token_start]
             if work.produces_token:
@@ -1220,6 +1226,25 @@ class LoopScheduler(SchedulerInterface):
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
                 self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+            if (
+                self._kv_cache_manager.enable_caching
+                and self._publish_generated_prefix
+                and not work.prefill
+                and not state.has_shallow_decode
+            ):
+                if work.completed_depth + 1 < self.layout.num_loops:
+                    # Later full-depth tokens still depend on the shallow history.
+                    state.has_shallow_decode = True
+                else:
+                    # The last sampled token has no KV, and a stop may trim verification.
+                    cache_end = min(request.num_computed_tokens, request.num_tokens - 1)
+                    cacheable = self._kv_cache_manager.coordinator.get_num_cacheable_tokens
+                    hash_block_size = self._kv_cache_manager.block_pool.hash_block_size
+                    # A single-group coordinator returns the position unaligned,
+                    # so publish only once a new hash block is finalized.
+                    start_block = cacheable(span.token_start) // hash_block_size
+                    if cacheable(cache_end) // hash_block_size > start_block:
+                        self._kv_cache_manager.cache_blocks(request, cache_end)
             lookahead = state.spans.get(span.token_end)
             if (
                 lookahead is not None

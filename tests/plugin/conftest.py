@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from importlib.util import find_spec
+from math import gcd
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -33,6 +34,8 @@ def scheduler_config_factory():
         num_kv_blocks=64,
         additional_config=None,
         sliding_window=None,
+        block_size=4,
+        sliding_window_block_size=None,
         num_loops=3,
     ):
         if text_config is not None and ouro:
@@ -79,14 +82,17 @@ def scheduler_config_factory():
             ),
             additional_config=merged_additional,
         )
-        spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+        spec = AttentionSpec(
+            block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
+        )
         groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
         if sliding_window is not None:
+            window_spec = replace(spec, block_size=sliding_window_block_size or block_size)
             groups.append(
                 KVCacheGroup.from_layers(
                     {
                         "window": SlidingWindowManager.layer_config(
-                            spec, sliding_window=sliding_window
+                            window_spec, sliding_window=sliding_window
                         )
                     }
                 )
@@ -124,6 +130,8 @@ def scheduler_factory(scheduler_config_factory):
         additional_config=None,
         runtime_overrides=None,
         sliding_window=None,
+        block_size=4,
+        sliding_window_block_size=None,
         num_loops=3,
         collect_stats=False,
     ):
@@ -143,8 +151,11 @@ def scheduler_factory(scheduler_config_factory):
             num_kv_blocks=num_kv_blocks,
             additional_config=additional_config,
             sliding_window=sliding_window,
+            block_size=block_size,
+            sliding_window_block_size=sliding_window_block_size,
             num_loops=num_loops,
         )
+        block_sizes = (group.block_size for group in kv_cache_config.kv_cache_groups)
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
@@ -161,8 +172,8 @@ def scheduler_factory(scheduler_config_factory):
                 config,
                 kv_cache_config,
                 None,
-                4,
-                4,
+                block_size,
+                gcd(*block_sizes),
                 collect_stats=collect_stats,
             )
 
