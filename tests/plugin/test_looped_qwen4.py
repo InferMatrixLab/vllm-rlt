@@ -97,6 +97,49 @@ def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path, monkeypatch: py
     assert cfg_with_json.riccati_rho_guard == pytest.approx(0.58)
 
 
+def test_resolve_qwen4_t_max_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
+    monkeypatch.delenv("VLLM_LOOPED_T_MAX", raising=False)
+
+    from vllm_rlt.models.looped_qwen_layers import _clamp_slot
+
+    # 1. Outer metadata T_max takes precedence over inner loop_config T_max/t_max.
+    ckpt_outer = tmp_path / "outer.safetensors"
+    ckpt_outer.write_bytes(b"")
+    (tmp_path / "outer.json").write_text(
+        json.dumps({"T_max": 3, "loop_config": {"num_passes": 4, "T_max": 5, "t_max": 6}}),
+        encoding="utf-8",
+    )
+    cfg_outer = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_outer), "t_max": 7})
+    )
+    assert cfg_outer.t_max == 3
+    assert cfg_outer.effective_max_slot() == 1
+    assert _clamp_slot(2, 3, cfg_outer.effective_max_slot()) == 1
+
+    # 2. Inner T_max beats lowercase t_max when outer T_max is absent.
+    cfg_inner_upper = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "T_max": 3, "t_max": 5})
+    )
+    assert cfg_inner_upper.t_max == 3
+    assert cfg_inner_upper.effective_max_slot() == 1
+    assert _clamp_slot(2, 3, cfg_inner_upper.effective_max_slot()) == 1
+
+    # 3. Lowercase t_max still works as fallback and env var overrides all.
+    cfg_lower = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "t_max": 3})
+    )
+    assert cfg_lower.t_max == 3
+    assert cfg_lower.effective_max_slot() == 1
+
+    monkeypatch.setenv("VLLM_LOOPED_T_MAX", "4")
+    cfg_env = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_outer)})
+    )
+    assert cfg_env.t_max == 4
+    assert cfg_env.effective_max_slot() == 2
+
+
 def test_real_vllm_qwen4_exp_registration_and_class_hierarchy():
     pytest.importorskip(
         "vllm",
