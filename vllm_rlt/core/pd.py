@@ -34,11 +34,12 @@ class CacheHandoff:
     store: bool
 
 
-class InklingPDScheduler(LoopScheduler):
+class InklingHandoffScheduler(LoopScheduler):
     """P samples once. D starts with prompt + that token at the imported frontier."""
 
-    def __init__(self, vllm_config, *args, **kwargs):
-        super().__init__(vllm_config, *args, **kwargs)
+    def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
+        super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
+        self.tp_size = vllm_config.parallel_config.tensor_parallel_size
         self.root = Path(os.environ["RLT_PD_ROOT"])
         self.role = os.environ["RLT_PD_ROLE"]
         text = vllm_config.model_config.hf_text_config
@@ -50,7 +51,6 @@ class InklingPDScheduler(LoopScheduler):
             or vllm_config.cache_config.enable_prefix_caching
             or self.self_speculation
             or self.decode_pipeline
-            or vllm_config.kv_transfer_config is not None
             or self.layout.num_loops != 3
             or getattr(text, "loop_share_cache", True)
             or (
@@ -59,10 +59,12 @@ class InklingPDScheduler(LoopScheduler):
                 getattr(text, "loop_core_layers", None),
             )
             != (24, 2304, range(6, 18))
-            or vllm_config.parallel_config.world_size != 2
-            or vllm_config.parallel_config.tensor_parallel_size != 2
+            or self.tp_size not in (1, 2)
+            or vllm_config.parallel_config.world_size != self.tp_size
+            or vllm_config.parallel_config.data_parallel_size != 1
+            or vllm_config.parallel_config.decode_context_parallel_size != 1
         ):
-            raise ValueError("Inkling PD requires synchronous eager Mini VarLoop TP2")
+            raise ValueError("Inkling PD requires synchronous eager Mini VarLoop TP1/TP2")
 
     def _validate_request(self, request):
         super()._validate_request(request)
@@ -90,20 +92,33 @@ class InklingPDScheduler(LoopScheduler):
             if request.max_tokens != 1:
                 raise VLLMValidationError("prefill must sample exactly one token")
         else:
-            if (
-                len(ids) < 2
-                or not (directory / f"sample-{history_key(ids)}").is_file()
-                or not all(
-                    (directory / f"{history_key(ids[:-1])}.{rank}.safetensors").is_file()
-                    for rank in range(2)
-                )
-            ):
-                raise VLLMValidationError("incomplete or incompatible Inkling handoff")
+            if len(ids) < 2:
+                raise VLLMValidationError("missing sampled prefill token")
+            self._check_receipt(request, directory, ids)
 
         try:
             (directory / self.role).touch(exist_ok=False)
         except OSError:
             raise VLLMValidationError("handoff ticket is closed or already claimed") from None
+
+    def _check_receipt(self, request, directory, ids):
+        raise NotImplementedError
+
+
+class InklingPDScheduler(InklingHandoffScheduler):
+    """The blocking tmpfs reference backend."""
+
+    def __init__(self, vllm_config, *args, **kwargs):
+        if vllm_config.kv_transfer_config is not None:
+            raise ValueError("tmpfs scheduler requires kv_transfer_config to be unset")
+        super().__init__(vllm_config, *args, **kwargs)
+
+    def _check_receipt(self, request, directory, ids):
+        if not (directory / f"sample-{history_key(ids)}").is_file() or not all(
+            (directory / f"{history_key(ids[:-1])}.{rank}.safetensors").is_file()
+            for rank in range(self.tp_size)
+        ):
+            raise VLLMValidationError("incomplete or incompatible Inkling handoff")
 
     def _commit_tokens(self, request, tokens, grouped, *, logprobs):
         ticket = ticket_for(request)

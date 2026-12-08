@@ -27,6 +27,7 @@ from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool, set_default_max_concurrency
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.workspace import lock_workspace
@@ -183,7 +184,24 @@ class LoopModelRunner(GPUModelRunner):
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().initialize_kv_cache(*args, **kwargs)
+            super().initialize_kv_cache(*args, **kwargs)
+        # One RLT dispatch can run several MRv2 forwards. Native transfer
+        # metadata is one-shot. Drive it on a separate no-forward step.
+        if self.kv_connector is not NO_OP_KV_CONNECTOR:
+            from vllm_rlt.core.pd_nixl import InklingNixlScheduler
+
+            scheduler_cls = self.vllm_config.scheduler_config.get_scheduler_cls()
+            if issubclass(scheduler_cls, InklingNixlScheduler):
+                from vllm_rlt.worker.pd import validate_inkling_pages
+
+                validate_inkling_pages(
+                    self.vllm_config.model_config.hf_text_config,
+                    self.kv_cache_config,
+                    self.kv_caches_by_layer,
+                    self.device,
+                )
+                self._inkling_transfer = self.kv_connector
+                self.kv_connector = NO_OP_KV_CONNECTOR
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -316,6 +334,10 @@ class LoopModelRunner(GPUModelRunner):
             self._loop_input_builder.clear_prepared_batch()
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
+        if scheduler_output.kv_connector_metadata is not None:
+            if scheduler_output.op is not None or scheduler_output.total_num_scheduled_tokens:
+                raise RuntimeError("Inkling transfer requires an isolated control step")
+            return self._inkling_transfer.no_forward(scheduler_output)
         self._update_loop_requests(scheduler_output)
         if scheduler_output.handoffs and not scheduler_output.handoffs[0].store:
             if not self._exchange_handoffs(scheduler_output):
