@@ -7,12 +7,29 @@ from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 
 class LoopAsyncScheduler(LoopScheduler):
-    def _get_pending_coda_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
+    def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
-        if not self.layout.has_coda or len(state.spans) != 1:
+        layout = self.layout
+        if len(state.spans) != 1 or not (layout.async_core_lookahead or layout.has_coda):
             return None
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
+            return None
+        next_prompt_chunk = (
+            work.prefill
+            and self.async_prefill_lookahead
+            and not work.produces_token
+            and not request.num_output_tokens
+            and work.token_start + work.token_count < request.num_prompt_tokens
+        )
+        if layout.async_core_lookahead:
+            # The compute stream writes this chunk's Core KV before the next reads it.
+            if next_prompt_chunk:
+                return work
+            exit_threshold = request.loop_params.exit_threshold
+            adaptive = exit_threshold is not None and exit_threshold < 1.0
+            if not adaptive and self._can_lookahead_decode(request, work):
+                return work
             return None
         if (
             self.self_speculation
@@ -21,23 +38,19 @@ class LoopAsyncScheduler(LoopScheduler):
         ):
             return None
         if work.prefill:
-            # A fixed prompt can supply its next input while CODA is in flight.
-            if (
-                self.async_prefill_lookahead
-                and not self.decode_pipeline
-                and not work.produces_token
-                and not request.num_output_tokens
-                and work.token_start + work.token_count < request.num_prompt_tokens
-            ):
+            if next_prompt_chunk and not self.decode_pipeline:
                 return work
-        elif (
+        elif self._can_lookahead_decode(request, work):
+            return work
+        return None
+
+    def _can_lookahead_decode(self, request: LoopRequest, work: _SpanProgress) -> bool:
+        return (
             work.produces_token
             and request.num_output_placeholders == 1
             and request.num_output_tokens + request.num_output_placeholders < request.max_tokens
             and request.num_tokens + 1 < self.max_model_len
-        ):
-            return work
-        return None
+        )
 
     def _update_span_after_schedule(
         self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan

@@ -20,6 +20,7 @@ class LoopLayout:
     self_speculation: bool = False
     prefer_running_core: bool = False
     full_input_admission: bool = False
+    async_core_lookahead: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -37,6 +38,7 @@ class LoopLayout:
                 early_exit=True,
                 prefer_running_core=True,
                 full_input_admission=True,
+                async_core_lookahead=True,
             )
         if text.model_type == "dory":
             return cls(

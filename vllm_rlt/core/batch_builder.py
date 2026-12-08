@@ -501,12 +501,12 @@ class LoopBatchBuilder:
             state,
             item.token_count,
             start,
-            self.scheduler._get_pending_coda_for_lookahead(state),
+            self.scheduler._get_pending_span_for_lookahead(state),
         )
 
     def _predict_first_core_work(self, item: ReadyWork) -> ReadyWork | None:
         work = self._get_or_plan_span_progress(item)
-        if work is None or work.awaiting_coda_at is not None:
+        if work is None or work.awaiting_commit_at is not None:
             return None
         previous = None
         for previous_work in item.state.spans.values():
