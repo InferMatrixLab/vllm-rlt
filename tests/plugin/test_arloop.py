@@ -1,0 +1,378 @@
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch import nn
+
+from tests.plugin._scheduler_helpers import complete, request
+from tests.reference.arloop import dense_arloop_reference
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.ops.attnres import attnres_route, attnres_route_torch, attnres_route_triton
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+
+class _ReferenceAttention(nn.Module):
+    """Per-request causal GQA keyed by sequence index."""
+
+    def __init__(self, num_heads, head_size, scale, num_kv_heads, **kwargs):
+        super().__init__()
+        self.num_heads = num_heads
+        self.num_kv_heads = num_kv_heads
+        self.head_size = head_size
+        self.scale = scale
+        self.history: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self.active_slices: list[tuple[int, int, int]] = []
+
+    def forward(self, q, k, v):
+        q = q.view(-1, self.num_heads, self.head_size).transpose(0, 1)
+        k = k.view(-1, self.num_kv_heads, self.head_size).transpose(0, 1)
+        v = v.view(-1, self.num_kv_heads, self.head_size).transpose(0, 1)
+        outputs = []
+        row = 0
+        for req_key, start_pos, count in self.active_slices:
+            end = row + count
+            k_slice, v_slice = k[:, row:end], v[:, row:end]
+            prev = self.history.get(req_key)
+            if prev is None:
+                keys, values = k_slice, v_slice
+            else:
+                keys = torch.cat((prev[0][:, :start_pos], k_slice), dim=1)
+                values = torch.cat((prev[1][:, :start_pos], v_slice), dim=1)
+            self.history[req_key] = (keys, values)
+            key_pos = torch.arange(keys.shape[1])
+            query_pos = torch.arange(start_pos, start_pos + count)[:, None]
+            mask = key_pos <= query_pos
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q[:, row:end],
+                keys,
+                values,
+                attn_mask=mask,
+                scale=self.scale,
+                enable_gqa=True,
+            )
+            outputs.append(out.transpose(0, 1).reshape(count, self.num_heads * self.head_size))
+            row = end
+        return torch.cat(outputs, dim=0)
+
+
+def _make_hf_weights(config, *, seed: int = 0) -> dict[str, torch.Tensor]:
+    gen = torch.Generator().manual_seed(seed)
+
+    def randn(*shape: int, std: float = 0.05) -> torch.Tensor:
+        return torch.randn(shape, generator=gen, dtype=torch.float32) * std
+
+    kv_dim = config.num_key_value_heads * config.head_dim
+    num_sublayers = 2 * config.num_hidden_layers
+    weights: dict[str, torch.Tensor] = {
+        "transformer.wte.weight": randn(config.vocab_size, config.hidden_size),
+        "shared_value_embedding.weight": randn(config.vocab_size, kv_dim),
+        "transformer.ln_f.weight": torch.ones(config.hidden_size)
+        + randn(config.hidden_size, std=0.02),
+        "attnres_queries": randn(num_sublayers, config.hidden_size, std=0.1),
+        "final_attnres_query": randn(config.hidden_size, std=0.1),
+        "final_attnres_norm.weight": torch.ones(config.hidden_size)
+        + randn(config.hidden_size, std=0.02),
+    }
+    for k in range(num_sublayers):
+        weights[f"attnres_norms.{k}.weight"] = torch.ones(config.hidden_size) + randn(
+            config.hidden_size, std=0.02
+        )
+    for i in range(config.physical_layers):
+        prefix = f"transformer.h.{i}"
+        weights[f"{prefix}.attn_norm.weight"] = torch.ones(config.hidden_size) + randn(
+            config.hidden_size, std=0.02
+        )
+        weights[f"{prefix}.mlp_norm.weight"] = torch.ones(config.hidden_size) + randn(
+            config.hidden_size, std=0.02
+        )
+        weights[f"{prefix}.attn.c_q.weight"] = randn(config.hidden_size, config.hidden_size)
+        weights[f"{prefix}.attn.c_k.weight"] = randn(kv_dim, config.hidden_size)
+        weights[f"{prefix}.attn.c_v.weight"] = randn(kv_dim, config.hidden_size)
+        weights[f"{prefix}.attn.c_proj.weight"] = randn(config.hidden_size, config.hidden_size)
+        if i % 2 == (config.physical_layers - 1) % 2:
+            weights[f"{prefix}.attn.ve_gate.weight"] = randn(config.num_key_value_heads, 32)
+        weights[f"{prefix}.mlp.fc.weight"] = randn(2 * config.intermediate_size, config.hidden_size)
+        weights[f"{prefix}.mlp.proj.weight"] = randn(config.hidden_size, config.intermediate_size)
+    return weights
+
+
+def _arloop_model(monkeypatch, *, seed: int = 0, **overrides):
+    pytest.importorskip("vllm")
+    from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+
+    from vllm_rlt.models import arloop as arloop_mod
+
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(arloop_mod, "Attention", _ReferenceAttention)
+    kwargs = dict(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=48,
+        physical_layers=4,
+        loop_count=3,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        rope_theta=50000.0,
+        rope_condense_ratio=1,
+        rms_norm_eps=1e-5,
+        attnres_block_size=4,
+        sw_blocks=3,
+        qk_norm=True,
+        embedding_scale=1.0,
+        logit_softcap=None,
+    )
+    kwargs.update(overrides)
+    cfg = arloop_mod.ARLoopConfig(**kwargs)
+    vc = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),
+    )
+    vc.model_config = SimpleNamespace(hf_config=cfg, head_dtype=None, dtype=torch.float32)
+    with set_current_vllm_config(vc):
+        model = arloop_mod.LoopARLoopForCausalLM(vllm_config=vc)
+    hf_weights = _make_hf_weights(cfg, seed=seed)
+    loaded = model.load_weights(hf_weights.items())
+    expected_params = {name for name, _ in model.named_parameters() if name != "lm_head.weight"}
+    assert loaded == expected_params
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, QuantizeMethodBase):
+            quant_method.process_weights_after_loading(module)
+    return model, hf_weights
+
+
+def _set_active_slices(model, slices):
+    for module in model.modules():
+        if isinstance(module, _ReferenceAttention):
+            module.active_slices = slices
+
+
+def _run_step(model, spans, states, input_ids, positions):
+    step = LoopExecution(LoopOp.CORE, spans, states, {})
+    step.ordered_spans = spans
+    token = loop_execution.set(step)
+    try:
+        return model(input_ids, positions)
+    finally:
+        loop_execution.reset(token)
+
+
+def _run_span(model, states, req_id, req_key, tokens, start_pos, *, prefill):
+    count = tokens.numel()
+    positions = torch.arange(start_pos, start_pos + count, dtype=torch.long)
+    _set_active_slices(model, [(req_key, start_pos, count)])
+    hidden = None
+    for depth in range(model.config.loop_count):
+        core_span = LoopSpan(
+            req_id,
+            start_pos,
+            count,
+            depth,
+            prefill=prefill,
+            last_core=depth + 1 == model.config.loop_count,
+        )
+        hidden = _run_step(model, (core_span,), states, tokens if depth == 0 else None, positions)
+    assert hidden is not None
+    return hidden
+
+
+def _arloop_text_config(*, loop_count: int = 3):
+    return SimpleNamespace(model_type="arloop", loop_count=loop_count)
+
+
+def test_arloop_loop_layout():
+    layout = LoopLayout.from_model_config(
+        SimpleNamespace(hf_text_config=_arloop_text_config(loop_count=3))
+    )
+    assert layout == LoopLayout(3, False, False, False, False, False)
+    assert layout.first_op is LoopOp.CORE
+    assert layout.self_speculation is False
+
+
+def test_arloop_config_official_shapes_and_validation():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.arloop import ARLoopConfig
+
+    cfg_06b = ARLoopConfig(
+        hidden_size=1536,
+        intermediate_size=4608,
+        physical_layers=18,
+        loop_count=3,
+        num_attention_heads=16,
+        num_key_value_heads=4,
+        attnres_block_size=18,
+        sw_blocks=3,
+    )
+    assert cfg_06b.num_hidden_layers == 54
+    assert cfg_06b.head_dim == 96
+    assert cfg_06b.tie_word_embeddings is True
+
+    cfg_12b = ARLoopConfig()
+    assert cfg_12b.num_hidden_layers == 72
+    assert cfg_12b.head_dim == 128
+
+    with pytest.raises(ValueError, match="grouped-query"):
+        ARLoopConfig(hidden_size=32, num_attention_heads=3, num_key_value_heads=1)
+    with pytest.raises(ValueError, match="residual block"):
+        ARLoopConfig(hidden_size=32, num_attention_heads=4, num_key_value_heads=2, sw_blocks=0)
+
+
+@pytest.mark.parametrize("sw_blocks", [1, 2, 3])
+@pytest.mark.parametrize("logit_softcap", [None, 30.0])
+@torch.inference_mode()
+def test_loop_arloop_matches_dense_oracle_and_native_forward(monkeypatch, sw_blocks, logit_softcap):
+    native, hf_weights = _arloop_model(
+        monkeypatch, sw_blocks=sw_blocks, logit_softcap=logit_softcap
+    )
+    looped, _ = _arloop_model(monkeypatch, sw_blocks=sw_blocks, logit_softcap=logit_softcap)
+    tokens = torch.tensor([0, 5, 11, 17, 23, 31, 42])
+    expected_hidden, expected_logits = dense_arloop_reference(native.config, hf_weights, tokens)
+
+    chunks = ((0, 3, True), (3, 5, True), (5, 6, False), (6, 7, False))
+    native_out = []
+    for start, end, _ in chunks:
+        _set_active_slices(native, [(0, start, end - start)])
+        native_out.append(native(tokens[start:end], torch.arange(start, end)))
+    native_hidden = torch.cat(native_out, dim=0)
+    torch.testing.assert_close(native_hidden, expected_hidden, atol=2e-5, rtol=2e-4)
+
+    states: dict[str, dict[int, object]] = {}
+    looped_out = [
+        _run_span(looped, states, "r0", 0, tokens[start:end], start, prefill=prefill)
+        for start, end, prefill in chunks
+    ]
+    assert states == {"r0": {}}
+    looped_hidden = torch.cat(looped_out, dim=0)
+    torch.testing.assert_close(looped_hidden, expected_hidden, atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(looped_hidden, native_hidden, atol=2e-6, rtol=2e-5)
+
+    logits = torch.nn.functional.linear(looped_hidden, looped.lm_head.weight).float()
+    if logit_softcap is not None:
+        logits = logit_softcap * torch.tanh(logits / logit_softcap)
+    torch.testing.assert_close(logits, expected_logits, atol=5e-5, rtol=5e-4)
+
+
+@torch.inference_mode()
+def test_loop_arloop_batched_spans_and_state_cleanup(monkeypatch):
+    model, hf_weights = _arloop_model(monkeypatch)
+    tok_a = torch.tensor([1, 2, 3, 4])
+    tok_b = torch.tensor([5, 6])
+    expected_a, _ = dense_arloop_reference(model.config, hf_weights, tok_a)
+    expected_b, _ = dense_arloop_reference(model.config, hf_weights, tok_b)
+
+    states: dict[str, dict[int, object]] = {}
+    positions = torch.cat((torch.arange(4), torch.arange(2)))
+    _set_active_slices(model, [(0, 0, 4), (1, 0, 2)])
+    actual = None
+    for depth in range(model.config.loop_count):
+        spans = (
+            LoopSpan(
+                "a", 0, 4, depth, prefill=True, last_core=depth + 1 == model.config.loop_count
+            ),
+            LoopSpan(
+                "b", 0, 2, depth, prefill=True, last_core=depth + 1 == model.config.loop_count
+            ),
+        )
+        actual = _run_step(
+            model,
+            spans,
+            states,
+            torch.cat((tok_a, tok_b)) if depth == 0 else None,
+            positions,
+        )
+    assert actual is not None
+    assert states == {"a": {}, "b": {}}
+    torch.testing.assert_close(actual[:4], expected_a, atol=2e-5, rtol=2e-4)
+    torch.testing.assert_close(actual[4:], expected_b, atol=2e-5, rtol=2e-4)
+
+
+def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
+    from vllm.exceptions import VLLMValidationError
+
+    scheduler = scheduler_factory(text_config=_arloop_text_config(loop_count=3))
+    assert scheduler.layout == LoopLayout(3, False, False, False, False, False)
+
+    with pytest.raises(VLLMValidationError, match="fixed loop depth"):
+        scheduler._validate_request(request("bad-target", loops=2))
+    with pytest.raises(VLLMValidationError, match="adaptive exit"):
+        scheduler._validate_request(request("bad-exit", threshold=0.5))
+
+    req = request("arloop-req")
+    scheduler.add_request(req)
+    for depth in range(3):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        assert plan.spans[0].last_core == (depth == 2)
+        assert plan.spans[0].sample == (depth == 2)
+        out = complete(scheduler, plan)
+        if depth == 2:
+            assert out[0].outputs[0].new_token_ids == [42]
+    assert req.num_computed_tokens == 3
+
+
+def test_plugin_registers_arloop(monkeypatch):
+    pytest.importorskip("vllm")
+    from transformers import AutoConfig
+    from vllm.model_executor.models import ModelRegistry
+
+    import vllm_rlt.plugin as plugin
+    from vllm_rlt.models.arloop import ARLoopConfig
+
+    registered_models = {}
+    registered_configs = {}
+    monkeypatch.setattr(
+        ModelRegistry,
+        "register_model",
+        lambda name, target: registered_models.__setitem__(name, target),
+    )
+    monkeypatch.setattr(
+        AutoConfig,
+        "register",
+        lambda model_type, config_cls, exist_ok=False: registered_configs.__setitem__(
+            model_type, (config_cls, exist_ok)
+        ),
+    )
+    plugin.register()
+    assert registered_models["ARLoopForCausalLM"] == "vllm_rlt.models.arloop:LoopARLoopForCausalLM"
+    assert registered_configs["arloop"] == (ARLoopConfig, True)
+
+
+def test_attnres_route_torch_and_dispatcher_cpu():
+    torch.manual_seed(0)
+    slots = torch.randn(5, 4, 32, dtype=torch.float32)
+    q = torch.randn(32, dtype=torch.float32)
+    w = torch.ones(32, dtype=torch.float32)
+    ow = torch.ones(32, dtype=torch.float32) * 1.1
+    mask = torch.tensor([True, True, False, True])
+
+    out_ref = attnres_route_torch(slots, q, w, mask, 1e-5, output_norm_weight=ow)
+    out_disp = attnres_route(slots, q, w, mask, 1e-5, output_norm_weight=ow)
+    torch.testing.assert_close(out_disp, out_ref)
+
+    # Inactive slot contents must not affect output (even if NaN/huge).
+    poisoned = slots.clone()
+    poisoned[:, 2, :] = float("nan")
+    out_poisoned = attnres_route_torch(poisoned, q, w, mask, 1e-5, output_norm_weight=ow)
+    torch.testing.assert_close(out_poisoned, out_ref)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("dim", [96, 1536, 2048])
+@pytest.mark.parametrize("has_onorm", [False, True])
+def test_attnres_triton_matches_torch_cuda(dim, has_onorm):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(42)
+    device = torch.device("cuda")
+    slots = torch.randn(16, 4, dim, device=device, dtype=torch.bfloat16)
+    q = torch.randn(dim, device=device, dtype=torch.bfloat16)
+    w = torch.ones(dim, device=device, dtype=torch.bfloat16)
+    ow = torch.randn(dim, device=device, dtype=torch.bfloat16) if has_onorm else None
+    mask = torch.tensor([True, True, False, True], device=device)
+
+    ref = attnres_route_torch(slots, q, w, mask, 1e-5, output_norm_weight=ow)
+    tri = attnres_route_triton(slots, q, w, mask, 1e-5, output_norm_weight=ow)
+    torch.testing.assert_close(tri, ref, atol=2e-2, rtol=2e-2)
