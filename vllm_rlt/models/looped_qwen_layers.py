@@ -123,8 +123,7 @@ def resolve_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
     return raw
 
 
-def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
-    """Load the sibling `.json` metadata file next to an adapter checkpoint."""
+def _load_ckpt_metadata_raw(ckpt_path: str | None) -> dict[str, Any]:
     if not ckpt_path:
         return {}
     meta_path = Path(ckpt_path).with_suffix(".json")
@@ -132,7 +131,13 @@ def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
         return {}
     with meta_path.open("r", encoding="utf-8") as handle:
         data = json.load(handle)
-    if not isinstance(data, Mapping):
+    return dict(data) if isinstance(data, Mapping) else {}
+
+
+def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
+    """Load the sibling `.json` metadata file next to an adapter checkpoint."""
+    data = _load_ckpt_metadata_raw(ckpt_path)
+    if not data:
         return {}
     loop_cfg = data.get("loop_config", data)
     return dict(loop_cfg) if isinstance(loop_cfg, Mapping) else {}
@@ -158,7 +163,9 @@ def resolve_looped_qwen_config(
     raw_ckpt = os.environ.get("VLLM_LOOPED_CKPT") or raw.get("ckpt_path")
     ckpt_path = resolve_adapter_checkpoint(str(raw_ckpt)) if raw_ckpt else None
 
-    merged = load_ckpt_metadata_json(ckpt_path)
+    meta = _load_ckpt_metadata_raw(ckpt_path)
+    loop_cfg = meta.get("loop_config", meta)
+    merged = dict(loop_cfg) if isinstance(loop_cfg, Mapping) else {}
     merged.update({k: v for k, v in raw.items() if k != "ckpt_path"})
 
     control_t1 = _parse_bool_env("VLLM_LOOPED_CONTROL_T1", bool(merged.get("control_t1", False)))
@@ -186,6 +193,15 @@ def resolve_looped_qwen_config(
         os.environ.get("VLLM_LOOPED_CD_REF", "").strip() or str(merged.get("loop_cd_ref", "prev"))
     ).lower()
 
+    raw_tmax = meta.get("T_max")
+    if raw_tmax is None:
+        raw_tmax = merged.get("T_max")
+    if raw_tmax is None:
+        raw_tmax = merged.get("t_max")
+    t_max = _parse_optional_int_env(
+        "VLLM_LOOPED_T_MAX", int(raw_tmax) if raw_tmax is not None else None
+    )
+
     return LoopedQwenConfig(
         ckpt_path=ckpt_path,
         num_passes=num_passes,
@@ -200,7 +216,7 @@ def resolve_looped_qwen_config(
         fp32_lora_eval=_parse_bool_env(
             "VLLM_LOOPED_FP32_LORA", bool(merged.get("fp32_lora_eval", False))
         ),
-        t_max=_parse_optional_int_env("VLLM_LOOPED_T_MAX", merged.get("t_max")),
+        t_max=t_max,
         clamp_pass_idx=_parse_optional_int_env(
             "VLLM_LOOPED_CLAMP_PASS_IDX", merged.get("clamp_pass_idx")
         ),

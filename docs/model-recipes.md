@@ -181,7 +181,8 @@ recipe yet):
 - **Parallelism:** Single-GPU only (`TP=1` and `PP=1` enforced by
   `LoopedQwen4ExpModel`; `DP=1` enforced by `LoopWorker`).
 - **Serving and batching:** Text-only `vllm-rlt serve` at fixed `num_passes`
-  (tested at `T=1` and `T=3` on A100-80G with concurrent requests).
+  (A100-80G checks cover `T=1` offline generation and `T=3` `vllm-rlt serve`
+  serial and concurrent requests).
 - **Not yet qualified:** Multimodal image inputs, prefix caching parity,
   RLT loop CUDA Graph capture, and throughput/latency benchmarks.
 
