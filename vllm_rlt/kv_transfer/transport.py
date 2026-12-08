@@ -474,6 +474,7 @@ class HcclTransport:
         )
         self.start_receives[transfer_id] = {
             "peer": peer,
+            "buffer": buffer,
             "work": work,
             "future": _work_future(work),
             "submitted": time.monotonic(),
@@ -520,6 +521,7 @@ class HcclTransport:
         )
         self.ack_receives[transfer_id] = {
             "peer": peer,
+            "buffer": buffer,
             "work": work,
             "future": _work_future(work),
             "submitted": time.monotonic(),
@@ -712,10 +714,10 @@ class HcclTransport:
     def busy(self, transfer_id: str) -> bool:
         return (
             any(ticket.transfer_id == transfer_id for ticket in self.sends)
-            or any(ticket.transfer_id == transfer_id for ticket in getattr(self, "ack_sends", ()))
-            or transfer_id in getattr(self, "ack_receives", {})
-            or any(ticket.transfer_id == transfer_id for ticket in getattr(self, "start_sends", ()))
-            or transfer_id in getattr(self, "start_receives", {})
+            or any(ticket.transfer_id == transfer_id for ticket in self.ack_sends)
+            or transfer_id in self.ack_receives
+            or any(ticket.transfer_id == transfer_id for ticket in self.start_sends)
+            or transfer_id in self.start_receives
             or any(item.get("transfer_id") == transfer_id for item in self.receive_plans.values())
             or any(item.get("transfer_id") == transfer_id for item in self.receives.values())
         )

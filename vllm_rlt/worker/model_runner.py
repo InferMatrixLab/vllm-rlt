@@ -15,6 +15,7 @@ import torch
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
@@ -37,6 +38,7 @@ from vllm_rlt.config import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+from vllm_rlt.kv_transfer.kv_connector import AscendHcclConnector
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
@@ -637,15 +639,10 @@ class LoopModelRunner(GPUModelRunner):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
-        try:
-            from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-
-            if has_kv_transfer_group():
-                record_hidden = getattr(get_kv_transfer_group(), "record_hidden_states", None)
-                if record_hidden is not None:
-                    record_hidden(hidden_states, input_batch.req_ids)
-        except ImportError:
-            pass
+        if has_kv_transfer_group():
+            connector = get_kv_transfer_group()
+            if isinstance(connector, AscendHcclConnector):
+                connector.record_hidden_states(hidden_states, input_batch.req_ids)
         output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )

@@ -11,22 +11,8 @@ import os
 from dataclasses import dataclass
 from typing import Any
 
-try:
-    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1, KVConnectorRole
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-except ImportError:  # Importing the module remains possible for CPU contract tests.
-
-    class KVConnectorBase_V1:  # type: ignore[no-redef]
-        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-            pass
-
-    class KVConnectorMetadata:  # type: ignore[no-redef]
-        pass
-
-    class KVConnectorRole:  # type: ignore[no-redef]
-        WORKER = "worker"
-        SCHEDULER = "scheduler"
-
+from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1, KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
 
 from .config import PDConfig, validate_ascend_pd_model
 from .connector import PDTransferConnector
@@ -152,10 +138,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
 
     def register_kv_caches(self, kv_caches: dict[str, Any]) -> None:
         self._kv_caches = dict(kv_caches)
-        if self.role is not KVConnectorRole.WORKER and str(self.role).lower() not in (
-            "worker",
-            "kv_worker",
-        ):
+        if self.role is not KVConnectorRole.WORKER:
             return
         if self._pd is not None:
             return
@@ -203,23 +186,24 @@ class AscendHcclConnector(KVConnectorBase_V1):
         )
 
     def _on_event(self, kind: str, **fields: Any) -> None:
-        if kind == "received":
-            self._finished_receives.add(fields["tid"])
-        elif kind == "released" and fields.get("role") == "prefill":
+        if kind == "released" and fields.get("role") == "prefill":
             self._finished_sends.add(fields["tid"])
+        elif kind == "released" and fields.get("role") == "decode":
+            self._finished_receives.add(fields["tid"])
+        if kind == "released":
+            tid = fields["tid"]
+            self._applied_operations.discard(tid)
+            self._source_operations.pop(tid, None)
+            self._queued_sources.discard(tid)
+            self._pending_hidden.pop(tid, None)
+            self._outgoing_requests.discard(tid)
 
     def bind_connector_metadata(self, connector_metadata: Any) -> None:
-        parent = super()
-        bind = getattr(parent, "bind_connector_metadata", None)
-        if bind is not None:
-            bind(connector_metadata)
+        super().bind_connector_metadata(connector_metadata)
         self._metadata = connector_metadata
 
     def clear_connector_metadata(self) -> None:
-        parent = super()
-        clear = getattr(parent, "clear_connector_metadata", None)
-        if clear is not None:
-            clear()
+        super().clear_connector_metadata()
         self._metadata = None
 
     def set_xfer_handshake_metadata(self, metadata: dict[int, Any]) -> None:
@@ -264,10 +248,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
                     end=int(operation["end"]),
                     final=True,
                 )
-                if hasattr(self._pd.transport, "arm_receive"):
-                    self._pd.transport.arm_receive(tid, peer)
-                else:
-                    self._pd.start_receive(tid)
+                self._pd.transport.arm_receive(tid, peer)
             else:
                 self._source_operations[tid] = {
                     **operation,
@@ -299,8 +280,6 @@ class AscendHcclConnector(KVConnectorBase_V1):
             for tid, operation in self._source_operations.items():
                 if tid in self._queued_sources:
                     continue
-                if tid in self._pending_hidden:
-                    self._pd.copy_hidden(tid, self._pending_hidden.pop(tid))
                 self._pd.queue_source(
                     tid,
                     peer=operation["peer"],
@@ -311,12 +290,20 @@ class AscendHcclConnector(KVConnectorBase_V1):
                     end=int(operation["end"]),
                     final=True,
                 )
+                hidden_state = self._pending_hidden.pop(tid, None)
+                if hidden_state is None:
+                    raise RuntimeError(f"missing hidden state for PD transfer {tid!r}")
+                self._pd.copy_hidden(tid, hidden_state)
                 self._queued_sources.add(tid)
         if self._pd is not None:
             self._pd.progress()
 
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
-        del finished_req_ids
+        if self._pd is not None and self._pd.role == "decode":
+            for request_id in finished_req_ids:
+                transfer = self._pd.transfers.get(request_id)
+                if transfer is not None and transfer.ready:
+                    self._pd.finish_destination(request_id)
         sends, receives = self._finished_sends, self._finished_receives
         self._finished_sends = set()
         self._finished_receives = set()
@@ -376,7 +363,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
     ) -> tuple[bool, dict[str, Any] | None]:
         del block_ids
         if (
-            self.role is KVConnectorRole.SCHEDULER or str(self.role).lower() == "scheduler"
+            self.role is KVConnectorRole.SCHEDULER
         ) and request.request_id in self._outgoing_requests:
             self._delayed_requests.add(request.request_id)
             return True, {"tid": request.request_id}

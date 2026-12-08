@@ -75,6 +75,7 @@ def test_ascend_guards_run_before_hccl_creation():
 
 
 def test_hnd_cache_view_and_hidden_buffer_use_model_geometry():
+    pytest.importorskip("vllm")
     torch = pytest.importorskip("torch")
     from types import SimpleNamespace
 
@@ -94,6 +95,7 @@ def test_hnd_cache_view_and_hidden_buffer_use_model_geometry():
 
 
 def test_connector_metadata_drives_worker_transfer_operations():
+    pytest.importorskip("vllm")
     from types import SimpleNamespace
 
     from vllm_rlt.kv_transfer.kv_connector import AscendHcclConnector
@@ -105,7 +107,9 @@ def test_connector_metadata_drives_worker_transfer_operations():
         scheduler_config=SimpleNamespace(wavefront_chunked_prefill=False),
         speculative_config=None,
     )
-    connector = AscendHcclConnector(config, "scheduler")
+    from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+
+    connector = AscendHcclConnector(config, KVConnectorRole.SCHEDULER)
     output = SimpleNamespace(
         scheduled_new_reqs=[SimpleNamespace(req_id="r", prompt_token_ids=[1, 2], block_ids=([0],))],
         finished_req_ids=set(),
@@ -142,6 +146,10 @@ class _FakeTransport:
         self.transfer_stats = {}
         self.pending = []
         self.submissions = []
+        self.ack_sends = []
+        self.ack_receives = {}
+        self.start_sends = []
+        self.start_receives = {}
 
     def poll(self):
         return [], []
@@ -154,6 +162,15 @@ class _FakeTransport:
         return False
 
     def cancel(self, tid):
+        return None
+
+    def start_ack_receive(self, tid, peer):
+        return None
+
+    def send_ack(self, tid, peer):
+        return None
+
+    def signal_receive_start(self, tid, peer):
         return None
 
     def close(self):
@@ -236,3 +253,59 @@ def test_cancelled_source_releases_after_inflight_work_drains():
     transport.inflight = False
     connector.progress()
     assert "tid" not in connector.transfers
+
+
+def test_source_hidden_copy_uses_allocated_concurrent_slots():
+    torch = pytest.importorskip("torch")
+    hidden = torch.zeros((2, 4), dtype=torch.float32)
+    info = {
+        "block_size": 4,
+        "num_blocks": 1,
+        "num_layers": 1,
+        "device": "cpu",
+        "key_ptr": 100,
+        "value_ptr": 200,
+        "block_bytes": 16,
+        "layer_bytes": 16,
+        "token_bytes": 4,
+        "scale_region": None,
+        "hidden_ptr": hidden.data_ptr(),
+        "hidden_bytes": hidden.stride(0) * hidden.element_size(),
+        "hidden_rows": 2,
+    }
+    transport = _FakeTransport()
+    transport.info = info
+    transport.peers = {"peer": {**info, "device": "cpu"}}
+    connector = PDTransferConnector(
+        transport,
+        object(),
+        hidden,
+        PDConfig(device_type="cuda", backend="UCX"),
+        role="prefill",
+        max_slots=2,
+    )
+    first = connector.queue_source(
+        "first",
+        peer="peer",
+        source_tables=((0,),),
+        target_tables=((0,),),
+        target_slot=0,
+        start=0,
+        end=4,
+        final=True,
+    )
+    second = connector.queue_source(
+        "second",
+        peer="peer",
+        source_tables=((0,),),
+        target_tables=((0,),),
+        target_slot=0,
+        start=0,
+        end=4,
+        final=True,
+    )
+    connector.copy_hidden("first", torch.full((4,), 3.0))
+    connector.copy_hidden("second", torch.full((4,), 7.0))
+    assert torch.all(hidden[first.slot] == 3)
+    assert torch.all(hidden[second.slot] == 7)
+    assert first.slot != second.slot
