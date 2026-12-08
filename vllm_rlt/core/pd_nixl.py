@@ -5,6 +5,7 @@ import json
 import math
 import os
 import time
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.output import LoopSchedulerOutput
 from vllm_rlt.core.pd import InklingHandoffScheduler, history_key, ticket_for
+from vllm_rlt.core.pd_receipt import ReceiptAuthority, confirm_receipt, receipt_key
 
 logger = init_logger(__name__)
 
@@ -26,6 +28,9 @@ logger = init_logger(__name__)
 @dataclass
 class Receive:
     deadline: float
+    proof: bytes
+    engine: str
+    generation: int
     # None until local destination pages have been handed to the connector.
     pages: set[int] | None = None
     failed: bool = False
@@ -99,6 +104,11 @@ class InklingNixlScheduler(InklingHandoffScheduler):
         self._sending: set[str] = set()
         self._dirty = False
         self._control_last = False
+        self._issuer = None
+        if self.role == "prefill":
+            self._issuer = ReceiptAuthority(
+                self.root, lambda: self._native_scheduler._registration_generation
+            )
 
     def get_kv_connector(self):
         return self.connector
@@ -110,7 +120,8 @@ class InklingNixlScheduler(InklingHandoffScheduler):
 
     def _check_receipt(self, request, directory: Path, ids):
         try:
-            receipt = json.loads((directory / f"sample-{history_key(ids)}").read_text())
+            history = history_key(ids)
+            receipt = json.loads((directory / f"sample-{history}").read_text())
             params = receipt["transfer"]
             if (
                 receipt["layout"] != self._layout
@@ -127,9 +138,12 @@ class InklingNixlScheduler(InklingHandoffScheduler):
                     not params.get(k)
                     for k in ("remote_engine_id", "remote_request_id", "remote_host", "remote_port")
                 )
-                or params.get("remote_registration_generation") is None
+                or type(params.get("remote_registration_generation")) is not int
             ):
                 raise ValueError
+            key = receipt_key(directory.name, history, receipt)
+            if not confirm_receipt(self.root, key, claim=True):
+                raise ValueError("producer does not confirm this live NIXL receipt")
         except (OSError, ValueError, TypeError, KeyError) as exc:
             raise VLLMValidationError("incomplete, expired or incompatible NIXL receipt") from exc
         request.kv_transfer_params = params
@@ -142,7 +156,18 @@ class InklingNixlScheduler(InklingHandoffScheduler):
         if self.role == "prefill":
             request.kv_transfer_params = {"do_remote_decode": True}
         else:
-            self._receives[request.request_id] = Receive(time.monotonic() + self._timeout)
+            params = request.kv_transfer_params
+            key = receipt_key(
+                ticket_for(request),
+                history_key(request.prompt_token_ids),
+                {"layout": self._layout, "transfer": params},
+            )
+            self._receives[request.request_id] = Receive(
+                time.monotonic() + self._timeout,
+                key,
+                params["remote_engine_id"],
+                params["remote_registration_generation"],
+            )
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         self.connector.on_new_request(request)
         self._dirty = True
@@ -174,17 +199,24 @@ class InklingNixlScheduler(InklingHandoffScheduler):
             return
         path = self.root / ticket_for(request) / f"sample-{history_key(request.all_token_ids)}"
         try:
-            data = json.dumps({"layout": self._layout, "transfer": params})
+            receipt = {"layout": self._layout, "transfer": params}
+            data = json.dumps(receipt)
+            key = receipt_key(path.parent.name, history_key(request.all_token_ids), receipt)
+            self._issuer.publish(rid, key, params["remote_registration_generation"])
             tmp = path.with_suffix(".partial")
             tmp.write_text(data)
             os.replace(tmp, path)
-        except OSError:
+        except (OSError, ValueError):
+            self._issuer.retire(rid)
             grouped[request.client_index][-1] = self._error(request, "cannot publish NIXL receipt")
 
     def _admit_transfers(self):
         now = time.monotonic()
         busy = sum(s.request.status == RequestStatus.RUNNING for s in self._request_states.values())
         busy += sum(r.pages is not None for r in self._receives.values())
+        active_generations = {
+            r.engine: r.generation for r in self._receives.values() if r.pages is not None
+        }
         for rid, receive in list(self._receives.items()):
             state = self._request_states[rid]
             req = state.request
@@ -201,6 +233,8 @@ class InklingNixlScheduler(InklingHandoffScheduler):
                 continue
             if receive.pages is not None or busy >= self.max_num_active_seqs:
                 continue
+            if active_generations.get(receive.engine, receive.generation) != receive.generation:
+                continue  # Let prior native operations finish before switching registration.
             count, asynchronous = self.connector.get_num_new_matched_tokens(req, 0)
             if not asynchronous or count != req.num_prompt_tokens - 1:
                 self._rejected_outputs_by_client[req.client_index].append(
@@ -218,6 +252,12 @@ class InklingNixlScheduler(InklingHandoffScheduler):
             )
             if allocation is None:
                 continue
+            if not confirm_receipt(self.root, receive.proof, claim=False):
+                self._rejected_outputs_by_client[req.client_index].append(
+                    self._error(req, "producer NIXL lease or registration changed")
+                )
+                self._release_finished_request(state)
+                continue
             blocks = kv.get_blocks(rid)
             clipped = self._native_scheduler.get_exchange_clipped_blocks(
                 blocks.get_unhashed_block_ids_all_groups()
@@ -231,6 +271,7 @@ class InklingNixlScheduler(InklingHandoffScheduler):
                 self._release_finished_request(state)
                 continue
             receive.pages = {b for group in blocks.get_block_ids() for b in group if b}
+            active_generations[receive.engine] = receive.generation
             self.connector.update_state_after_alloc(req, blocks, count)
             self._dirty = True
             busy += 1
@@ -272,9 +313,18 @@ class InklingNixlScheduler(InklingHandoffScheduler):
             return
         self._receives.pop(rid, None)
         if req.kv_transfer_params:
-            self.connector.request_finished_all_groups(
-                req, self._kv_cache_manager.get_block_ids(rid)
-            )
+            if receive is not None and not confirm_receipt(self.root, receive.proof, claim=False):
+                # No READ was submitted. A notification using an obsolete registration
+                # is unsafe too. Let P retire its native lease on expiry.
+                self._native_scheduler._stop_heartbeat(rid)
+            else:
+                # The pinned scheduler queues the request itself for an empty-block
+                # cleanup notification. Its metadata must survive until the next tick.
+                cleanup = copy(req)
+                cleanup.kv_transfer_params = dict(req.kv_transfer_params)
+                self.connector.request_finished_all_groups(
+                    cleanup, self._kv_cache_manager.get_block_ids(rid)
+                )
             req.kv_transfer_params = None
             self._dirty = True
         super()._release_finished_request(state)
@@ -302,6 +352,7 @@ class InklingNixlScheduler(InklingHandoffScheduler):
                         req.status = RequestStatus.RUNNING
                 self._release_finished_request(state)
             for rid in self._sending.intersection(reply.finished_sending or ()):
+                self._issuer.retire(rid)
                 self._sending.remove(rid)
                 self._release_finished_request(self._request_states[rid])
             if reply.kv_connector_stats and not reply.kv_connector_stats.is_empty():
@@ -316,5 +367,8 @@ class InklingNixlScheduler(InklingHandoffScheduler):
         )
 
     def shutdown(self):
+        if self._issuer is not None:
+            self._issuer.close()
+            self._issuer = None
         self.connector.shutdown()
         super().shutdown()
