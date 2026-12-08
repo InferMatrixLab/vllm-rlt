@@ -37,6 +37,25 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=1 python -m pytest -q --run-gpu -m gpu
 GPU-marked tests cover kernel and execution behavior within their given
 inputs. Use a separate real checkpoint run to qualify a serving recipe.
 
+## Ascend HCCL PD Tests
+
+The four-rank smoke test must run on one host with two Prefill and two Decode
+NPUs. The rank order is `P0, P1, D0, D1`, which matches the pair groups created
+by `HcclTransport`.
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+  torchrun --nproc_per_node=4 -m pytest -q tests/npu/test_ascend_pd_2p2d.py \
+  --run-ascend-pd -m npu
+```
+
+The launch configuration passed to every vLLM process must contain
+`rlt_pd=true`, `rlt_pd_prefill_devices=0,1`, `rlt_pd_decode_devices=2,3`,
+`rlt_pd_device_type=npu`, and the HCCL V1 connector module path described in
+[ADR 0001](adr/0001-ascend-pd-hccl.md). The local environment used for this
+change has no Ascend NPU or vLLM installation, so this distributed command is
+an execution checklist for an Ascend host.
+
 ## Real Service E2E
 
 Launch native vLLM and RLT on the same Inkling VarLoop checkpoint with

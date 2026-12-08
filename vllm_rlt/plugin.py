@@ -17,3 +17,17 @@ def register() -> None:
         "LoopedQwen3_5ForCausalLM",
         "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
     )
+    # vLLM loads connector classes lazily. Registration is best-effort so the
+    # plugin remains importable with the CPU test stub and with older vLLM builds
+    # that only support ``kv_connector_module_path``.
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        try:
+            KVConnectorFactory.register_connector(
+                "HcclConnector", "vllm_rlt.kv_transfer.hccl_connector", "HcclConnector"
+            )
+        except ValueError:
+            pass
+    except (ImportError, AttributeError):
+        pass
