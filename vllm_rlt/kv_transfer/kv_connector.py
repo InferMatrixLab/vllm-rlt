@@ -64,10 +64,11 @@ class _CacheView:
         self.device = self.key_cache.device
         self.num_blocks = int(self.key_cache.shape[0])
         self.block_size = (
-            int(self.key_cache.shape[1])
+            int(self.key_cache.shape[2])
             if self.key_cache.dim() == 4
             else int(self.key_cache.shape[-1])
         )
+        self.layout = "HND" if self.key_cache.dim() == 4 else "NHD"
         self.num_layers = len(self.layers)
         self.storage_depths = 1
         self.fp8_scale = None
@@ -78,7 +79,10 @@ class _CacheView:
                     "key_ptr": key.data_ptr(),
                     "value_ptr": value.data_ptr(),
                     "block_bytes": key.stride(0) * element,
-                    "token_bytes": key.stride(1) * element,
+                    "head_bytes": key.stride(1) * element,
+                    "token_bytes": key.stride(2) * element,
+                    "num_heads": int(key.shape[1]),
+                    "layout": self.layout,
                 }
                 for key, value in self.layers
             ]
@@ -86,11 +90,24 @@ class _CacheView:
             self.layer_regions = None
 
 
-def _hidden_buffer(kv_caches: dict[str, Any], slots: int):
+def _hidden_buffer(vllm_config: Any, kv_caches: dict[str, Any], slots: int):
     import torch
 
+    model_config = getattr(vllm_config, "model_config", None)
+    hidden_size = None
+    for candidate in (
+        model_config,
+        getattr(model_config, "hf_text_config", None),
+        getattr(model_config, "hf_config", None),
+        getattr(getattr(model_config, "hf_config", None), "text_config", None),
+    ):
+        if candidate is not None and getattr(candidate, "hidden_size", None) is not None:
+            hidden_size = int(candidate.hidden_size)
+            break
+    if hidden_size is None:
+        tensor = next(iter(kv_caches.values()))
+        hidden_size = int(tensor.shape[-1])
     tensor = next(iter(kv_caches.values()))
-    hidden_size = int(tensor.shape[-1])
     return torch.empty((slots, hidden_size), dtype=tensor.dtype, device=tensor.device)
 
 
@@ -138,6 +155,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
         rank = dist.get_rank()
         world_size = dist.get_world_size()
         hidden = _hidden_buffer(
+            self.vllm_config,
             self._kv_caches,
             self._pd_config.max_receiving_requests + self._pd_config.max_draining_requests + 1,
         )
