@@ -94,6 +94,33 @@ def test_pd_rejects_mismatched_kv_dtypes_before_launching_workers():
         PDEngine(tiny_ouro_config(), prefill_cache_config=CacheConfig(kv_cache_dtype="fp8_e4m3"))
 
 
+def test_pd_rejects_npu_prefix_cache_before_launching_workers(monkeypatch):
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    import vllm_rlt.pd.engine as pd_engine
+    from vllm_rlt.pd.engine import PDEngine
+
+    model_config = SimpleNamespace(model_type="ouro")
+    model = SimpleNamespace(requires_boundary_kv=False)
+    monkeypatch.setattr(
+        pd_engine,
+        "prepare_model",
+        lambda *args, **kwargs: (model, None, model_config),
+    )
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(device_count=lambda: 2), raising=False)
+    monkeypatch.setitem(sys.modules, "torch_npu", types.ModuleType("torch_npu"))
+    with pytest.raises(ValueError, match="Ascend HCCL PD does not support prefix caching"):
+        PDEngine(
+            "unused",
+            pd_config=PDConfig(device_type="npu", backend="HCCL"),
+            prefill_cache_config=CacheConfig(enable_prefix_caching=True),
+            decode_cache_config=CacheConfig(),
+            attention_backend="ascend_eager",
+        )
+
+
 def test_partition_merges_segments_contiguous_on_both_sides():
     # Three adjacent 100-byte blocks on both pools collapse into one range; a target
     # that is not adjacent at the same boundary keeps its own descriptor.
@@ -240,6 +267,7 @@ def test_pd_wavefront_transfer_uses_chunk_origin_after_budget_contention(monkeyp
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: object())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(torch.cuda, "Event", ReadyEvent)
+    monkeypatch.setattr("vllm_rlt.pd.connector.stream_module", lambda device: torch.cuda)
     config = tiny_ouro_config()
     engine = LLMEngine(
         OuroForCausalLM(config),
@@ -253,7 +281,16 @@ def test_pd_wavefront_transfer_uses_chunk_origin_after_budget_contention(monkeyp
         execution_config=ExecutionConfig(),
         stage_config=StageConfig(role="prefill"),
     )
-    transport = SimpleNamespace(inflight_bytes=0, busy=lambda tid: False)
+    transport = SimpleNamespace(
+        inflight_bytes=0,
+        busy=lambda tid: False,
+        preserve_segments=False,
+        serialize_transfers=False,
+        transfer_stats={},
+        prepare_receive=lambda *args: None,
+        cancel=lambda tid: None,
+        start_receive=lambda tid, sequence=None: None,
+    )
     connector = PDStageConnector(
         engine,
         torch.empty((2, config.hidden_size)),
@@ -700,6 +737,9 @@ def test_cancelled_transfer_does_not_recycle_pending_hidden_copy():
         cache_manager=Mock(), scheduler=SimpleNamespace(config=SchedulerConfig())
     )
     transport = Mock()
+    transport.preserve_segments = False
+    transport.serialize_transfers = False
+    transport.transfer_stats = {}
     transport.poll.return_value = ([], [])
     transport.busy.return_value = False
     connector = PDStageConnector(engine, [None], transport, PDConfig(), notify=Mock())
