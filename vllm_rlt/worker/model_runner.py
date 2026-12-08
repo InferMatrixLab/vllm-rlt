@@ -332,6 +332,7 @@ class LoopModelRunner(GPUModelRunner):
         manual_coda = op is LoopOp.CODA and any(
             span.draft_coda or span.verifies_block for span in scheduler_output.spans
         )
+        core_fast_path = core_samples and getattr(self.model, "rlt_core_fast_path", False)
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
         mixed_prefill = (
@@ -459,6 +460,11 @@ class LoopModelRunner(GPUModelRunner):
                         sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
+                if core_fast_path and len(groups) == 1 and not step.exit_depths:
+                    # The scheduler already knows the planned depths and can
+                    # read the native receipt without merging sampling rows.
+                    self._pending_loop_output = sample_result
+                    return None
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )

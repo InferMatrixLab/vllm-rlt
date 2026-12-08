@@ -61,7 +61,7 @@ def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(
     monkeypatch.setattr(s._kv_cache_manager, "allocate_slots", limit)
     free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     step = dispatch(s, Op.CORE_BEST_EFFORT)
-    assert calls == ["good", "blocked", "good"]
+    assert calls == ["good", "blocked", "good", "blocked"]
     assert step.num_scheduled_tokens == {"good": 3} and step.spans[0].chunk_id == 0
     assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free - 1
     s.finish_requests(None, aborted())
@@ -88,11 +88,89 @@ def test_c16_all_kv_blocked_or_alternate_same_stage_entry(batch_scheduler_factor
     assert s._request_states["large"].ready_since_dispatch == 0
 
 
-@pytest.mark.parametrize("rows", [3, 4], ids=["reuse-page", "preempt-for-page"])
-def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_factory, rows):
+@pytest.mark.parametrize(("budget", "victim_prompt"), [(None, 3), (2, 3), (2, 4)])
+def test_ouro_fcfs_core_reclaims_kv_before_admitting_a_waiter(
+    batch_scheduler_factory, budget, victim_prompt
+):
     from vllm.v1.request import RequestStatus
 
-    s = batch_scheduler_factory(tokens=8, slots=2)
+    s = batch_scheduler_factory(ouro=True, tokens=8, slots=3)
+    older = seed(s, "older", PRE, 4, loops=budget)
+    victim = seed(s, "victim", PRE, victim_prompt, loops=4)
+    for _ in range(4):
+        complete(s, s.schedule())
+    assert older.request.num_output_tokens == victim.request.num_output_tokens == 1
+
+    late = seed(s, "late", PRE, 2)
+    pool = s._kv_cache_manager.block_pool
+    held = pool.get_new_blocks(pool.get_num_free_blocks())
+    try:
+        plan = dispatch(s, Op.CORE_BEST_EFFORT)
+        assert plan.num_scheduled_tokens == {"older": 1}
+        assert plan.finished_req_ids == {"victim"}
+        assert victim.request.status == RequestStatus.PREEMPTED
+        assert victim.request.num_preemptions == 1
+        assert late.request.status == RequestStatus.WAITING
+        complete(s, plan)
+        s.finish_requests(None, aborted())
+    finally:
+        pool.free_blocks(held)
+
+
+@pytest.mark.parametrize(
+    ("asynchronous", "abort_first"),
+    [(False, False), (True, False), (True, True)],
+    ids=["sync", "async", "async-draining-abort"],
+)
+def test_ouro_fcfs_head_of_line_waiter_is_not_starved_by_later_small_waiters(
+    scheduler_factory, asynchronous, abort_first
+):
+    from collections import deque
+
+    scheduler = scheduler_factory(
+        ouro=True,
+        async_scheduling=asynchronous,
+        max_num_seqs=3,
+        max_num_batched_tokens=16,
+        block_size=16,
+        num_kv_blocks=3,
+        max_model_len=32,
+    )
+    first = request("s0", prompt=[7], max_tokens=1)
+    first.arrival_time = 0.0
+    scheduler.add_request(first)
+
+    pending = deque()
+    admitted_order = []
+    for step in range(48):
+        if step == 1:
+            long_req = request("long", prompt=[8] * 32, max_tokens=1)
+            long_req.arrival_time = 1.0
+            scheduler.add_request(long_req)
+            for index in range(6):
+                short = request(f"short-{index}", prompt=[20 + index], max_tokens=1)
+                short.arrival_time = 2.0 + index
+                scheduler.add_request(short)
+        if not scheduler.has_requests() and not pending:
+            break
+        plan = scheduler.schedule()
+        admitted_order.extend(row.req_id for row in plan.scheduled_new_reqs)
+        if plan.spans:
+            pending.append(plan)
+            if abort_first and any(s.request_id == "s0" and s.depth == 1 for s in plan.spans):
+                # s0 is finished but still holds KV pages until its in-flight receipts drain.
+                scheduler.finish_requests("s0", aborted())
+        if pending and (not asynchronous or len(pending) >= 2 or not plan.spans):
+            complete(scheduler, pending.popleft())
+    assert admitted_order[:2] == ["s0", "long"]
+
+
+@pytest.mark.parametrize("rows", [3, 4], ids=["reuse-page", "preempt-for-page"])
+def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_factory, rows):
+    from vllm.v1.engine import EngineCoreEventType
+    from vllm.v1.request import RequestStatus
+
+    s = batch_scheduler_factory(tokens=8, slots=2, collect_stats=True)
     pool = s._kv_cache_manager.block_pool
     initial_free = pool.get_num_free_blocks()
     for name in ("a", "b"):
@@ -108,12 +186,14 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_fa
             assert step.num_scheduled_tokens == {"a": 1} and step.finished_req_ids == {"b"}
             assert victim.request.status == RequestStatus.PREEMPTED
             assert victim.request.num_preemptions == 1 and not victim.spans
+            assert victim.request.events[-1].type is EngineCoreEventType.PREEMPTED
             assert not any(s._kv_cache_manager.get_block_ids("b"))
         else:
             assert step.num_scheduled_tokens == {"a": 1, "b": 1} and not step.finished_req_ids
             assert victim.request.status == RequestStatus.RUNNING
             assert victim.request.num_preemptions == 0
-        complete(s, step)
+        assert complete(s, step)[0].scheduler_stats.num_preempted_reqs == (rows == 4)
+        assert s.make_stats().num_preempted_reqs == 0
         s.finish_requests(None, aborted())
     finally:
         pool.free_blocks(held)
@@ -123,10 +203,11 @@ def test_c16_real_exhaustion_allows_running_decode_to_preempt(batch_scheduler_fa
 def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_scheduler_factory):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.engine import EngineCoreEventType
 
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
-    s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8)
+    s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8, collect_stats=True)
     free = s._kv_cache_manager.block_pool.get_num_free_blocks()
     for name in ("warm", "repeat"):
         req = request(name, prompt=list(range(8)), max_tokens=1, block_hasher=hasher)
@@ -137,7 +218,13 @@ def test_c16_prefix_hit_changes_full_batch_without_leaking_cache_refs(batch_sche
             assert (span.token_start, span.token_count, span.depth, span.chunk_id) == (
                 (0, 8, depth, 0) if name == "warm" else (4, 4, depth, 0)
             )
-            complete(s, step)
+            results = complete(s, step)
+        (out,) = results[0].outputs
+        assert [event.type for event in out.events] == [
+            EngineCoreEventType.QUEUED,
+            EngineCoreEventType.SCHEDULED,
+        ]
+        assert out.events[0].timestamp <= out.events[1].timestamp
         assert not s.has_request(name)
         assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free
 

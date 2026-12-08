@@ -139,6 +139,8 @@ def reserve_slots(
     num_tokens: int,
     hit_blocks: KVCacheBlocks,
     hit_count: int,
+    *,
+    full_sequence_must_fit: bool = False,
 ) -> KVCacheBlocks | None:
     # Publish prefix blocks only after the terminal operation completes.
     return kv_cache_manager.allocate_slots(
@@ -147,6 +149,7 @@ def reserve_slots(
         num_new_computed_tokens=hit_count,
         new_computed_blocks=hit_blocks,
         delay_cache_blocks=True,
+        full_sequence_must_fit=full_sequence_must_fit,
     )
 
 
