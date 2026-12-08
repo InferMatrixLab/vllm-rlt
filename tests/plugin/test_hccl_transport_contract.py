@@ -24,6 +24,10 @@ def _transport_stub():
     transport.receive_started = set()
     transport.receives = {}
     transport.sends = deque()
+    transport.ack_sends = deque()
+    transport.ack_receives = {}
+    transport.start_sends = deque()
+    transport.start_receives = {}
     transport.transfer_stats = {}
     return transport
 

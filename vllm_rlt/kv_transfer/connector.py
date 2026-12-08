@@ -137,13 +137,13 @@ class PDTransferConnector:
         target_slot: int,
         start: int,
         end: int,
-        source_slot: int = 0,
+        source_slot: int | None = None,
         final: bool = True,
         ready_event: Any = None,
     ) -> TransferGeneration:
         self._ensure_open()
         self._new_generation(tid)
-        if (
+        if source_slot is not None and (
             type(source_slot) is not int
             or not 0 <= source_slot < self.transport.info["hidden_rows"]
         ):
@@ -151,6 +151,8 @@ class PDTransferConnector:
         if not self.free_slots:
             raise RuntimeError("PD source staging capacity exhausted")
         slot = self.free_slots.pop()
+        if source_slot is None:
+            source_slot = slot
         transfer = TransferGeneration(tid, peer, True, slot, target_slot)
         self.transfers[tid] = transfer
         try:
@@ -308,7 +310,7 @@ class PDTransferConnector:
                 self._submit_one(transfer)
                 if transfer.compute_done and not transfer.chunks and not transfer.committed:
                     transfer.committed = True
-                    if not transfer.ack_waiting and hasattr(self.transport, "start_ack_receive"):
+                    if not transfer.ack_waiting:
                         self.transport.start_ack_receive(transfer.tid, transfer.peer)
                         transfer.ack_waiting = True
                     self.on_event(
@@ -327,8 +329,7 @@ class PDTransferConnector:
                 if len(transfer.received) == transfer.expected and not transfer.ready:
                     transfer.ready = True
                     transfer.local_complete = True
-                    if hasattr(self.transport, "send_ack"):
-                        self.transport.send_ack(transfer.tid, transfer.peer)
+                    self.transport.send_ack(transfer.tid, transfer.peer)
                     self.on_event("received", tid=transfer.tid, role=self.role)
                     self.on_event("ack", tid=transfer.tid, role=self.role)
         outgoing = [
@@ -357,7 +358,7 @@ class PDTransferConnector:
         event, sequence, local, remote, size = transfer.chunks[0]
         if event is not None and hasattr(event, "query") and not event.query():
             return False
-        if not transfer.start_signaled and hasattr(self.transport, "signal_receive_start"):
+        if not transfer.start_signaled:
             self.transport.signal_receive_start(transfer.tid, transfer.peer)
             transfer.start_signaled = True
         if not self.transport.submit(transfer.tid, sequence, transfer.peer, local, remote, size):

@@ -104,7 +104,9 @@ def test_hccl_2p2d_pair_transfer():
             transport.arm_receive(tid, f"rank-{peer_rank}")
         for _ in range(3000):
             connector.progress()
-            if not connector.transfers:
+            if sender and tid not in connector.transfers:
+                break
+            if not sender and tid in connector.transfers and connector.transfers[tid].ready:
                 break
             time.sleep(0.001)
         dist.barrier()
