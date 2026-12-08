@@ -38,10 +38,10 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   equal to one. LoRA, KV transfer, upstream speculation, microbatching,
   routed-expert output, and the internal decode pipeline disable the path.
   Single-candidate self-speculation disables it too.
-- RLT block verification requires greedy requests, a single GPU with
+- RLT block verification requires a single GPU with
   TP/DP/PP and both context parallel sizes equal to one, and Inkling with
-  per-pass KV. KV transfer, LoRA, upstream speculation, and custom logits
-  processors are excluded by the scheduler's checks.
+  per-pass KV. KV transfer, LoRA, upstream speculation, `--return-sampling-mask`,
+  and custom logits processors are excluded by the scheduler's checks.
 - Shared KV is a checkpoint layout choice. Packed mixed batches and block
   verification require per-pass KV.
 - The worker rejects DP or PP above one even when an upstream vLLM

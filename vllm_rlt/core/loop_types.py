@@ -79,6 +79,7 @@ class LoopSpan:
     chunk_id: int = 0
     explicit_position: bool = False
     block_start: int | None = None
+    stochastic_block: bool = False
 
     def __post_init__(self) -> None:
         if self.token_start < 0 or self.token_count < 1 or self.depth < 0:

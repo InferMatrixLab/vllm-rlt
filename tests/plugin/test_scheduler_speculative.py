@@ -77,10 +77,12 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
 
 @pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("temperature", [0.0, 0.65])
 def test_block_speculation_commits_only_verified_positions(
     scheduler_factory,
     target_tokens,
     async_scheduling,
+    temperature,
 ):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
@@ -90,6 +92,7 @@ def test_block_speculation_commits_only_verified_positions(
         additional_config={"rlt_speculative_tokens": 2},
     )
     decoder = request("a", max_tokens=8)
+    decoder.sampling_params.temperature = temperature
     scheduler.add_request(decoder)
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
@@ -108,6 +111,7 @@ def test_block_speculation_commits_only_verified_positions(
         (span,) = prelude.spans
         assert span.token_start == start + offset
         assert span.block_start == start and span.input_token is None
+        assert span.stochastic_block == (temperature > 0)
         receive_or_queue(prelude)
         shallow = scheduler.schedule()
         assert shallow.op is LoopOp.CORE and shallow.spans[0].depth == 0
@@ -141,6 +145,22 @@ def test_block_speculation_commits_only_verified_positions(
     assert following.spans[0].input_token is None
 
 
+def test_block_speculation_leaves_watermarked_requests_to_the_native_sampler(scheduler_factory):
+    scheduler = scheduler_factory(speculate=True, additional_config={"rlt_speculative_tokens": 4})
+    decoder = request("watermarked", max_tokens=8)
+    decoder.sampling_params.temperature = 0.75
+    decoder.sampling_params.watermarking = True
+    scheduler.add_request(decoder)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    decode = scheduler.schedule()
+    assert decode.op is LoopOp.PRELUDE
+    (span,) = decode.spans
+    assert span.block_start is None
+    assert not span.stochastic_block
+
+
 def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     scheduler_factory,
     monkeypatch,
@@ -168,3 +188,37 @@ def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     (span,) = decode.spans
     assert span.token_count == 1
     assert span.block_start is None
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_block_speculation_caps_width_before_max_model_len(scheduler_factory, async_scheduling):
+    scheduler = scheduler_factory(
+        async_scheduling=async_scheduling,
+        speculate=True,
+        max_model_len=8,
+        additional_config={"rlt_speculative_tokens": 4},
+    )
+    decoder = request("edge", prompt=[1, 2, 3, 4, 5, 6], max_tokens=4)
+    decoder.sampling_params.temperature = 0.75
+    scheduler.add_request(decoder)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    # After prefill emits the first output token (num_tokens=7, start=6), only
+    # one slot remains before max_model_len=8, so Block must not schedule width 2.
+    decode = scheduler.schedule()
+    assert decode.op is LoopOp.PRELUDE
+    (span,) = decode.spans
+    assert span.token_start == 6
+    assert span.block_start is None
+
+
+def test_scheduler_rejects_return_sampling_mask(scheduler_config_factory):
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    config, kv_config = scheduler_config_factory(
+        speculate=True, additional_config={"rlt_speculative_tokens": 4}
+    )
+    config.model_config.return_sampling_mask = True
+    with pytest.raises(ValueError, match="return-sampling-mask"):
+        LoopScheduler(config, kv_config, None, 4, 4)

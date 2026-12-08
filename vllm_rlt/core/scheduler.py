@@ -136,6 +136,8 @@ class LoopScheduler(SchedulerInterface):
             )
         if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
             raise ValueError("This model does not support RLT self-speculation.")
+        if getattr(model_config, "return_sampling_mask", False):
+            raise ValueError("rlt scheduler does not yet support --return-sampling-mask")
         if self.speculative_tokens > 1 and (
             vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
@@ -227,7 +229,7 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("the checkpoint has no adaptive exit gate")
         if request.use_structured_output:
             raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
-        if self.self_speculation and request.sampling_params.temperature != 0:
+        if self.self_speculation and self.speculative_tokens == 1 and sampling.temperature != 0:
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
@@ -864,6 +866,7 @@ class LoopScheduler(SchedulerInterface):
     def _make_span(self, request: LoopRequest, work: _SpanProgress, op: LoopOp) -> LoopSpan:
         last_core = op is LoopOp.CORE and work.next_depth + 1 == work.depth_limit
         block = work.speculative_block
+        sampling = request.sampling_params
         return LoopSpan(
             request.request_id,
             work.token_start,
@@ -894,6 +897,9 @@ class LoopScheduler(SchedulerInterface):
                 )
             ),
             block_start=block.token_start if block is not None else None,
+            stochastic_block=block is not None
+            and sampling is not None
+            and sampling.temperature > 0,
         )
 
     def _proposes_draft(self, work: _SpanProgress) -> bool:
@@ -991,7 +997,7 @@ class LoopScheduler(SchedulerInterface):
                 self.speculative_tokens + 1,
                 self.max_num_scheduled_tokens,
                 request.max_tokens - request.num_output_tokens,
-                self.max_model_len - start,
+                self.max_model_len - start - 1,
             )
             if width > 1:
                 block = _SpeculativeBlock(start, width)
@@ -1080,7 +1086,6 @@ class LoopScheduler(SchedulerInterface):
         params = request.sampling_params
         return (
             params is not None
-            and params.temperature == 0
             and params.presence_penalty == params.frequency_penalty == 0
             and params.repetition_penalty == 1
             and params.logprobs is None
@@ -1089,6 +1094,7 @@ class LoopScheduler(SchedulerInterface):
             and getattr(params, "thinking_token_budget", None) is None
             and not (
                 params.min_tokens
+                or params.watermarking
                 or params.allowed_token_ids
                 or params.bad_words
                 or params.logit_bias
