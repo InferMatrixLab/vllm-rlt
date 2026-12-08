@@ -14,8 +14,9 @@ import torch
 def scheduler_config_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1 import kv_cache_interface as kvi
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     def make(
         async_scheduling=False,
@@ -84,21 +85,46 @@ def scheduler_config_factory():
             ),
             additional_config=merged_additional,
         )
-        spec = AttentionSpec(
+        spec = kvi.AttentionSpec(
             block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
         )
-        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
-        if sliding_window is not None:
-            window_spec = replace(spec, block_size=sliding_window_block_size or block_size)
-            groups.append(
-                KVCacheGroup.from_layers(
-                    {
-                        "window": SlidingWindowManager.layer_config(
-                            window_spec, sliding_window=sliding_window
-                        )
-                    }
+        if hasattr(kvi, "KVCacheGroup"):
+            groups = [
+                kvi.KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})
+            ]
+            if sliding_window is not None:
+                window_spec = replace(spec, block_size=sliding_window_block_size or block_size)
+                groups.append(
+                    kvi.KVCacheGroup.from_layers(
+                        {
+                            "window": SlidingWindowManager.layer_config(
+                                window_spec, sliding_window=sliding_window
+                            )
+                        }
+                    )
                 )
-            )
+        else:
+            groups = [
+                kvi.KVCacheGroupSpec(
+                    ["test"],
+                    kvi.FullAttentionSpec(
+                        block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
+                    ),
+                )
+            ]
+            if sliding_window is not None:
+                groups.append(
+                    kvi.KVCacheGroupSpec(
+                        ["window"],
+                        kvi.SlidingWindowSpec(
+                            block_size=sliding_window_block_size or block_size,
+                            num_kv_heads=1,
+                            head_size=64,
+                            dtype=torch.float16,
+                            sliding_window=sliding_window,
+                        ),
+                    )
+                )
         return config, KVCacheConfig(num_kv_blocks, [], groups)
 
     return make
@@ -119,6 +145,9 @@ def scheduler_factory(scheduler_config_factory):
         speculate=False,
         pipeline=False,
         prefill_lookahead=False,
+        npu_ouro=False,
+        adaptive_lookahead=False,
+        fuse_ouro_prefill=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
         prefill_window=None,
@@ -159,13 +188,27 @@ def scheduler_factory(scheduler_config_factory):
             sliding_window_block_size=sliding_window_block_size,
             num_loops=num_loops,
         )
-        block_sizes = (group.block_size for group in kv_cache_config.kv_cache_groups)
+        block_sizes = (
+            getattr(
+                group,
+                "block_size",
+                getattr(getattr(group, "kv_cache_spec", None), "block_size", block_size),
+            )
+            for group in kv_cache_config.kv_cache_groups
+        )
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
             "decode_pipeline": pipeline,
             "async_prefill_lookahead": prefill_lookahead,
             "split_prefill_coda": split_prefill_coda,
+            **({"npu_fused_ouro": npu_ouro} if npu_ouro is not None else {}),
+            **(
+                {"async_adaptive_lookahead": adaptive_lookahead}
+                if adaptive_lookahead is not None
+                else {}
+            ),
+            **({"fuse_ouro_prefill": fuse_ouro_prefill} if fuse_ouro_prefill is not None else {}),
             **(runtime_overrides or {}),
         }
         options = replace(
