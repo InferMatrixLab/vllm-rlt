@@ -79,10 +79,13 @@ class LoopSpan:
     chunk_id: int = 0
     explicit_position: bool = False
     block_start: int | None = None
+    fused_loops: int = 1
 
     def __post_init__(self) -> None:
         if self.token_start < 0 or self.token_count < 1 or self.depth < 0:
             raise ValueError("loop span needs a nonnegative start and depth and positive count")
+        if self.fused_loops < 1:
+            raise ValueError("loop span needs a positive fused_loops count")
         if self.coda_remainder < 0 or (self.coda_remainder and (not self.prefill or self.sample)):
             raise ValueError("a CODA remainder requires a nonsampling prefill prefix")
 

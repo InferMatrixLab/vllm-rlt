@@ -21,6 +21,16 @@ def add_runtime_args(parser: ArgumentParser) -> None:
     )
 
 
+def _default_worker_cls() -> str:
+    try:
+        from vllm.platforms import current_platform
+    except ImportError:
+        return "vllm_rlt.worker.gpu_worker.LoopWorker"
+    if getattr(current_platform, "device_type", None) == "npu":
+        return "vllm_rlt.worker.npu_worker.LoopNPUWorker"
+    return "vllm_rlt.worker.gpu_worker.LoopWorker"
+
+
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
     for flag in (*_BOOL_OPTIONS, "speculative-tokens"):
@@ -37,4 +47,4 @@ def apply_runtime_args(args: Namespace) -> None:
             else "vllm_rlt.core.scheduler.LoopScheduler"
         )
     if args.worker_cls == "auto":
-        args.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"
+        args.worker_cls = _default_worker_cls()

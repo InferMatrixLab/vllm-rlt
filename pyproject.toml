@@ -52,6 +52,8 @@ files = [
     "vllm_rlt/worker/input_batch.py",
     "vllm_rlt/worker/loop_execution.py",
     "vllm_rlt/worker/model_runner.py",
+    "vllm_rlt/worker/npu_graph.py",
+    "vllm_rlt/worker/npu_worker.py",
     "vllm_rlt/worker/speculative.py",
     "vllm_rlt/models/inkling2/metadata.py",
     "vllm_rlt/models/inkling2/model_state.py",
