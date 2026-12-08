@@ -6,7 +6,7 @@ The optional native implementation is in
 PyTorch operator, provides a Torch reference and adapts the packed vLLM MLP
 input to its two-tensor interface.
 
-## Use in Ouro
+## Build the standalone operator
 
 From the CUDA-enabled vLLM environment, install with the CUDA toolkit,
 `nvcc`, and the target GPU visible to PyTorch:
@@ -19,12 +19,8 @@ python -m pip install --no-deps --no-build-isolation -e .
 GPU. Verify the built operator with
 `python -c 'from vllm_rlt.ops._extension import load_extension; load_extension()'`.
 
-Ouro selects the RLT activation automatically for unquantized CUDA models
-in FP16, BF16, or FP32 when the native extension is installed. Other
-configurations retain vLLM's activation. The choice is automatic and
-does not require a serving flag. A missing optional module uses the
-upstream activation. An existing native module that fails to import
-still needs its build or dependency issue resolved.
+Ouro serving uses vLLM's packed SiLU-and-multiply activation. The RLT
+operator is available for direct use and kernel benchmarks.
 [Extension loading](../vllm_rlt/ops/_extension.py) ·
 [Ouro recipe](model-recipes.md#ouro-14b)
 

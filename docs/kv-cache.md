@@ -65,9 +65,10 @@ the original decode rather than a single cold prefill.
 
 Ouro evaluates the exit gate on decode. At the selected exit depth, the
 adapter uses that pass's K/V to backfill deeper caches that the token
-skipped. A request using an explicitly shortened fixed decode depth also
-needs the terminal pass's cache in deeper slots. This keeps future tokens
-that run deeper able to read a complete history.
+skipped. This keeps the history available for later tokens that run
+deeper. A fixed request budget uses the same depth for every subsequent
+decode token, so only the caches up to that depth receive the new K/V.
+Prefix caching publishes the full-depth prompt.
 [Ouro adapter](../vllm_rlt/models/ouro.py)
 
 ## Speculative Writes and Release

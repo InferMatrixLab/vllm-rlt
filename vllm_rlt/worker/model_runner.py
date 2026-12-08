@@ -430,7 +430,7 @@ class LoopModelRunner(GPUModelRunner):
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
-                and merge_core
+                and (merge_core or core_samples)
                 and any(span.last_core != spans[0].last_core for span in spans[1:])
             )
             if ordinary_decode:
@@ -524,13 +524,14 @@ class LoopModelRunner(GPUModelRunner):
     ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
+        # Learned-gate decode reads a host receipt and keeps its own batch.
+        separate_prefill = core_samples and any(span.check_exit for span in spans)
         key: ExecutionGroupKey
         for span in spans:
             if compact_core or op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                # The model splits attention by depth, so one forward can hold every request.
-                key = span.depth, False, False
+                key = span.depth, separate_prefill and span.prefill, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
