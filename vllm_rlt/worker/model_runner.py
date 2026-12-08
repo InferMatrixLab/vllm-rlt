@@ -637,6 +637,15 @@ class LoopModelRunner(GPUModelRunner):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        try:
+            from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
+
+            if has_kv_transfer_group():
+                record_hidden = getattr(get_kv_transfer_group(), "record_hidden_states", None)
+                if record_hidden is not None:
+                    record_hidden(hidden_states, input_batch.req_ids)
+        except ImportError:
+            pass
         output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )

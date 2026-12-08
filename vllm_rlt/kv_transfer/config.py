@@ -31,6 +31,7 @@ class PDConfig:
     decode_devices: tuple[int, ...] = (1,)
     device_type: str = "npu"
     backend: str = "HCCL"
+    role: str | None = None
     transfer_chunk_bytes: int = 256 * 1024**2
     max_inflight_bytes: int = 2 * 1024**3
     max_transfer_descriptors: int = 256
@@ -49,6 +50,8 @@ class PDConfig:
             raise ValueError("PD prefill and decode devices must be distinct")
         if self.device_type not in ("cuda", "npu"):
             raise ValueError("PD device_type must be cuda or npu")
+        if self.role not in (None, "prefill", "decode"):
+            raise ValueError("PD role must be prefill, decode, or omitted")
         if not isinstance(self.backend, str) or not self.backend:
             raise ValueError("PD transport backend must be specified")
         object.__setattr__(self, "prefill_devices", prefill)
@@ -92,6 +95,7 @@ class PDConfig:
             "rlt_pd_decode_devices": "decode_devices",
             "rlt_pd_device_type": "device_type",
             "rlt_pd_backend": "backend",
+            "rlt_pd_role": "role",
             "rlt_pd_transfer_chunk_bytes": "transfer_chunk_bytes",
             "rlt_pd_max_inflight_bytes": "max_inflight_bytes",
             "rlt_pd_max_transfer_descriptors": "max_transfer_descriptors",

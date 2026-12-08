@@ -172,6 +172,7 @@ class LoopScheduler(SchedulerInterface):
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
+        self._deferred_connector_frees: dict[str, _RequestState] = {}
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
@@ -1131,6 +1132,11 @@ class LoopScheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        connector_output = getattr(model_runner_output, "kv_connector_output", None)
+        if self.connector is not None and connector_output is not None:
+            self.connector.update_connector_output(connector_output)
+            for request_id in connector_output.finished_sending or ():
+                self._finish_deferred_connector_free(request_id)
         submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
         grouped, self._rejected_outputs_by_client = (
             self._rejected_outputs_by_client,
@@ -1326,10 +1332,26 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         if not request.is_finished() or state.num_in_flight_spans:
             return
+        if request.request_id in self._deferred_connector_frees:
+            return
         if self.connector is not None:
-            self.connector.request_finished(
+            delay_free, _ = self.connector.request_finished(
                 request, self._kv_cache_manager.get_block_ids(request.request_id)[0]
             )
+            if delay_free:
+                self._deferred_connector_frees[request.request_id] = state
+                if state.known_to_worker:
+                    self._req_ids_to_remove_from_worker.add(request.request_id)
+                return
+        self._free_finished_request_state(state)
+
+    def _finish_deferred_connector_free(self, request_id: str) -> None:
+        state = self._deferred_connector_frees.pop(request_id, None)
+        if state is not None:
+            self._free_finished_request_state(state)
+
+    def _free_finished_request_state(self, state: _RequestState) -> None:
+        request = state.request
         self._kv_cache_manager.free(request)
         self._request_states.pop(request.request_id)
         if state.spans:

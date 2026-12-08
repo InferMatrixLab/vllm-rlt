@@ -14,17 +14,6 @@ from itertools import zip_longest
 from typing import Any
 
 
-def _kv_region(key: Any, value: Any) -> dict[str, Any]:
-    element = key.element_size()
-    return {
-        "key_ptr": key.data_ptr(),
-        "value_ptr": value.data_ptr(),
-        "block_bytes": key.stride(0) * element,
-        "layer_bytes": key.stride(1) * element,
-        "token_bytes": key.stride(2) * element,
-    }
-
-
 def kv_segments(info: dict[str, Any], tables: Any, start: int, end: int):
     """Yield byte ranges for ``[start, end)`` across every KV layer and plane."""
 
@@ -226,6 +215,10 @@ class HcclTransport:
         self.receive_plans: dict[tuple[str, int], dict[str, Any]] = {}
         self.receive_started: set[tuple[str, int]] = set()
         self.receives: dict[tuple[str, int], Any] = {}
+        self.ack_sends: deque[Transfer] = deque()
+        self.ack_receives: dict[str, Any] = {}
+        self.start_sends: deque[Transfer] = deque()
+        self.start_receives: dict[str, Any] = {}
         self.send_keys: set[tuple[str, int]] = set()
         self.inflight_bytes = 0
         self.bytes_sent = 0
@@ -284,7 +277,15 @@ class HcclTransport:
 
     @property
     def pending(self) -> list[Any]:
-        return list(self.sends) + list(self.receive_plans.values()) + list(self.receives.values())
+        return (
+            list(self.sends)
+            + list(self.receive_plans.values())
+            + list(self.receives.values())
+            + list(self.ack_sends)
+            + list(self.ack_receives.values())
+            + list(self.start_sends)
+            + list(self.start_receives.values())
+        )
 
     def connect(self, peer: dict[str, Any]) -> None:
         for key in (
@@ -395,7 +396,7 @@ class HcclTransport:
         start: int,
         end: int,
         final: bool,
-    ) -> None:
+    ) -> int:
         if start != 0:
             raise ValueError("HCCL PD does not support prefix-cached imports")
         if any(key[0] == transfer_id for key in (*self.receive_plans, *self.receives)):
@@ -446,6 +447,7 @@ class HcclTransport:
                 "size": size,
                 "submitted": now,
             }
+        return len(chunks)
 
     def start_receive(self, transfer_id: str, sequence: int | None = None) -> None:
         keys = (
@@ -456,6 +458,72 @@ class HcclTransport:
         if not keys or any(key not in self.receive_plans for key in keys):
             raise ValueError("unknown HCCL receive plan")
         self.receive_started.update(keys)
+
+    def arm_receive(self, transfer_id: str, peer: str) -> None:
+        """Arm a control receive so data plans remain unposted until the source starts."""
+
+        if transfer_id in self.start_receives:
+            return
+        peer_info = self.peers[peer]
+        buffer = _torch().empty(1, dtype=_torch().uint8, device=self.cache.device)
+        work = self.dist.irecv(
+            buffer,
+            src=peer_info["rank"],
+            tag=self._tag(transfer_id, -2),
+            group=peer_info["group"],
+        )
+        self.start_receives[transfer_id] = {
+            "peer": peer,
+            "work": work,
+            "future": _work_future(work),
+            "submitted": time.monotonic(),
+        }
+
+    def signal_receive_start(self, transfer_id: str, peer: str) -> None:
+        """Signal the destination immediately before the first data send."""
+
+        peer_info = self.peers[peer]
+        buffer = _torch().ones(1, dtype=_torch().uint8, device=self.cache.device)
+        work = self.dist.isend(
+            buffer,
+            dst=peer_info["rank"],
+            tag=self._tag(transfer_id, -2),
+            group=peer_info["group"],
+        )
+        self.start_sends.append(
+            Transfer((work, buffer, _work_future(work)), transfer_id, -2, 1, time.monotonic())
+        )
+
+    def send_ack(self, transfer_id: str, peer: str) -> None:
+        """Send a pair-ordered receipt after all destination copies are visible."""
+
+        peer_info = self.peers[peer]
+        buffer = _torch().ones(1, dtype=_torch().uint8, device=self.cache.device)
+        work = self.dist.isend(
+            buffer,
+            dst=peer_info["rank"],
+            tag=self._tag(transfer_id, -1),
+            group=peer_info["group"],
+        )
+        self.ack_sends.append(
+            Transfer((work, buffer, _work_future(work)), transfer_id, -1, 1, time.monotonic())
+        )
+
+    def start_ack_receive(self, transfer_id: str, peer: str) -> None:
+        peer_info = self.peers[peer]
+        buffer = _torch().empty(1, dtype=_torch().uint8, device=self.cache.device)
+        work = self.dist.irecv(
+            buffer,
+            src=peer_info["rank"],
+            tag=self._tag(transfer_id, -1),
+            group=peer_info["group"],
+        )
+        self.ack_receives[transfer_id] = {
+            "peer": peer,
+            "work": work,
+            "future": _work_future(work),
+            "submitted": time.monotonic(),
+        }
 
     def submit(
         self,
@@ -541,12 +609,46 @@ class HcclTransport:
             self.send_keys.remove((ticket.transfer_id, ticket.sequence))
             finished.append(ticket)
         self.sends = remaining
+        ack_remaining: deque[Transfer] = deque()
+        for ticket in self.ack_sends:
+            if now - ticket.submitted > self.config.request_timeout:
+                raise TimeoutError("HCCL acknowledgement timed out")
+            if not self._done(ticket):
+                ack_remaining.append(ticket)
+                continue
+            ticket.handle[0].wait()
+        self.ack_sends = ack_remaining
+        start_remaining: deque[Transfer] = deque()
+        for ticket in self.start_sends:
+            if now - ticket.submitted > self.config.request_timeout:
+                raise TimeoutError("HCCL receive-start signal timed out")
+            if not self._done(ticket):
+                start_remaining.append(ticket)
+                continue
+            ticket.handle[0].wait()
+        self.start_sends = start_remaining
         for transfer_id, account in self.transfer_stats.items():
             if account.get("status") == "complete" and any(
                 ticket.transfer_id == transfer_id for ticket in self.sends
             ):
                 account["status"] = "in_flight"
         notifications: list[tuple[str, str, int]] = []
+        for transfer_id, receive in list(self.start_receives.items()):
+            if now - receive["submitted"] > self.config.request_timeout:
+                raise TimeoutError("HCCL receive-start signal timed out")
+            if not _work_done(receive["work"], receive["future"]):
+                continue
+            receive["work"].wait()
+            self.start_receive(transfer_id)
+            del self.start_receives[transfer_id]
+        for transfer_id, receive in list(self.ack_receives.items()):
+            if now - receive["submitted"] > self.config.request_timeout:
+                raise TimeoutError("HCCL acknowledgement timed out")
+            if not _work_done(receive["work"], receive["future"]):
+                continue
+            receive["work"].wait()
+            notifications.append((receive["peer"], transfer_id, -1))
+            del self.ack_receives[transfer_id]
         for key, plan in list(self.receive_plans.items()):
             if key not in self.receive_started:
                 continue
@@ -598,11 +700,22 @@ class HcclTransport:
                 ready_chunks=1,
             )
             del self.receives[key]
+        limit = max(32, int(getattr(self.config, "max_pending_requests", 256)) * 4)
+        if len(self.transfer_stats) > limit:
+            for transfer_id in list(self.transfer_stats):
+                if len(self.transfer_stats) <= limit:
+                    break
+                if not self.busy(transfer_id):
+                    del self.transfer_stats[transfer_id]
         return finished, notifications
 
     def busy(self, transfer_id: str) -> bool:
         return (
             any(ticket.transfer_id == transfer_id for ticket in self.sends)
+            or any(ticket.transfer_id == transfer_id for ticket in getattr(self, "ack_sends", ()))
+            or transfer_id in getattr(self, "ack_receives", {})
+            or any(ticket.transfer_id == transfer_id for ticket in getattr(self, "start_sends", ()))
+            or transfer_id in getattr(self, "start_receives", {})
             or any(item.get("transfer_id") == transfer_id for item in self.receive_plans.values())
             or any(item.get("transfer_id") == transfer_id for item in self.receives.values())
         )
@@ -616,7 +729,15 @@ class HcclTransport:
         self.receive_started = {key for key in self.receive_started if key[0] != transfer_id}
 
     def close(self) -> None:
-        if self.sends or self.receive_plans or self.receives:
+        if (
+            self.sends
+            or self.receive_plans
+            or self.receives
+            or self.ack_sends
+            or self.ack_receives
+            or self.start_sends
+            or self.start_receives
+        ):
             raise RuntimeError("cannot close HCCL transport with in-flight transfers")
         self.peers.clear()
 

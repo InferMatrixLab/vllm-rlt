@@ -74,6 +74,47 @@ def test_ascend_guards_run_before_hccl_creation():
         validate_ascend_pd_model(vllm_config, config)
 
 
+def test_hnd_cache_view_and_hidden_buffer_use_model_geometry():
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+
+    from vllm_rlt.kv_transfer.kv_connector import _CacheView, _hidden_buffer
+
+    tensor = torch.empty((2, 3, 2, 4, 2), dtype=torch.bfloat16)
+    cache = _CacheView({"layer.0": tensor})
+    assert cache.num_blocks == 3
+    assert cache.block_size == 4
+    assert cache.layer_regions[0]["num_heads"] == 2
+    hidden = _hidden_buffer(
+        SimpleNamespace(model_config=SimpleNamespace(hidden_size=16)),
+        {"layer.0": tensor},
+        2,
+    )
+    assert hidden.shape == (2, 16)
+
+
+def test_connector_metadata_drives_worker_transfer_operations():
+    from types import SimpleNamespace
+
+    from vllm_rlt.kv_transfer.kv_connector import AscendHcclConnector
+
+    config = SimpleNamespace(
+        additional_config={"rlt_pd": True, "rlt_pd_device_type": "npu"},
+        model_config=SimpleNamespace(hidden_size=16, model_type="ouro"),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(wavefront_chunked_prefill=False),
+        speculative_config=None,
+    )
+    connector = AscendHcclConnector(config, "scheduler")
+    output = SimpleNamespace(
+        scheduled_new_reqs=[SimpleNamespace(req_id="r", prompt_token_ids=[1, 2], block_ids=([0],))],
+        finished_req_ids=set(),
+    )
+    metadata = connector.build_connector_meta(output)
+    assert metadata.operations[0]["tid"] == "r"
+    assert connector.request_finished(SimpleNamespace(request_id="other"), [0]) == (False, None)
+
+
 def test_partition_preserves_order_and_limits():
     source = [(1000, 100, "npu"), (1100, 100, "npu"), (5000, 50, "npu")]
     target = [(7000, 100, "npu"), (7100, 100, "npu"), (9000, 50, "npu")]
@@ -169,4 +210,29 @@ def test_destination_stays_reserved_until_consumer_release():
     assert transfer.ready
     assert "tid" in connector.transfers
     connector.finish_destination("tid")
+    assert "tid" not in connector.transfers
+
+
+def test_cancelled_source_releases_after_inflight_work_drains():
+    transport = _FakeTransport()
+    transport.inflight = True
+    transport.busy = lambda tid: transport.inflight
+    connector = PDTransferConnector(
+        transport,
+        object(),
+        object(),
+        PDConfig(device_type="cuda", backend="UCX"),
+        role="prefill",
+        max_slots=1,
+    )
+    from vllm_rlt.kv_transfer.connector import TransferGeneration
+
+    transfer = TransferGeneration("tid", "peer", True, connector.free_slots.pop())
+    transfer.committed = False
+    transfer.acknowledged = False
+    connector.transfers["tid"] = transfer
+    connector.cancel("tid")
+    assert "tid" in connector.transfers
+    transport.inflight = False
+    connector.progress()
     assert "tid" not in connector.transfers

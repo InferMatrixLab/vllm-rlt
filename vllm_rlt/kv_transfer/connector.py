@@ -33,6 +33,8 @@ class TransferGeneration:
     cancel_confirmed: bool = False
     compute_done: bool = False
     local_complete: bool = False
+    ack_waiting: bool = False
+    start_signaled: bool = False
     started: float = field(default_factory=time.monotonic)
 
 
@@ -114,7 +116,11 @@ class PDTransferConnector:
         transfer = TransferGeneration(tid, peer, False, slot, target_slot)
         self.transfers[tid] = transfer
         try:
-            self.transport.prepare_receive(tid, peer, target_tables, slot, start, end, final)
+            expected = self.transport.prepare_receive(
+                tid, peer, target_tables, slot, start, end, final
+            )
+            if type(expected) is int and expected > 0:
+                transfer.expected = expected
         except BaseException:
             self._drop(transfer)
             raise
@@ -235,6 +241,14 @@ class PDTransferConnector:
             raise RuntimeError("only a source generation has compute completion")
         transfer.compute_done = True
 
+    def copy_hidden(self, tid: str, hidden_state: Any) -> None:
+        """Copy a completed source hidden state into the owned staging slot."""
+
+        transfer = self._get(tid)
+        if not transfer.outgoing:
+            raise RuntimeError("hidden staging is owned by source generations")
+        self.hidden[transfer.slot].copy_(hidden_state)
+
     def cancel(self, tid: str) -> None:
         transfer = self.transfers.get(tid)
         if transfer is None:
@@ -242,6 +256,7 @@ class PDTransferConnector:
         transfer.cancelled = True
         if transfer.outgoing:
             transfer.chunks.clear()
+            transfer.cancel_confirmed = True
         else:
             self.transport.cancel(tid)
         self._try_release(transfer)
@@ -250,8 +265,6 @@ class PDTransferConnector:
         transfer = self._get(tid)
         if not transfer.cancelled:
             raise RuntimeError("unexpected cancellation acknowledgement")
-        if transfer.outgoing:
-            raise RuntimeError("source cancellation must drain local and remote accesses")
         transfer.cancel_confirmed = True
         self._try_release(transfer)
 
@@ -266,12 +279,16 @@ class PDTransferConnector:
             transfer = self.transfers.get(tid)
             if transfer is None or transfer.cancelled:
                 continue
-            if (
-                transfer.outgoing
-                or peer != transfer.peer
-                or type(sequence) is not int
-                or sequence < 0
-            ):
+            if peer != transfer.peer or type(sequence) is not int:
+                raise RuntimeError("invalid transfer completion")
+            if sequence == -1:
+                if not transfer.outgoing:
+                    raise RuntimeError("invalid incoming acknowledgement")
+                transfer.acknowledged = True
+                continue
+            if transfer.outgoing:
+                raise RuntimeError("invalid outgoing transfer completion")
+            if sequence < 0:
                 raise RuntimeError("invalid transfer completion")
             if transfer.ready:
                 if sequence not in transfer.received:
@@ -291,6 +308,9 @@ class PDTransferConnector:
                 self._submit_one(transfer)
                 if transfer.compute_done and not transfer.chunks and not transfer.committed:
                     transfer.committed = True
+                    if not transfer.ack_waiting and hasattr(self.transport, "start_ack_receive"):
+                        self.transport.start_ack_receive(transfer.tid, transfer.peer)
+                        transfer.ack_waiting = True
                     self.on_event(
                         "commit", tid=transfer.tid, count=transfer.next_sequence, role=self.role
                     )
@@ -304,9 +324,11 @@ class PDTransferConnector:
             if transfer.expected is not None:
                 if any(sequence >= transfer.expected for sequence in transfer.received):
                     raise RuntimeError("unexpected transfer sequence")
-                if len(transfer.received) == transfer.expected:
+                if len(transfer.received) == transfer.expected and not transfer.ready:
                     transfer.ready = True
                     transfer.local_complete = True
+                    if hasattr(self.transport, "send_ack"):
+                        self.transport.send_ack(transfer.tid, transfer.peer)
                     self.on_event("received", tid=transfer.tid, role=self.role)
                     self.on_event("ack", tid=transfer.tid, role=self.role)
         outgoing = [
@@ -335,6 +357,9 @@ class PDTransferConnector:
         event, sequence, local, remote, size = transfer.chunks[0]
         if event is not None and hasattr(event, "query") and not event.query():
             return False
+        if not transfer.start_signaled and hasattr(self.transport, "signal_receive_start"):
+            self.transport.signal_receive_start(transfer.tid, transfer.peer)
+            transfer.start_signaled = True
         if not self.transport.submit(transfer.tid, sequence, transfer.peer, local, remote, size):
             return False
         transfer.chunks.popleft()
@@ -392,6 +417,28 @@ class PDTransferConnector:
         kind = message.get("kind")
         if kind == "connect":
             self.connect(message["peers"])
+        elif kind == "reserve":
+            self.reserve_destination(
+                message["tid"],
+                peer=message["peer"],
+                target_tables=message["tables"],
+                target_slot=message.get("target_slot", 0),
+                start=message.get("start", 0),
+                end=message["end"],
+                final=message.get("final", True),
+            )
+        elif kind == "send":
+            self.queue_source(
+                message["tid"],
+                peer=message["peer"],
+                source_tables=message["source_tables"],
+                target_tables=message["target_tables"],
+                target_slot=message.get("target_slot", 0),
+                start=message.get("start", 0),
+                end=message["end"],
+                source_slot=message.get("source_slot", 0),
+                final=message.get("final", True),
+            )
         elif kind == "start_receive":
             self.start_receive(message["tid"], message.get("sequence"))
         elif kind == "commit":
@@ -402,6 +449,8 @@ class PDTransferConnector:
             self.cancel(message["tid"])
         elif kind == "cancel_safe":
             self.cancel_safe(message["tid"])
+        elif kind == "finish":
+            self.finish_destination(message["tid"])
         else:
             return False
         return True
