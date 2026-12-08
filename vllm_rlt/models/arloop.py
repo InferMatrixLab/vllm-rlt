@@ -442,16 +442,17 @@ class LoopARLoopForCausalLM(nn.Module):
         )
         self._closes_block = closes_block
         self._write_slots = write_slots
-        self.register_buffer("slot_masks", slot_masks, persistent=False)
+        self.register_buffer("slot_masks", slot_masks.to(torch.uint8), persistent=False)
 
+        max_pos = max(
+            config.max_position_embeddings,
+            int(getattr(vllm_config.model_config, "max_model_len", 0) or 0),
+        )
         inv_freq = 1.0 / (
             config.rope_theta
             ** (torch.arange(0, config.head_dim, 2, dtype=torch.float32) / config.head_dim)
         )
-        positions = (
-            torch.arange(config.max_position_embeddings, dtype=torch.float32)
-            / config.rope_condense_ratio
-        )
+        positions = torch.arange(max_pos, dtype=torch.float32) / config.rope_condense_ratio
         freqs = torch.outer(positions, inv_freq)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
         self.register_buffer("cos_cache", freqs.cos(), persistent=False)
@@ -472,11 +473,8 @@ class LoopARLoopForCausalLM(nn.Module):
         return slots, ve
 
     def _rotary_cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if positions.numel() > 0 and int(positions.max()) < self.cos_cache.shape[0]:
-            pos = positions.long()
-            return self.cos_cache[pos].unsqueeze(1), self.sin_cache[pos].unsqueeze(1)
-        angles = (positions.float().unsqueeze(-1) / self.config.rope_condense_ratio) * self.inv_freq
-        return angles.cos().unsqueeze(1), angles.sin().unsqueeze(1)
+        # Avoid CPU-GPU sync (e.g. positions.max().item()) on the hot forward path.
+        return self.cos_cache[positions].unsqueeze(1), self.sin_cache[positions].unsqueeze(1)
 
     def _run_pass(
         self,

@@ -44,7 +44,9 @@ def attnres_route_torch(
         return slots.new_empty((0, width))
 
     with torch.autocast(device_type=slots.device.type, enabled=False):
-        mask = slot_mask.unsqueeze(0) if slot_mask.ndim == 1 else slot_mask
+        mask = slot_mask.bool()
+        if mask.ndim == 1:
+            mask = mask.unsqueeze(0)
         stacked = torch.where(mask.unsqueeze(-1), slots.float(), 0.0)
         qw = queries.float() * norm_weights.float()
         if qw.ndim == 1:
@@ -175,7 +177,8 @@ def attnres_route_triton(
     slots = slots.contiguous()
     q_table = query_table.contiguous()
     w_table = norm_table.contiguous()
-    m_table = mask_table.to(dtype=torch.uint8).contiguous()
+    m_table = mask_table if mask_table.dtype == torch.uint8 else mask_table.to(dtype=torch.uint8)
+    m_table = m_table.contiguous()
     out = torch.empty((num_tokens, width), device=slots.device, dtype=slots.dtype)
     has_onorm = output_norm_weight is not None
     ow = output_norm_weight.contiguous() if output_norm_weight is not None else out
