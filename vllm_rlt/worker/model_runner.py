@@ -317,6 +317,9 @@ class LoopModelRunner(GPUModelRunner):
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
         self._update_loop_requests(scheduler_output)
+        if scheduler_output.handoffs and not scheduler_output.handoffs[0].store:
+            if not self._exchange_handoffs(scheduler_output):
+                return None
         op = scheduler_output.op
         if op is None:
             return self._submit_forward(scheduler_output, *args, **kwargs)
@@ -474,6 +477,11 @@ class LoopModelRunner(GPUModelRunner):
             elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
+        if scheduler_output.handoffs and scheduler_output.handoffs[0].store:
+            if not self._exchange_handoffs(scheduler_output):
+                self.execute_model_state = None
+                return None
+
         if op is not LoopOp.CODA or manual_coda:
             req_ids = list(scheduler_output.num_scheduled_tokens)
             self._pending_loop_output = LoopModelRunnerOutput(
@@ -484,6 +492,16 @@ class LoopModelRunner(GPUModelRunner):
                 logprobs_by_request=logprobs,
             )
         return None
+
+    def _exchange_handoffs(self, output):
+        from vllm_rlt.worker.pd import exchange_batch
+
+        if exchange_batch(self, output.handoffs):
+            return True
+        self._pending_loop_output = LoopModelRunnerOutput(
+            req_ids=[], sampled_token_ids=[], handoff_failed=True
+        )
+        return False
 
     def _update_loop_requests(self, scheduler_output: LoopSchedulerOutput) -> None:
         if (
