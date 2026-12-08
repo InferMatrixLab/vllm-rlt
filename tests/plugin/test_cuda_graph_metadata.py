@@ -76,6 +76,7 @@ def test_graph_input_staging_copies_only_live_stack_blocks():
     entry = object.__new__(_GraphEntry)
     entry.stack_input_blocks = 2
     entry.borrowed_positions = False
+    entry.positions_index = 3
     entry.inputs = torch.full((4, 2), -1), torch.zeros(1), None
 
     entry.stage_inputs((torch.arange(8).reshape(4, 2), torch.ones(1), None))

@@ -17,10 +17,10 @@ from vllm_rlt.models.inkling2.compact_core import (
 )
 from vllm_rlt.models.inkling2.metadata import SconvGraphMetadata, use_attention_metadata
 from vllm_rlt.models.inkling2.state import pack_core_inputs
-from vllm_rlt.worker.cuda_graph import CoreGraphCapture
+from vllm_rlt.worker.cuda_graph import CoreGraphCapture, LoopGraphCapture
 
 
-class InklingGraphCapture:
+class InklingGraphCapture(LoopGraphCapture):
     """Supply model-specific buffers for one capture pass."""
 
     def __init__(self, runner, model, prefill_pipeline, packed_cache):

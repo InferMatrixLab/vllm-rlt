@@ -685,7 +685,10 @@ class LoopInputBuilder:
     ) -> bool:
         return (
             not runner._decode_pipeline
-            and not getattr(runner.model, "rlt_core_samples", False)
+            and (
+                not getattr(runner.model, "rlt_core_samples", False)
+                or getattr(runner.model, "rlt_core_fast_path", False)
+            )
             and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None

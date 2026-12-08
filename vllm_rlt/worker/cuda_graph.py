@@ -47,18 +47,29 @@ class CoreGraphCapture:
     packed_replay: PackedCoreReplay | None = None
 
 
-class LoopGraphCapture(Protocol):
+class _LiveGraphMetadata:
+    @staticmethod
+    def stage(metadata: dict[str, Any]) -> dict[str, Any]:
+        return metadata
+
+
+class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
 
-    def persistent_metadata_storage(self) -> set[int]: ...
+    def persistent_metadata_storage(self) -> set[int]:
+        return set()
 
     def piecewise_metadata(
         self, metadata: dict[str, Any], max_reqs: int, persistent_storage: set[int]
-    ) -> GraphMetadata: ...
+    ) -> GraphMetadata:
+        # Dense attention re-enters Python at each breakable graph attention call.
+        return _LiveGraphMetadata()
 
-    def core_graph(self, tokens: int) -> CoreGraphCapture | None: ...
+    def core_graph(self, tokens: int) -> CoreGraphCapture | None:
+        return None
 
-    def supports_verify(self, requests: int, query_len: int) -> bool: ...
+    def supports_verify(self, requests: int, query_len: int) -> bool:
+        return False
 
 
 @triton.jit
@@ -222,8 +233,10 @@ class _GraphEntry:
         padding,
         persistent_inputs,
         shared_stack=None,
+        positions_index=_POSITIONS_INPUT,
     ):
-        positions = inputs[_POSITIONS_INPUT]
+        self.positions_index = positions_index
+        positions = inputs[positions_index]
         self.borrowed_positions = persistent_inputs is not None and same_tensor_view(
             positions, persistent_inputs.positions[: positions.numel()]
         )
@@ -236,7 +249,7 @@ class _GraphEntry:
             shared_stack if shared_stack is not None else inputs[0].clone(),
             *(
                 tensor
-                if tensor is None or (i == _POSITIONS_INPUT and self.borrowed_positions)
+                if tensor is None or (i == positions_index and self.borrowed_positions)
                 else tensor.clone()
                 for i, tensor in enumerate(inputs[1:], 1)
             ),
@@ -258,7 +271,7 @@ class _GraphEntry:
         return tuple(
             (index, buffer)
             for index, buffer in enumerate(self.inputs[1:], 1)
-            if buffer is not None and (index != _POSITIONS_INPUT or not self.borrowed_positions)
+            if buffer is not None and (index != self.positions_index or not self.borrowed_positions)
         )
 
     def stage_inputs(self, inputs):
@@ -288,7 +301,7 @@ class _GraphEntry:
     def matches_borrowed_inputs(self, inputs, padding):
         return (
             not self.borrowed_positions
-            or _matches_view(inputs[_POSITIONS_INPUT], self.positions_view)
+            or _matches_view(inputs[self.positions_index], self.positions_view)
         ) and (not self.borrowed_padding or _matches_view(padding, self.padding_view))
 
 
@@ -310,11 +323,11 @@ class _PreparedGraphCache:
                 return entry
         return None
 
-    def remember(self, key, entry, inputs, padding):
+    def remember(self, key, entry, inputs, padding, positions_index):
         # Keep addresses and geometry. Retaining source tensors here would pin activations.
         views = tuple(
             entry.positions_view
-            if index == _POSITIONS_INPUT and entry.borrowed_positions
+            if index == positions_index and entry.borrowed_positions
             else _view_signature(tensor)
             for index, tensor in enumerate(inputs)
         )
@@ -386,7 +399,7 @@ class LoopCudaGraphManager:
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
         # Each CORE graph serves both continuing and terminal rows.
-        graphs_per_size = depth + 2
+        graphs_per_size = depth + layout.has_prelude + layout.has_coda
         self.warming_up = True
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
@@ -397,7 +410,7 @@ class LoopCudaGraphManager:
             )
             for tokens in reversed(self.decode_sizes):
                 before = len(self.entries)
-                self._warm_shape(runner, capture, tokens, tokens, False, (depth,))
+                self._warm_shape(runner, capture, layout, tokens, tokens, False, (depth,))
                 if full_decode:
                     captured = len(self.entries) - before
                     if captured == graphs_per_size:
@@ -411,7 +424,7 @@ class LoopCudaGraphManager:
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, capture, requests, tokens, True, (depth,))
+                self._warm_shape(runner, capture, layout, requests, tokens, True, (depth,))
                 captured = sum(
                     key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens for key in self.entries
                 )
@@ -436,6 +449,7 @@ class LoopCudaGraphManager:
                         self._warm_shape(
                             runner,
                             capture,
+                            layout,
                             size,
                             size * self.verify_query_len,
                             False,
@@ -555,7 +569,16 @@ class LoopCudaGraphManager:
         finally:
             context.cudagraph_runtime_mode, context.batch_descriptor = previous
 
-    def _warm_shape(self, runner, capture: LoopGraphCapture, requests, tokens, prefill, targets):
+    def _warm_shape(
+        self,
+        runner,
+        capture: LoopGraphCapture,
+        layout: LoopLayout,
+        requests,
+        tokens,
+        prefill,
+        targets,
+    ):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
         query_len, extra = divmod(tokens, requests)
@@ -606,16 +629,16 @@ class LoopCudaGraphManager:
                     coda_tail_moe = tail_moe
                     states = {}
                     plan = (
-                        [(LoopOp.PRELUDE, 0)]
+                        ([(LoopOp.PRELUDE, 0)] if layout.has_prelude else [])
                         + [(LoopOp.CORE, depth) for depth in range(num_loops)]
-                        + [(LoopOp.CODA, 0)]
+                        + ([(LoopOp.CODA, 0)] if layout.has_coda else [])
                     )
                     for op, depth in plan:
                         spans = tuple(
                             replace(
                                 row,
                                 depth=depth,
-                                last_core=op is LoopOp.CORE and depth == num_loops - 1,
+                                last_core=op is LoopOp.CORE and depth + 1 == num_loops,
                             )
                             for row in rows
                         )
@@ -676,7 +699,9 @@ class LoopCudaGraphManager:
             _tensor_layout(padding) if padding is not None else None,
         )
 
-    def _new_entry(self, mode, function, inputs, padding, tokens, stack_input_blocks):
+    def _new_entry(
+        self, mode, function, inputs, padding, tokens, stack_input_blocks, positions_index
+    ):
         assert self._capture_metadata is not None
         stack_layout = _tensor_layout(inputs[0])
         stack = self._capture_stacks.get(stack_layout)
@@ -692,11 +717,22 @@ class LoopCudaGraphManager:
             padding=padding,
             persistent_inputs=self._capture_inputs,
             shared_stack=stack,
+            positions_index=positions_index,
         )
         entry.batch_descriptor = BatchDescriptor(num_tokens=tokens)
         return entry
 
-    def run(self, variant, step, function, *inputs, mode, stack_input_blocks, stack_output_blocks):
+    def run(
+        self,
+        variant,
+        step,
+        function,
+        *inputs,
+        mode,
+        stack_input_blocks,
+        stack_output_blocks,
+        positions_index=_POSITIONS_INPUT,
+    ):
         context = get_forward_context()
         metadata = context.attn_metadata
         prepared = step.prepared_batch
@@ -725,7 +761,9 @@ class LoopCudaGraphManager:
                 if not self.warming_up:
                     return function(*inputs)
                 is_new = True
-                entry = self._new_entry(mode, function, inputs, padding, tokens, stack_input_blocks)
+                entry = self._new_entry(
+                    mode, function, inputs, padding, tokens, stack_input_blocks, positions_index
+                )
             if not entry.matches_borrowed_inputs(inputs, padding):
                 return function(*inputs)
         # Even a cached entry can share metadata buffers with an intervening forward.
@@ -734,7 +772,7 @@ class LoopCudaGraphManager:
         if staged_metadata is None:
             return function(*inputs)
         if cache_miss and cache is not None:
-            cache.remember(variant_key, entry, inputs, padding)
+            cache.remember(variant_key, entry, inputs, padding, positions_index)
         entry.stage_inputs(inputs)
         previous = context.cudagraph_runtime_mode, context.batch_descriptor
         if padding is not None and not entry.borrowed_padding:
