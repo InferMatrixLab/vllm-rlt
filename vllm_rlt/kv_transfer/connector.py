@@ -353,8 +353,10 @@ class PDTransferConnector:
             return
         if self.transport.busy(transfer.tid):
             return
-        if transfer.outgoing and (
-            transfer.chunks or not transfer.committed or not transfer.acknowledged
+        if (
+            transfer.outgoing
+            and not transfer.cancelled
+            and (transfer.chunks or not transfer.committed or not transfer.acknowledged)
         ):
             return
         if transfer.tid not in self.transfers:

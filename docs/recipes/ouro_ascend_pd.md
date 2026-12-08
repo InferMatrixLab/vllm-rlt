@@ -8,7 +8,7 @@ layout, use ranks 0 and 1 for Prefill and ranks 2 and 3 for Decode. Configure
 The KV connector configuration is
 
 ```json
-{"kv_connector":"HcclConnector","kv_role":"kv_both","kv_connector_module_path":"vllm_rlt.kv_transfer.kv_connector"}
+{"kv_connector":"HcclConnector","kv_role":"kv_both","kv_connector_module_path":"vllm_rlt.kv_transfer.hccl_connector"}
 ```
 
 Run the benchmark entry point with `--help` for launcher-specific process

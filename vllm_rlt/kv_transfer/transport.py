@@ -50,7 +50,16 @@ def kv_segments(info: dict[str, Any], tables: Any, start: int, end: int):
                     for layer_region in layer_regions:
                         for base in (layer_region["key_ptr"], layer_region["value_ptr"]):
                             address = base + block * layer_region["block_bytes"]
-                            if lo == 0 and hi == page:
+                            if layer_region.get("layout") == "HND":
+                                for head in range(layer_region["num_heads"]):
+                                    yield (
+                                        address
+                                        + head * layer_region["head_bytes"]
+                                        + lo * layer_region["token_bytes"],
+                                        (hi - lo) * layer_region["token_bytes"],
+                                        info["device"],
+                                    )
+                            elif lo == 0 and hi == page:
                                 yield address, layer_region["block_bytes"], info["device"]
                             else:
                                 yield (
@@ -297,8 +306,20 @@ class HcclTransport:
         if local_layers is not None and (
             len(local_layers) != len(peer_layers)
             or any(
-                (local["block_bytes"], local["token_bytes"])
-                != (remote["block_bytes"], remote["token_bytes"])
+                (
+                    local["block_bytes"],
+                    local["head_bytes"],
+                    local["token_bytes"],
+                    local.get("num_heads"),
+                    local.get("layout"),
+                )
+                != (
+                    remote["block_bytes"],
+                    remote["head_bytes"],
+                    remote["token_bytes"],
+                    remote.get("num_heads"),
+                    remote.get("layout"),
+                )
                 for local, remote in zip(local_layers, peer_layers, strict=True)
             )
         ):
@@ -465,7 +486,11 @@ class HcclTransport:
         )
         self.sends.append(
             Transfer(
-                (work, buffer, work.get_future()), transfer_id, sequence, size, time.monotonic()
+                (work, buffer, _work_future(work)),
+                transfer_id,
+                sequence,
+                size,
+                time.monotonic(),
             )
         )
         self.send_keys.add((transfer_id, sequence))
@@ -482,7 +507,13 @@ class HcclTransport:
     @staticmethod
     def _done(ticket: Any) -> bool:
         future = ticket.handle[2]
-        return bool(future.done()) if future is not None else bool(ticket.handle[0].is_completed())
+        if future is not None:
+            return bool(future.done())
+        work = ticket.handle[0]
+        try:
+            return bool(work.is_completed())
+        except (AttributeError, NotImplementedError):
+            return False
 
     def poll(self):
         now = time.monotonic()
@@ -528,7 +559,7 @@ class HcclTransport:
                 tag=self._tag(plan["transfer_id"], plan["sequence"]),
                 group=plan["group"],
             )
-            future = work.get_future()
+            future = _work_future(work)
             self.receives[key] = {
                 **plan,
                 "work": work,
@@ -542,8 +573,7 @@ class HcclTransport:
             if now - receive["submitted"] > self.config.request_timeout:
                 _account(self.transfer_stats, receive["transfer_id"], status="timeout")
                 raise TimeoutError("HCCL receive timed out; device memory must be quarantined")
-            future = receive["future"]
-            if future is not None and not future.done():
+            if not _work_done(receive["work"], receive["future"]):
                 continue
             receive["work"].wait()
             if not receive["copied"]:
@@ -588,14 +618,31 @@ class HcclTransport:
     def close(self) -> None:
         if self.sends or self.receive_plans or self.receives:
             raise RuntimeError("cannot close HCCL transport with in-flight transfers")
-        for peer in self.peers.values():
-            del peer
+        self.peers.clear()
 
 
 def _torch():
     import torch
 
     return torch
+
+
+def _work_future(work: Any) -> Any | None:
+    """Return a completion future when torch_npu exposes one."""
+
+    try:
+        return work.get_future()
+    except (AttributeError, NotImplementedError, RuntimeError):
+        return None
+
+
+def _work_done(work: Any, future: Any | None) -> bool:
+    if future is not None:
+        return bool(future.done())
+    try:
+        return bool(work.is_completed())
+    except (AttributeError, NotImplementedError):
+        return False
 
 
 def _record_event(device: Any):

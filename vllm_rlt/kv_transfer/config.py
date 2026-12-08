@@ -134,9 +134,19 @@ def validate_ascend_pd_model(vllm_config: object, config: PDConfig) -> None:
         raise ValueError("Ascend HCCL PD requires full prefill without chunking")
     if getattr(vllm_config, "speculative_config", None) is not None:
         raise ValueError("Ascend HCCL PD does not support speculative decoding")
-    model_type = getattr(model, "model_type", "")
+    text_config = getattr(model, "hf_text_config", None)
+    hf_config = getattr(model, "hf_config", None)
+    model_type = (
+        getattr(model, "model_type", None)
+        or getattr(text_config, "model_type", None)
+        or getattr(hf_config, "model_type", "")
+    )
     if "huginn" in str(model_type).lower() or getattr(model, "requires_boundary_kv", False):
         raise ValueError("Ascend HCCL PD does not support Huginn or boundary KV")
-    attention_backend = getattr(vllm_config, "attention_backend", None)
-    if attention_backend is not None and str(attention_backend).lower() != "ascend_eager":
+    attention_config = getattr(vllm_config, "attention_config", None)
+    attention_backend = getattr(attention_config, "backend", None) or getattr(
+        vllm_config, "attention_backend", None
+    )
+    backend_name = getattr(attention_backend, "value", attention_backend)
+    if backend_name is not None and str(backend_name).lower() != "ascend_eager":
         raise ValueError("Ascend HCCL PD requires attention_backend=ascend_eager")
