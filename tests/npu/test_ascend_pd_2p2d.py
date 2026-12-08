@@ -22,6 +22,9 @@ def test_hccl_2p2d_pair_warmup_and_handshake():
 
     import torch.distributed as dist
 
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    torch.npu.set_device(local_rank)
+
     from vllm_rlt.kv_transfer.config import PDConfig
     from vllm_rlt.kv_transfer.transport import HcclTransport
 
