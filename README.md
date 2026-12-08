@@ -2,6 +2,15 @@
   <img src="docs/assets/vllm-rlt-logo.png" alt="vLLM-RLT" width="640">
 </h1>
 
+## All development has moved to [`vllm-rlt-plugin2`](https://github.com/InferMatrixLab/vllm-rlt/tree/vllm-rlt-plugin2)
+
+> [!IMPORTANT]
+> **Use `vllm-rlt-plugin2` for all new work and pull requests.**
+> The branch brings vLLM-RLT's loop-level scheduling into vLLM as a plugin.
+> It uses vLLM's serving stack and KV cache allocator to serve recurrent language
+> models. Its scheduler can batch requests at different loop depths when they are
+> ready to run the same block of layers.
+
 <p align="center">
   <a href="https://arxiv.org/abs/2608.09444"><img src="https://img.shields.io/badge/arXiv-2608.09444-b31b1b?style=flat-square&amp;logo=arxiv&amp;logoColor=white" alt="Paper: arXiv 2608.09444"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-2563eb?style=flat-square" alt="License: Apache 2.0"></a>
