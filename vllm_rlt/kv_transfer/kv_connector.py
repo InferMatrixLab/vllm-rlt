@@ -399,6 +399,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
         )
         self._pd.copy_hidden(tid, self._pending_hidden.pop(tid))
         self._queued_sources.add(tid)
+        self._pd.progress()
 
     def get_kv_connector_stats(self) -> dict[str, Any] | None:
         return None if self._pd is None else self._pd.transport.transfer_stats
