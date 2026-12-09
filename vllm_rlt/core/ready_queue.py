@@ -6,6 +6,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from vllm.v1.request import RequestStatus
+
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.state import _RequestState, _SpanProgress
 
@@ -150,8 +152,20 @@ class ReadyQueueView:
                 + (scheduler.layout.num_loops - 1)
             )
             block_cutoff = scheduler._num_dispatches - block_age
-        # Insertion order breaks exact FCFS ties. Aging never reorders a queue.
-        for item in sorted(ready, key=ReadyWork.request_sort_key):
+        fcfs_entries = scheduler._core_fcfs and all(item.progress is None for item in ready)
+        if scheduler._core_fcfs:
+            # Native FCFS services running requests before
+            # admitting waiters, including a running request's next prefill chunk.
+            ready = sorted(
+                ready,
+                key=lambda item: (
+                    item.state.request.status != RequestStatus.RUNNING,
+                    item.request_sort_key(),
+                ),
+            )
+        else:
+            ready = sorted(ready, key=ReadyWork.request_sort_key)
+        for item in ready:
             work = item.progress
             known_exit = False
             if item.op is LoopOp.CORE:
@@ -176,9 +190,15 @@ class ReadyQueueView:
                 queue = self.prelude
             queue.add(item, known_exit)
             cutoff = base_cutoff if item.prefill else block_cutoff
-            if item.ready_since_dispatch <= cutoff and (
-                self._overdue is None
-                or item.ready_since_dispatch < self._overdue.ready_since_dispatch
+            # Ouro FCFS ages only work already admitted to KV.
+            if (
+                not fcfs_entries
+                and (not scheduler._core_fcfs or item.state.request.status == RequestStatus.RUNNING)
+                and item.ready_since_dispatch <= cutoff
+                and (
+                    self._overdue is None
+                    or item.ready_since_dispatch < self._overdue.ready_since_dispatch
+                )
             ):
                 self._overdue = item
 

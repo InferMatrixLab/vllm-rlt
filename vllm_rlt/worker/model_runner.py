@@ -459,6 +459,11 @@ class LoopModelRunner(GPUModelRunner):
                         sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
+                if core_samples and len(groups) == 1 and not step.exit_depths:
+                    # The scheduler already knows the planned depths and can
+                    # read the native receipt without merging sampling rows.
+                    self._pending_loop_output = sample_result
+                    return None
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )

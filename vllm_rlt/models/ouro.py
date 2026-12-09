@@ -92,6 +92,7 @@ class _OuroState:
 class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
+    rlt_core_fast_path = True
 
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config

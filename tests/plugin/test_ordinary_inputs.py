@@ -7,7 +7,90 @@ import torch
 
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin._scheduler_helpers import complete, request
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+
+
+@pytest.fixture
+def core_sampling_runner():
+    pytest.importorskip("vllm")
+
+    runner = _make_runner()
+    runner.model = SimpleNamespace(
+        rlt_loop_ops=True, rlt_core_samples=True, rlt_core_fast_path=True
+    )
+    runner._pending_loop_output = None
+    runner._loop_states, runner._draft_states = {}, {}
+    runner._loop_cudagraph_manager = None
+    runner._prefill_pipeline = runner._trace_steps = False
+    return runner
+
+
+@pytest.mark.parametrize("cache_inputs", [True, False], ids=["cached", "uncached"])
+def test_core_sampling_forwards_native_receipt(monkeypatch, core_sampling_runner, cache_inputs):
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.core.output import LoopSchedulerOutput
+
+    runner = core_sampling_runner
+    runner.model.rlt_core_fast_path = cache_inputs
+    monkeypatch.setattr(runner, "_execute_loop_group", lambda *args: None)
+    receipt = MagicMock(spec=AsyncModelRunnerOutput)
+    receipt.get_output.return_value = ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[41]])
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", lambda self, grammar: receipt)
+    plan = LoopSchedulerOutput.for_step(
+        LoopOp.CORE, [LoopSpan("a", 7, 1, 0, last_core=True, sample=True)]
+    )
+
+    runner.execute_model(plan)
+
+    assert runner.sample_tokens(None) is receipt
+    receipt.get_output.assert_not_called()
+
+
+@pytest.mark.parametrize("learned_exit", [False, True], ids=["multiple-groups", "early-exit"])
+def test_core_sampling_collects_group_receipts(monkeypatch, core_sampling_runner, learned_exit):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    def execute_group(step, *args):
+        if learned_exit:
+            step.exit_depths["a"] = 0
+
+    def sample_tokens(self, grammar):
+        step = loop_execution.get()
+        assert step is not None
+        req_ids = [span.request_id for span in reversed(step.spans)]
+        tokens = {"a": [41], "b": [42]}
+        return ModelRunnerOutput(
+            req_ids=req_ids, sampled_token_ids=[tokens[req_id] for req_id in req_ids]
+        )
+
+    runner = core_sampling_runner
+    monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample_tokens)
+    spans = [
+        LoopSpan(
+            "a",
+            7,
+            1,
+            0,
+            last_core=not learned_exit,
+            sample=not learned_exit,
+            exit_threshold=0.5 if learned_exit else None,
+        ),
+        LoopSpan("b", 7, 1, 0 if learned_exit else 1, last_core=True, sample=True),
+    ]
+    runner.execute_model(LoopSchedulerOutput.for_step(LoopOp.CORE, spans))
+
+    output = runner.sample_tokens(None)
+    assert isinstance(output, LoopModelRunnerOutput)
+    assert output.req_ids == ["a", "b"]
+    assert output.sampled_token_ids == [[41], [42]]
+    assert output.exit_depths == (0 if learned_exit else None, None)
 
 
 @pytest.fixture
@@ -59,6 +142,7 @@ def _ordinary_state(slots=(3, 1), counts=(1, 1), *, prefill=False, req_ids=("a",
         num_tokens=sum(counts),
         idx_mapping_np=np.asarray(slots, dtype=np.intp),
         num_scheduled_tokens=np.asarray(counts, dtype=np.int32),
+        num_draft_tokens_np=None,
         prefill_len_np=np.ones(len(slots), dtype=np.int32),
         num_computed_prefill_tokens_np=np.ones(len(slots), dtype=np.int32),
         is_prefilling_np=np.full(len(slots), prefill),
@@ -217,6 +301,7 @@ def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(
     wide = SimpleNamespace(num_tokens=8, num_reqs=4)
 
     first = builder.prepare(output, _ordinary_state(), narrow)
+    deeper = builder.prepare(output, _ordinary_state(slots=(1, 3)), narrow, decode_depth=2)
     requests.num_computed_tokens_np[:] += 5
     reused = builder.prepare(output, _ordinary_state(req_ids=("new-a", "new-b")), wide)
     reordered = builder.prepare(output, _ordinary_state(slots=(1, 3)), narrow)
@@ -226,6 +311,7 @@ def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(
     assert reused.num_computed_tokens_np.tolist() == [18, 16]
     assert reused.query_start_loc_np.tolist() == [0, 1, 2, 2, 2]
     assert reused.query_start_loc_np.dtype == np.int32
+    assert deeper.idx_mapping.tolist() == [1, 3]
     assert reordered.idx_mapping.data_ptr() != first.idx_mapping.data_ptr()
     assert reordered.idx_mapping.tolist() == [1, 3]
     # Read the first launch's arguments only after replay and replacement.
@@ -233,7 +319,7 @@ def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(
     assert launches[0][1].tolist() == [0, 1, 2, 2, 2]
     assert launches[0][0].dtype == launches[0][1].dtype == torch.int64
     assert launches[0][2].tolist() == [10, 11, 12, 13]
-    assert launches[1][2].tolist() == [15, 16, 17, 18]
+    assert launches[2][2].tolist() == [15, 16, 17, 18]
     assert first.idx_mapping.tolist() == [3, 1]
     assert first.query_start_loc_np.tolist() == [0, 1, 2]
 
