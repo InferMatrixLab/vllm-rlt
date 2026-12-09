@@ -18,8 +18,10 @@ from vllm_rlt.models.looped_qwen_layers import (
     HCPreFoldedCrossPassMixer,
     HCPreFoldedWorkspaceEntry,
     SlicedLoRALinear,
+    _clamp_slot,
     fold_lora_pair,
     resolve_looped_qwen_config,
+    zero_loop_modules,
 )
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -100,8 +102,6 @@ def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path, monkeypatch: py
 def test_resolve_qwen4_t_max_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
     monkeypatch.delenv("VLLM_LOOPED_T_MAX", raising=False)
-
-    from vllm_rlt.models.looped_qwen_layers import _clamp_slot
 
     # 1. Outer metadata T_max takes precedence over inner loop_config T_max/t_max.
     ckpt_outer = tmp_path / "outer.safetensors"
@@ -801,8 +801,6 @@ def test_absent_mixer_step_is_identity():
 
 
 def test_mixer_slot_commits_atomically_and_resets():
-    from vllm_rlt.models.looped_qwen_layers import zero_loop_modules
-
     mixer = HCPreFoldedCrossPassMixer(4, 2, 2)
     hc_hidden = 8
     tensors = {

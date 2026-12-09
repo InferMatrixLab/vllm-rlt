@@ -66,8 +66,8 @@ class LoopLayout:
                     or getattr(text, "architectures", None)
                     or ()
                 )
-                if (isinstance(arch, str) and arch in _LOOPED_QWEN4_ARCHS) or any(
-                    isinstance(item, str) and item in _LOOPED_QWEN4_ARCHS for item in archs
+                if arch in _LOOPED_QWEN4_ARCHS or any(
+                    item in _LOOPED_QWEN4_ARCHS for item in archs
                 ):
                     looped = {}
             if looped is not None:
