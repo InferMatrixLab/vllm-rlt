@@ -828,19 +828,22 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         bo: torch.Tensor | None = None
         inj: torch.Tensor | None = None
         for i in range(ce - cs):
-            if bo is not None:
-                x = pass_layers[i - 1].mlp_hyper_connection.combine(x, bo, inj)
-            x = pass_mixers[i](x, m_prev)
+            if pass_mixers[i].has_mixer_slot:
+                if bo is not None:
+                    x = pass_layers[i - 1].mlp_hyper_connection.combine(x, bo, inj)
+                    bo = None
+                    inj = None
+                x = pass_mixers[i](x, m_prev)
             x, bo, inj = pass_layers[i](
                 hidden_states=x,
-                prev_block_output=None,
-                prev_injection=None,
+                prev_block_output=bo,
+                prev_injection=inj,
                 positions=positions,
                 input_ids=None,
                 query_start_loc=None,
                 ngram_context=None,
             )
-        if bo is not None:
+        if bo is not None and ce > cs:
             x = pass_layers[-1].mlp_hyper_connection.combine(x, bo, inj)
 
         max_slot = self.loop_cfg.effective_max_slot()

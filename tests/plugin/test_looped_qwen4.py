@@ -792,10 +792,69 @@ def test_required_hc_checkpoint_keys():
 def test_absent_mixer_step_is_identity():
     # Released checkpoints only carry mixers for loop_config.mixer_layers.
     mixer = HCPreFoldedCrossPassMixer(4, 2, 2)
+    assert mixer.has_mixer_slot is False
     staged = mixer.stage_from_ckpt({}, step_idx=0, p_idx=0, rem_idx=1, per_pass=True)
     mixer.commit_staged(staged, dev=torch.device("cpu"))
+    assert mixer.has_mixer_slot is False
     x, m_prev = torch.randn(3, 8), torch.randn(3, 8)
     torch.testing.assert_close(mixer(x, m_prev), x)
+
+
+def test_mixer_slot_commits_atomically_and_resets():
+    from vllm_rlt.models.looped_qwen_layers import zero_loop_modules
+
+    mixer = HCPreFoldedCrossPassMixer(4, 2, 2)
+    hc_hidden = 8
+    tensors = {
+        "core_steps.0.mixer.norm.weight": torch.ones(hc_hidden),
+        "core_steps.0.mixer.mix_a": torch.zeros(2, hc_hidden),
+        "core_steps.0.mixer.mix_b": torch.zeros(hc_hidden, 2),
+        "core_steps.0.mixer.gamma": torch.ones(hc_hidden),
+        "core_steps.0.mixer.delta_kappa": torch.zeros(hc_hidden),
+    }
+    staged = mixer.stage_from_ckpt(tensors, step_idx=0, p_idx=0, rem_idx=1, per_pass=False)
+    assert mixer.has_mixer_slot is False
+    mixer.commit_staged(staged, dev=torch.device("cpu"))
+    assert mixer.has_mixer_slot is True
+    zero_loop_modules([], [[mixer]], [], [])
+    assert mixer.has_mixer_slot is False
+
+
+def test_sparse_mixer_preserves_fused_hc_until_active_slot(make_model, tmp_path):
+    ckpt = tmp_path / "sparse_mixer.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    tensors = st_torch.load_file(ckpt)
+    for key in [k for k in tensors if k.startswith("core_steps.0.mixer.")]:
+        tensors.pop(key)
+    st_torch.save_file(tensors, ckpt)
+
+    lm = make_model(ckpt_path=str(ckpt), num_passes=3)
+    lm.model.load_loop_adapters()
+    assert lm.model.cross_pass_mixers[0][0].has_mixer_slot is False
+    assert lm.model.cross_pass_mixers[0][1].has_mixer_slot is True
+
+    seen_prev_bo: dict[int, bool] = {}
+    for idx, layer in enumerate(lm.model.loop_pass_layers[0]):
+        orig_fwd = layer.forward
+
+        def _wrap(orig=orig_fwd, layer_i=idx, **kw):
+            seen_prev_bo[layer_i] = kw.get("prev_block_output") is not None
+            return orig(**kw)
+
+        layer.forward = _wrap  # type: ignore[method-assign]
+
+    lm.model.cross_pass_mixers[0][1].has_mixer_slot = False
+    ids = torch.tensor([1, 4, 2])
+    positions = torch.tensor([0, 1, 2])
+    with torch.no_grad():
+        lm(ids, positions)
+    assert seen_prev_bo == {0: False, 1: True}
+
+    seen_prev_bo.clear()
+    lm.model.cross_pass_mixers[0][1].has_mixer_slot = True
+    with torch.no_grad():
+        lm(ids, positions)
+    assert seen_prev_bo == {0: False, 1: False}
 
 
 @pytest.mark.parametrize("control_t1", [False, True])

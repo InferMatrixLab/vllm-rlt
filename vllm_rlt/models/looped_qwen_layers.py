@@ -530,6 +530,8 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         self.register_buffer("g_eff", torch.zeros(hc_hidden, dtype=torch.float32))
         self.register_buffer("dk_eff", torch.zeros(hc_hidden, dtype=torch.float32))
         self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
+        self.has_mixer_slot = False
+        self._pending_mixer_slot = False
 
     @torch.no_grad()
     def stage_from_ckpt(
@@ -544,36 +546,44 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         delta_rms_match: bool = False,
     ) -> dict[str, torch.Tensor]:
         pfx = f"core_steps.{step_idx}.mixer."
-        if f"{pfx}gamma" not in tensors:
+        has_slot = f"{pfx}gamma" in tensors
+        if not has_slot:
             # Mixers are sparse (loop_config.mixer_layers); an absent step is identity.
             staged = {k: torch.zeros_like(v) for k, v in self.named_buffers() if "." not in k}
             staged["norm.weight"] = torch.ones_like(self.norm.weight)
             staged["rms_flag"] = torch.tensor([1.0 if delta_rms_match else 0.0])
-            return _validate_staged_shapes(self, staged)
-        g = tensors[f"{pfx}gamma"].float().clone()
-        dk = tensors[f"{pfx}delta_kappa"].float().clone()
-        if per_pass:
-            ns = tensors[f"{pfx}gamma_pass"].shape[0]
-            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
-            g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
-            dk = (
-                dk
-                + tensors[f"{pfx}dkappa_pass"][pi].float()
-                + tensors[f"{pfx}dkappa_rem"][ri].float()
-            )
-        staged = {
-            "norm.weight": tensors[f"{pfx}norm.weight"].float(),
-            "mix_a_t": tensors[f"{pfx}mix_a"].float().t().contiguous(),
-            "mix_b_t": tensors[f"{pfx}mix_b"].float().t().contiguous(),
-            "g_eff": torch.tanh(g) if delta_rms_match else g,
-            "dk_eff": torch.tanh(dk) if delta_rms_match else dk,
-            "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
-        }
-        return _validate_staged_shapes(self, staged)
+        else:
+            g = tensors[f"{pfx}gamma"].float().clone()
+            dk = tensors[f"{pfx}delta_kappa"].float().clone()
+            if per_pass:
+                ns = tensors[f"{pfx}gamma_pass"].shape[0]
+                pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
+                g = (
+                    g
+                    + tensors[f"{pfx}gamma_pass"][pi].float()
+                    + tensors[f"{pfx}gamma_rem"][ri].float()
+                )
+                dk = (
+                    dk
+                    + tensors[f"{pfx}dkappa_pass"][pi].float()
+                    + tensors[f"{pfx}dkappa_rem"][ri].float()
+                )
+            staged = {
+                "norm.weight": tensors[f"{pfx}norm.weight"].float(),
+                "mix_a_t": tensors[f"{pfx}mix_a"].float().t().contiguous(),
+                "mix_b_t": tensors[f"{pfx}mix_b"].float().t().contiguous(),
+                "g_eff": torch.tanh(g) if delta_rms_match else g,
+                "dk_eff": torch.tanh(dk) if delta_rms_match else dk,
+                "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
+            }
+        validated = _validate_staged_shapes(self, staged)
+        self._pending_mixer_slot = has_slot
+        return validated
 
     @torch.no_grad()
     def commit_staged(self, staged: dict[str, torch.Tensor], *, dev: torch.device) -> None:
         _commit_staged_buffers(self, staged, dev=dev)
+        self.has_mixer_slot = self._pending_mixer_slot
 
     def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
@@ -906,6 +916,8 @@ def zero_loop_modules(
             for attr in ("g_eff", "dk_eff", "rms_flag"):
                 if hasattr(mx, attr):
                     getattr(mx, attr).zero_()
+            if isinstance(mx, HCPreFoldedCrossPassMixer):
+                mx.has_mixer_slot = False
     for layer_seq in (*loop_pass_layers, coda_layers):
         for lyr in layer_seq:
             for mod in lyr.modules():
