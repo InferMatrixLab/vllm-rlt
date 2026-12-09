@@ -186,10 +186,10 @@ class AscendHcclConnector(KVConnectorBase_V1):
         )
 
     def _on_event(self, kind: str, **fields: Any) -> None:
-        if kind == "released" and fields.get("role") == "prefill":
-            self._finished_sends.add(fields["tid"])
-        elif kind == "released" and fields.get("role") == "decode":
+        if kind == "received":
             self._finished_receives.add(fields["tid"])
+        elif kind == "released" and fields.get("role") == "prefill":
+            self._finished_sends.add(fields["tid"])
         if kind == "released":
             tid = fields["tid"]
             self._applied_operations.discard(tid)
@@ -278,23 +278,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
     def wait_for_save(self) -> None:
         if self._pd is not None and self._pd.role == "prefill":
             for tid, operation in self._source_operations.items():
-                if tid in self._queued_sources:
-                    continue
-                self._pd.queue_source(
-                    tid,
-                    peer=operation["peer"],
-                    source_tables=operation["tables"],
-                    target_tables=operation["tables"],
-                    target_slot=int(operation.get("target_slot", 0)),
-                    start=0,
-                    end=int(operation["end"]),
-                    final=True,
-                )
-                hidden_state = self._pending_hidden.pop(tid, None)
-                if hidden_state is None:
-                    raise RuntimeError(f"missing hidden state for PD transfer {tid!r}")
-                self._pd.copy_hidden(tid, hidden_state)
-                self._queued_sources.add(tid)
+                self._queue_source_if_ready(tid, operation)
         if self._pd is not None:
             self._pd.progress()
 
@@ -395,6 +379,26 @@ class AscendHcclConnector(KVConnectorBase_V1):
         for row, request_id in enumerate(request_ids):
             if request_id in self._source_operations:
                 self._pending_hidden[request_id] = hidden_states[row]
+                self._queue_source_if_ready(request_id, self._source_operations[request_id])
+
+    def _queue_source_if_ready(self, tid: str, operation: dict[str, Any]) -> None:
+        if self._pd is None or self._pd.role != "prefill" or tid in self._queued_sources:
+            return
+        hidden_state = self._pending_hidden.get(tid)
+        if hidden_state is None:
+            return
+        self._pd.queue_source(
+            tid,
+            peer=operation["peer"],
+            source_tables=operation["tables"],
+            target_tables=operation["tables"],
+            target_slot=int(operation.get("target_slot", 0)),
+            start=0,
+            end=int(operation["end"]),
+            final=True,
+        )
+        self._pd.copy_hidden(tid, self._pending_hidden.pop(tid))
+        self._queued_sources.add(tid)
 
     def get_kv_connector_stats(self) -> dict[str, Any] | None:
         return None if self._pd is None else self._pd.transport.transfer_stats

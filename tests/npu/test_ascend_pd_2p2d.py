@@ -27,7 +27,15 @@ def test_hccl_2p2d_pair_transfer():
     torch.npu.set_device(local_rank)
     from vllm_rlt.kv_transfer.config import PDConfig
     from vllm_rlt.kv_transfer.connector import PDTransferConnector
+
+    pytest.importorskip("vllm")
+    from vllm_rlt.kv_transfer.kv_connector import _CacheView
     from vllm_rlt.kv_transfer.transport import HcclTransport
+
+    raw_cache = torch.empty((2, 3, 2, 4, 2), dtype=torch.bfloat16, device="npu")
+    cache_view = _CacheView({"layer.0": raw_cache}, layout="HND")
+    assert cache_view.block_size == 4
+    assert cache_view.layer_regions[0]["num_heads"] == 2
 
     dist.init_process_group("hccl")
     try:
