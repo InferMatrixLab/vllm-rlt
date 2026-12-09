@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import sys
 from dataclasses import replace
+from enum import IntEnum, auto
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import safetensors.torch as st_torch
@@ -140,11 +143,54 @@ def test_resolve_qwen4_t_max_precedence(tmp_path: Path, monkeypatch: pytest.Monk
     assert cfg_env.effective_max_slot() == 2
 
 
-def test_real_vllm_qwen4_exp_registration_and_class_hierarchy():
+def _stub_missing_torchvision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub torchvision when CPU CI omits it so text-only Qwen4Exp imports succeed."""
+    if importlib.util.find_spec("torchvision") is not None:
+        return
+
+    class _InterpolationMode(IntEnum):
+        NEAREST = auto()
+        LANCZOS = auto()
+        BILINEAR = auto()
+        BICUBIC = auto()
+        BOX = auto()
+        HAMMING = auto()
+        NEAREST_EXACT = auto()
+
+    def _stub_mod(name: str, *, is_pkg: bool = False) -> ModuleType:
+        mod = ModuleType(name)
+        mod.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=is_pkg)
+        if is_pkg:
+            mod.__path__ = []
+        return mod
+
+    tv = _stub_mod("torchvision", is_pkg=True)
+    tv.__dict__["__version__"] = "0.0.0"
+    tv_io = _stub_mod("torchvision.io")
+    tv_t = _stub_mod("torchvision.transforms", is_pkg=True)
+    tv_tf = _stub_mod("torchvision.transforms.functional")
+    tv_v2 = _stub_mod("torchvision.transforms.v2", is_pkg=True)
+    tv_v2_f = _stub_mod("torchvision.transforms.v2.functional")
+
+    tv_t.InterpolationMode = _InterpolationMode  # type: ignore[attr-defined]
+    tv_tf.pil_to_tensor = lambda *a, **k: None  # type: ignore[attr-defined]
+    tv_v2.InterpolationMode = _InterpolationMode  # type: ignore[attr-defined]
+    tv_v2.functional = tv_v2_f  # type: ignore[attr-defined]
+    tv_t.functional = tv_tf  # type: ignore[attr-defined]
+    tv_t.v2 = tv_v2  # type: ignore[attr-defined]
+    tv.io = tv_io  # type: ignore[attr-defined]
+    tv.transforms = tv_t  # type: ignore[attr-defined]
+
+    for mod in (tv, tv_io, tv_t, tv_tf, tv_v2, tv_v2_f):
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+def test_real_vllm_qwen4_exp_registration_and_class_hierarchy(monkeypatch: pytest.MonkeyPatch):
     pytest.importorskip(
         "vllm",
         reason="vllm is not installed locally; run in the vllm==0.35.0rc0 CPU test environment",
     )
+    _stub_missing_torchvision(monkeypatch)
     sys.modules.pop("vllm_rlt.models.looped_qwen4", None)
     sys.modules.pop("vllm_rlt.compat.request_patch", None)
     from vllm.model_executor.models import ModelRegistry
@@ -322,6 +368,7 @@ def test_real_vllm_qwen4_engram_and_cache_config_contract(arch):
 @pytest.fixture
 def make_model(monkeypatch):
     pytest.importorskip("vllm", reason="requires the vllm==0.35.0rc0 CPU environment")
+    _stub_missing_torchvision(monkeypatch)
     sys.modules.pop("vllm_rlt.models.looped_qwen4", None)
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
