@@ -134,13 +134,14 @@ def _load_ckpt_metadata_raw(ckpt_path: str | None) -> dict[str, Any]:
     return dict(data) if isinstance(data, Mapping) else {}
 
 
+def _extract_loop_config(meta: Mapping[str, Any]) -> dict[str, Any]:
+    loop_cfg = meta.get("loop_config", meta)
+    return dict(loop_cfg) if isinstance(loop_cfg, Mapping) else {}
+
+
 def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
     """Load the sibling `.json` metadata file next to an adapter checkpoint."""
-    data = _load_ckpt_metadata_raw(ckpt_path)
-    if not data:
-        return {}
-    loop_cfg = data.get("loop_config", data)
-    return dict(loop_cfg) if isinstance(loop_cfg, Mapping) else {}
+    return _extract_loop_config(_load_ckpt_metadata_raw(ckpt_path))
 
 
 def resolve_looped_qwen_config(
@@ -164,8 +165,7 @@ def resolve_looped_qwen_config(
     ckpt_path = resolve_adapter_checkpoint(str(raw_ckpt)) if raw_ckpt else None
 
     meta = _load_ckpt_metadata_raw(ckpt_path)
-    loop_cfg = meta.get("loop_config", meta)
-    merged = dict(loop_cfg) if isinstance(loop_cfg, Mapping) else {}
+    merged = _extract_loop_config(meta)
     merged.update({k: v for k, v in raw.items() if k != "ckpt_path"})
 
     control_t1 = _parse_bool_env("VLLM_LOOPED_CONTROL_T1", bool(merged.get("control_t1", False)))
@@ -193,11 +193,10 @@ def resolve_looped_qwen_config(
         os.environ.get("VLLM_LOOPED_CD_REF", "").strip() or str(merged.get("loop_cd_ref", "prev"))
     ).lower()
 
-    raw_tmax = meta.get("T_max")
-    if raw_tmax is None:
-        raw_tmax = merged.get("T_max")
-    if raw_tmax is None:
-        raw_tmax = merged.get("t_max")
+    raw_tmax = next(
+        (v for v in (meta.get("T_max"), merged.get("T_max"), merged.get("t_max")) if v is not None),
+        None,
+    )
     t_max = _parse_optional_int_env(
         "VLLM_LOOPED_T_MAX", int(raw_tmax) if raw_tmax is not None else None
     )
@@ -293,7 +292,7 @@ def outlier_guarded_loopcd_hidden(
     outlier_rms_thresh: float = 0.0,
     thinking: bool | torch.Tensor = True,
     eps: float = _MATCH_EPS,
-) -> tuple[torch.Tensor, dict[str, Any]]:
+) -> torch.Tensor:
     """Apply LoopCD-Hidden extrapolation with optional outlier masking and thinking gate."""
     if m_prev.shape != m_ref.shape:
         raise ValueError(
@@ -308,12 +307,12 @@ def outlier_guarded_loopcd_hidden(
         if not math.isfinite(float(omega)):
             raise ValueError(f"omega must be finite, got {omega!r}")
         if float(omega) == 0.0:
-            return m_prev, {"applied": False, "outlier_count": 0}
+            return m_prev
         omega_f = float(omega)
         omega_nonzero = None
 
     if isinstance(thinking, bool) and not thinking:
-        return m_prev, {"applied": False, "outlier_count": 0}
+        return m_prev
 
     mf = m_prev.float()
     rf = m_ref.float()
@@ -351,7 +350,7 @@ def outlier_guarded_loopcd_hidden(
     h_out = h_cd.to(m_prev.dtype)
     if omega_nonzero is not None:
         h_out = torch.where(omega_nonzero, h_out, m_prev)
-    return h_out, {"applied": True, "outlier_count": None}
+    return h_out
 
 
 def rms_per_stream(x: torch.Tensor, hc_count: int, eps: float = _MATCH_EPS) -> torch.Tensor:
@@ -369,9 +368,14 @@ def rms_match_per_stream(
     d = src.shape[-1] // hc_count
     sg = src.float().reshape(*src.shape[:-1], hc_count, d)
     rg = ref.float().reshape(*ref.shape[:-1], hc_count, d)
-    s_rms = torch.sqrt(torch.mean(sg * sg, dim=-1, keepdim=True) + eps)
-    r_rms = torch.sqrt(torch.mean(rg * rg, dim=-1, keepdim=True) + eps)
-    return (sg * (r_rms / s_rms)).reshape(src.shape)
+    return rms_match_fp32(sg, rg, eps=eps).reshape(src.shape)
+
+
+def _blend_rms_matched_delta(
+    delta: torch.Tensor, ref: torch.Tensor, hc_count: int, rms_flag: torch.Tensor
+) -> torch.Tensor:
+    delta_matched = rms_match_per_stream(delta, ref, hc_count, eps=_MATCH_EPS)
+    return delta + rms_flag * (delta_matched - delta)
 
 
 class GroupedStandardRMSNorm(nn.Module):
@@ -503,8 +507,7 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
         s_hat = ns * rms_per_stream(af, self.hc_count, eps=_MATCH_EPS)
         cat = torch.cat([ns, na], dim=-1)
         delta = (cat @ self.entry_a_t) @ self.entry_b_t
-        delta_matched = rms_match_per_stream(delta, af, self.hc_count, eps=_MATCH_EPS)
-        delta_eff = delta + self.rms_flag * (delta_matched - delta)
+        delta_eff = _blend_rms_matched_delta(delta, af, self.hc_count, self.rms_flag)
         out = af + self.gs_eff * (s_hat - af) + self.gm_eff * delta_eff
         return out.to(orig_dtype)
 
@@ -590,8 +593,7 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         u = self.norm(m_prev.float())
         delta = (u @ self.mix_a_t) @ self.mix_b_t
         xf = x.float()
-        delta_matched = rms_match_per_stream(delta, xf, self.hc_count, eps=_MATCH_EPS)
-        delta_eff = delta + self.rms_flag * (delta_matched - delta)
+        delta_eff = _blend_rms_matched_delta(delta, xf, self.hc_count, self.rms_flag)
         out = xf + self.dk_eff * xf + self.g_eff * delta_eff
         return out.to(orig_dtype)
 
@@ -712,6 +714,7 @@ class SlicedLoRALinear(nn.Module):
             self.register_buffer(f"b_t_{idx}", b_eff_t.contiguous())
 
         self._n_slices = len(self._ranges)
+        self._range_to_idx = {rng: idx for idx, rng in enumerate(self._ranges)}
         self._total_rank = r_cursor
         self._has_fused = False
 
@@ -786,16 +789,15 @@ class SlicedLoRALinear(nn.Module):
     ) -> None:
         if not allow_partial and len(slices) != self._n_slices:
             raise ValueError(f"Slice count mismatch: {len(slices)} != {self._n_slices}")
-        range_to_idx = {rng: idx for idx, rng in enumerate(self._ranges)}
         seen: set[tuple[int, int]] = set()
         for start, end, a_t, b_eff_t in slices:
             rng = (int(start), int(end))
             if rng in seen:
                 raise ValueError(f"Duplicate slice range {rng} in update_slices_")
             seen.add(rng)
-            if rng not in range_to_idx:
+            if rng not in self._range_to_idx:
                 raise ValueError(f"Slice range {rng} not in pre-allocated topology {self._ranges}")
-            idx = range_to_idx[rng]
+            idx = self._range_to_idx[rng]
             buf_a = getattr(self, f"a_t_{idx}")
             buf_b = getattr(self, f"b_t_{idx}")
             if tuple(buf_a.shape) != tuple(a_t.shape) or tuple(buf_b.shape) != tuple(b_eff_t.shape):
@@ -813,11 +815,10 @@ class SlicedLoRALinear(nn.Module):
         allow_partial: bool = False,
     ) -> None:
         self.validate_slices(slices, allow_partial=allow_partial)
-        range_to_idx = {rng: idx for idx, rng in enumerate(self._ranges)}
         if allow_partial:
             self.zero_slices_()
         for start, end, a_t, b_eff_t in slices:
-            idx = range_to_idx[(int(start), int(end))]
+            idx = self._range_to_idx[(int(start), int(end))]
             buf_a = getattr(self, f"a_t_{idx}")
             buf_b = getattr(self, f"b_t_{idx}")
             buf_a.copy_(a_t.to(device=buf_a.device, dtype=buf_a.dtype))
@@ -826,34 +827,27 @@ class SlicedLoRALinear(nn.Module):
 
     def forward(self, x: torch.Tensor):
         res = self.base(x)
-        if isinstance(res, tuple):
-            out, bias = res
-            is_tuple = True
-        else:
-            out, bias = res, None
-            is_tuple = False
-
+        out, bias = res if isinstance(res, tuple) else (res, None)
         if self._n_slices == 0 or self._total_rank == 0 or out.numel() == 0:
-            return (out, bias) if is_tuple else out
+            return res
 
         if not self.fp32_eval and self._has_fused and out.shape[-1] == self._fused_b_t.shape[1]:
             x2d = x.reshape(-1, x.shape[-1])
             low_rank = torch.mm(x2d, self._fused_a_t.to(x2d.dtype))
             delta = torch.mm(low_rank, self._fused_b_t.to(x2d.dtype)).reshape_as(out)
             out = out + delta
-            return (out, bias) if is_tuple else out
-
-        out = out.clone()
-        for idx in range(self._n_slices):
-            start, end = self._ranges[idx]
-            a_t = getattr(self, f"a_t_{idx}")
-            b_t = getattr(self, f"b_t_{idx}")
-            if self.fp32_eval:
-                delta = ((x.float() @ a_t.float()) @ b_t.float()).to(out.dtype)
-            else:
-                delta = (x @ a_t.to(x.dtype)) @ b_t.to(x.dtype)
-            out[..., start:end] = out[..., start:end] + delta
-        return (out, bias) if is_tuple else out
+        else:
+            out = out.clone()
+            for idx in range(self._n_slices):
+                start, end = self._ranges[idx]
+                a_t = getattr(self, f"a_t_{idx}")
+                b_t = getattr(self, f"b_t_{idx}")
+                if self.fp32_eval:
+                    delta = ((x.float() @ a_t.float()) @ b_t.float()).to(out.dtype)
+                else:
+                    delta = (x @ a_t.to(x.dtype)) @ b_t.to(x.dtype)
+                out[..., start:end] = out[..., start:end] + delta
+        return (out, bias) if isinstance(res, tuple) else out
 
 
 def fold_lora_pair(
@@ -895,8 +889,8 @@ def fold_lora_pair(
 
 @torch.no_grad()
 def zero_loop_modules(
-    workspace_entries: Sequence[nn.Module],
-    cross_pass_mixers: Sequence[Sequence[nn.Module]],
+    workspace_entries: Sequence[HCPreFoldedWorkspaceEntry],
+    cross_pass_mixers: Sequence[Sequence[HCPreFoldedCrossPassMixer]],
     loop_pass_layers: Sequence[Sequence[nn.Module]],
     coda_layers: Sequence[nn.Module],
     *,
@@ -904,20 +898,19 @@ def zero_loop_modules(
 ) -> None:
     """Zero all pre-allocated adapter buffers in-place without mutating module topology."""
     for we in workspace_entries:
-        for attr in ("gs_eff", "gm_eff", "rms_flag"):
-            if hasattr(we, attr):
-                getattr(we, attr).zero_()
+        we.gs_eff.zero_()
+        we.gm_eff.zero_()
+        we.rms_flag.zero_()
     for gm in residual_gates:
         gate = getattr(gm, "gate", None)
         if isinstance(gate, torch.Tensor):
             gate.zero_()
     for pass_mixers in cross_pass_mixers:
         for mx in pass_mixers:
-            for attr in ("g_eff", "dk_eff", "rms_flag"):
-                if hasattr(mx, attr):
-                    getattr(mx, attr).zero_()
-            if isinstance(mx, HCPreFoldedCrossPassMixer):
-                mx.has_mixer_slot = False
+            mx.g_eff.zero_()
+            mx.dk_eff.zero_()
+            mx.rms_flag.zero_()
+            mx.has_mixer_slot = False
     for layer_seq in (*loop_pass_layers, coda_layers):
         for lyr in layer_seq:
             for mod in lyr.modules():
