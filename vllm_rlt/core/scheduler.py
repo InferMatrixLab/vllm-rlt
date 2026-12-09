@@ -28,6 +28,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm_rlt.config import (
     LoopRuntimeConfig,
     coalesce_adaptive_batches,
+    supports_packed_cross_depth_decode,
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
@@ -100,6 +101,9 @@ class LoopScheduler(SchedulerInterface):
             cast(Mapping[str, object], vllm_config.additional_config)
         )
         self._coalesce_adaptive_batches = coalesce_adaptive_batches(vllm_config, kv_cache_config)
+        self._packed_cross_depth_decode = supports_packed_cross_depth_decode(
+            vllm_config, kv_cache_config
+        )
         self._schedule_ops = policy_order(options)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
@@ -372,7 +376,11 @@ class LoopScheduler(SchedulerInterface):
                 builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
-                if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
+                if op not in (
+                    ScheduleOp.AGING_SUBMIT,
+                    ScheduleOp.PRELUDE_SUBMIT,
+                    ScheduleOp.CORE_BEST_EFFORT,
+                ):
                     break
 
         return self._retry_blocked_entries(failed.values())

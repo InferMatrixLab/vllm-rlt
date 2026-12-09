@@ -152,3 +152,8 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
         and config.lora_config is None
         and config.speculative_config is None
     )
+
+
+def supports_packed_cross_depth_decode(config, kv_cache_config=None) -> bool:
+    """Return whether single-token decodes across depths can execute in one packed pass."""
+    return coalesce_adaptive_batches(config, kv_cache_config)

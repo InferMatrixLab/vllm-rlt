@@ -1,0 +1,416 @@
+"""Packed cross-depth decode execution and CUDA graph capture for Ouro."""
+
+from dataclasses import dataclass
+from functools import partial
+
+import numpy as np
+import torch
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
+from vllm.utils.torch_utils import async_tensor_h2d
+
+from vllm_rlt.config import kv_cache_dtype_supports_packed_ouro
+from vllm_rlt.worker.cuda_graph import LoopGraphCapture
+from vllm_rlt.worker.kv_cache_view import _PagedView, backfill_kv_pages, route_kv_pages
+
+
+@dataclass(slots=True)
+class _OuroState:
+    hidden_states: torch.Tensor | None
+    survival_probability: torch.Tensor | None = None
+    slot: int | None = None
+
+
+class _MetaRing:
+    """Event-retired pinned host ring for async packed-decode metadata H2D copies."""
+
+    def __init__(self, rows: int, device: torch.device, ring_slots: int = 8) -> None:
+        pin = device.type == "cuda"
+        self.capacity = rows
+        self.device = device
+        self.no_exit_thresholds = torch.full((rows,), 2.0, dtype=torch.float32, device=device)
+        self._meta_cpu = torch.empty((ring_slots, 3 * rows), dtype=torch.long, pin_memory=pin)
+        self._meta_np: np.ndarray = self._meta_cpu.numpy()
+        self._meta_gpu = torch.empty((3 * rows,), dtype=torch.long, device=device)
+        self._thresh_cpu = torch.empty((ring_slots, rows), dtype=torch.float32, pin_memory=pin)
+        self._thresh_np: np.ndarray = self._thresh_cpu.numpy()
+        self._thresh_gpu = torch.empty((rows,), dtype=torch.float32, device=device)
+        self._events = [torch.cuda.Event() if pin else None for _ in range(ring_slots)]
+        self._index = 0
+
+    def copy(self, slot_ids, spans, padded: int, pad_slot: int, needs_exit_check: bool):
+        num_reqs = len(spans)
+        ring = self._index
+        self._index = (ring + 1) % len(self._events)
+        event = self._events[ring]
+        if event is not None:
+            event.synchronize()
+        meta_np = self._meta_np[ring, : 3 * padded].reshape(3, padded)
+        meta_np[0, :num_reqs] = slot_ids
+        meta_np[0, num_reqs:] = pad_slot
+        meta_np[1, :num_reqs] = [span.depth for span in spans]
+        meta_np[1, num_reqs:] = 0
+        meta_np[2, :num_reqs] = [span.min_loops for span in spans] if needs_exit_check else 1
+        meta_np[2, num_reqs:] = 1
+        meta_gpu = self._meta_gpu[: 3 * padded]
+        meta_gpu.copy_(self._meta_cpu[ring, : 3 * padded], non_blocking=True)
+        if needs_exit_check:
+            thresh_np = self._thresh_np[ring, :padded]
+            thresh_np[:num_reqs] = [
+                span.exit_threshold if (span.check_exit and not span.last_core) else 2.0
+                for span in spans
+            ]
+            thresh_np[num_reqs:] = 2.0
+            thresholds = self._thresh_gpu[:padded]
+            thresholds.copy_(self._thresh_cpu[ring, :padded], non_blocking=True)
+        else:
+            thresholds = self.no_exit_thresholds[:padded]
+        if event is not None:
+            event.record()
+        return meta_gpu.view(3, padded), thresholds
+
+
+class _OuroGraphCapture(LoopGraphCapture):
+    def __init__(self, runner, model, packed: bool):
+        # TritonAttentionMetadataBuilder owns persistent scratch buffers; avoid
+        # copying them during replay metadata staging.
+        storage = set()
+        for group_list in getattr(runner, "attn_groups", ()) or ():
+            for group in group_list:
+                builders = getattr(group, "metadata_builders", None) or ()
+                if (
+                    not builders
+                    and (single := getattr(group, "metadata_builder", None)) is not None
+                ):
+                    builders = (single,)
+                for builder in builders:
+                    for attr in ("softmax_segm_output", "softmax_segm_max", "softmax_segm_expsum"):
+                        tensor = getattr(builder, attr, None)
+                        if isinstance(tensor, torch.Tensor):
+                            storage.add(tensor.untyped_storage().data_ptr())
+        self._persistent_storage = storage
+        if packed:
+            layers, layer_ptrs = model.packed_decode.build_layers()
+            if layers and _has_single_shared_attn_group(
+                layers, getattr(runner, "attn_groups", None)
+            ):
+                self.full_packed_decode = partial(model.packed_decode.warm, layers, layer_ptrs)
+
+    def persistent_metadata_storage(self) -> set[int]:
+        return self._persistent_storage
+
+
+def _has_single_shared_attn_group(layers, attn_groups) -> bool:
+    if attn_groups is None:
+        return True
+    flat = [group for group_list in attn_groups for group in group_list]
+    if len(flat) != 1:
+        return False
+    names = getattr(flat[0], "layer_names", None)
+    return names is None or all(n in names for _, layer_names in layers for n in layer_names)
+
+
+def _shared_triton_slot_mapping(layers, metadata):
+    if not isinstance(metadata, dict) or not layers:
+        return None
+    first = metadata.get(layers[0][1][0])
+    if first is None or type(first).__name__ != "TritonAttentionMetadata":
+        return None
+    base_slots = getattr(first, "slot_mapping", None)
+    if base_slots is None or any(
+        metadata.get(n) is not first for _, names in layers for n in names
+    ):
+        return None
+    return base_slots
+
+
+class OuroPackedDecode:
+    """Owns persistent MRv2 slot buffers and packed cross-depth decode execution."""
+
+    def __init__(self, model, max_num_reqs: int) -> None:
+        self._owner = model
+        self._max_num_reqs = max_num_reqs
+        self._layers_cache: (
+            tuple[int, tuple[tuple[_PagedView, tuple[str, ...]], ...], torch.Tensor | None] | None
+        ) = None
+        self._slot_hidden: torch.Tensor | None = None
+        self._slot_survival: torch.Tensor | None = None
+        self._ring: _MetaRing | None = None
+
+    def slot_hidden_row(self, slot: int) -> torch.Tensor:
+        assert self._slot_hidden is not None
+        return self._slot_hidden[slot : slot + 1]
+
+    def slot_survival(self, slot: int) -> torch.Tensor:
+        assert self._slot_survival is not None
+        return self._slot_survival[slot]
+
+    def _ensure_buffers(self, device: torch.device, dtype: torch.dtype, min_rows: int) -> None:
+        rows = self._max_num_reqs + 1
+        if (
+            self._slot_hidden is None
+            or self._slot_hidden.device != device
+            or self._slot_hidden.dtype != dtype
+        ):
+            self._slot_hidden = torch.zeros(
+                (rows, self._owner.config.hidden_size), dtype=dtype, device=device
+            )
+        if self._slot_survival is None or self._slot_survival.device != device:
+            self._slot_survival = torch.ones((rows,), dtype=torch.float32, device=device)
+        ring_rows = max(rows, min_rows)
+        if self._ring is None or self._ring.device != device or self._ring.capacity < ring_rows:
+            self._ring = _MetaRing(ring_rows, device)
+
+    def ready(self, attn_groups=None) -> bool:
+        layers = self._get_layers()[0]
+        return bool(layers) and _has_single_shared_attn_group(layers, attn_groups)
+
+    def _get_layers(self):
+        layers = getattr(self._owner.model, "layers", None)
+        if not layers:
+            return (), None
+        first_cache = getattr(
+            getattr(getattr(layers[0], "self_attn", None), "attn", None), "kv_cache", None
+        )
+        if not isinstance(first_cache, torch.Tensor) or not first_cache.numel():
+            return (), None
+        ptr = first_cache.untyped_storage().data_ptr()
+        if self._layers_cache is not None and self._layers_cache[0] == ptr:
+            return self._layers_cache[1], self._layers_cache[2]
+        packed, layer_ptrs = self.build_layers()
+        self._layers_cache = (ptr, packed, layer_ptrs)
+        return packed, layer_ptrs
+
+    def build_layers(self):
+        packed = []
+        for layer in self._owner.model.layers:
+            owners = (layer.self_attn.attn, *layer.pass_caches)
+            for owner in owners:
+                impl = getattr(owner, "impl", None)
+                if impl is not None and type(impl).__name__ != "TritonAttentionImpl":
+                    return (), None
+                if getattr(owner, "query_quant", None) is not None:
+                    return (), None
+                kv_dtype = str(getattr(owner, "kv_cache_dtype", "auto"))
+                if not kv_cache_dtype_supports_packed_ouro(kv_dtype):
+                    return (), None
+            caches = tuple(getattr(owner, "kv_cache", None) for owner in owners)
+            if any(not isinstance(cache, torch.Tensor) for cache in caches):
+                return (), None
+            view = _PagedView.from_passes(caches)
+            if view is None:
+                return (), None
+            packed.append((view, tuple(owner.layer_name for owner in owners)))
+        layers = tuple(packed)
+        if not layers:
+            return (), None
+        first_view = layers[0][0]
+        first_cache = first_view.cache
+        if not first_cache.is_cuda:
+            return layers, None
+        uniform_cuda = (
+            first_cache.stride(3) == 1
+            and first_cache.element_size() in (1, 2, 4)
+            and all(
+                v.first_pages == first_view.first_pages
+                and v.cache.shape == first_cache.shape
+                and v.cache.stride() == first_cache.stride()
+                and v.cache.dtype == first_cache.dtype
+                for v, _ in layers[1:]
+            )
+        )
+        if not uniform_cuda:
+            return (), None
+        layer_ptrs = torch.tensor(
+            [v.cache.data_ptr() for v, _ in layers], dtype=torch.int64, device=first_cache.device
+        )
+        return layers, layer_ptrs
+
+    def try_same_depth_backfill(self, depth: int, backfill, counts) -> bool:
+        """Use the 1-launch multi-layer KV copy kernel on same-depth adaptive exits."""
+        layers, layer_ptrs = self._get_layers()
+        if layer_ptrs is None:
+            return False
+        base_slots = _shared_triton_slot_mapping(
+            layers, getattr(get_forward_context(), "attn_metadata", None)
+        )
+        if base_slots is None:
+            return False
+        total_tokens = base_slots.numel()
+        rows = [
+            terminal for terminal, count in zip(backfill, counts, strict=True) for _ in range(count)
+        ]
+        device = base_slots.device
+        exited = async_tensor_h2d(
+            rows + [False] * (total_tokens - len(rows)), dtype=torch.bool, device=device
+        )
+        depths = torch.full((total_tokens,), depth, dtype=torch.long, device=device)
+        backfill_kv_pages(layer_ptrs, layers[0][0], base_slots, depths, exited)
+        return True
+
+    def _hidden_dtype(self) -> torch.dtype:
+        embed = self._owner.model.embed_tokens
+        return getattr(embed, "params_dtype", None) or embed.weight.dtype
+
+    def warm(self, layers, layer_ptrs, step, input_ids, positions) -> None:
+        tokens = positions.numel()
+        device = positions.device
+        self._ensure_buffers(device, self._hidden_dtype(), min_rows=tokens)
+        assert self._ring is not None
+        int_meta = torch.stack(
+            (
+                torch.arange(tokens, dtype=torch.long, device=device).clamp_(
+                    max=self._max_num_reqs
+                ),
+                torch.zeros(tokens, dtype=torch.long, device=device),
+                torch.ones(tokens, dtype=torch.long, device=device),
+            )
+        )
+        self._execute(
+            step,
+            input_ids,
+            positions,
+            int_meta,
+            self._ring.no_exit_thresholds[:tokens],
+            layers,
+            layer_ptrs,
+        )
+
+    def run(self, step, input_ids, positions) -> torch.Tensor:
+        spans = step.ordered_spans
+        padded = positions.numel()
+        num_reqs = len(spans)
+        device = positions.device
+        self._ensure_buffers(device, self._hidden_dtype(), min_rows=padded)
+        assert (
+            self._slot_hidden is not None
+            and self._slot_survival is not None
+            and self._ring is not None
+            and step.row_slots is not None
+        )
+        slot_ids = [int(slot) for slot in step.row_slots]
+
+        # Migrate states arriving from a same-depth step into persistent MRv2 slots.
+        hidden_slots, hidden_rows = [], []
+        surv_slots, surv_rows = [], []
+        for i, span in enumerate(spans):
+            if span.depth > 0:
+                state = step.states_by_request[span.request_id].pop(span.token_start)
+                if state.hidden_states is not None:
+                    hidden_slots.append(slot_ids[i])
+                    hidden_rows.append(state.hidden_states)
+                if span.check_exit and state.survival_probability is not None:
+                    surv_slots.append(slot_ids[i])
+                    surv_rows.append(state.survival_probability.reshape(1))
+        if hidden_slots:
+            idx = async_tensor_h2d(hidden_slots, dtype=torch.long, device=device)
+            src = hidden_rows[0] if len(hidden_rows) == 1 else torch.cat(hidden_rows)
+            self._slot_hidden.index_copy_(0, idx, src)
+        if surv_slots:
+            idx = async_tensor_h2d(surv_slots, dtype=torch.long, device=device)
+            src = surv_rows[0] if len(surv_rows) == 1 else torch.cat(surv_rows)
+            self._slot_survival.index_copy_(0, idx, src.to(torch.float32))
+
+        needs_exit_check = any(span.check_exit for span in spans)
+        int_meta, thresholds = self._ring.copy(
+            slot_ids, spans, padded, self._max_num_reqs, needs_exit_check
+        )
+        layers, layer_ptrs = self._get_layers()
+        hidden_states, exited_gpu = self._execute(
+            step, input_ids, positions, int_meta, thresholds, layers, layer_ptrs
+        )
+        if not needs_exit_check and all(span.last_core for span in spans):
+            return hidden_states
+
+        adaptive_exits = (
+            {
+                span.request_id
+                for span, done in zip(spans, exited_gpu[:num_reqs].tolist(), strict=True)
+                if done
+            }
+            if needs_exit_check
+            else ()
+        )
+        for i, span in enumerate(spans):
+            if span.last_core or span.request_id in adaptive_exits:
+                if span.check_exit:
+                    step.exit_depths[span.request_id] = span.depth
+            else:
+                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                    _OuroState(hidden_states=None, slot=slot_ids[i])
+                )
+        return hidden_states
+
+    def _execute(self, step, input_ids, positions, int_meta, thresholds, layers, layer_ptrs):
+        graphs = step.cudagraph_manager
+        mode = (
+            graphs.mode_for(step)
+            if graphs is not None and getattr(graphs.config, "lora_config", None) is None
+            else CUDAGraphMode.NONE
+        )
+        if mode is not CUDAGraphMode.FULL:
+            return self._run_pass(input_ids, positions, int_meta, thresholds, layers, layer_ptrs)
+        output, _ = graphs.run(
+            ("packed_decode",),
+            step,
+            lambda meta_stack, pos, ids, thresh: self._run_pass(
+                ids, pos, meta_stack, thresh, layers, layer_ptrs
+            ),
+            int_meta,
+            positions,
+            input_ids,
+            thresholds,
+            mode=CUDAGraphMode.FULL,
+            stack_input_blocks=3,
+            stack_output_blocks=0,
+            positions_index=1,
+        )
+        return output
+
+    def _run_pass(self, input_ids, positions, int_meta, thresholds, layers, layer_ptrs):
+        assert self._slot_hidden is not None and self._slot_survival is not None
+        model = self._owner.model
+        slots, depths, min_loops = int_meta[0], int_meta[1], int_meta[2]
+        embedded = model.embed_input_ids(input_ids)
+        previous = self._slot_hidden.index_select(0, slots)
+        hidden_states = torch.where(depths.eq(0).unsqueeze(-1), embedded, previous)
+        metadata = get_forward_context().attn_metadata
+        routed = {}
+        residual = None
+        for layer, (view, names) in zip(model.layers, layers, strict=True):
+            entries = tuple(metadata[name] for name in names)
+            key = (tuple(map(id, entries)), view.first_pages, view.cache.shape[2])
+            layer_metadata = routed.get(key)
+            if layer_metadata is None:
+                layer_metadata = route_kv_pages(
+                    view,
+                    entries,
+                    depths,
+                    entries[0].query_start_loc,
+                    positions.numel(),
+                    1,
+                    padded=True,
+                )
+                routed[key] = layer_metadata
+            hidden_states, residual = layer(
+                positions, hidden_states, residual, None, packed=(view, layer_metadata)
+            )
+        hidden_states, _ = model.norm(hidden_states, residual)
+        self._slot_hidden.index_copy_(0, slots, hidden_states)
+
+        hazards = model.early_exit_gate(hidden_states).float().sigmoid().squeeze(-1)
+        prev_surv = torch.where(
+            depths == 0, torch.ones_like(hazards), self._slot_survival.index_select(0, slots)
+        )
+        survival = prev_surv * (1.0 - hazards)
+        self._slot_survival.index_copy_(0, slots, survival)
+        exited = (
+            ((1.0 - survival) >= thresholds)
+            & ((depths + 1) >= min_loops)
+            & (depths < self._owner.config.total_ut_steps - 1)
+        )
+        if layer_ptrs is not None:
+            base_slots = _shared_triton_slot_mapping(layers, metadata)
+            assert base_slots is not None, "Ouro packed decode requires one shared Triton KV group"
+            backfill_kv_pages(layer_ptrs, layers[0][0], base_slots, depths, exited)
+        return hidden_states, exited

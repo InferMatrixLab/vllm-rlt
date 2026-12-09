@@ -1,7 +1,5 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
-from dataclasses import dataclass
-
 import torch
 from torch import nn
 from vllm.config.compilation import CUDAGraphMode
@@ -13,24 +11,9 @@ from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from vllm_rlt.config import kv_cache_dtype_supports_packed_ouro
-from vllm_rlt.worker.cuda_graph import LoopGraphCapture
-from vllm_rlt.worker.kv_cache_view import _PagedView, backfill_kv_pages
+from vllm_rlt.config import supports_packed_cross_depth_decode
+from vllm_rlt.models.ouro_packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
 from vllm_rlt.worker.loop_execution import loop_execution
-
-
-def _shared_triton_slot_mapping(layers, metadata):
-    if not isinstance(metadata, dict) or not layers:
-        return None
-    first = metadata.get(layers[0][1][0])
-    if first is None or type(first).__name__ != "TritonAttentionMetadata":
-        return None
-    base_slots = getattr(first, "slot_mapping", None)
-    if base_slots is None or any(
-        metadata.get(n) is not first for _, names in layers for n in names
-    ):
-        return None
-    return base_slots
 
 
 def _backfill_kv(layer, key, value):
@@ -95,23 +78,36 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
     def _get_attention_for_depth(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn
 
-    def forward(self, positions, hidden_states, residual, depth):
+    def forward(self, positions, hidden_states, residual, depth, *, packed=None):
+        if packed is not None:
+            return self._forward_packed(positions, hidden_states, residual, *packed)
         query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
         hidden_states, residual = self._apply_attention_output_and_mlp(
             self._get_attention_for_depth(depth)(query, key, value), residual
         )
         return hidden_states, residual, key, value
 
-
-@dataclass(slots=True)
-class _OuroState:
-    hidden_states: torch.Tensor
-    survival_probability: torch.Tensor | None = None
+    def _forward_packed(self, positions, hidden_states, residual, view, metadata):
+        query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
+        owner = self.self_attn.attn
+        query = query.view(-1, owner.num_heads, owner.head_size)
+        key_3d = key.view(-1, owner.num_kv_heads, owner.head_size)
+        value_3d = value.view(-1, owner.num_kv_heads, owner.head_size_v)
+        attention_output = torch.empty_like(query, memory_format=torch.contiguous_format)
+        owner.impl.do_kv_cache_update(owner, key_3d, value_3d, view.cache, metadata.slot_mapping)
+        owner.impl.forward(owner, query, key_3d, value_3d, view.cache, metadata, attention_output)
+        return self._apply_attention_output_and_mlp(attention_output.flatten(1), residual)
 
 
 class _OuroModelState(DefaultModelState):
     def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
-        return LoopGraphCapture()
+        return _OuroGraphCapture(
+            runner,
+            runner.get_model(),
+            supports_packed_cross_depth_decode(
+                self.vllm_config, getattr(runner, "kv_cache_config", None)
+            ),
+        )
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         step = loop_execution.get()
@@ -132,6 +128,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
     rlt_core_fast_path = True
+    packed_decode: OuroPackedDecode | None = None
 
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config
@@ -139,97 +136,10 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
-        self._kv_layers_cache: (
-            tuple[int, tuple[tuple[_PagedView, tuple[str, ...]], ...], torch.Tensor | None] | None
-        ) = None
+        self.packed_decode = OuroPackedDecode(self, vllm_config.scheduler_config.max_num_seqs)
 
-    def _get_fused_kv_layers(self):
-        layers = getattr(self.model, "layers", None)
-        if not layers:
-            return (), None
-        first_cache = getattr(
-            getattr(getattr(layers[0], "self_attn", None), "attn", None), "kv_cache", None
-        )
-        if not isinstance(first_cache, torch.Tensor) or not first_cache.numel():
-            return (), None
-        ptr = first_cache.untyped_storage().data_ptr()
-        cache = getattr(self, "_kv_layers_cache", None)
-        if cache is not None and cache[0] == ptr:
-            return cache[1], cache[2]
-        packed = []
-        for layer in layers:
-            owners = (layer.self_attn.attn, *layer.pass_caches)
-            for owner in owners:
-                impl = getattr(owner, "impl", None)
-                if impl is not None and type(impl).__name__ != "TritonAttentionImpl":
-                    self._kv_layers_cache = (ptr, (), None)
-                    return (), None
-                if getattr(owner, "query_quant", None) is not None:
-                    self._kv_layers_cache = (ptr, (), None)
-                    return (), None
-                kv_dtype = str(getattr(owner, "kv_cache_dtype", "auto"))
-                if not kv_cache_dtype_supports_packed_ouro(kv_dtype):
-                    self._kv_layers_cache = (ptr, (), None)
-                    return (), None
-            caches = tuple(getattr(owner, "kv_cache", None) for owner in owners)
-            if any(not isinstance(c, torch.Tensor) for c in caches):
-                self._kv_layers_cache = (ptr, (), None)
-                return (), None
-            view = _PagedView.from_passes(caches)
-            if view is None:
-                self._kv_layers_cache = (ptr, (), None)
-                return (), None
-            packed.append((view, tuple(owner.layer_name for owner in owners)))
-        result = tuple(packed)
-        if not result:
-            self._kv_layers_cache = (ptr, (), None)
-            return (), None
-        first_view = result[0][0]
-        first = first_view.cache
-        if not first.is_cuda:
-            self._kv_layers_cache = (ptr, result, None)
-            return result, None
-        uniform_cuda = (
-            first.stride(3) == 1
-            and first.element_size() in (1, 2, 4)
-            and all(
-                v.first_pages == first_view.first_pages
-                and v.cache.shape == first.shape
-                and v.cache.stride() == first.stride()
-                and v.cache.dtype == first.dtype
-                for v, _ in result[1:]
-            )
-        )
-        if not uniform_cuda:
-            self._kv_layers_cache = (ptr, (), None)
-            return (), None
-        layer_ptrs = torch.tensor(
-            [v.cache.data_ptr() for v, _ in result], dtype=torch.int64, device=first.device
-        )
-        self._kv_layers_cache = (ptr, result, layer_ptrs)
-        return result, layer_ptrs
-
-    def _try_fused_same_depth_backfill(self, depth: int, backfill, counts) -> bool:
-        """Use the 1-launch multi-layer KV copy kernel on same-depth adaptive exits."""
-        layers, layer_ptrs = self._get_fused_kv_layers()
-        if layer_ptrs is None:
-            return False
-        base_slots = _shared_triton_slot_mapping(
-            layers, getattr(get_forward_context(), "attn_metadata", None)
-        )
-        if base_slots is None:
-            return False
-        total_tokens = base_slots.numel()
-        rows = [
-            terminal for terminal, count in zip(backfill, counts, strict=True) for _ in range(count)
-        ]
-        device = base_slots.device
-        exited = async_tensor_h2d(
-            rows + [False] * (total_tokens - len(rows)), dtype=torch.bool, device=device
-        )
-        depths = torch.full((total_tokens,), depth, dtype=torch.long, device=device)
-        backfill_kv_pages(layer_ptrs, layers[0][0], base_slots, depths, exited)
-        return True
+    def can_pack_decode(self, attn_groups=None) -> bool:
+        return self.packed_decode is not None and self.packed_decode.ready(attn_groups)
 
     @staticmethod
     def get_model_state_cls() -> type[_OuroModelState]:
@@ -245,6 +155,10 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
             return hidden_states
 
+        if step.packed_core:
+            assert self.packed_decode is not None
+            return self.packed_decode.run(step, input_ids, positions)
+
         spans = step.ordered_spans
         first = spans[0]
         depth = first.depth
@@ -259,7 +173,13 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             states = [
                 step.states_by_request[span.request_id].pop(span.token_start) for span in spans
             ]
-            hidden_states = self._pack_hidden_states(states, positions.numel())
+            hidden_list = [
+                self.packed_decode.slot_hidden_row(state.slot)
+                if state.hidden_states is None and self.packed_decode is not None
+                else state.hidden_states
+                for state in states
+            ]
+            hidden_states = self._pack_hidden_states(hidden_list, positions.numel())
         (hidden_states, kv), used_graph = self._execute_pass(
             step,
             positions,
@@ -297,28 +217,32 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     step.exit_depths[span.request_id] = depth
             else:
                 state.hidden_states = rows.clone() if clone_continuing else rows
+                state.slot = None
                 step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
         if adaptive_kv:
             backfill = [
                 terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
             ]
             if any(backfill):
-                if not self._try_fused_same_depth_backfill(depth, backfill, counts) and kv:
+                fused = self.packed_decode is not None and (
+                    self.packed_decode.try_same_depth_backfill(depth, backfill, counts)
+                )
+                if not fused and kv:
                     self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
     @staticmethod
-    def _pack_hidden_states(states: list[_OuroState], total_rows: int) -> torch.Tensor:
-        first = states[0].hidden_states
-        if len(states) == 1 and first.shape[0] == total_rows:
+    def _pack_hidden_states(hidden_list: list[torch.Tensor], total_rows: int) -> torch.Tensor:
+        first = hidden_list[0]
+        if len(hidden_list) == 1 and first.shape[0] == total_rows:
             return first
         hidden_states = first.new_empty((total_rows, *first.shape[1:]))
-        if len(states) == 1:
+        if len(hidden_list) == 1:
             live_rows = first.shape[0]
             hidden_states[:live_rows].copy_(first)
         else:
-            live_rows = sum(state.hidden_states.shape[0] for state in states)
-            torch.cat([state.hidden_states for state in states], out=hidden_states[:live_rows])
+            live_rows = sum(tensor.shape[0] for tensor in hidden_list)
+            torch.cat(hidden_list, out=hidden_states[:live_rows])
         if live_rows < total_rows:
             hidden_states[live_rows:].zero_()
         return hidden_states
@@ -384,7 +308,17 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         hazards = self.model.early_exit_gate(gate_input).float().sigmoid().squeeze(-1)
         device = hazards.device
         survival = 1.0 - hazards
-        prev_values = [state.survival_probability for _, state, _ in checked]
+        prev_values = []
+        for span, state, _ in checked:
+            prev = state.survival_probability
+            if (
+                prev is None
+                and state.slot is not None
+                and span.depth > 0
+                and self.packed_decode is not None
+            ):
+                prev = self.packed_decode.slot_survival(state.slot)
+            prev_values.append(prev)
         if any(p is not None for p in prev_values):
             one = torch.ones((), dtype=torch.float32, device=device)
             prev_surv = torch.stack(
