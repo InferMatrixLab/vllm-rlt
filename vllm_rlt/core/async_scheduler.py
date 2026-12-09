@@ -26,8 +26,12 @@ class LoopAsyncScheduler(LoopScheduler):
             # The compute stream writes this chunk's Core KV before the next reads it.
             if can_lookahead_prefill:
                 return work
-            _, adaptive = self._decode_limits(request)
-            if not adaptive and self._can_lookahead_decode(request, work):
+            depth_limit, adaptive = self._decode_limits(request)
+            if (
+                not adaptive
+                and not (self.self_speculation and depth_limit > 1)
+                and self._can_lookahead_decode(request, work)
+            ):
                 return work
             return None
         if (
@@ -59,7 +63,7 @@ class LoopAsyncScheduler(LoopScheduler):
         if self.decode_pipeline:
             return super()._update_span_after_schedule(state, work, op, span)
         if span.block_start is not None:
-            if op is LoopOp.CODA and not span.draft_coda:
+            if span.sample:
                 return super()._update_span_after_schedule(state, work, op, span)
             self._advance_span_progress(state, work, op, span, exited=False)
             return True

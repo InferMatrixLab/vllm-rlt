@@ -338,11 +338,11 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
     )
 
     q_loc_buf, seq_lens_buf = torch.zeros(5, dtype=torch.int32), torch.zeros(4, dtype=torch.int32)
-    bt_buf, slot_buf = torch.zeros((4, 256), dtype=torch.int32), torch.zeros(4, dtype=torch.int64)
+    bt_buf, slot_buf = torch.zeros((4, 256), dtype=torch.int32), torch.zeros(10, dtype=torch.int64)
 
     def common(num_reqs: int, num_actual: int, seq_len: int, *, max_q: int = 1):
         q_loc = q_loc_buf[: num_reqs + 1]
-        q_loc.copy_(torch.tensor([0, max_q] if max_q > 1 else list(range(num_reqs + 1))))
+        q_loc.copy_(torch.tensor([i * max_q for i in range(num_reqs + 1)]))
         seq_lens = seq_lens_buf[:num_reqs].fill_(seq_len)
         return CommonAttentionMetadata(
             query_start_loc=q_loc,
@@ -367,13 +367,15 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
         attn_groups=[[SimpleNamespace(metadata_builders=[builder])]],
     )
     cuda_graph._configure_full_graph_builders(
-        runner, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4)), max_tokens=4
+        runner, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4)), max_tokens=10
     )
     graphs = SimpleNamespace(
         mode=CUDAGraphMode.FULL_AND_PIECEWISE,
         decode_sizes=(2, 4),
         full_decode_sizes=(2, 4),
-        full_verify_sizes=(),
+        verify_sizes=(1, 2),
+        full_verify_sizes=(1, 2),
+        verify_query_len=5,
         warmed_up=True,
         mode_for=lambda st: CUDAGraphMode.FULL if st.is_uniform_decode else CUDAGraphMode.PIECEWISE,
     )
@@ -400,14 +402,23 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
     full_meta = cuda_graph._FullGraphMetadata(warm, storage)
     exact = {"attn": build_step(common(4, 4, 32), decode=True)}
     padded = build_step(common(4, 3, 32), decode=True, padded=4)
+    verify_exact = build_step(common(1, 5, 32, max_q=5), decode=True)
+    verify_padded = build_step(common(2, 5, 32, max_q=5), decode=True, padded=10)
+    verify_miss = build_step(common(1, 3, 32, max_q=3), decode=True)
     prefill = build_step(common(1, 4, 4, max_q=4), decode=False)
 
     assert (
-        warm["attn"].max_num_splits == exact["attn"].max_num_splits == padded.max_num_splits == 32
+        warm["attn"].max_num_splits
+        == exact["attn"].max_num_splits
+        == padded.max_num_splits
+        == verify_exact.max_num_splits
+        == verify_padded.max_num_splits
+        == 32
     )
     assert exact["attn"].scheduler_metadata.shape == warm["attn"].scheduler_metadata.shape
     assert padded.scheduler_metadata.shape == warm["attn"].scheduler_metadata.shape
     assert full_meta.stage(exact) is full_meta.metadata
+    assert verify_miss.max_num_splits == 0
     assert (
         prefill.max_num_splits == 0
         and not builder.use_full_cuda_graph
