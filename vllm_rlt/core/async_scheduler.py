@@ -85,7 +85,7 @@ class LoopAsyncScheduler(LoopScheduler):
             request.num_output_placeholders -= 1
 
     def _in_flight_adaptive_priority(self) -> tuple[bool, int | None]:
-        if not (self._coalesce_adaptive_batches and self._submissions_by_output_id):
+        if not (self._packed_cross_depth_decode and self._submissions_by_output_id):
             return False, None
         min_prio: int | None = None
         for subs in self._submissions_by_output_id.values():

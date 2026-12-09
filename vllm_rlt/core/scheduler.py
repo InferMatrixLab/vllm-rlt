@@ -100,7 +100,7 @@ class LoopScheduler(SchedulerInterface):
         self.options = options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
-        self._coalesce_adaptive_batches = coalesce_adaptive_batches(vllm_config, kv_cache_config)
+        self._packed_cross_depth_decode = coalesce_adaptive_batches(vllm_config, kv_cache_config)
         self._schedule_ops = policy_order(options)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
@@ -388,7 +388,11 @@ class LoopScheduler(SchedulerInterface):
                 builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
-                if op not in (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT):
+                if op not in (
+                    ScheduleOp.AGING_SUBMIT,
+                    ScheduleOp.PRELUDE_SUBMIT,
+                    ScheduleOp.CORE_BEST_EFFORT,
+                ):
                     break
 
         return self._retry_blocked_entries(failed.values())

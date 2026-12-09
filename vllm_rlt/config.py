@@ -124,8 +124,10 @@ def _ouro_attention_kinds(config, group=None) -> set[str]:
 
 
 def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
-    """Return whether async scheduling should hold ready adaptive work for batching."""
+    """Return whether Ouro supports packed decode and async adaptive coalescing."""
     text = config.model_config.hf_text_config
+    if getattr(text, "model_type", None) != "ouro" or getattr(text, "total_ut_steps", 1) <= 1:
+        return False
     parallel = config.parallel_config
     attention = getattr(config, "attention_config", None)
     backend = getattr(attention, "backend", None)
@@ -139,9 +141,7 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
         return False
     kinds = _ouro_attention_kinds(config, groups[0] if groups else None)
     return (
-        getattr(text, "model_type", None) == "ouro"
-        and getattr(text, "total_ut_steps", 1) > 1
-        and all(overrides.get(kind, backend) is AttentionBackendEnum.TRITON_ATTN for kind in kinds)
+        all(overrides.get(kind, backend) is AttentionBackendEnum.TRITON_ATTN for kind in kinds)
         and kv_cache_dtype_supports_packed_ouro(cache_dtype)
         and kv_layout_supports_packed_view(cache_config)
         and parallel.world_size == 1
