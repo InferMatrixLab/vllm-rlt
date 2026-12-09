@@ -10,12 +10,9 @@ from tests.plugin._scheduler_helpers import complete, request
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 
-def test_ouro_preserves_native_output_for_one_planned_group(monkeypatch):
+@pytest.fixture
+def core_sampling_runner():
     pytest.importorskip("vllm")
-    from vllm.v1.outputs import AsyncModelRunnerOutput
-    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
-
-    from vllm_rlt.core.output import LoopSchedulerOutput
 
     runner = _make_runner()
     runner.model = SimpleNamespace(
@@ -25,8 +22,21 @@ def test_ouro_preserves_native_output_for_one_planned_group(monkeypatch):
     runner._loop_states, runner._draft_states = {}, {}
     runner._loop_cudagraph_manager = None
     runner._prefill_pipeline = runner._trace_steps = False
+    return runner
+
+
+@pytest.mark.parametrize("cache_inputs", [True, False], ids=["cached", "uncached"])
+def test_core_sampling_forwards_native_receipt(monkeypatch, core_sampling_runner, cache_inputs):
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.core.output import LoopSchedulerOutput
+
+    runner = core_sampling_runner
+    runner.model.rlt_core_fast_path = cache_inputs
     monkeypatch.setattr(runner, "_execute_loop_group", lambda *args: None)
     receipt = MagicMock(spec=AsyncModelRunnerOutput)
+    receipt.get_output.return_value = ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[41]])
     monkeypatch.setattr(GPUModelRunner, "sample_tokens", lambda self, grammar: receipt)
     plan = LoopSchedulerOutput.for_step(
         LoopOp.CORE, [LoopSpan("a", 7, 1, 0, last_core=True, sample=True)]
@@ -36,6 +46,51 @@ def test_ouro_preserves_native_output_for_one_planned_group(monkeypatch):
 
     assert runner.sample_tokens(None) is receipt
     receipt.get_output.assert_not_called()
+
+
+@pytest.mark.parametrize("learned_exit", [False, True], ids=["multiple-groups", "early-exit"])
+def test_core_sampling_collects_group_receipts(monkeypatch, core_sampling_runner, learned_exit):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    def execute_group(step, *args):
+        if learned_exit:
+            step.exit_depths["a"] = 0
+
+    def sample_tokens(self, grammar):
+        step = loop_execution.get()
+        assert step is not None
+        req_ids = [span.request_id for span in reversed(step.spans)]
+        tokens = {"a": [41], "b": [42]}
+        return ModelRunnerOutput(
+            req_ids=req_ids, sampled_token_ids=[tokens[req_id] for req_id in req_ids]
+        )
+
+    runner = core_sampling_runner
+    monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample_tokens)
+    spans = [
+        LoopSpan(
+            "a",
+            7,
+            1,
+            0,
+            last_core=not learned_exit,
+            sample=not learned_exit,
+            exit_threshold=0.5 if learned_exit else None,
+        ),
+        LoopSpan("b", 7, 1, 0 if learned_exit else 1, last_core=True, sample=True),
+    ]
+    runner.execute_model(LoopSchedulerOutput.for_step(LoopOp.CORE, spans))
+
+    output = runner.sample_tokens(None)
+    assert isinstance(output, LoopModelRunnerOutput)
+    assert output.req_ids == ["a", "b"]
+    assert output.sampled_token_ids == [[41], [42]]
+    assert output.exit_depths == (0 if learned_exit else None, None)
 
 
 @pytest.fixture
