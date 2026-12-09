@@ -188,3 +188,68 @@ def test_later_chunk_waits_for_previous_core_kv(scheduler_factory, async_schedul
     if pending.spans:
         complete(scheduler, pending)
     assert any(s.chunk_id == 1 for s in scheduler.schedule().spans)
+
+
+@pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
+def test_async_core_only_decode_lookahead(scheduler_factory, outcome):
+    from types import SimpleNamespace
+
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+    )
+    requested = request(
+        "a",
+        max_tokens=2 if outcome == "length" else 3,
+        stop_token_ids=[43] if outcome == "stop" else None,
+    )
+    scheduler.add_request(requested)
+    # Prefill takes 3 CORE passes (depths 0, 1, 2).
+    for depth in range(3):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        complete(scheduler, plan)
+    assert list(requested.output_token_ids) == [42]
+
+    # Decode token 1: depths 0 and 1 complete synchronously; depth 2 stays in flight.
+    for depth in range(2):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        complete(scheduler, plan)
+    last = scheduler.schedule()
+    assert last.op is LoopOp.CORE and last.spans[0].last_core and last.spans[0].sample
+    assert requested.num_output_placeholders == 1
+
+    # While depth 2 is in flight, next token's CORE depth 0 can be staged via lookahead.
+    lookahead = scheduler.schedule()
+    if outcome == "length":
+        assert lookahead.op is None
+        assert complete(scheduler, last)[0].outputs[0].new_token_ids == [42]
+        assert not scheduler.has_request("a")
+        return
+
+    assert lookahead.op is LoopOp.CORE and lookahead.spans[0].depth == 0
+    assert lookahead.spans[0].token_start == 4 and lookahead.spans[0].input_token is None
+    # Depth 1 of lookahead must wait for the previous token's final CORE receipt.
+    assert scheduler.schedule().op is None
+
+    if outcome == "abort":
+        scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    outputs = complete(scheduler, last, token=43)
+    assert scheduler.has_request("a")
+    if outcome == "abort":
+        assert not outputs
+    else:
+        assert outputs[0].outputs[0].new_token_ids == [43]
+        assert requested.num_computed_tokens == 4 and requested.num_output_placeholders == 0
+    assert not complete(scheduler, lookahead)
+
+    if outcome == "continue":
+        nxt = scheduler.schedule()
+        assert nxt.op is LoopOp.CORE and nxt.spans[0].depth == 1
+        assert nxt.spans[0].token_start == 4
+    else:
+        assert not scheduler.has_request("a")
+        assert scheduler.schedule().finished_req_ids == {"a"}

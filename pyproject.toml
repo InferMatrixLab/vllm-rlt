@@ -54,4 +54,5 @@ files = [
     "vllm_rlt/models/inkling2/model_state.py",
     "vllm_rlt/models/inkling2/state.py",
     "vllm_rlt/ops/attnres.py",
+    "vllm_rlt/ops/rope_qk_norm.py",
 ]

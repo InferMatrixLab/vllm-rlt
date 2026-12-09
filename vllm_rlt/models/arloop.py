@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from transformers import PretrainedConfig
-from vllm.config import VllmConfig
+from vllm import _custom_ops as vllm_ops
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
@@ -25,15 +26,27 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.utils.math_utils import round_up
+from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_rlt.ops.attnres import attnres_route
-from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+from vllm_rlt.ops.rope_qk_norm import rope_qk_norm
+from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.sequence import IntermediateTensors
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_rlt.core.loop_types import LoopSpan
+    from vllm_rlt.worker.model_runner import LoopModelRunner
 
 _VE_GATE_CHANNELS = 32
+_FUSED_QKNORM_ROPE_DIMS = (64, 128, 256)
 
 
 class ARLoopConfig(PretrainedConfig):
@@ -151,18 +164,6 @@ def _build_attnres_schedule(
     return masks, tuple(closes), tuple(write_slots)
 
 
-def _apply_adjacent_rope(
-    tensor: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
-) -> torch.Tensor:
-    """Adjacent-pair RoPE in FP32, matching HF modeling_arloop.py."""
-    with torch.autocast(device_type=tensor.device.type, enabled=False):
-        pairs = tensor.float().unflatten(-1, (-1, 2))
-        real = pairs[..., 0] * cos - pairs[..., 1] * sin
-        imag = pairs[..., 1] * cos + pairs[..., 0] * sin
-        rotated = torch.stack((real, imag), dim=-1).flatten(-2)
-    return rotated.to(tensor.dtype)
-
-
 class ARLoopRMSNorm(nn.Module):
     """ARLoop RMSNorm preserving FP32 statistics and post-cast weight multiply."""
 
@@ -265,37 +266,76 @@ class ARLoopAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
         value_embedding: torch.Tensor,
         depth: int,
+        *,
+        cos_sin_cache: torch.Tensor | None = None,
+        qk_norm_weight: torch.Tensor | None = None,
+        positions_i64: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q = q.view(num_tokens, self.num_heads, self.head_dim)
-        k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-        v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
 
-        if self.ve_gate is not None:
-            ve = value_embedding.view(num_tokens, self.total_num_kv_heads, self.head_dim)
-            if self.num_kv_heads != self.total_num_kv_heads:
-                ve = ve[:, self.kv_head_start : self.kv_head_start + self.num_kv_heads]
-            gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
-            v = v + gate.unsqueeze(-1) * ve.to(v.dtype)
-
-        q = _apply_adjacent_rope(q, cos, sin)
-        k = _apply_adjacent_rope(k, cos, sin)
-        if self.qk_norm:
-            # Preserve PyTorch's dtype-dependent default epsilon (matching HF modeling_arloop.py).
-            q = F.rms_norm(q, (self.head_dim,))
-            k = F.rms_norm(k, (self.head_dim,))
-
-        attn_output = self.pass_attns[depth](
-            q.reshape(num_tokens, self.q_size),
-            k.reshape(num_tokens, self.kv_size),
-            v.reshape(num_tokens, self.kv_size),
+        use_vllm_fused = (
+            self.qk_norm
+            and self.head_dim in _FUSED_QKNORM_ROPE_DIMS
+            and qkv.is_cuda
+            and cos_sin_cache is not None
+            and qk_norm_weight is not None
+            and positions_i64 is not None
         )
+        if use_vllm_fused:
+            assert cos_sin_cache is not None
+            assert qk_norm_weight is not None
+            assert positions_i64 is not None
+            vllm_ops.fused_qk_norm_rope(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                float(
+                    torch.finfo(torch.float64 if qkv.dtype == torch.float64 else torch.float32).eps
+                ),
+                qk_norm_weight,
+                qk_norm_weight,
+                cos_sin_cache,
+                False,
+                positions_i64,
+            )
+            q_2d, k_2d, v_2d = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            if self.ve_gate is not None:
+                v_3d = v_2d.view(num_tokens, self.num_kv_heads, self.head_dim)
+                ve = value_embedding.view(num_tokens, self.total_num_kv_heads, self.head_dim)
+                if self.num_kv_heads != self.total_num_kv_heads:
+                    ve = ve[:, self.kv_head_start : self.kv_head_start + self.num_kv_heads]
+                gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
+                v_2d = (v_3d + gate.unsqueeze(-1) * ve.to(v_3d.dtype)).reshape(
+                    num_tokens, self.kv_size
+                )
+            attn_output = self.pass_attns[depth](q_2d, k_2d, v_2d)
+        else:
+            assert cos is not None and sin is not None
+            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
+            q = q.view(num_tokens, self.num_heads, self.head_dim)
+            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+
+            if self.ve_gate is not None:
+                ve = value_embedding.view(num_tokens, self.total_num_kv_heads, self.head_dim)
+                if self.num_kv_heads != self.total_num_kv_heads:
+                    ve = ve[:, self.kv_head_start : self.kv_head_start + self.num_kv_heads]
+                gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
+                v = v + gate.unsqueeze(-1) * ve.to(v.dtype)
+
+            q, k = rope_qk_norm(q, k, cos, sin, qk_norm=self.qk_norm)
+            attn_output = self.pass_attns[depth](
+                q.reshape(num_tokens, self.q_size),
+                k.reshape(num_tokens, self.kv_size),
+                v.reshape(num_tokens, self.kv_size),
+            )
         output, _ = self.c_proj(attn_output)
         return output
 
@@ -369,16 +409,216 @@ class _ARLoopState:
     ve: torch.Tensor  # [token_count, kv_dim]
 
 
+@dataclass(slots=True)
+class _ARLoopBatchState:
+    """Packed batch state kept across depths while a PreparedBatch stays live."""
+
+    slots: torch.Tensor  # [padded_tokens, W, D]
+    ve: torch.Tensor  # [padded_tokens, kv_dim]
+    spans: tuple[LoopSpan, ...]
+    states_by_request: LoopStateStore
+
+    def unpack(self) -> None:
+        offset = 0
+        for span in self.spans:
+            end = offset + span.token_count
+            self.states_by_request.setdefault(span.request_id, {})[span.token_start] = _ARLoopState(
+                self.slots[offset:end].clone(),
+                self.ve[offset:end].clone(),
+            )
+            offset = end
+
+
+class _PassthroughGraphMetadata:
+    """Pass live attention metadata when PIECEWISE capture is not used."""
+
+    def stage(self, metadata: dict[str, Any]) -> dict[str, Any] | None:
+        return metadata
+
+
+def _configure_fa3_cudagraph_builders(
+    attn_groups: list[list[AttentionGroup]],
+    max_batch_size: int,
+) -> list[Any]:
+    """Enable FA3 persistent scheduler_metadata buffers for RLT FULL graphs."""
+    configured = []
+    for groups in attn_groups:
+        for group in groups_with_metadata_builders(groups):
+            builder: Any = group.get_metadata_builder()
+            if getattr(builder, "aot_schedule", False) and hasattr(builder, "use_full_cuda_graph"):
+                if (
+                    not builder.use_full_cuda_graph
+                    or getattr(builder, "scheduler_metadata", None) is None
+                    or getattr(builder, "max_cudagraph_size", 0) < max_batch_size
+                ):
+                    builder.use_full_cuda_graph = True
+                    builder.max_cudagraph_size = max_batch_size
+                    size = 1 + round_up(max_batch_size, 4) * 4
+                    builder.scheduler_metadata = torch.zeros(
+                        size, dtype=torch.int32, device=builder.device
+                    )
+                    builder.max_num_splits = (
+                        builder.attention_config.flash_attn_max_num_splits_for_cuda_graph
+                    )
+                configured.append((group.layer_names, builder))
+    return configured
+
+
+class _ARLoopGraphCapture:
+    """Supply FULL-decode loop graph capture capabilities for ARLoop."""
+
+    supports_piecewise = False
+
+    def __init__(self, runner: LoopModelRunner) -> None:
+        self._runner = runner
+
+    def persistent_metadata_storage(self) -> set[int]:
+        storage: set[int] = set()
+        for groups in self._runner.attn_groups:
+            for group in groups_with_metadata_builders(groups):
+                builder = group.get_metadata_builder()
+                sched = getattr(builder, "scheduler_metadata", None)
+                if isinstance(sched, torch.Tensor):
+                    storage.add(sched.untyped_storage().data_ptr())
+        return storage
+
+    @staticmethod
+    def piecewise_metadata(
+        metadata: dict[str, Any], max_reqs: int, persistent_storage: set[int]
+    ) -> _PassthroughGraphMetadata:
+        return _PassthroughGraphMetadata()
+
+    def core_graph(self, tokens: int) -> None:
+        return None
+
+    def supports_verify(self, requests: int, query_len: int) -> bool:
+        return False
+
+
+class LoopARLoopModelState(DefaultModelState):
+    """Enable FULL-decode loop CUDA Graphs and PreparedBatch metadata reuse."""
+
+    _fa3_builders: list[tuple[list[str], Any]] | None = None
+    _fa3_capture_sched_lens: dict[tuple[int, int], int] | None = None
+    _bound_attn_groups: object = None
+
+    def create_loop_graph_capture(
+        self, runner: LoopModelRunner, *, has_prefill_shapes: bool
+    ) -> _ARLoopGraphCapture:
+        graphs = runner._loop_cudagraph_manager
+        max_batch = max(
+            self.vllm_config.scheduler_config.max_num_seqs,
+            max(graphs.decode_sizes) if graphs is not None and graphs.decode_sizes else 0,
+        )
+        self._fa3_builders = _configure_fa3_cudagraph_builders(runner.attn_groups, max_batch)
+        self._fa3_capture_sched_lens = {}
+        self._bound_attn_groups = runner.attn_groups
+        return _ARLoopGraphCapture(runner)
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        step = loop_execution.get()
+        prepared = step.prepared_batch if step is not None else None
+        if step is not None:
+            if step.cudagraph_mode_override is not None:
+                cudagraph_mode = step.cudagraph_mode_override
+            elif (
+                not for_capture
+                and step.cudagraph_manager is not None
+                and step.cudagraph_manager.mode_for(step) is CUDAGraphMode.FULL
+                and input_batch.num_tokens_after_padding in step.cudagraph_manager.full_decode_sizes
+            ):
+                cudagraph_mode = CUDAGraphMode.FULL
+        eligible = (
+            prepared is not None
+            and prepared.input_batch is input_batch
+            and prepared.attn_inputs is not None
+            and prepared.attn_inputs[0] is block_tables
+            and prepared.attn_inputs[1] is slot_mappings
+            and not for_capture
+            and not ubatch_idx
+            and model_specific_attn_metadata is None
+        )
+        if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
+            return prepared.attn_metadata  # type: ignore[union-attr]
+        if prepared is not None:
+            prepared.attn_metadata = None
+            prepared.graph_cache = None
+
+        metadata = super().prepare_attn(
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture,
+            ubatch_idx,
+            model_specific_attn_metadata,
+        )
+        if (
+            (for_capture or cudagraph_mode is CUDAGraphMode.FULL)
+            and self._fa3_builders
+            and self._fa3_capture_sched_lens is not None
+            and isinstance(metadata, dict)
+        ):
+            # FA3's _store_scheduler_metadata writes live entries into the persistent
+            # buffer[:n] and zeros buffer[n:]. Match the captured slice length so
+            # FULL CUDA Graph replay uses the persistent buffer without eager fallback.
+            tokens = input_batch.num_tokens_after_padding
+            seen: set[int] = set()
+            for builder_idx, (layer_names, builder) in enumerate(self._fa3_builders):
+                buf = getattr(builder, "scheduler_metadata", None)
+                if not isinstance(buf, torch.Tensor):
+                    continue
+                for name in layer_names:
+                    meta = metadata.get(name)
+                    if meta is None or id(meta) in seen:
+                        continue
+                    sched = getattr(meta, "scheduler_metadata", None)
+                    if not isinstance(sched, torch.Tensor):
+                        continue
+                    seen.add(id(meta))
+                    key = (builder_idx, tokens)
+                    if for_capture:
+                        self._fa3_capture_sched_lens[key] = sched.shape[0]
+                    else:
+                        captured_n = self._fa3_capture_sched_lens.get(key)
+                        if captured_n is not None and sched.shape[0] <= captured_n:
+                            meta.scheduler_metadata = buf[:captured_n]
+        if eligible and isinstance(metadata, dict):
+            assert prepared is not None
+            prepared.attn_metadata = metadata
+        return metadata
+
+
 class LoopARLoopForCausalLM(nn.Module):
     """vLLM-RLT loop adapter for ARLoopForCausalLM (0.6B & 1.2B/1.3B)."""
 
     rlt_loop_ops = True
     rlt_core_samples = True
+    rlt_fixed_core_layout = True
 
     slot_masks: torch.Tensor
     inv_freq: torch.Tensor
     cos_cache: torch.Tensor
     sin_cache: torch.Tensor
+    cos_sin_cache: torch.Tensor
+    qk_norm_weight: torch.Tensor
+
+    @staticmethod
+    def get_model_state_cls() -> type[LoopARLoopModelState]:
+        return LoopARLoopModelState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -454,9 +694,118 @@ class LoopARLoopForCausalLM(nn.Module):
         )
         positions = torch.arange(max_pos, dtype=torch.float32) / config.rope_condense_ratio
         freqs = torch.outer(positions, inv_freq)
+        cos_c = freqs.cos()
+        sin_c = freqs.sin()
         self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.register_buffer("cos_cache", freqs.cos(), persistent=False)
-        self.register_buffer("sin_cache", freqs.sin(), persistent=False)
+        self.register_buffer("cos_cache", cos_c, persistent=False)
+        self.register_buffer("sin_cache", sin_c, persistent=False)
+        self.register_buffer(
+            "cos_sin_cache",
+            torch.cat([cos_c, sin_c], dim=-1).contiguous(),
+            persistent=False,
+        )
+        model_dtype = (
+            vllm_config.model_config.dtype
+            if isinstance(vllm_config.model_config.dtype, torch.dtype)
+            else None
+        )
+        self.register_buffer(
+            "qk_norm_weight",
+            torch.ones(config.head_dim, dtype=model_dtype),
+            persistent=False,
+        )
+        self._scratch_slots: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+        self._scratch_ve: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+        self._core_graph_fns: tuple[Callable[..., torch.Tensor], ...] = tuple(
+            self._make_core_graph_fn(depth) for depth in range(config.loop_count)
+        )
+
+    def _make_core_graph_fn(self, depth: int) -> Callable[..., torch.Tensor]:
+        if depth == 0 and self.config.loop_count == 1:
+            return self._graph_core_single
+        if depth == 0:
+            return self._graph_core_d0
+        if depth + 1 == self.config.loop_count:
+            return partial(self._graph_core_last, depth=depth)
+        return partial(self._graph_core_mid, depth=depth)
+
+    def _get_scratch_slots(self, tokens: int, ref: torch.Tensor) -> torch.Tensor:
+        dtype = self.attnres_queries.dtype
+        key = (tokens, dtype, ref.device)
+        buf = self._scratch_slots.get(key)
+        if buf is None:
+            buf = torch.zeros(
+                (tokens, self.num_slots, self.config.hidden_size),
+                dtype=dtype,
+                device=ref.device,
+            )
+            self._scratch_slots[key] = buf
+        return buf
+
+    def _get_scratch_ve(self, tokens: int, ref: torch.Tensor) -> torch.Tensor:
+        dtype = self.attnres_queries.dtype
+        key = (tokens, dtype, ref.device)
+        buf = self._scratch_ve.get(key)
+        if buf is None:
+            kv_dim = self.config.num_key_value_heads * self.config.head_dim
+            buf = torch.zeros((tokens, kv_dim), dtype=dtype, device=ref.device)
+            self._scratch_ve[key] = buf
+        return buf
+
+    def _graph_core_single(
+        self,
+        slots: torch.Tensor,
+        _ve: torch.Tensor | None,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        embedded = self.embed_input_ids(input_ids)
+        ve: torch.Tensor = self.shared_value_embedding(input_ids)
+        slots.zero_()
+        slots[:, 0] = embedded
+        slots[:, -1] = embedded
+        self._run_pass(0, slots, ve, positions)
+        return self._finalize(slots)
+
+    def _graph_core_d0(
+        self,
+        slots: torch.Tensor,
+        _ve: torch.Tensor | None,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        embedded = self.embed_input_ids(input_ids)
+        ve = self._get_scratch_ve(input_ids.shape[0], input_ids)
+        ve.copy_(self.shared_value_embedding(input_ids))
+        slots.zero_()
+        slots[:, 0] = embedded
+        slots[:, -1] = embedded
+        self._run_pass(0, slots, ve, positions)
+        return ve
+
+    def _graph_core_mid(
+        self,
+        slots: torch.Tensor,
+        ve: torch.Tensor,
+        _input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        *,
+        depth: int,
+    ) -> torch.Tensor:
+        self._run_pass(depth, slots, ve, positions)
+        return slots[:, -1, :]
+
+    def _graph_core_last(
+        self,
+        slots: torch.Tensor,
+        ve: torch.Tensor,
+        _input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        *,
+        depth: int,
+    ) -> torch.Tensor:
+        self._run_pass(depth, slots, ve, positions)
+        return self._finalize(slots)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         embedded: torch.Tensor = self.transformer["wte"](input_ids)
@@ -472,17 +821,12 @@ class LoopARLoopForCausalLM(nn.Module):
         slots[:, -1] = embedded
         return slots, ve
 
-    def _rotary_cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        # Avoid CPU-GPU sync (e.g. positions.max().item()) on the hot forward path.
-        return self.cos_cache[positions].unsqueeze(1), self.sin_cache[positions].unsqueeze(1)
-
     def _run_pass(
         self,
         depth: int,
         slots: torch.Tensor,
         ve: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        positions: torch.Tensor,
     ) -> torch.Tensor:
         eps = self.config.rms_norm_eps
         physical_layers = self.config.physical_layers
@@ -490,6 +834,26 @@ class LoopARLoopForCausalLM(nn.Module):
         slot_masks = self.slot_masks
         num_slots = self.num_slots
         recent_cap = self.recent_cap
+
+        use_vllm_fused = (
+            self.config.qk_norm
+            and self.config.head_dim in _FUSED_QKNORM_ROPE_DIMS
+            and slots.is_cuda
+        )
+        if use_vllm_fused:
+            cos: torch.Tensor | None = None
+            sin: torch.Tensor | None = None
+            pos_i64: torch.Tensor | None = (
+                positions if positions.dtype == torch.int64 else positions.to(torch.int64)
+            )
+            cos_sin_cache: torch.Tensor | None = self.cos_sin_cache
+            qk_norm_weight: torch.Tensor | None = self.qk_norm_weight
+        else:
+            cos = self.cos_cache[positions]
+            sin = self.sin_cache[positions]
+            pos_i64 = None
+            cos_sin_cache = None
+            qk_norm_weight = None
 
         for layer_idx, raw_block in enumerate(blocks):
             block = cast(ARLoopBlock, raw_block)
@@ -516,7 +880,16 @@ class LoopARLoopForCausalLM(nn.Module):
                         slots[:, 1 : num_slots - 2] = slots[:, 2 : num_slots - 1].clone()
                     slots[:, num_slots - 2] = slots[:, -1]
 
-            attn_out = block.attn(h, cos, sin, ve, depth)
+            attn_out = block.attn(
+                h,
+                cos,
+                sin,
+                ve,
+                depth,
+                cos_sin_cache=cos_sin_cache,
+                qk_norm_weight=qk_norm_weight,
+                positions_i64=pos_i64,
+            )
             if closes:
                 slots[:, -1] = attn_out
             else:
@@ -552,32 +925,123 @@ class LoopARLoopForCausalLM(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         step = loop_execution.get()
-        cos, sin = self._rotary_cos_sin(positions)
 
         if step is None:
             if input_ids is None:
                 raise ValueError("ARLoop requires input_ids for token-dependent value embeddings")
             slots, ve = self._init_entry_state(input_ids)
             for depth in range(self.config.loop_count):
-                slots = self._run_pass(depth, slots, ve, cos, sin)
+                slots = self._run_pass(depth, slots, ve, positions)
             return self._finalize(slots)
 
         spans = step.ordered_spans
         depth = spans[0].depth
+        is_last = depth + 1 == self.config.loop_count
+        tokens = positions.shape[0]
+        prepared = step.prepared_batch
+        if prepared is not None and not prepared.keep_model_state:
+            prepared = None
+
+        graphs = step.cudagraph_manager
+        graph_mode = graphs.mode_for(step) if graphs is not None else CUDAGraphMode.NONE
+        use_full_graph = graphs is not None and graph_mode is CUDAGraphMode.FULL
+
         if depth == 0:
             if input_ids is None:
                 raise ValueError(
                     "ARLoop requires input_ids at depth 0 for token-dependent value embeddings"
                 )
+            if prepared is not None:
+                prepared.unpack_state()
+            if use_full_graph:
+                assert graphs is not None
+                slots = self._get_scratch_slots(tokens, positions)
+                if not is_last:
+                    # Pre-allocate persistent VE buffer outside the CUDA graph memory pool
+                    # so subsequent depth replays cannot overwrite depth-0 VE outputs.
+                    self._get_scratch_ve(tokens, positions)
+                out = graphs.run(
+                    ("core", 0),
+                    step,
+                    self._core_graph_fns[0],
+                    slots,
+                    None,
+                    input_ids,
+                    positions,
+                    mode=graph_mode,
+                    stack_input_blocks=0,
+                    stack_output_blocks=0 if is_last else tokens,
+                )
+                if is_last:
+                    return out
+                ve = out
+                if step.graph_stack is not None:
+                    slots = step.graph_stack
+                if prepared is not None:
+                    prepared.packed_state = _ARLoopBatchState(
+                        slots, ve, spans, step.states_by_request
+                    )
+                else:
+                    self._save_core_states(step, slots, ve)
+                return slots[:, -1, :]
+
             slots, ve = self._init_entry_state(input_ids)
+            slots = self._run_pass(0, slots, ve, positions)
+            if is_last:
+                return self._finalize(slots)
+            if prepared is not None:
+                prepared.packed_state = _ARLoopBatchState(slots, ve, spans, step.states_by_request)
+            else:
+                self._save_core_states(step, slots, ve)
+            return slots[:, -1, :]
+
+        pending = prepared.packed_state if prepared is not None else None
+        if pending is not None:
+            assert isinstance(pending, _ARLoopBatchState)
+            assert prepared is not None
+            prepared.packed_state = None
+            slots, ve = pending.slots, pending.ve
         else:
             slots, ve = self._pop_core_states(step)
+            if slots.shape[0] < tokens:
+                pad_slots = slots.new_zeros((tokens, self.num_slots, slots.shape[-1]))
+                pad_slots[: slots.shape[0]] = slots
+                pad_ve = ve.new_zeros((tokens, ve.shape[-1]))
+                pad_ve[: ve.shape[0]] = ve
+                slots, ve = pad_slots, pad_ve
 
-        slots = self._run_pass(depth, slots, ve, cos, sin)
-        if depth + 1 == self.config.loop_count:
+        if use_full_graph:
+            assert graphs is not None
+            out = graphs.run(
+                ("core", depth),
+                step,
+                self._core_graph_fns[depth],
+                slots,
+                ve,
+                None,
+                positions,
+                mode=graph_mode,
+                stack_input_blocks=tokens,
+                stack_output_blocks=0 if is_last else tokens,
+            )
+            if is_last:
+                return out
+            if step.graph_stack is not None:
+                slots = step.graph_stack
+            if prepared is not None:
+                prepared.packed_state = _ARLoopBatchState(slots, ve, spans, step.states_by_request)
+            else:
+                self._save_core_states(step, slots, ve)
+            return out
+
+        slots = self._run_pass(depth, slots, ve, positions)
+        if is_last:
             return self._finalize(slots)
 
-        self._save_core_states(step, slots, ve)
+        if prepared is not None:
+            prepared.packed_state = _ARLoopBatchState(slots, ve, spans, step.states_by_request)
+        else:
+            self._save_core_states(step, slots, ve)
         return slots[:, -1, :]
 
     @staticmethod

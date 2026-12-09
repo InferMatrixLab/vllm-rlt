@@ -9,7 +9,10 @@ from vllm_rlt.core.state import _RequestState, _SpanProgress
 class LoopAsyncScheduler(LoopScheduler):
     def _get_pending_coda_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
-        if not self.layout.has_coda or len(state.spans) != 1:
+        can_core_lookahead = (
+            not self.layout.has_coda and not self.layout.early_exit and self.layout.num_loops > 1
+        )
+        if (not self.layout.has_coda and not can_core_lookahead) or len(state.spans) != 1:
             return None
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
@@ -23,7 +26,8 @@ class LoopAsyncScheduler(LoopScheduler):
         if work.prefill:
             # A fixed prompt can supply its next input while CODA is in flight.
             if (
-                self.async_prefill_lookahead
+                self.layout.has_coda
+                and self.async_prefill_lookahead
                 and not self.decode_pipeline
                 and not work.produces_token
                 and not request.num_output_tokens

@@ -82,6 +82,7 @@ adapters execute the planned spans.
 | Inkling-2 Mini VarLoop | [CUDA SM10x](docs/model-recipes.md#inkling-2-mini-varloop) | Full-depth prefill and request-level decode depth. |
 | Ouro-1.4B | [CUDA](docs/model-recipes.md#ouro-14b) | Learned per-token exit with KV backfill. |
 | Nemotron-Labs-Dory1.0-4B | [CUDA](docs/model-recipes.md#nemotron-labs-dory10-4b) | Fixed configured depth (`per_loop` or `last_loop` KV); eager loop execution. |
+| ARLoop (0.6B / 1.2B) | [CUDA](docs/model-recipes.md#arloop-06b--12b) | Fixed configured depth (`loop_count`, 3 by default) with AttnRes routing and FULL-decode loop CUDA Graphs. |
 
 <p align="center">
   <picture>

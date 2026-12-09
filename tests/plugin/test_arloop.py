@@ -8,6 +8,7 @@ from tests.plugin._scheduler_helpers import complete, request
 from tests.reference.arloop import dense_arloop_reference
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.ops.attnres import attnres_route, attnres_route_torch, attnres_route_triton
+from vllm_rlt.ops.rope_qk_norm import rope_qk_norm, rope_qk_norm_torch, rope_qk_norm_triton_
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 
@@ -376,3 +377,86 @@ def test_attnres_triton_matches_torch_cuda(dim, has_onorm):
     ref = attnres_route_torch(slots, q, w, mask, 1e-5, output_norm_weight=ow)
     tri = attnres_route_triton(slots, q, w, mask, 1e-5, output_norm_weight=ow)
     torch.testing.assert_close(tri, ref, atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("head_dim", [96, 128])
+@pytest.mark.parametrize("qk_norm", [False, True])
+@pytest.mark.parametrize("scale", [1.0, 0.05])
+def test_rope_qk_norm_triton_matches_torch_cuda(head_dim, qk_norm, scale):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    num_tokens, num_q, num_kv = 17, 16, 4
+    q_size, kv_size = num_q * head_dim, num_kv * head_dim
+    # Exercise strided views from a fused QKV tensor (the real ARLoopAttention layout),
+    # including small activation magnitudes that expose bf16 vs fp32 RMSNorm eps.
+    qkv = torch.randn(num_tokens, q_size + 2 * kv_size, device=device, dtype=torch.bfloat16) * scale
+    qkv_orig = qkv.clone()
+    q_ref, k_ref, v_before = qkv_orig.clone().split([q_size, kv_size, kv_size], dim=-1)
+    q_tri, k_tri, v_tri = qkv.split([q_size, kv_size, kv_size], dim=-1)
+    cos = torch.randn(num_tokens, head_dim // 2, device=device, dtype=torch.float32)
+    sin = torch.randn(num_tokens, head_dim // 2, device=device, dtype=torch.float32)
+
+    q_expected, k_expected = rope_qk_norm_torch(
+        q_ref.view(num_tokens, num_q, head_dim),
+        k_ref.view(num_tokens, num_kv, head_dim),
+        cos,
+        sin,
+        qk_norm=qk_norm,
+    )
+    q_actual, k_actual = rope_qk_norm_triton_(
+        q_tri.view(num_tokens, num_q, head_dim),
+        k_tri.view(num_tokens, num_kv, head_dim),
+        cos,
+        sin,
+        qk_norm=qk_norm,
+    )
+    torch.testing.assert_close(q_actual, q_expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(k_actual, k_expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(v_tri, v_before)
+    # Dispatcher must route to Triton on CUDA.
+    q2, k2, _ = qkv_orig.clone().split([q_size, kv_size, kv_size], dim=-1)
+    q_disp, k_disp = rope_qk_norm(
+        q2.view(num_tokens, num_q, head_dim),
+        k2.view(num_tokens, num_kv, head_dim),
+        cos,
+        sin,
+        qk_norm=qk_norm,
+    )
+    torch.testing.assert_close(q_disp, q_expected, atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(k_disp, k_expected, atol=2e-2, rtol=2e-2)
+
+
+def test_arloop_batch_state_unpack_splits_live_spans_ignoring_padding():
+    from vllm_rlt.core.loop_types import LoopSpan
+    from vllm_rlt.models.arloop import _ARLoopBatchState
+
+    padded_slots = torch.arange(4 * 3 * 8, dtype=torch.float32).reshape(4, 3, 8)
+    padded_ve = torch.arange(4 * 6, dtype=torch.float32).reshape(4, 6)
+    spans = (
+        LoopSpan(request_id="req-a", token_start=0, token_count=1, depth=0),
+        LoopSpan(request_id="req-b", token_start=5, token_count=2, depth=0),
+    )
+    store: dict[str, dict[int, object]] = {}
+    state = _ARLoopBatchState(
+        slots=padded_slots,
+        ve=padded_ve,
+        spans=spans,
+        states_by_request=store,
+    )
+    state.unpack()
+
+    assert set(store) == {"req-a", "req-b"}
+    assert list(store["req-a"]) == [0]
+    assert list(store["req-b"]) == [5]
+    torch.testing.assert_close(store["req-a"][0].slots, padded_slots[0:1])
+    torch.testing.assert_close(store["req-a"][0].ve, padded_ve[0:1])
+    torch.testing.assert_close(store["req-b"][5].slots, padded_slots[1:3])
+    torch.testing.assert_close(store["req-b"][5].ve, padded_ve[1:3])
+    # Cloned from padded scratch buffer so subsequent buffer reuse cannot corrupt stored states.
+    padded_slots.zero_()
+    padded_ve.zero_()
+    assert store["req-b"][5].slots.sum().item() > 0
+    assert store["req-b"][5].ve.sum().item() > 0

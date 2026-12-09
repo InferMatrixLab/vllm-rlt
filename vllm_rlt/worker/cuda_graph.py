@@ -263,7 +263,7 @@ class _GraphEntry:
 
     def stage_inputs(self, inputs):
         copies = []
-        if self.inputs[0] is not inputs[0]:
+        if self.stack_input_blocks and self.inputs[0] is not inputs[0]:
             blocks = self.stack_input_blocks
             copies.append((self.inputs[0][:blocks], inputs[0][:blocks]))
         for index, buffer in self.copy_targets:
@@ -386,8 +386,9 @@ class LoopCudaGraphManager:
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
         # Each CORE graph serves both continuing and terminal rows.
-        graphs_per_size = depth + 2
+        graphs_per_size = depth + int(layout.has_prelude) + int(layout.has_coda)
         self.warming_up = True
+        self._warming_layout: LoopLayout | None = layout
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
         captured_piecewise_sizes = []
@@ -395,6 +396,7 @@ class LoopCudaGraphManager:
             capture: LoopGraphCapture = runner.model_state.create_loop_graph_capture(
                 runner, has_prefill_shapes=bool(self.prefill_sizes)
             )
+            supports_piecewise = getattr(capture, "supports_piecewise", True)
             for tokens in reversed(self.decode_sizes):
                 before = len(self.entries)
                 self._warm_shape(runner, capture, tokens, tokens, False, (depth,))
@@ -409,7 +411,7 @@ class LoopCudaGraphManager:
                             captured,
                             graphs_per_size,
                         )
-            for tokens in reversed(self.prefill_sizes):
+            for tokens in reversed(self.prefill_sizes) if supports_piecewise else ():
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
                 self._warm_shape(runner, capture, requests, tokens, True, (depth,))
                 captured = sum(
@@ -465,6 +467,7 @@ class LoopCudaGraphManager:
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
         finally:
             self.warming_up = False
+            self._warming_layout = None
             self._capture_stacks.clear()
 
     def discard_profile_captures(self) -> None:
@@ -605,10 +608,13 @@ class LoopCudaGraphManager:
                 for num_loops in targets:
                     coda_tail_moe = tail_moe
                     states = {}
+                    layout = getattr(self, "_warming_layout", None)
+                    has_prelude = True if layout is None else layout.has_prelude
+                    has_coda = True if layout is None else layout.has_coda
                     plan = (
-                        [(LoopOp.PRELUDE, 0)]
+                        ([(LoopOp.PRELUDE, 0)] if has_prelude else [])
                         + [(LoopOp.CORE, depth) for depth in range(num_loops)]
-                        + [(LoopOp.CODA, 0)]
+                        + ([(LoopOp.CODA, 0)] if has_coda else [])
                     )
                     for op, depth in plan:
                         spans = tuple(
