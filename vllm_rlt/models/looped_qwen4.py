@@ -548,8 +548,8 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
             cast(Sequence[HCPreFoldedWorkspaceEntry], self.workspace_entries),
             cast(Sequence[Sequence[HCPreFoldedCrossPassMixer]], self.cross_pass_mixers),
             cast(Sequence[Sequence[nn.Module]], self.loop_pass_layers),
-            self.layers[base_lora_start : ce + n_coda],
-            residual_gates=self.residual_gates,
+            cast(Sequence[nn.Module], self.layers[base_lora_start : ce + n_coda]),
+            residual_gates=cast(Sequence[nn.Module], self.residual_gates),
         )
 
     def load_loop_adapters(self, ckpt_override: str | None = None) -> None:
