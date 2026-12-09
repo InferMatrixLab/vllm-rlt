@@ -188,7 +188,6 @@ def discard_failed_entry(kv_cache_manager: KVCacheManager, state: _RequestState)
 def reset_preempted_request(state: _RequestState) -> None:
     """Reset progress for KV recomputation after the victim's blocks are freed."""
     request = state.request
-    state.known_to_worker = False
     state.ready_since_dispatch = None
     state.spans.clear()
     state.next_chunk_id = 0

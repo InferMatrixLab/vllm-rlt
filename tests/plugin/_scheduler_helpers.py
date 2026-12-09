@@ -65,7 +65,6 @@ def seed(s, name, op, rows=1, *, depth=0, decode=False, prompt=None, **kwargs):
         req.append_output_token_ids(11)
         req.num_computed_tokens = req.num_prompt_tokens
         req.status = RequestStatus.RUNNING
-        state.known_to_worker = True
     if op is PRE:
         return state
     work = s._reserve_span(state, rows, [], allow_preemption=False)

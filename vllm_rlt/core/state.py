@@ -38,7 +38,6 @@ class _SpanProgress:
 class _RequestState:
     request: LoopRequest
     spans: dict[int, _SpanProgress] = field(default_factory=dict)
-    known_to_worker: bool = False
     num_in_flight_spans: int = 0
     new_block_ids: tuple[list[int], ...] | None = None
     next_chunk_id: int = 0

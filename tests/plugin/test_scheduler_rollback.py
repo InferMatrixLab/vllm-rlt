@@ -1,5 +1,7 @@
 """Operation-driven scheduler regressions with real KV reservations."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from tests.plugin._scheduler_helpers import (
@@ -13,6 +15,33 @@ from tests.plugin._scheduler_helpers import (
     seed,
 )
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
+
+
+@pytest.mark.parametrize("model", ["ouro", "inkling", "dory"])
+@pytest.mark.parametrize("reserve_full_input", [False, True])
+def test_full_input_admission_preserves_chunk_admission_by_layout(
+    scheduler_factory, model, reserve_full_input
+):
+    text_config = (
+        SimpleNamespace(model_type="dory", n_recurrent_loops=2, n_input_layers=0, n_output_layers=0)
+        if model == "dory"
+        else None
+    )
+    scheduler = scheduler_factory(
+        ouro=model == "ouro",
+        text_config=text_config,
+        max_num_batched_tokens=4,
+        block_size=4,
+        num_kv_blocks=2,  # One usable page fits the first chunk only.
+        reserve_full_input=reserve_full_input,
+    )
+    scheduler.add_request(request("long", prompt=list(range(8))))
+    plan = scheduler.schedule()
+    if model == "ouro" and reserve_full_input:
+        assert not plan.spans and not plan.scheduled_new_reqs
+    else:
+        assert plan.num_scheduled_tokens == {"long": 4}
+        assert [row.req_id for row in plan.scheduled_new_reqs] == ["long"]
 
 
 @pytest.mark.parametrize("chunk", [2, 4], ids=["reuse-page", "grow-table"])
@@ -48,7 +77,9 @@ def test_c16_partial_refill_rollback_preserves_live_kv_and_falls_back(
 def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(
     batch_scheduler_factory, monkeypatch
 ):
-    s = batch_scheduler_factory(ouro=True, slots=2)
+    from vllm.v1.engine import EngineCoreEventType
+
+    s = batch_scheduler_factory(ouro=True, slots=2, collect_stats=True)
     for name in ("good", "blocked"):
         seed(s, name, PRE, 3)
     alloc = s._kv_cache_manager.allocate_slots
@@ -63,6 +94,15 @@ def test_c16_slot_full_loses_admission_then_falls_back_without_double_charge(
     step = dispatch(s, Op.CORE_BEST_EFFORT)
     assert calls == ["good", "blocked", "good", "blocked"]
     assert step.num_scheduled_tokens == {"good": 3} and step.spans[0].chunk_id == 0
+    assert [row.req_id for row in step.scheduled_new_reqs] == ["good"]
+    assert not step.scheduled_cached_reqs.req_ids
+    assert [event.type for event in s._request_states["good"].request.events] == [
+        EngineCoreEventType.QUEUED,
+        EngineCoreEventType.SCHEDULED,
+    ]
+    assert [event.type for event in s._request_states["blocked"].request.events] == [
+        EngineCoreEventType.QUEUED,
+    ]
     assert s._kv_cache_manager.block_pool.get_num_free_blocks() == free - 1
     s.finish_requests(None, aborted())
     complete(s, step)
@@ -238,6 +278,7 @@ def test_c16_one_available_page_can_advance_a_larger_entry(batch_scheduler_facto
     try:
         plan = dispatch(s, Op.PRELUDE_SUBMIT)
         assert plan.num_scheduled_tokens == {"prompt": 1}
+        assert [row.req_id for row in plan.scheduled_new_reqs] == ["prompt"]
         complete(s, plan)
         s.finish_requests(None, aborted())
     finally:
