@@ -10,10 +10,27 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
+from vllm_rlt.config import kv_cache_dtype_supports_packed_ouro
 from vllm_rlt.worker.cuda_graph import LoopGraphCapture
+from vllm_rlt.worker.kv_cache_view import _PagedView, backfill_kv_pages
 from vllm_rlt.worker.loop_execution import loop_execution
+
+
+def _shared_triton_slot_mapping(layers, metadata):
+    if not isinstance(metadata, dict) or not layers:
+        return None
+    first = metadata.get(layers[0][1][0])
+    if first is None or type(first).__name__ != "TritonAttentionMetadata":
+        return None
+    base_slots = getattr(first, "slot_mapping", None)
+    if base_slots is None or any(
+        metadata.get(n) is not first for _, names in layers for n in names
+    ):
+        return None
+    return base_slots
 
 
 def _backfill_kv(layer, key, value):
@@ -122,6 +139,97 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
+        self._kv_layers_cache: (
+            tuple[int, tuple[tuple[_PagedView, tuple[str, ...]], ...], torch.Tensor | None] | None
+        ) = None
+
+    def _get_fused_kv_layers(self):
+        layers = getattr(self.model, "layers", None)
+        if not layers:
+            return (), None
+        first_cache = getattr(
+            getattr(getattr(layers[0], "self_attn", None), "attn", None), "kv_cache", None
+        )
+        if not isinstance(first_cache, torch.Tensor) or not first_cache.numel():
+            return (), None
+        ptr = first_cache.untyped_storage().data_ptr()
+        cache = getattr(self, "_kv_layers_cache", None)
+        if cache is not None and cache[0] == ptr:
+            return cache[1], cache[2]
+        packed = []
+        for layer in layers:
+            owners = (layer.self_attn.attn, *layer.pass_caches)
+            for owner in owners:
+                impl = getattr(owner, "impl", None)
+                if impl is not None and type(impl).__name__ != "TritonAttentionImpl":
+                    self._kv_layers_cache = (ptr, (), None)
+                    return (), None
+                if getattr(owner, "query_quant", None) is not None:
+                    self._kv_layers_cache = (ptr, (), None)
+                    return (), None
+                kv_dtype = str(getattr(owner, "kv_cache_dtype", "auto"))
+                if not kv_cache_dtype_supports_packed_ouro(kv_dtype):
+                    self._kv_layers_cache = (ptr, (), None)
+                    return (), None
+            caches = tuple(getattr(owner, "kv_cache", None) for owner in owners)
+            if any(not isinstance(c, torch.Tensor) for c in caches):
+                self._kv_layers_cache = (ptr, (), None)
+                return (), None
+            view = _PagedView.from_passes(caches)
+            if view is None:
+                self._kv_layers_cache = (ptr, (), None)
+                return (), None
+            packed.append((view, tuple(owner.layer_name for owner in owners)))
+        result = tuple(packed)
+        if not result:
+            self._kv_layers_cache = (ptr, (), None)
+            return (), None
+        first_view = result[0][0]
+        first = first_view.cache
+        if not first.is_cuda:
+            self._kv_layers_cache = (ptr, result, None)
+            return result, None
+        uniform_cuda = (
+            first.stride(3) == 1
+            and first.element_size() in (1, 2, 4)
+            and all(
+                v.first_pages == first_view.first_pages
+                and v.cache.shape == first.shape
+                and v.cache.stride() == first.stride()
+                and v.cache.dtype == first.dtype
+                for v, _ in result[1:]
+            )
+        )
+        if not uniform_cuda:
+            self._kv_layers_cache = (ptr, (), None)
+            return (), None
+        layer_ptrs = torch.tensor(
+            [v.cache.data_ptr() for v, _ in result], dtype=torch.int64, device=first.device
+        )
+        self._kv_layers_cache = (ptr, result, layer_ptrs)
+        return result, layer_ptrs
+
+    def _try_fused_same_depth_backfill(self, depth: int, backfill, counts) -> bool:
+        """Use the 1-launch multi-layer KV copy kernel on same-depth adaptive exits."""
+        layers, layer_ptrs = self._get_fused_kv_layers()
+        if layer_ptrs is None:
+            return False
+        base_slots = _shared_triton_slot_mapping(
+            layers, getattr(get_forward_context(), "attn_metadata", None)
+        )
+        if base_slots is None:
+            return False
+        total_tokens = base_slots.numel()
+        rows = [
+            terminal for terminal, count in zip(backfill, counts, strict=True) for _ in range(count)
+        ]
+        device = base_slots.device
+        exited = async_tensor_h2d(
+            rows + [False] * (total_tokens - len(rows)), dtype=torch.bool, device=device
+        )
+        depths = torch.full((total_tokens,), depth, dtype=torch.long, device=device)
+        backfill_kv_pages(layer_ptrs, layers[0][0], base_slots, depths, exited)
+        return True
 
     @staticmethod
     def get_model_state_cls() -> type[_OuroModelState]:
@@ -160,7 +268,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             can_backfill=can_backfill,
             needs_kv_for_backfill=adaptive_kv,
         )
-        if not needs_exit_check and all(span.last_core for span in spans):
+        if all(span.last_core for span in spans) and not adaptive_kv:
+            if needs_exit_check:
+                for span in spans:
+                    if span.check_exit:
+                        step.exit_depths[span.request_id] = depth
             return hidden_states
 
         counts = [span.token_count for span in spans]
@@ -169,7 +281,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         if states is None:
             states = [_OuroState(rows) for rows in hidden_rows]
         adaptive_exits = (
-            self._adaptive_exits(spans, states, hidden_rows) if needs_exit_check else ()
+            self._adaptive_exits(spans, states, hidden_rows, live_hidden)
+            if needs_exit_check
+            else ()
         )
         finished = [span.last_core or span.request_id in adaptive_exits for span in spans]
         clone_continuing = used_graph
@@ -184,12 +298,13 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             else:
                 state.hidden_states = rows.clone() if clone_continuing else rows
                 step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
-        if kv and adaptive_kv:
+        if adaptive_kv:
             backfill = [
                 terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
             ]
             if any(backfill):
-                self._backfill(depth, kv, backfill, counts)
+                if not self._try_fused_same_depth_backfill(depth, backfill, counts) and kv:
+                    self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
     @staticmethod
@@ -248,7 +363,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             positions_index=1,
         )
 
-    def _adaptive_exits(self, spans, states, hidden_rows):
+    def _adaptive_exits(self, spans, states, hidden_rows, live_hidden=None):
         checked = [
             (span, state, rows)
             for span, state, rows in zip(spans, states, hidden_rows, strict=True)
@@ -256,23 +371,42 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         ]
         if not checked:
             return set()
-        gate_input = (
-            checked[0][2] if len(checked) == 1 else torch.cat([row for _, _, row in checked])
-        )
+        if (
+            live_hidden is not None
+            and len(checked) == len(spans)
+            and live_hidden.shape[0] == len(spans)
+        ):
+            gate_input = live_hidden
+        elif len(checked) == 1:
+            gate_input = checked[0][2]
+        else:
+            gate_input = torch.cat([row for _, _, row in checked])
         hazards = self.model.early_exit_gate(gate_input).float().sigmoid().squeeze(-1)
-        reached = []
-        for (span, state, _), hazard in zip(checked, hazards, strict=True):
-            survival = 1.0 - hazard
-            if state.survival_probability is not None:
-                survival = state.survival_probability * survival
-            state.survival_probability = survival
-            reached.append(
-                (1.0 - survival >= span.exit_threshold) & (span.depth + 1 >= span.min_loops)
+        device = hazards.device
+        survival = 1.0 - hazards
+        prev_values = [state.survival_probability for _, state, _ in checked]
+        if any(p is not None for p in prev_values):
+            one = torch.ones((), dtype=torch.float32, device=device)
+            prev_surv = torch.stack(
+                [one if p is None else p.reshape(()).to(torch.float32) for p in prev_values]
             )
+            survival = prev_surv * survival
+        first_threshold = checked[0][0].exit_threshold
+        if all(span.exit_threshold == first_threshold for span, _, _ in checked):
+            reached = (1.0 - survival) >= first_threshold
+        else:
+            thresholds = async_tensor_h2d(
+                [span.exit_threshold for span, _, _ in checked],
+                dtype=torch.float32,
+                device=device,
+            )
+            reached = (1.0 - survival) >= thresholds
+        for (_, state, _), surv in zip(checked, survival.unbind(0), strict=True):
+            state.survival_probability = surv
         return {
             span.request_id
-            for (span, _, _), done in zip(checked, torch.stack(reached).tolist(), strict=True)
-            if done
+            for (span, _, _), done in zip(checked, reached.tolist(), strict=True)
+            if done and span.depth + 1 >= span.min_loops
         }
 
     def _backfill(self, depth, kv, backfill, counts):

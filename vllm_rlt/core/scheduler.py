@@ -27,6 +27,8 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
+    kv_layout_supports_packed_view,
+    supports_ouro_packed_decode,
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
@@ -98,6 +100,8 @@ class LoopScheduler(SchedulerInterface):
         self.options = options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
+        self._cache_config = getattr(vllm_config, "cache_config", None)
+        self._packed_ouro_decode = supports_ouro_packed_decode(vllm_config, kv_cache_config)
         self._schedule_ops = policy_order(options)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
@@ -177,6 +181,10 @@ class LoopScheduler(SchedulerInterface):
     @property
     def last_selected_op(self) -> ScheduleOp | None:
         return self._last_selected_op
+
+    @property
+    def _ouro_packed_decode_enabled(self) -> bool:
+        return self._packed_ouro_decode and kv_layout_supports_packed_view(self._cache_config)
 
     def add_request(self, request: Request) -> None:
         # The plugin request patch gives EngineCore a LoopRequest.
