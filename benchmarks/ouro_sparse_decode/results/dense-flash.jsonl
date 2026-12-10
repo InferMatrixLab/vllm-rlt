@@ -1,0 +1,6 @@
+{"context": 512, "batch": 1, "backend": "pytorch_flash_sdpa", "p50_ms": 0.08089599758386612, "max_abs_vs_fp32": 0.0006506741046905518}
+{"context": 512, "batch": 4, "backend": "pytorch_flash_sdpa", "p50_ms": 0.1011200025677681, "max_abs_vs_fp32": 0.0009710490703582764}
+{"context": 2048, "batch": 1, "backend": "pytorch_flash_sdpa", "p50_ms": 0.10576000064611435, "max_abs_vs_fp32": 0.0004113316535949707}
+{"context": 2048, "batch": 4, "backend": "pytorch_flash_sdpa", "p50_ms": 0.2841919958591461, "max_abs_vs_fp32": 0.000589221715927124}
+{"context": 8192, "batch": 1, "backend": "pytorch_flash_sdpa", "p50_ms": 0.28867200016975403, "max_abs_vs_fp32": 0.00019046664237976074}
+{"context": 8192, "batch": 4, "backend": "pytorch_flash_sdpa", "p50_ms": 0.9491519927978516, "max_abs_vs_fp32": 0.0002723783254623413}

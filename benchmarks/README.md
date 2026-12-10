@@ -91,3 +91,9 @@ Record Torch, CUDA, dtype, shapes, and target GPU. The two-input benchmark
 measures the activation itself. Use a separate serving profile to measure
 projection unpacking and the rest of the model.
 [Kernel notes](../docs/kernels.md)
+
+## Ouro Sparse Decode Reference
+
+Use the [standalone CPU oracle and H20 probes](ouro_sparse_decode/README.md)
+for ordinary-decode correctness and component checks. These do not exercise
+Plugin2 serving.
