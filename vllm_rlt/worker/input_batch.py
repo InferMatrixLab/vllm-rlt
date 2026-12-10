@@ -403,11 +403,8 @@ class LoopInputBuilder:
             )
         if step is not None and step.compact_core:
             batch_req_state = self._order_core_variants(step, batch_req_state)
-        # Draft batches use the ordinary tensor layout for graph padding.
-        # Their Coda consumes draft state, so they cannot borrow a target frame.
-        # A shallow Coda reads draft state. Between Prelude and L1, and
-        # across target verification steps, the same prepared row geometry
-        # can safely retain the model state for that execution path.
+        # Prelude and CORE0, and the target verification steps, can retain
+        # their packed model state across identical prepared rows.
         block_state = step is not None and all(
             span.verifies_block
             or (
@@ -425,6 +422,11 @@ class LoopInputBuilder:
                 span.propose_draft or span.draft_coda or span.block_start is not None
                 for span in step.spans
             )
+        )
+        block_draft_coda = (
+            step is not None
+            and step.op is LoopOp.CODA
+            and all(span.draft_coda and span.block_start is not None for span in step.spans)
         )
         row_keys = self.get_input_row_keys(
             runner,
@@ -445,22 +447,28 @@ class LoopInputBuilder:
         ):
             assert step is not None
             batch_desc = self._pad_graph_inputs(runner, step, batch_req_state, batch_desc, row_keys)
-        if draft_batch:
-            row_keys = None
         prepared = self.prepared_batch
         if (
             row_keys is not None
             and prepared is not None
             and (prepared.row_keys == row_keys and prepared.descriptor == batch_desc)
-            and prepared.keep_model_state == keep_model_state
+            and (
+                block_draft_coda
+                or (not draft_batch and prepared.keep_model_state == keep_model_state)
+            )
             and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
         ):
             assert step is not None
+            if block_draft_coda:
+                # Publish the target continuation before reading the shallow state.
+                prepared.unpack_state()
             order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
             step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
             step.prepared_batch = prepared
             return prepared.input_batch
 
+        if draft_batch:
+            row_keys = None
         self.clear_prepared_batch()
         prepare_decode_slots = False
         built_draft_inputs = None

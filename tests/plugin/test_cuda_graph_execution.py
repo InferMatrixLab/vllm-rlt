@@ -117,10 +117,14 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
             loop_execution.reset(token)
 
     entry = prepare(LoopOp.PRELUDE, span)
-    assert runner._loop_input_builder.prepared_batch.keep_model_state
+    prepared = runner._loop_input_builder.prepared_batch
+    assert prepared.keep_model_state
     assert prepare(LoopOp.CORE, replace(span, propose_draft=True)) is entry
-    assert prepare(LoopOp.CODA, replace(span, draft_coda=True)) is not entry
-    assert runner._loop_input_builder.prepared_batch is None
+    continuation = Mock()
+    prepared.packed_state = continuation
+    assert prepare(LoopOp.CODA, replace(span, draft_coda=True)) is entry
+    continuation.unpack.assert_called_once()
+    assert prepared.packed_state is None
 
     verify = replace(span, token_count=3, depth=1)
     deep = prepare(LoopOp.CORE, verify)
