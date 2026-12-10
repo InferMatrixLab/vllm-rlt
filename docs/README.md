@@ -10,6 +10,7 @@ executed, and validated.
 | --- | --- |
 | [Getting Started](getting-started.md) | Install vLLM and RLT, download weights, and send a first request |
 | [Serving and Configuration](serving.md) | Launch flags, request options, streaming, and graph startup |
+| [Inkling PD](inkling-pd.md) | Single-host prefill/decode disaggregation with tmpfs or native NIXL |
 | [Model Recipes](model-recipes.md) | Checkpoints, startup configurations, and supported execution paths |
 | [Compatibility](compatibility.md) | Version pin, Python, CUDA, hardware, parallel and feature gates |
 | [Troubleshooting](troubleshooting.md) | Build, model loading, cache capacity, graph, and trace diagnostics |

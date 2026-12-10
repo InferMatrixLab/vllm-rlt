@@ -12,6 +12,7 @@ from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
 @dataclass
 class LoopSchedulerOutput(SchedulerOutput):
+    handoffs: list = field(default_factory=list)
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
@@ -37,6 +38,7 @@ class LoopSchedulerOutput(SchedulerOutput):
 
 @dataclass(slots=True)
 class LoopModelRunnerOutput(ModelRunnerOutput):
+    handoff_failed: bool = False
     # Ordered by span, with None for spans that do not exit on this step.
     exit_depths: tuple[int | None, ...] = ()
     draft_tokens: dict[str, int] | None = None

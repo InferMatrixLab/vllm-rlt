@@ -53,6 +53,7 @@ from vllm_rlt.core.state import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
     from vllm.multimodal import MultiModalRegistry
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -66,7 +67,7 @@ _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
 class LoopScheduler(SchedulerInterface):
     """Coordinate loop dispatch and apply completions in submission order."""
 
-    connector = None
+    connector: KVConnectorBase_V1 | None = None
     ec_connector = None
 
     def __init__(
