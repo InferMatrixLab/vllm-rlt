@@ -705,9 +705,18 @@ def _prepared_replay(monkeypatch, mode_name="FULL", *, borrow=True):
     step.ordered_spans = step.spans
 
     def run(args=inputs, body=lambda *_: "eager"):
-        return graphs.run(
-            ("core", 0), step, body, *args, mode=mode, stack_input_blocks=1, stack_output_blocks=0
+        output, used_graph = graphs.run(
+            ("core", 0),
+            step,
+            body,
+            *args,
+            mode=mode,
+            stack_input_blocks=1,
+            stack_output_blocks=0,
+            positions_index=3,
         )
+        assert used_graph == (output != "eager")
+        return output
 
     assert run(body=lambda *_: "graph") == "graph"
     graphs.warming_up = False

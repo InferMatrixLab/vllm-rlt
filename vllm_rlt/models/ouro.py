@@ -151,16 +151,14 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             states = [
                 step.states_by_request[span.request_id].pop(span.token_start) for span in spans
             ]
-            hidden_states = (
-                states[0].hidden_states
-                if len(states) == 1
-                else torch.cat([state.hidden_states for state in states])
-            )
-            padding = positions.numel() - hidden_states.shape[0]
-            if padding > 0:
-                hidden_states = torch.nn.functional.pad(hidden_states, (0, 0, 0, padding))
+            hidden_states = self._pack_hidden_states(states, positions.numel())
         (hidden_states, kv), used_graph = self._execute_pass(
-            step, positions, hidden_states, depth, can_backfill=can_backfill, needs_kv=adaptive_kv
+            step,
+            positions,
+            hidden_states,
+            depth,
+            can_backfill=can_backfill,
+            needs_kv_for_backfill=adaptive_kv,
         )
         if not needs_exit_check and all(span.last_core for span in spans):
             return hidden_states
@@ -174,15 +172,17 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             self._adaptive_exits(spans, states, hidden_rows) if needs_exit_check else ()
         )
         finished = [span.last_core or span.request_id in adaptive_exits for span in spans]
-        if used_graph and not all(finished):
-            # A different request can reuse the graph output before these rows resume.
+        clone_continuing = used_graph
+        if used_graph and not any(finished):
+            # Every span continues; one copy isolates all saved rows from later replays.
             hidden_rows = live_hidden.clone().split(counts)
+            clone_continuing = False
         for span, state, rows, terminal in zip(spans, states, hidden_rows, finished, strict=True):
             if terminal:
                 if span.check_exit:
                     step.exit_depths[span.request_id] = depth
             else:
-                state.hidden_states = rows
+                state.hidden_states = rows.clone() if clone_continuing else rows
                 step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
         if kv and adaptive_kv:
             backfill = [
@@ -192,28 +192,51 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
-    def _execute_pass(self, step, positions, hidden_states, depth, *, can_backfill, needs_kv):
+    @staticmethod
+    def _pack_hidden_states(states: list[_OuroState], total_rows: int) -> torch.Tensor:
+        first = states[0].hidden_states
+        if len(states) == 1 and first.shape[0] == total_rows:
+            return first
+        hidden_states = first.new_empty((total_rows, *first.shape[1:]))
+        if len(states) == 1:
+            live_rows = first.shape[0]
+            hidden_states[:live_rows].copy_(first)
+        else:
+            live_rows = sum(state.hidden_states.shape[0] for state in states)
+            torch.cat([state.hidden_states for state in states], out=hidden_states[:live_rows])
+        if live_rows < total_rows:
+            hidden_states[live_rows:].zero_()
+        return hidden_states
+
+    def _execute_pass(
+        self, step, positions, hidden_states, depth, *, can_backfill, needs_kv_for_backfill
+    ):
         graphs = step.cudagraph_manager
         mode = (
             graphs.mode_for(step)
             if graphs is not None and getattr(graphs.config, "lora_config", None) is None
             else CUDAGraphMode.NONE
         )
-        if mode is CUDAGraphMode.NONE or (mode is CUDAGraphMode.PIECEWISE and needs_kv):
-            return self._run_pass(positions, hidden_states, depth, capture_kv=needs_kv), False
+        if mode is CUDAGraphMode.NONE or (
+            mode is CUDAGraphMode.PIECEWISE and needs_kv_for_backfill
+        ):
+            return (
+                self._run_pass(positions, hidden_states, depth, capture_kv=needs_kv_for_backfill),
+                False,
+            )
 
         # A decode graph can serve both exiting and continuing rows at the same depth.
         capture_kv = mode is CUDAGraphMode.FULL and can_backfill
-        used_graph = True
 
         def run_pass(stack, pos):
-            nonlocal used_graph
-            if not graphs.warming_up:
-                used_graph = False
-                return self._run_pass(pos, stack[0], depth, capture_kv=needs_kv)
-            return self._run_pass(pos, stack[0], depth, capture_kv=capture_kv)
+            return self._run_pass(
+                pos,
+                stack[0],
+                depth,
+                capture_kv=capture_kv if graphs.warming_up else needs_kv_for_backfill,
+            )
 
-        result = graphs.run(
+        return graphs.run(
             (depth, capture_kv),
             step,
             run_pass,
@@ -224,7 +247,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             stack_output_blocks=0,
             positions_index=1,
         )
-        return result, used_graph
 
     def _adaptive_exits(self, spans, states, hidden_rows):
         checked = [

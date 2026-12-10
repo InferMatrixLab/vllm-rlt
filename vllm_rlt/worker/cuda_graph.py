@@ -25,7 +25,6 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.loop_graph")
-_POSITIONS_INPUT = 3
 
 
 class GraphMetadata(Protocol):
@@ -232,8 +231,8 @@ class _GraphEntry:
         stack_input_blocks,
         padding,
         persistent_inputs,
+        positions_index,
         shared_stack=None,
-        positions_index=_POSITIONS_INPUT,
     ):
         self.positions_index = positions_index
         positions = inputs[positions_index]
@@ -323,11 +322,11 @@ class _PreparedGraphCache:
                 return entry
         return None
 
-    def remember(self, key, entry, inputs, padding, positions_index):
+    def remember(self, key, entry, inputs, padding):
         # Keep addresses and geometry. Retaining source tensors here would pin activations.
         views = tuple(
             entry.positions_view
-            if index == positions_index and entry.borrowed_positions
+            if index == entry.positions_index and entry.borrowed_positions
             else _view_signature(tensor)
             for index, tensor in enumerate(inputs)
         )
@@ -731,7 +730,7 @@ class LoopCudaGraphManager:
         mode,
         stack_input_blocks,
         stack_output_blocks,
-        positions_index=_POSITIONS_INPUT,
+        positions_index,
     ):
         context = get_forward_context()
         metadata = context.attn_metadata
@@ -742,7 +741,7 @@ class LoopCudaGraphManager:
             else sum(span.token_count for span in step.ordered_spans)
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
-            return function(*inputs)
+            return function(*inputs), False
 
         padding = context.is_padding
         cache = entry = None
@@ -759,20 +758,20 @@ class LoopCudaGraphManager:
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:
-                    return function(*inputs)
+                    return function(*inputs), False
                 is_new = True
                 entry = self._new_entry(
                     mode, function, inputs, padding, tokens, stack_input_blocks, positions_index
                 )
             if not entry.matches_borrowed_inputs(inputs, padding):
-                return function(*inputs)
+                return function(*inputs), False
         # Even a cached entry can share metadata buffers with an intervening forward.
         # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
-            return function(*inputs)
+            return function(*inputs), False
         if cache_miss and cache is not None:
-            cache.remember(variant_key, entry, inputs, padding, positions_index)
+            cache.remember(variant_key, entry, inputs, padding)
         entry.stage_inputs(inputs)
         previous = context.cudagraph_runtime_mode, context.batch_descriptor
         if padding is not None and not entry.borrowed_padding:
@@ -813,7 +812,7 @@ class LoopCudaGraphManager:
                     step.graph_stack = entry.inputs[0]
                 elif inputs[0] is not entry.inputs[0]:
                     inputs[0][:stack_output_blocks].copy_(entry.inputs[0][:stack_output_blocks])
-            return output
+            return output, True
         finally:
             context.attn_metadata = metadata
             context.is_padding = padding

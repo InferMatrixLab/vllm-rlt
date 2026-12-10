@@ -138,18 +138,28 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
     model.model = SimpleNamespace(layers=[fake_layer])
     context_holder = {"ctx": SimpleNamespace(slot_mapping={"attn": torch.tensor([10, 11, 12, -1])})}
 
+    captured_inputs = []
+
+    def fake_run(variant, step, fn, stack, pos, **kwargs):
+        assert kwargs["positions_index"] == 1
+        captured_inputs.append(stack[0])
+        return (replayed_out, replayed_kv), True
+
     graphs = SimpleNamespace(
         config=SimpleNamespace(lora_config=None),
         warming_up=False,
         mode_for=lambda step: CUDAGraphMode.FULL,
-        run=lambda *args, **kwargs: (replayed_out, replayed_kv),
+        run=fake_run,
     )
     spans = (
         LoopSpan("fixed-a", 4, 1, 1),
         LoopSpan("gated-b", 4, 1, 1, exit_threshold=0.5, min_loops=1),
         LoopSpan("fixed-c", 4, 1, 1),
     )
-    states = {span.request_id: {4: ouro._OuroState(torch.ones(1, 4))} for span in spans}
+    states = {
+        span.request_id: {4: ouro._OuroState(torch.full((1, 4), float(idx + 1)))}
+        for idx, span in enumerate(spans)
+    }
     step = LoopExecution(LoopOp.CORE, spans, states, {}, graphs)
     step.ordered_spans = spans
 
@@ -168,11 +178,38 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
     finally:
         ouro.loop_execution.reset(context)
 
+    assert captured_inputs[0].tolist() == [
+        [1.0, 1.0, 1.0, 1.0],
+        [2.0, 2.0, 2.0, 2.0],
+        [3.0, 3.0, 3.0, 3.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
     # Overwrite the graph's persistent output buffer as a later replay would.
     replayed_out.fill_(-99.0)
     assert step.exit_depths == {"gated-b": 1}
     assert "gated-b" not in step.states_by_request or 4 not in step.states_by_request["gated-b"]
-    assert step.states_by_request["fixed-a"][4].hidden_states.tolist() == [[0.0, 1.0, 2.0, 3.0]]
-    assert step.states_by_request["fixed-c"][4].hidden_states.tolist() == [[8.0, 9.0, 10.0, 11.0]]
+    saved_a = step.states_by_request["fixed-a"][4].hidden_states
+    saved_c = step.states_by_request["fixed-c"][4].hidden_states
+    assert saved_a.tolist() == [[0.0, 1.0, 2.0, 3.0]]
+    assert saved_c.tolist() == [[8.0, 9.0, 10.0, 11.0]]
+    # Mixed exit clones only continuing spans, without pinning finished rows alive.
+    assert saved_a.untyped_storage().nbytes() == saved_a.numel() * saved_a.element_size()
+    assert saved_c.untyped_storage().nbytes() == saved_c.numel() * saved_c.element_size()
+    assert saved_a.untyped_storage().data_ptr() != saved_c.untyped_storage().data_ptr()
     # Backfill wrote only the exiting row (index 1) for skipped depths d2/d3; others are -1.
     assert masked_slot_writes == [("d2", [-1, 11, -1, -1]), ("d3", [-1, 11, -1, -1])]
+
+
+def test_ouro_pack_hidden_states_preserves_single_unpadded_and_pads_once():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.ouro import LoopOuroForCausalLM, _OuroState
+
+    single = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+    assert LoopOuroForCausalLM._pack_hidden_states([_OuroState(single)], 2) is single
+
+    padded_single = LoopOuroForCausalLM._pack_hidden_states([_OuroState(single)], 3)
+    assert padded_single.tolist() == [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0]]
+
+    multi = [_OuroState(torch.tensor([[1.0, 2.0]])), _OuroState(torch.tensor([[3.0, 4.0]]))]
+    padded_multi = LoopOuroForCausalLM._pack_hidden_states(multi, 4)
+    assert padded_multi.tolist() == [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0], [0.0, 0.0]]

@@ -103,6 +103,7 @@ def test_full_graph_rejects_changed_positions_or_padding_address(monkeypatch):
         stack_input_blocks=1,
         padding=padding,
         persistent_inputs=owner,
+        positions_index=3,
     )
     assert entry.inputs[3] is positions and entry.padding is padding
     assert entry.matches_borrowed_inputs(inputs, owner.is_padding[:2])
