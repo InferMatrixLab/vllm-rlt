@@ -7,8 +7,12 @@ from torch import nn
 from tests.plugin._scheduler_helpers import complete, request
 from tests.reference.arloop import dense_arloop_reference
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.ops.attnres import attnres_route, attnres_route_torch, attnres_route_triton
-from vllm_rlt.ops.rope_qk_norm import rope_qk_norm, rope_qk_norm_torch, rope_qk_norm_triton_
+from vllm_rlt.models.arloop.attnres import attnres_route, attnres_route_torch, attnres_route_triton
+from vllm_rlt.models.arloop.rope_qk_norm import (
+    rope_qk_norm,
+    rope_qk_norm_torch,
+    rope_qk_norm_triton_,
+)
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 

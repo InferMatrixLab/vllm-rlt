@@ -25,14 +25,14 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_rlt.models.arloop.attnres import attnres_route
 from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
 from vllm_rlt.models.arloop.model_state import (
     LoopARLoopModelState,
     _ARLoopBatchState,
     _ARLoopState,
 )
-from vllm_rlt.ops.attnres import attnres_route
-from vllm_rlt.ops.rope_qk_norm import rope_qk_norm
+from vllm_rlt.models.arloop.rope_qk_norm import rope_qk_norm
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 if TYPE_CHECKING:

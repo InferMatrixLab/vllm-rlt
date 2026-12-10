@@ -169,8 +169,9 @@ vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 
 - **Loop depth:** Fixed configured `loop_count` (`variable_depth=False`,
   `early_exit=False`, `has_prelude=False`, `has_coda=False`).
 - **Execution & kernels:** Uses fused Triton AttnRes routing
-  (`vllm_rlt/ops/attnres.py`), fused RoPE + QK-RMSNorm (`vllm_rlt/ops/rope_qk_norm.py`
-  with `vllm._custom_ops.fused_qk_norm_rope` fast path for `head_dim=128`),
+  (`vllm_rlt/models/arloop/attnres.py`), fused RoPE + QK-RMSNorm
+  (`vllm_rlt/models/arloop/rope_qk_norm.py` with
+  `vllm._custom_ops.fused_qk_norm_rope` fast path for `head_dim=128`),
   asynchronous terminal-core sampling + decode lookahead, and FULL-decode loop
   CUDA Graphs (`LoopARLoopModelState`) when `--no-enforce-eager` (or
   `--compilation-config '{"cudagraph_mode":"FULL"}'`) is passed. Omit
