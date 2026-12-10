@@ -15,7 +15,7 @@ class LoopAsyncScheduler(LoopScheduler):
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
             return None
-        next_prompt_chunk = (
+        can_lookahead_prefill = (
             work.prefill
             and self.async_prefill_lookahead
             and not work.produces_token
@@ -24,10 +24,9 @@ class LoopAsyncScheduler(LoopScheduler):
         )
         if layout.async_core_lookahead:
             # The compute stream writes this chunk's Core KV before the next reads it.
-            if next_prompt_chunk:
+            if can_lookahead_prefill:
                 return work
-            exit_threshold = request.loop_params.exit_threshold
-            adaptive = exit_threshold is not None and exit_threshold < 1.0
+            _, adaptive = self._decode_limits(request)
             if not adaptive and self._can_lookahead_decode(request, work):
                 return work
             return None
@@ -38,7 +37,7 @@ class LoopAsyncScheduler(LoopScheduler):
         ):
             return None
         if work.prefill:
-            if next_prompt_chunk and not self.decode_pipeline:
+            if can_lookahead_prefill and not self.decode_pipeline:
                 return work
         elif self._can_lookahead_decode(request, work):
             return work
