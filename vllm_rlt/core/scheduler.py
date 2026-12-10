@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.multimodal import MultiModalRegistry
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
 
@@ -159,6 +160,7 @@ class LoopScheduler(SchedulerInterface):
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             collect_stats=collect_stats,
         )
+        self._needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         # Mamba publishes from its cursor on free and tracks one pending range per request.
         self._publish_generated_prefix = not any(
             is_mamba_group(group) for group in kv_cache_config.kv_cache_groups
@@ -167,6 +169,7 @@ class LoopScheduler(SchedulerInterface):
         # Count queued and in-flight prefill spans until commit, rollback or release.
         self._num_active_prefill_spans = 0
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
+        self._cow_retained_by_output_id: dict[int, list[KVCacheBlock]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
@@ -231,6 +234,7 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
+        self._kv_cache_manager.new_step_starts()
         capacity = self._prefill_capacity()
         ready = self._collect_ready_work(throttle_prefills, capacity)
         selected, selected_op, admitted_ids = self._select_and_reserve_batch(
@@ -303,6 +307,19 @@ class LoopScheduler(SchedulerInterface):
         if submissions:
             self._submissions_by_output_id[id(output)] = tuple(submissions)
             self._num_dispatches += 1
+        new_block_ids = self._kv_cache_manager.take_new_block_ids()
+        if self._needs_kv_cache_zeroing and new_block_ids:
+            output.new_block_ids_to_zero = new_block_ids
+        kv_cache_block_copies, cow_retained_blocks = (
+            self._kv_cache_manager.take_kv_cache_block_copies()
+        )
+        if kv_cache_block_copies:
+            output.kv_cache_block_copies = kv_cache_block_copies
+        if cow_retained_blocks:
+            if submissions:
+                self._cow_retained_by_output_id[id(output)] = cow_retained_blocks
+            else:
+                self._kv_cache_manager.block_pool.free_blocks(cow_retained_blocks)
         output.spans = tuple(spans)
         output.total_num_scheduled_tokens = sum(counts.values())
         output.iteration_details = IterationDetails(
@@ -1182,7 +1199,9 @@ class LoopScheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
-        submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
+        output_id = id(scheduler_output)
+        submissions = self._submissions_by_output_id.pop(output_id, ())
+        cow_retained = self._cow_retained_by_output_id.pop(output_id, None)
         grouped, self._rejected_outputs_by_client = (
             self._rejected_outputs_by_client,
             defaultdict(list),
@@ -1321,6 +1340,9 @@ class LoopScheduler(SchedulerInterface):
             ):
                 lookahead.awaiting_commit_at = None
             self._release_finished_request(state, was_admitted=True)
+
+        if cow_retained:
+            self._kv_cache_manager.block_pool.free_blocks(cow_retained)
 
         clients = grouped.keys() | self._finished_req_ids_by_client.keys()
         results = {
@@ -1482,6 +1504,9 @@ class LoopScheduler(SchedulerInterface):
     def shutdown(self) -> None:
         for state in self._request_states.values():
             self._kv_cache_manager.free(state.request)
+        for blocks in self._cow_retained_by_output_id.values():
+            self._kv_cache_manager.block_pool.free_blocks(blocks)
+        self._cow_retained_by_output_id.clear()
         self._request_states.clear()
         self._num_active_prefill_spans = 0
         self._submissions_by_output_id.clear()
