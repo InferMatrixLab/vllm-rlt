@@ -87,11 +87,12 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
         scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
     outputs = complete(scheduler, coda, token=43)
     assert scheduler.has_request("a")  # The submitted Prelude still owns its KV.
+    assert requested.num_output_placeholders == 0
     if outcome == "abort":
         assert not outputs
     else:
         assert outputs[0].outputs[0].new_token_ids == [43]
-        assert requested.num_computed_tokens == 4 and requested.num_output_placeholders == 0
+        assert requested.num_computed_tokens == 4
     assert not complete(scheduler, prelude)
 
     if outcome == "continue":
