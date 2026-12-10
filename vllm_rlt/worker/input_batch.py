@@ -403,11 +403,8 @@ class LoopInputBuilder:
             )
         if step is not None and step.compact_core:
             batch_req_state = self._order_core_variants(step, batch_req_state)
-        # Draft batches use the ordinary tensor layout for graph padding.
-        # Their Coda consumes draft state, so they cannot borrow a target frame.
-        # A shallow Coda reads draft state. Between Prelude and L1, and
-        # across target verification steps, the same prepared row geometry
-        # can safely retain the model state for that execution path.
+        # Prelude and CORE0, and the target verification steps, can retain
+        # their packed model state across identical prepared rows.
         block_state = step is not None and all(
             span.verifies_block
             or (
@@ -425,6 +422,11 @@ class LoopInputBuilder:
                 span.propose_draft or span.draft_coda or span.block_start is not None
                 for span in step.spans
             )
+        )
+        block_draft_coda = (
+            step is not None
+            and step.op is LoopOp.CODA
+            and all(span.draft_coda and span.block_start is not None for span in step.spans)
         )
         row_keys = self.get_input_row_keys(
             runner,
@@ -445,22 +447,28 @@ class LoopInputBuilder:
         ):
             assert step is not None
             batch_desc = self._pad_graph_inputs(runner, step, batch_req_state, batch_desc, row_keys)
-        if draft_batch:
-            row_keys = None
         prepared = self.prepared_batch
         if (
             row_keys is not None
             and prepared is not None
             and (prepared.row_keys == row_keys and prepared.descriptor == batch_desc)
-            and prepared.keep_model_state == keep_model_state
+            and (
+                block_draft_coda
+                or (not draft_batch and prepared.keep_model_state == keep_model_state)
+            )
             and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
         ):
             assert step is not None
+            if block_draft_coda:
+                # Publish the target continuation before reading the shallow state.
+                prepared.unpack_state()
             order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
             step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
             step.prepared_batch = prepared
             return prepared.input_batch
 
+        if draft_batch:
+            row_keys = None
         self.clear_prepared_batch()
         prepare_decode_slots = False
         built_draft_inputs = None
@@ -605,16 +613,16 @@ class LoopInputBuilder:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
         verify_requests = None
-        if all(
-            span.verifies_block and span.token_count == graphs.verify_query_len
-            for span in step.spans
+        width = step.spans[0].token_count
+        if width > 1 and all(
+            span.verifies_block and span.token_count == width for span in step.spans
         ):
-            verify_requests = graphs.get_padded_verify_num_reqs(len(rows))
+            verify_requests = graphs.get_padded_verify_num_reqs(len(rows), width)
             uniform_decode = verify_requests is not None
         step.is_uniform_decode = uniform_decode
         mode = graphs.mode.decode_mode() if uniform_decode else graphs.mode.mixed_mode()
         if verify_requests is not None:
-            tokens = verify_requests * graphs.verify_query_len
+            tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode and not batch_req_state.has_prefill:
             tokens = graphs.padded_decode_size(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE:
@@ -625,7 +633,7 @@ class LoopInputBuilder:
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
-            query_width = graphs.verify_query_len if verify_requests is not None else 1
+            query_width = width if verify_requests is not None else 1
             batch_desc = replace(
                 batch_desc,
                 cg_mode=mode,
