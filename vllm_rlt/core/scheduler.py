@@ -282,7 +282,7 @@ class LoopScheduler(SchedulerInterface):
                     cached.new_block_ids.append(state.new_block_ids)
                     cached.num_computed_tokens.append(
                         span.token_start
-                        if work.awaiting_coda_at is not None
+                        if work.awaiting_commit_at is not None
                         else request.num_computed_tokens
                     )
                     cached.num_output_tokens.append(request.num_output_tokens)
@@ -506,7 +506,7 @@ class LoopScheduler(SchedulerInterface):
             for i in blocked
             if i.state.request.status == RequestStatus.RUNNING
             and not (i.prefill and i.state.spans)
-            and self._get_pending_coda_for_lookahead(i.state) is None
+            and self._get_pending_span_for_lookahead(i.state) is None
         )
         for item, size, preempt in chain(minimum, reclaim):
             state = item.state
@@ -779,6 +779,7 @@ class LoopScheduler(SchedulerInterface):
         if self._pause_state == PauseState.PAUSED_ALL:
             return
         num_running = 0
+        num_draining = 0
         waiting = []
         for state in self._request_states.values():
             status = state.request.status
@@ -790,11 +791,15 @@ class LoopScheduler(SchedulerInterface):
                 and state.request.request_id not in failed_entries
             ):
                 waiting.append(state)
+            elif state.num_in_flight_spans:
+                # Worker slots stay occupied until the finished request's receipts drain.
+                num_draining += 1
 
         # Candidates are collected before any KV reservation or preemption.
         if not waiting:
             return
-        available = max(0, self.max_num_active_seqs - num_running)
+        worker_slots = self.max_num_seqs - num_running - num_draining
+        available = max(0, min(self.max_num_active_seqs - num_running, worker_slots))
         if self._pause_state == PauseState.PAUSED_NEW or (throttle_prefills and num_running):
             available = 0
         if len(waiting) > available:
@@ -832,10 +837,10 @@ class LoopScheduler(SchedulerInterface):
                 )
                 or (self.decode_pipeline and self._get_lookahead_draft_token(state) is not None)
                 or (
-                    work.next_op is None and self._get_pending_coda_for_lookahead(state) is not None
+                    work.next_op is None and self._get_pending_span_for_lookahead(state) is not None
                 )
             )
-            if work.next_op is not None and work.awaiting_coda_at is None:
+            if work.next_op is not None and work.awaiting_commit_at is None:
                 return (None, work) if entry else active
             return (None,) if entry else ()
         return self._ready_pipelined_spans(state)
@@ -847,7 +852,7 @@ class LoopScheduler(SchedulerInterface):
         for work in state.spans.values():
             if (
                 work.next_op is not None
-                and work.awaiting_coda_at is None
+                and work.awaiting_commit_at is None
                 and (
                     previous is None
                     or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
@@ -877,11 +882,12 @@ class LoopScheduler(SchedulerInterface):
             draft_coda=work.draft_coda,
             input_token=work.input_token,
             chunk_id=work.chunk_id,
-            # Pipelined prefill can advance the device cursor before an earlier
-            # fragment resumes CORE at the host's committed position.
+            # Ouro's terminal pass updates the device cursor before an overlapping chunk.
+            # Other prefill pipelines can resume behind that cursor.
             explicit_position=block is not None
             or (
                 work.prefill
+                and not (self.layout.async_core_lookahead and work.awaiting_commit_at is not None)
                 and (
                     work.token_start != request.num_computed_tokens
                     or (self._mixed_prefill_core and work.token_count < request.num_prompt_tokens)
@@ -924,7 +930,7 @@ class LoopScheduler(SchedulerInterface):
             work,
             token_start=work.token_start + count,
             token_count=work.token_count - count,
-            awaiting_coda_at=work.token_start,
+            awaiting_commit_at=work.token_start,
             coda_tail=True,
             ready_since_dispatch=None,
         )
@@ -949,7 +955,7 @@ class LoopScheduler(SchedulerInterface):
             return None
         return first.draft_token
 
-    def _get_pending_coda_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
+    def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         return None
 
     def _plan_entry_span(
@@ -962,7 +968,7 @@ class LoopScheduler(SchedulerInterface):
             if self.decode_pipeline and start >= request.num_tokens and len(state.spans) == 1
             else None
         )
-        produces_token = input_token is not None or (pending is not None and not pending.prefill)
+        produces_token = input_token is not None or (pending is not None and pending.produces_token)
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
             count = min(count, self.prefill_chunk_size)
@@ -999,7 +1005,7 @@ class LoopScheduler(SchedulerInterface):
             self.layout.first_op,
             input_token=input_token,
             tentative=input_token is not None,
-            awaiting_coda_at=pending.token_start if pending is not None else None,
+            awaiting_commit_at=pending.token_start if pending is not None else None,
             chunk_id=state.next_chunk_id,
             speculative_block=block,
         )
@@ -1021,7 +1027,7 @@ class LoopScheduler(SchedulerInterface):
             last = next(reversed(state.spans.values()))
             start = last.token_start + last.token_count
             if last.next_op is None:
-                pending = self._get_pending_coda_for_lookahead(state)
+                pending = self._get_pending_span_for_lookahead(state)
         elif request.status != RequestStatus.RUNNING and start == 0:
             hit_blocks, hit_count, _ = kv.get_computed_blocks(request)
         start += hit_count
@@ -1310,10 +1316,10 @@ class LoopScheduler(SchedulerInterface):
             lookahead = state.spans.get(span.token_end)
             if (
                 lookahead is not None
-                and lookahead.awaiting_coda_at == span.token_start
+                and lookahead.awaiting_commit_at == span.token_start
                 and not request.is_finished()
             ):
-                lookahead.awaiting_coda_at = None
+                lookahead.awaiting_commit_at = None
             self._release_finished_request(state, was_admitted=True)
 
         clients = grouped.keys() | self._finished_req_ids_by_client.keys()
