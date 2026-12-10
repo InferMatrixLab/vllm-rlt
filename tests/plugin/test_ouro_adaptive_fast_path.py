@@ -122,6 +122,78 @@ def test_ouro_async_scheduler_holds_peer_adaptive_but_runs_independent_work(
     assert s.should_schedule() is True
 
 
+def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_slots(
+    batch_scheduler_factory,
+):
+    from vllm.v1.request import RequestStatus
+
+    # 1. Continuing a running adaptive request's prefill chunk (work is not None) is not held.
+    s = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
+    s._coalesce_adaptive_batches = True
+    seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
+    out = s.schedule()
+    assert [sp.request_id for sp in out.spans] == ["a0"]
+    seed(s, "pf", CORE, 2, depth=1, decode=False, prompt=[1, 2, 3, 4], max_tokens=4, threshold=0.5)
+    assert s.should_schedule() is True
+    pf_out = s.schedule()
+    assert [(sp.request_id, sp.depth, sp.prefill) for sp in pf_out.spans] == [("pf", 1, True)]
+
+    # 2. With 1 free slot, held adaptive head B does not hide fixed-depth C behind it.
+    s2 = batch_scheduler_factory(ouro=True, slots=2, tokens=16, async_scheduling=True)
+    s2._coalesce_adaptive_batches = True
+    seed(s2, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
+    assert [sp.request_id for sp in s2.schedule().spans] == ["a0"]
+    b_req = request("b_held", prompt=[1, 2], max_tokens=4, threshold=0.5)
+    b_req.arrival_time = 1.0
+    c_req = request("c_fixed", prompt=[1, 2], max_tokens=4)
+    c_req.arrival_time = 2.0
+    s2.add_request(b_req)
+    s2.add_request(c_req)
+    # Read-only probe finds C without mutating ready_since_dispatch.
+    assert s2.should_schedule() is True
+    assert s2._request_states["c_fixed"].ready_since_dispatch is None
+    admitted = s2.schedule()
+    assert [sp.request_id for sp in admitted.spans] == ["c_fixed"]
+    assert s2._request_states["b_held"].request.status == RequestStatus.WAITING
+
+    # 3. Priority mode takes the minimum across in-flight adaptive spans.
+    sp = batch_scheduler_factory(
+        ouro=True, slots=4, tokens=16, async_scheduling=True, policy="priority"
+    )
+    sp._coalesce_adaptive_batches = True
+    seed(
+        sp,
+        "p5",
+        CORE,
+        1,
+        depth=0,
+        decode=True,
+        prompt=[1, 2],
+        max_tokens=4,
+        threshold=0.5,
+        priority=5,
+    )
+    seed(
+        sp,
+        "p2",
+        CORE,
+        1,
+        depth=0,
+        decode=True,
+        prompt=[1, 2],
+        max_tokens=4,
+        threshold=0.5,
+        priority=2,
+    )
+    assert {r.request_id for r in sp.schedule().spans} == {"p5", "p2"}
+    assert sp._in_flight_adaptive_priority() == (True, 2)
+    sp.add_request(request("p3_wait", prompt=[1, 2], max_tokens=4, threshold=0.5, priority=3))
+    assert sp.should_schedule() is False
+    sp.add_request(request("p1_high", prompt=[1, 2], max_tokens=4, threshold=0.5, priority=1))
+    assert sp.should_schedule() is True
+    assert [r.request_id for r in sp.schedule().spans] == ["p1_high"]
+
+
 def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     pytest.importorskip("vllm")
     from vllm_rlt.models import ouro

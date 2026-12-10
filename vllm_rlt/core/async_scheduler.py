@@ -1,11 +1,10 @@
 """Asynchronous loop scheduling for operations with known successors."""
 
-from collections.abc import Collection
+from collections.abc import Callable
 
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-from vllm_rlt.core.ready_queue import ReadyWork
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler
 from vllm_rlt.core.state import _RequestState, _SpanProgress
@@ -76,15 +75,19 @@ class LoopAsyncScheduler(LoopScheduler):
     def _in_flight_adaptive_priority(self) -> tuple[bool, int | None]:
         if not (self._coalesce_adaptive_batches and self._submissions_by_output_id):
             return False, None
-        prios = [
-            sub.state.request.priority
-            for subs in self._submissions_by_output_id.values()
-            for sub in subs
-            if sub.span.check_exit
-        ]
-        if not prios:
+        min_prio: int | None = None
+        for subs in self._submissions_by_output_id.values():
+            for sub in subs:
+                if not sub.span.check_exit:
+                    continue
+                if not self._priority_policy:
+                    return True, None
+                prio = sub.state.request.priority
+                if min_prio is None or prio < min_prio:
+                    min_prio = prio
+        if min_prio is None:
             return False, None
-        return True, min(prios) if self._priority_policy else None
+        return True, min_prio
 
     def _is_held_adaptive(
         self,
@@ -94,7 +97,7 @@ class LoopAsyncScheduler(LoopScheduler):
         in_flight_prio: int | None,
     ) -> bool:
         req = state.request
-        if work is None and prefill and req.status == RequestStatus.RUNNING:
+        if prefill and req.status == RequestStatus.RUNNING:
             return False
         if work is None or prefill:
             _, adaptive = self._decode_limits(req)
@@ -104,36 +107,37 @@ class LoopAsyncScheduler(LoopScheduler):
             return False
         return in_flight_prio is None or req.priority >= in_flight_prio
 
+    def _ready_work_hold_filter(
+        self,
+    ) -> Callable[[_RequestState, _SpanProgress | None, bool], bool] | None:
+        in_flight, min_prio = self._in_flight_adaptive_priority()
+        if not in_flight:
+            return None
+        return lambda state, work, prefill: self._is_held_adaptive(state, work, prefill, min_prio)
+
     def should_schedule(self) -> bool:
         if not self.has_requests():
             return False
         # Hold peer adaptive work while an adaptive pass is in flight so
         # requests stay in one full batch instead of splitting into half-batches.
-        in_flight, min_prio = self._in_flight_adaptive_priority()
-        if not in_flight:
+        is_held = self._ready_work_hold_filter()
+        if is_held is None:
             return True
-        prefill_cap = 0 if self._prefill_window_blocked else self.prefill_chunk_size
-        for state in self._iter_schedulable_requests(False, ()):
-            for work in self._ready_spans(state):
-                if work is None:
-                    entry = self._get_ready_entry_work(state, prefill_cap)
-                    if entry is not None and not self._is_held_adaptive(
-                        state, None, entry.prefill, min_prio
-                    ):
-                        return True
-                elif not self._is_held_adaptive(state, work, work.prefill, min_prio):
-                    return True
-        return False
-
-    def _collect_ready_work(
-        self, throttle_prefills: bool, prefill_capacity: int, failed_entries: Collection[str] = ()
-    ) -> list[ReadyWork]:
-        ready = super()._collect_ready_work(throttle_prefills, prefill_capacity, failed_entries)
-        in_flight, min_prio = self._in_flight_adaptive_priority()
-        if not in_flight:
-            return ready
-        return [
-            item
-            for item in ready
-            if not self._is_held_adaptive(item.state, item.progress, item.prefill, min_prio)
-        ]
+        prefill_cap = (
+            0
+            if self._prefill_window_blocked and self._num_active_prefill_spans
+            else self.prefill_chunk_size
+        )
+        return (
+            next(
+                self._iter_ready_work(
+                    False,
+                    prefill_cap,
+                    (),
+                    update_ready_since=False,
+                    is_held=is_held,
+                ),
+                None,
+            )
+            is not None
+        )
