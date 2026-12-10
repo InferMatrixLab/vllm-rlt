@@ -57,6 +57,8 @@ class _LiveGraphMetadata:
 class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
 
+    full_packed_decode: Callable[[LoopExecution, torch.Tensor, torch.Tensor], None] | None = None
+
     def persistent_metadata_storage(self) -> set[int]:
         return set()
 
@@ -514,14 +516,17 @@ class LoopCudaGraphManager:
                     break
                 if full_decode:
                     captured = len(self.entries) - before
-                    if captured == graphs_per_size:
+                    expected = graphs_per_size + (
+                        tokens > 1 and capture.full_packed_decode is not None
+                    )
+                    if captured == expected:
                         captured_decode_sizes.append(tokens)
                     else:
                         logger.warning(
                             "RLT FULL batch %d captured %d/%d per-op graphs",
                             tokens,
                             captured,
-                            graphs_per_size,
+                            expected,
                         )
             for tokens in reversed(self.prefill_sizes):
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
@@ -767,6 +772,24 @@ class LoopCudaGraphManager:
                             )
                         finally:
                             loop_execution.reset(context)
+                if (
+                    not prefill
+                    and query_len == 1
+                    and not extra
+                    and requests > 1
+                    and mode is CUDAGraphMode.FULL
+                    and capture.full_packed_decode is not None
+                ):
+                    step = LoopExecution(LoopOp.CORE, tuple(rows), {}, {}, self)
+                    step.is_uniform_decode = True
+                    step.ordered_spans = step.spans
+                    context = loop_execution.set(step)
+                    try:
+                        capture.full_packed_decode(
+                            step, inputs.input_ids[:tokens], inputs.positions[:tokens]
+                        )
+                    finally:
+                        loop_execution.reset(context)
         finally:
             self._capture_metadata = None
             self._capture_inputs = None

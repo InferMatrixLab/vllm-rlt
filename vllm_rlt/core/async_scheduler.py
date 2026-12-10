@@ -1,5 +1,9 @@
 """Asynchronous loop scheduling for operations with known successors."""
 
+from collections.abc import Callable
+
+from vllm.v1.request import RequestStatus
+
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler
@@ -79,3 +83,73 @@ class LoopAsyncScheduler(LoopScheduler):
     def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         if request.num_output_placeholders:
             request.num_output_placeholders -= 1
+
+    def _in_flight_adaptive_priority(self) -> tuple[bool, int | None]:
+        if not (self._coalesce_adaptive_batches and self._submissions_by_output_id):
+            return False, None
+        min_prio: int | None = None
+        for subs in self._submissions_by_output_id.values():
+            for sub in subs:
+                if not sub.span.check_exit:
+                    continue
+                if not self._priority_policy:
+                    return True, None
+                prio = sub.state.request.priority
+                if min_prio is None or prio < min_prio:
+                    min_prio = prio
+        if min_prio is None:
+            return False, None
+        return True, min_prio
+
+    def _is_held_adaptive(
+        self,
+        state: _RequestState,
+        work: _SpanProgress | None,
+        prefill: bool,
+        in_flight_prio: int | None,
+    ) -> bool:
+        req = state.request
+        if prefill and req.status == RequestStatus.RUNNING:
+            return False
+        if work is None or prefill:
+            _, adaptive = self._decode_limits(req)
+        else:
+            adaptive = work.adaptive
+        if not adaptive:
+            return False
+        return in_flight_prio is None or req.priority >= in_flight_prio
+
+    def _ready_work_hold_filter(
+        self,
+    ) -> Callable[[_RequestState, _SpanProgress | None, bool], bool] | None:
+        in_flight, min_prio = self._in_flight_adaptive_priority()
+        if not in_flight:
+            return None
+        return lambda state, work, prefill: self._is_held_adaptive(state, work, prefill, min_prio)
+
+    def should_schedule(self) -> bool:
+        if not self.has_requests():
+            return False
+        # Hold peer adaptive work while an adaptive pass is in flight so
+        # requests stay in one full batch instead of splitting into half-batches.
+        is_held = self._ready_work_hold_filter()
+        if is_held is None:
+            return True
+        prefill_cap = (
+            0
+            if self._prefill_window_blocked and self._num_active_prefill_spans
+            else self.prefill_chunk_size
+        )
+        return (
+            next(
+                self._iter_ready_work(
+                    False,
+                    prefill_cap,
+                    (),
+                    update_ready_since=False,
+                    is_held=is_held,
+                ),
+                None,
+            )
+            is not None
+        )
