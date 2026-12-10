@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
@@ -14,6 +15,18 @@ from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
+
+_KVCACHE_MANAGER_PARAMS = inspect.signature(KVCacheManager.__init__).parameters
+
+
+def _sliding_window_retained_tokens(manager: SlidingWindowManager) -> int:
+    retained = getattr(manager, "num_retained_tokens", None)
+    if retained is not None:
+        return int(retained)
+    # vLLM 0.34: get_num_skipped_tokens(n) = max(0, n - sliding_window + 1 - extra_retained_tokens)
+    return int(
+        getattr(manager, "sliding_window") - 1 + getattr(manager, "extra_retained_tokens", 0)
+    )
 
 
 class LoopKVCacheManager(KVCacheManager):
@@ -27,22 +40,27 @@ class LoopKVCacheManager(KVCacheManager):
         enable_caching: bool,
         collect_stats: bool,
     ) -> None:
+        stats_kwarg: dict[str, Any] = (
+            {"collect_stats": collect_stats}
+            if "collect_stats" in _KVCACHE_MANAGER_PARAMS
+            else {"log_stats": collect_stats}
+        )
         super().__init__(
             kv_cache_config,
             max_model_len,
             block_size,
             hash_block_size,
-            None,  # max_in_flight_tokens
-            enable_caching,
-            0,  # num_hash_lookahead_tokens
-            collect_stats,  # The preceding vLLM pin called this slot log_stats.
+            max_in_flight_tokens=None,
+            enable_caching=enable_caching,
+            num_hash_lookahead_tokens=0,
+            **stats_kwarg,
         )
         managers = self.coordinator.single_type_managers
         # Only these exact managers use append-only allocation and at most
         # leading sliding-window evictions. Other managers own their policy.
         self._reusable_groups = (
             tuple(
-                (m, m.num_retained_tokens if type(m) is SlidingWindowManager else None)
+                (m, _sliding_window_retained_tokens(m) if type(m) is SlidingWindowManager else None)
                 for m in managers
             )
             if all(type(m) in (FullAttentionManager, SlidingWindowManager) for m in managers)

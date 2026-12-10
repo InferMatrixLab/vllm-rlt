@@ -11,6 +11,7 @@ chosen loop depth.
 | Inkling-2 Mini Fixed Loop | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVIDIA CUDA, smoke-tested on B300 | Three passes |
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
+| Ouro (Ascend NPU) | ByteDance/Ouro-{1.4B,2.6B}{,-Thinking} | Ascend 910B3 (A2), FULL ACLGraph + async scheduling | Four by default, fixed budget or learned exit on decode ([Ascend recipe](recipes/ouro-ascend.md)) |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 
 ## Adaptive Computation
@@ -115,7 +116,8 @@ Ouro can accept a fixed `rlt_target_loops` or the learned-exit options
 same checkpoint, task protocol, and generation limits when comparing
 depth and accuracy. Inspect committed depth rather than inferring it
 from the configured cap. [Ouro evaluation recipe](accuracy.md) ·
-[Ouro KV backfill](kv-cache.md#ouro-early-exit)
+[Ouro KV backfill](kv-cache.md#ouro-early-exit) ·
+[Ascend NPU recipe](recipes/ouro-ascend.md)
 
 ## Nemotron-Labs-Dory1.0-4B
 

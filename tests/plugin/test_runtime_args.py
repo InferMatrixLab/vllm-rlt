@@ -1,5 +1,6 @@
 import sys
 from argparse import ArgumentParser
+from importlib.util import find_spec
 
 import pytest
 
@@ -9,7 +10,11 @@ from vllm_rlt.entrypoints.runtime_args import add_runtime_args, apply_runtime_ar
 
 
 @pytest.mark.parametrize("speculative_tokens", [1, 4])
-def test_cli_explicit_flags_overlay_additional_config(speculative_tokens):
+def test_cli_explicit_flags_overlay_additional_config(monkeypatch, speculative_tokens):
+    if find_spec("vllm") is not None:
+        import vllm.platforms
+
+        monkeypatch.setattr(vllm.platforms.current_platform, "device_type", "cuda")
     parser = ArgumentParser()
     parser.set_defaults(
         additional_config={"rlt_trace_steps": True, "other_setting": "enabled"},
@@ -53,6 +58,32 @@ def test_cli_leaves_explicit_upstream_classes_and_config():
     assert args.additional_config == {"other_setting": "enabled"}
     assert args.scheduler_cls == "custom.Scheduler"
     assert args.worker_cls == "custom.Worker"
+
+
+@pytest.mark.parametrize(
+    ("device_type", "expected_worker"),
+    [
+        ("cuda", "vllm_rlt.worker.gpu_worker.LoopWorker"),
+        ("npu", "vllm_rlt.worker.npu_worker.LoopNPUWorker"),
+    ],
+)
+def test_cli_selects_worker_cls_for_platform(monkeypatch, device_type, expected_worker):
+    pytest.importorskip("vllm")
+    import vllm.platforms
+
+    monkeypatch.setattr(vllm.platforms.current_platform, "device_type", device_type)
+    parser = ArgumentParser()
+    parser.set_defaults(
+        additional_config={},
+        async_scheduling=True,
+        scheduler_cls=None,
+        worker_cls="auto",
+    )
+    add_runtime_args(parser)
+    args = parser.parse_args([])
+    apply_runtime_args(args)
+
+    assert args.worker_cls == expected_worker
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])

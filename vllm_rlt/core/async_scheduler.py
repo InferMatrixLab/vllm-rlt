@@ -22,6 +22,24 @@ class LoopAsyncScheduler(LoopScheduler):
             and not request.num_output_tokens
             and work.token_start + work.token_count < request.num_prompt_tokens
         )
+        if self.npu_fused_ouro:
+            if can_lookahead_prefill and self.fuse_ouro_prefill and work.depth_limit > 1:
+                return work
+            if (
+                (not work.prefill or self.fuse_ouro_prefill)
+                and work.depth_limit > 1
+                and (
+                    not work.adaptive
+                    or (
+                        self.async_adaptive_lookahead
+                        and not self.trace_steps
+                        and request.loop_params.exit_threshold is not None
+                    )
+                )
+                and self._can_lookahead_decode(request, work)
+            ):
+                return work
+            return None
         if layout.async_core_lookahead:
             # The compute stream writes this chunk's Core KV before the next reads it.
             if can_lookahead_prefill:
