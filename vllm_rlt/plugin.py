@@ -13,3 +13,17 @@ def register() -> None:
     )
     ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
     ModelRegistry.register_model("DoryForCausalLM", "vllm_rlt.models.dory:LoopDoryForCausalLM")
+    # vLLM loads connector classes lazily.  Registration is best-effort so the
+    # plugin remains importable with the CPU test stub and with older vLLM builds
+    # that only support ``kv_connector_module_path``.
+    try:
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        try:
+            KVConnectorFactory.register_connector(
+                "HcclConnector", "vllm_rlt.kv_transfer.hccl_connector", "HcclConnector"
+            )
+        except ValueError:
+            pass
+    except (ImportError, AttributeError):
+        pass

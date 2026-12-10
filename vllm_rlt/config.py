@@ -3,6 +3,8 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from vllm_rlt.kv_transfer.config import PDConfig
+
 POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 
 
@@ -13,6 +15,7 @@ class LoopRuntimeConfig:
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
+    pd_config: PDConfig | None = None
 
     # Internal execution choices. The public parser accepts only the settings above.
     prefill_window: int | None = None
@@ -33,7 +36,10 @@ class LoopRuntimeConfig:
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
         trace_steps = self_speculation = False
         speculative_tokens = 1
+        pd_config = PDConfig.from_additional_config(config)
         for key, value in (config or {}).items():
+            if key == "rlt_pd" or key.startswith("rlt_pd_"):
+                continue
             if not key.startswith("rlt_"):
                 continue
             if key == "rlt_speculative_tokens":
@@ -55,6 +61,7 @@ class LoopRuntimeConfig:
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
+            pd_config=pd_config,
             async_prefill_lookahead=not self_speculation,
             scheduler_aging_steps=4 if self_speculation else 16,
         )

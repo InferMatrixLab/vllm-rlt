@@ -159,6 +159,16 @@ class LoopScheduler(SchedulerInterface):
             enable_caching=vllm_config.cache_config.enable_prefix_caching,
             collect_stats=collect_stats,
         )
+        self.connector = None
+        if vllm_config.kv_transfer_config is not None:
+            from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+            from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+
+            self.connector = KVConnectorFactory.create_connector(
+                config=vllm_config,
+                role=KVConnectorRole.SCHEDULER,
+                kv_cache_config=kv_cache_config,
+            )
         # Mamba publishes from its cursor on free and tracks one pending range per request.
         self._publish_generated_prefix = not any(
             is_mamba_group(group) for group in kv_cache_config.kv_cache_groups
@@ -169,10 +179,16 @@ class LoopScheduler(SchedulerInterface):
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
+        self._deferred_connector_frees: dict[str, _RequestState] = {}
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
         self._pause_state = PauseState.UNPAUSED
+
+    def get_kv_connector(self):
+        """Expose the V1 connector to EngineCore's scheduler boundary."""
+
+        return self.connector
 
     @property
     def last_selected_op(self) -> ScheduleOp | None:
@@ -311,6 +327,8 @@ class LoopScheduler(SchedulerInterface):
             num_decode_requests=len(selected) - context_requests,
             num_decode_tokens=output.total_num_scheduled_tokens - context_tokens,
         )
+        if self.connector is not None:
+            output.kv_connector_metadata = self.connector.build_connector_meta(output)
         return output
 
     def _select_and_reserve_batch(
@@ -1176,6 +1194,11 @@ class LoopScheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        connector_output = getattr(model_runner_output, "kv_connector_output", None)
+        if self.connector is not None and connector_output is not None:
+            self.connector.update_connector_output(connector_output)
+            for request_id in connector_output.finished_sending or ():
+                self._finish_deferred_connector_free(request_id)
         submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
         grouped, self._rejected_outputs_by_client = (
             self._rejected_outputs_by_client,
@@ -1372,6 +1395,26 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         if not request.is_finished() or state.num_in_flight_spans:
             return
+        if request.request_id in self._deferred_connector_frees:
+            return
+        if self.connector is not None:
+            delay_free, _ = self.connector.request_finished(
+                request, self._kv_cache_manager.get_block_ids(request.request_id)[0]
+            )
+            if delay_free:
+                self._deferred_connector_frees[request.request_id] = state
+                if state.known_to_worker:
+                    self._req_ids_to_remove_from_worker.add(request.request_id)
+                return
+        self._free_finished_request_state(state)
+
+    def _finish_deferred_connector_free(self, request_id: str) -> None:
+        state = self._deferred_connector_frees.pop(request_id, None)
+        if state is not None:
+            self._free_finished_request_state(state)
+
+    def _free_finished_request_state(self, state: _RequestState) -> None:
+        request = state.request
         self._kv_cache_manager.free(request)
         self._request_states.pop(request.request_id)
         if state.spans:

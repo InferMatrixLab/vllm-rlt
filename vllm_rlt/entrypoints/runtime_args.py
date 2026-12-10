@@ -7,6 +7,7 @@ from vllm_rlt.config import LoopRuntimeConfig
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
     "self-speculation": "Enable Inkling greedy self-speculation.",
+    "pd": "Enable same-host Prefill/Decode KV transfer.",
 }
 
 
@@ -19,12 +20,51 @@ def add_runtime_args(parser: ArgumentParser) -> None:
         type=int,
         help="Maximum drafts per block. Default: one candidate.",
     )
+    group.add_argument("--rlt-pd-prefill-devices", help="Comma-separated Prefill device indices.")
+    group.add_argument("--rlt-pd-decode-devices", help="Comma-separated Decode device indices.")
+    group.add_argument("--rlt-pd-device-type", choices=("npu", "cuda"))
+    group.add_argument("--rlt-pd-backend", help="PD transport backend. Ascend uses HCCL.")
+    group.add_argument("--rlt-pd-role", choices=("prefill", "decode"))
+    for option in (
+        "transfer-chunk-bytes",
+        "max-inflight-bytes",
+        "max-transfer-descriptors",
+        "max-control-messages",
+        "max-pending-requests",
+        "max-receiving-requests",
+        "max-draining-requests",
+    ):
+        group.add_argument(f"--rlt-pd-{option}", type=int)
+    for option in ("startup-timeout", "request-timeout", "shutdown-timeout"):
+        group.add_argument(f"--rlt-pd-{option}", type=float)
 
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
+    pd_options = (
+        "prefill-devices",
+        "decode-devices",
+        "device-type",
+        "backend",
+        "role",
+        "transfer-chunk-bytes",
+        "max-inflight-bytes",
+        "max-transfer-descriptors",
+        "max-control-messages",
+        "max-pending-requests",
+        "max-receiving-requests",
+        "max-draining-requests",
+        "startup-timeout",
+        "request-timeout",
+        "shutdown-timeout",
+    )
     for flag in (*_BOOL_OPTIONS, "speculative-tokens"):
         key = "rlt_" + flag.replace("-", "_")
+        value = getattr(args, key)
+        if value is not None:
+            options[key] = value
+    for flag in pd_options:
+        key = "rlt_pd_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:
             options[key] = value
