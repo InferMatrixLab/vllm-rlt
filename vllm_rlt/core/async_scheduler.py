@@ -74,7 +74,7 @@ class LoopAsyncScheduler(LoopScheduler):
             request.num_output_placeholders -= 1
 
     def _in_flight_adaptive_priority(self) -> tuple[bool, int | None]:
-        if not (self._ouro_packed_decode_enabled and self._submissions_by_output_id):
+        if not (self._coalesce_adaptive_batches and self._submissions_by_output_id):
             return False, None
         prios = [
             sub.state.request.priority
@@ -107,7 +107,7 @@ class LoopAsyncScheduler(LoopScheduler):
     def should_schedule(self) -> bool:
         if not self.has_requests():
             return False
-        # Hold peer adaptive work while an adaptive Ouro pass is in flight so
+        # Hold peer adaptive work while an adaptive pass is in flight so
         # requests stay in one full batch instead of splitting into half-batches.
         in_flight, min_prio = self._in_flight_adaptive_priority()
         if not in_flight:

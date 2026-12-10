@@ -123,7 +123,8 @@ def _ouro_attention_kinds(config, group=None) -> set[str]:
     }
 
 
-def supports_ouro_packed_decode(config, kv_cache_config=None) -> bool:
+def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
+    """Return whether async scheduling should hold ready adaptive work for batching."""
     text = config.model_config.hf_text_config
     parallel = config.parallel_config
     attention = getattr(config, "attention_config", None)

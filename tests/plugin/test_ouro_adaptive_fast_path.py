@@ -55,41 +55,41 @@ def _make_config(
     )
 
 
-def test_supports_ouro_packed_decode_gates_backend_dtype_layout_and_groups():
+def test_coalesce_adaptive_batches_gates_backend_dtype_layout_and_groups():
     pytest.importorskip("vllm")
-    from vllm_rlt.config import supports_ouro_packed_decode
+    from vllm_rlt.config import coalesce_adaptive_batches
 
-    assert supports_ouro_packed_decode(_make_config())
-    assert supports_ouro_packed_decode(_make_config(cache_dtype="fp8_per_token_head"))
-    assert not supports_ouro_packed_decode(_make_config(backend="FLASH_ATTN"))
-    assert not supports_ouro_packed_decode(_make_config(cache_dtype="fp8"))
-    assert not supports_ouro_packed_decode(_make_config(cache_dtype="fp8_e5m2"))
-    assert not supports_ouro_packed_decode(_make_config(cache_dtype="nvfp4"))
-    assert not supports_ouro_packed_decode(_make_config(block_outermost=True))
-    assert not supports_ouro_packed_decode(_make_config(extensible=True))
-    assert not supports_ouro_packed_decode(
+    assert coalesce_adaptive_batches(_make_config())
+    assert coalesce_adaptive_batches(_make_config(cache_dtype="fp8_per_token_head"))
+    assert not coalesce_adaptive_batches(_make_config(backend="FLASH_ATTN"))
+    assert not coalesce_adaptive_batches(_make_config(cache_dtype="fp8"))
+    assert not coalesce_adaptive_batches(_make_config(cache_dtype="fp8_e5m2"))
+    assert not coalesce_adaptive_batches(_make_config(cache_dtype="nvfp4"))
+    assert not coalesce_adaptive_batches(_make_config(block_outermost=True))
+    assert not coalesce_adaptive_batches(_make_config(extensible=True))
+    assert not coalesce_adaptive_batches(
         _make_config(), SimpleNamespace(kv_cache_groups=[object(), object()])
     )
-    assert not supports_ouro_packed_decode(
+    assert not coalesce_adaptive_batches(
         _make_config(),
         SimpleNamespace(kv_cache_groups=[SimpleNamespace(distinct_specs=(object(), object()))]),
     )
-    assert not supports_ouro_packed_decode(
+    assert not coalesce_adaptive_batches(
         _make_config(
             backend="TRITON_ATTN",
             backend_per_kind={"sliding_window": "FLASH_ATTN"},
             sliding_window=1024,
         )
     )
-    assert supports_ouro_packed_decode(
+    assert coalesce_adaptive_batches(
         _make_config(
             backend="FLASH_ATTN",
             backend_per_kind={"sliding_window": "TRITON_ATTN"},
             sliding_window=1024,
         )
     )
-    assert not supports_ouro_packed_decode(_make_config(world_size=2))
-    assert not supports_ouro_packed_decode(_make_config(lora=True))
+    assert not coalesce_adaptive_batches(_make_config(world_size=2))
+    assert not coalesce_adaptive_batches(_make_config(lora=True))
 
 
 def test_ouro_async_scheduler_holds_peer_adaptive_but_runs_independent_work(
@@ -98,7 +98,7 @@ def test_ouro_async_scheduler_holds_peer_adaptive_but_runs_independent_work(
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
     s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
-    s._packed_ouro_decode = True
+    s._coalesce_adaptive_batches = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     seed(s, "a1", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert s.should_schedule() is True
