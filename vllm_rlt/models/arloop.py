@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
-from transformers import PretrainedConfig
 from vllm import _custom_ops as vllm_ops
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
@@ -30,6 +29,7 @@ from vllm.utils.math_utils import round_up
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
+from vllm_rlt.models.arloop_config import _VE_GATE_CHANNELS, ARLoopConfig
 from vllm_rlt.ops.attnres import attnres_route
 from vllm_rlt.ops.rope_qk_norm import rope_qk_norm
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.sequence import IntermediateTensors
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.utils import AttentionGroup
@@ -45,68 +46,8 @@ if TYPE_CHECKING:
     from vllm_rlt.core.loop_types import LoopSpan
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
-_VE_GATE_CHANNELS = 32
 _FUSED_QKNORM_ROPE_DIMS = (64, 128, 256)
-
-
-class ARLoopConfig(PretrainedConfig):
-    """Hugging Face configuration for ARLoop (0.6B & 1.2B/1.3B)."""
-
-    model_type = "arloop"
-    keys_to_ignore_at_inference = ["past_key_values"]
-
-    def __init__(
-        self,
-        vocab_size: int = 49152,
-        hidden_size: int = 2048,
-        intermediate_size: int = 5632,
-        physical_layers: int = 24,
-        loop_count: int = 3,
-        num_attention_heads: int = 16,
-        num_key_value_heads: int = 4,
-        max_position_embeddings: int = 4096,
-        rope_theta: float = 50000.0,
-        rope_condense_ratio: int = 1,
-        rms_norm_eps: float = 1e-5,
-        attnres_block_size: int = 24,
-        sw_blocks: int = 3,
-        qk_norm: bool = True,
-        embedding_scale: float = 1.0,
-        logit_softcap: float | None = None,
-        use_cache: bool = True,
-        **kwargs: Any,
-    ) -> None:
-        kwargs.pop("num_hidden_layers", None)
-        kwargs["tie_word_embeddings"] = True
-        super().__init__(**kwargs)
-        self.vocab_size = vocab_size
-        self.hidden_size = hidden_size
-        self.intermediate_size = intermediate_size
-        self.physical_layers = physical_layers
-        self.loop_count = loop_count
-        self.num_attention_heads = num_attention_heads
-        self.num_key_value_heads = num_key_value_heads
-        self.max_position_embeddings = max_position_embeddings
-        self.rope_theta = rope_theta
-        self.rope_condense_ratio = rope_condense_ratio
-        self.rms_norm_eps = rms_norm_eps
-        self.attnres_block_size = attnres_block_size
-        self.sw_blocks = sw_blocks
-        self.qk_norm = qk_norm
-        self.embedding_scale = embedding_scale
-        self.logit_softcap = logit_softcap
-        self.use_cache = use_cache
-        self.num_hidden_layers = physical_layers * loop_count
-        self.head_dim = hidden_size // num_attention_heads
-
-        if physical_layers < 1 or loop_count < 1:
-            raise ValueError("physical_layers and loop_count must be positive")
-        if hidden_size % num_attention_heads or num_attention_heads % num_key_value_heads:
-            raise ValueError("Invalid grouped-query attention dimensions")
-        if self.head_dim % 2 or hidden_size < _VE_GATE_CHANNELS:
-            raise ValueError("RoPE needs even head_dim; value gating needs hidden_size >= 32")
-        if attnres_block_size < 2 or attnres_block_size % 2 or sw_blocks < 1:
-            raise ValueError("Invalid residual block/window size")
+__all__ = ["ARLoopConfig", "LoopARLoopForCausalLM", "LoopARLoopModelState"]
 
 
 def _build_attnres_schedule(
@@ -500,7 +441,18 @@ class LoopARLoopModelState(DefaultModelState):
 
     _fa3_builders: list[tuple[list[str], Any]] | None = None
     _fa3_capture_sched_lens: dict[tuple[int, int], int] | None = None
-    _bound_attn_groups: object = None
+    _cached_prepared_mode: tuple[int, CUDAGraphMode] | None = None
+
+    def initialize_kv_cache(
+        self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
+    ) -> None:
+        super().initialize_kv_cache(kv_cache_config, block_tables)
+        self._fa3_builders = None
+        self._fa3_capture_sched_lens = None
+        self._cached_prepared_mode = None
+        if isinstance(self.model, LoopARLoopForCausalLM):
+            self.model._scratch_slots.clear()
+            self.model._scratch_ve.clear()
 
     def create_loop_graph_capture(
         self, runner: LoopModelRunner, *, has_prefill_shapes: bool
@@ -512,7 +464,7 @@ class LoopARLoopModelState(DefaultModelState):
         )
         self._fa3_builders = _configure_fa3_cudagraph_builders(runner.attn_groups, max_batch)
         self._fa3_capture_sched_lens = {}
-        self._bound_attn_groups = runner.attn_groups
+        self._cached_prepared_mode = None
         return _ARLoopGraphCapture(runner)
 
     def prepare_attn(
@@ -549,11 +501,17 @@ class LoopARLoopModelState(DefaultModelState):
             and not ubatch_idx
             and model_specific_attn_metadata is None
         )
-        if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
-            return prepared.attn_metadata  # type: ignore[union-attr]
+        if (
+            eligible
+            and prepared is not None
+            and prepared.attn_metadata is not None
+            and self._cached_prepared_mode == (id(prepared), cudagraph_mode)
+        ):
+            return prepared.attn_metadata
         if prepared is not None:
             prepared.attn_metadata = None
             prepared.graph_cache = None
+        self._cached_prepared_mode = None
 
         metadata = super().prepare_attn(
             input_batch,
@@ -599,6 +557,7 @@ class LoopARLoopModelState(DefaultModelState):
         if eligible and isinstance(metadata, dict):
             assert prepared is not None
             prepared.attn_metadata = metadata
+            self._cached_prepared_mode = (id(prepared), cudagraph_mode)
         return metadata
 
 
@@ -607,7 +566,7 @@ class LoopARLoopForCausalLM(nn.Module):
 
     rlt_loop_ops = True
     rlt_core_samples = True
-    rlt_fixed_core_layout = True
+    rlt_supports_prepared_batch = True
 
     slot_masks: torch.Tensor
     inv_freq: torch.Tensor
@@ -944,7 +903,11 @@ class LoopARLoopForCausalLM(nn.Module):
 
         graphs = step.cudagraph_manager
         graph_mode = graphs.mode_for(step) if graphs is not None else CUDAGraphMode.NONE
-        use_full_graph = graphs is not None and graph_mode is CUDAGraphMode.FULL
+        use_full_graph = (
+            graphs is not None
+            and graph_mode is CUDAGraphMode.FULL
+            and (graphs.warming_up or tokens in graphs.full_decode_sizes)
+        )
 
         if depth == 0:
             if input_ids is None:

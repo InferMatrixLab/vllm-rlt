@@ -50,6 +50,8 @@ class CoreGraphCapture:
 class LoopGraphCapture(Protocol):
     """Model-owned inputs and capabilities for one KV cache generation."""
 
+    supports_piecewise: bool
+
     def persistent_metadata_storage(self) -> set[int]: ...
 
     def piecewise_metadata(
@@ -323,6 +325,8 @@ class _PreparedGraphCache:
 
 
 class LoopCudaGraphManager:
+    _warming_layout: LoopLayout | None = None
+
     def __init__(self, config, mode):
         self.config = config
         self.mode = mode
@@ -382,13 +386,14 @@ class LoopCudaGraphManager:
         self.piecewise_sizes: tuple[int, ...] = ()
         self.warming_up = False
         self.warmed_up = False
+        self._warming_layout: LoopLayout | None = None
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
         # Each CORE graph serves both continuing and terminal rows.
         graphs_per_size = depth + int(layout.has_prelude) + int(layout.has_coda)
         self.warming_up = True
-        self._warming_layout: LoopLayout | None = layout
+        self._warming_layout = layout
         full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
         captured_piecewise_sizes = []
@@ -608,7 +613,7 @@ class LoopCudaGraphManager:
                 for num_loops in targets:
                     coda_tail_moe = tail_moe
                     states = {}
-                    layout = getattr(self, "_warming_layout", None)
+                    layout = self._warming_layout
                     has_prelude = True if layout is None else layout.has_prelude
                     has_coda = True if layout is None else layout.has_coda
                     plan = (

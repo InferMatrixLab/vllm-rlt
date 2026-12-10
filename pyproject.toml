@@ -50,6 +50,7 @@ files = [
     "vllm_rlt/worker/model_runner.py",
     "vllm_rlt/worker/speculative.py",
     "vllm_rlt/models/arloop.py",
+    "vllm_rlt/models/arloop_config.py",
     "vllm_rlt/models/inkling2/metadata.py",
     "vllm_rlt/models/inkling2/model_state.py",
     "vllm_rlt/models/inkling2/state.py",

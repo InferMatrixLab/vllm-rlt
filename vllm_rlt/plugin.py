@@ -6,7 +6,7 @@ def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_rlt.compat.request_patch import replace_request_class
-    from vllm_rlt.models.arloop import ARLoopConfig
+    from vllm_rlt.models.arloop_config import ARLoopConfig
 
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)

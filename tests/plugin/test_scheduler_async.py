@@ -253,3 +253,29 @@ def test_async_core_only_decode_lookahead(scheduler_factory, outcome):
     else:
         assert not scheduler.has_request("a")
         assert scheduler.schedule().finished_req_ids == {"a"}
+
+
+def test_async_core_only_lookahead_skips_single_loop_and_variable_depth(scheduler_factory):
+    from types import SimpleNamespace
+
+    # Single-loop CORE-only layout (loop_count=1) must not stage a second sampling CORE.
+    single = scheduler_factory(
+        async_scheduling=True,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=1),
+    )
+    req_single = request("s", max_tokens=3)
+    single.add_request(req_single)
+    complete(single, single.schedule())  # Prefill (depth=0, last_core=True)
+    decode = single.schedule()
+    assert decode.op is LoopOp.CORE and decode.spans[0].last_core and decode.spans[0].sample
+    assert single.schedule().op is None
+
+    # Variable-depth CORE-only layout (e.g. Ouro fixed-depth request) must not stage lookahead.
+    var = scheduler_factory(async_scheduling=True, ouro=True)
+    req_var = request("v", loops=1, max_tokens=3)
+    var.add_request(req_var)
+    for _ in range(4):
+        complete(var, var.schedule())  # Prefill at full depth (4)
+    decode_var = var.schedule()
+    assert decode_var.op is LoopOp.CORE and decode_var.spans[0].last_core
+    assert var.schedule().op is None

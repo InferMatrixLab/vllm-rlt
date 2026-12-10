@@ -23,6 +23,8 @@ from vllm_rlt.worker.cuda_graph import CoreGraphCapture
 class InklingGraphCapture:
     """Supply model-specific buffers for one capture pass."""
 
+    supports_piecewise = True
+
     def __init__(self, runner, model, prefill_pipeline, packed_cache):
         self.runner = runner
         self.model = model

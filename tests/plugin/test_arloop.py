@@ -460,3 +460,95 @@ def test_arloop_batch_state_unpack_splits_live_spans_ignoring_padding():
     padded_ve.zero_()
     assert store["req-b"][5].slots.sum().item() > 0
     assert store["req-b"][5].ve.sum().item() > 0
+
+
+def test_plugin_register_does_not_eagerly_import_arloop_model():
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "from vllm_rlt import plugin; "
+        "plugin.register(); "
+        "assert 'vllm_rlt.models.arloop_config' in sys.modules; "
+        "assert 'vllm_rlt.models.arloop' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_loop_model_runner_async_core_sample_contract(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+    from vllm_rlt.worker.model_runner import GPUModelRunner, LoopModelRunner
+
+    def _make_runner() -> LoopModelRunner:
+        runner = object.__new__(LoopModelRunner)
+        runner.model = SimpleNamespace(
+            rlt_loop_ops=True,
+            rlt_core_samples=True,
+            rlt_supports_prepared_batch=True,
+            rlt_partition_core_variants=False,
+        )
+        runner._trace_steps = False
+        runner._pending_loop_output = None
+        runner._prefill_pipeline = False
+        runner._decode_pipeline = False
+        runner.fast_prefill = None
+        runner._loop_states = {}
+        runner._draft_states = {}
+        runner._loop_cudagraph_manager = None
+        runner._loop_input_builder = LoopInputBuilder()
+        runner._coda_tail_moe = False
+        runner.max_model_len = 128
+        runner.max_num_reqs = 4
+        runner.execute_model_state = "live"
+        return runner
+
+    def _make_output(span: LoopSpan) -> LoopSchedulerOutput:
+        return LoopSchedulerOutput.for_step(LoopOp.CORE, (span,))
+
+    sync_sample_calls: list[object] = []
+
+    def fake_submit(self, output, *args, **kwargs):
+        return None
+
+    def fake_super_sample(self, grammar_output):
+        sync_sample_calls.append(grammar_output)
+        return ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[7]])
+
+    monkeypatch.setattr(LoopModelRunner, "_submit_forward", fake_submit)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", fake_super_sample)
+
+    # 1. Fixed-depth all-terminal CORE delegates to async super().sample_tokens(grammar_output).
+    runner = _make_runner()
+    terminal_span = LoopSpan("r1", 3, 1, depth=2, last_core=True, sample=True)
+    assert runner.execute_model(_make_output(terminal_span)) is None
+    assert runner._pending_loop_output is None
+    assert sync_sample_calls == []
+    sentinel_grammar = object()
+    res = runner.sample_tokens(sentinel_grammar)  # type: ignore[arg-type]
+    assert isinstance(res, ModelRunnerOutput) and not isinstance(res, LoopModelRunnerOutput)
+    assert sync_sample_calls == [sentinel_grammar]
+
+    # 2. Adaptive exit-checked CORE still collects synchronously into LoopModelRunnerOutput.
+    sync_sample_calls.clear()
+    runner = _make_runner()
+    exit_span = LoopSpan("r1", 3, 1, depth=2, last_core=True, sample=True, exit_threshold=0.5)
+    assert runner.execute_model(_make_output(exit_span)) is None
+    assert isinstance(runner._pending_loop_output, LoopModelRunnerOutput)
+    assert sync_sample_calls == [None]
+
+    # 3. Non-terminal CORE clears execute_model_state and returns empty LoopModelRunnerOutput.
+    sync_sample_calls.clear()
+    runner = _make_runner()
+    mid_span = LoopSpan("r1", 3, 1, depth=1, last_core=False, sample=False)
+    assert runner.execute_model(_make_output(mid_span)) is None
+    assert runner.execute_model_state is None
+    assert isinstance(runner._pending_loop_output, LoopModelRunnerOutput)
+    assert runner._pending_loop_output.sampled_token_ids == [[]]
+    assert sync_sample_calls == []

@@ -10,12 +10,17 @@ class LoopAsyncScheduler(LoopScheduler):
     def _get_pending_coda_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
         can_core_lookahead = (
-            not self.layout.has_coda and not self.layout.early_exit and self.layout.num_loops > 1
+            not self.layout.has_coda
+            and not self.layout.early_exit
+            and not self.layout.variable_depth
+            and self.layout.num_loops > 1
         )
         if (not self.layout.has_coda and not can_core_lookahead) or len(state.spans) != 1:
             return None
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
+            return None
+        if not self.layout.has_coda and work.depth_limit <= 1:
             return None
         if (
             self.self_speculation

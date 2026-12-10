@@ -683,12 +683,14 @@ class LoopInputBuilder:
     def supports_layout(
         self, runner: LoopModelRunner, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
     ) -> bool:
+        supports_prepared = getattr(
+            runner.model,
+            "rlt_supports_prepared_batch",
+            not getattr(runner.model, "rlt_core_samples", False),
+        )
         return (
             not runner._decode_pipeline
-            and (
-                not getattr(runner.model, "rlt_core_samples", False)
-                or getattr(runner.model, "rlt_fixed_core_layout", False)
-            )
+            and bool(supports_prepared)
             and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None
