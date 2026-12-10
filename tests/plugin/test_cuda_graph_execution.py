@@ -30,13 +30,18 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
         model_config=SimpleNamespace(max_model_len=200),
     )
     graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
-    assert graphs.verify_sizes == (1, 2, 4)
-    assert {9, 18, 36} <= graphs.sizes
+    assert graphs.verify_sizes[9] == (1, 2, 4)
+    assert graphs.verify_sizes[8] == (1, 2, 4, 5)
+    assert graphs.verify_sizes[5] == (1, 2, 4, 8)
+    assert {9, 18, 36, 40} <= graphs.sizes
     assert 72 not in graphs.sizes
-    assert graphs.get_padded_verify_num_reqs(2) is None
-    graphs.full_verify_sizes = (1, 4)
-    assert graphs.get_padded_verify_num_reqs(2) == 4
-    assert graphs.get_padded_verify_num_reqs(5) is None
+    assert graphs.get_padded_verify_num_reqs(2, 9) is None
+    graphs.full_verify_sizes = {9: (1, 4), 8: (1, 2, 4, 5), 5: (1, 2, 8)}
+    assert graphs.get_padded_verify_num_reqs(2, 9) == 4
+    assert graphs.get_padded_verify_num_reqs(5, 8) == 5
+    assert graphs.get_padded_verify_num_reqs(2, 5) == 2
+    assert graphs.get_padded_verify_num_reqs(5, 9) is None
+    assert graphs.get_padded_verify_num_reqs(2, 6) is None
 
 
 def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypatch):
@@ -233,8 +238,7 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
         model_config=SimpleNamespace(max_model_len=100),
     )
     graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
-    graphs.verify_sizes = (1, 2)
-    graphs.verify_query_len = 9
+    graphs.verify_sizes = {9: (1, 2), 5: (1, 2)}
     shapes = []
 
     def warm_shape(runner, model_capture, layout, requests, tokens, prefill, loop_targets):
@@ -265,8 +269,8 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
         (2, 128, True, (3,)),
         (1, 64, True, (3,)),
         (1, 1, True, (3,)),
-    ] + [(n, n * 9, False, verify_targets) for n in (1, 2)]
-    assert graphs.full_verify_sizes == (1,)
+    ] + [(n, n * width, False, verify_targets) for width in (9, 5) for n in (1, 2)]
+    assert graphs.full_verify_sizes == {9: (1,), 5: (1, 2)}
     assert graphs.full_decode_sizes == (1, 2, 6)
     assert graphs.padded_decode_size(3) == 6
     assert graphs.piecewise_sizes == (1, 64, 128)

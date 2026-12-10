@@ -457,19 +457,24 @@ class LoopCudaGraphManager:
         options = LoopRuntimeConfig.from_additional_config(
             getattr(config, "additional_config", None)
         )
-        self.verify_query_len = options.speculative_tokens + 1
-        verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
-        self.verify_sizes = (
-            tuple(
-                size for size in self.decode_sizes if size * self.verify_query_len <= verify_limit
-            )
-            if options.speculative_tokens > 1 and mode.decode_mode() is CUDAGraphMode.FULL
-            else ()
-        )
+        verify_sizes: dict[int, list[int]] = {}
+        if options.speculative_tokens > 1 and mode.decode_mode() is CUDAGraphMode.FULL:
+            verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
+            widths = {
+                width: decode_limit
+                for width in range(2, min(options.speculative_tokens + 1, verify_limit) + 1)
+            }
+            for requests, width in decode_cudagraph_capture_shapes(
+                compilation.decode_cudagraph_capture_request_sizes or (), widths, verify_limit
+            ):
+                verify_sizes.setdefault(width, []).append(requests)
+        self.verify_sizes = {
+            width: tuple(sizes) for width, sizes in sorted(verify_sizes.items(), reverse=True)
+        }
         self.sizes = frozenset(
             self.prefill_sizes
             + self.decode_sizes
-            + tuple(size * self.verify_query_len for size in self.verify_sizes)
+            + tuple(width * size for width, sizes in self.verify_sizes.items() for size in sizes)
         )
         self.entries = {}
         self._full_layout_ids = {}
@@ -480,7 +485,7 @@ class LoopCudaGraphManager:
         self._capture_inputs = None
         self._capture_stacks = {}
         self.full_decode_sizes: tuple[int, ...] = ()
-        self.full_verify_sizes: tuple[int, ...] = ()
+        self.full_verify_sizes: dict[int, tuple[int, ...]] = {}
         self.piecewise_sizes: tuple[int, ...] = ()
         self.warming_up = False
         self.warmed_up = False
@@ -501,7 +506,11 @@ class LoopCudaGraphManager:
                 max_full_tokens = max(
                     (
                         *self.decode_sizes,
-                        *(size * self.verify_query_len for size in self.verify_sizes),
+                        *(
+                            width * size
+                            for width, sizes in self.verify_sizes.items()
+                            for size in sizes
+                        ),
                     )
                 )
                 _configure_full_graph_builders(runner, self.config, max_full_tokens)
@@ -540,12 +549,15 @@ class LoopCudaGraphManager:
                         self.compact_core_graphs[tokens] = entry, core_capture.workspaces
                     else:
                         self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
-            verify_sizes = []
+            captured_verify_sizes: dict[int, tuple[int, ...]] = {}
             if self.verify_sizes and depth > 1:
                 verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
                 verify_steps = graphs_per_size + len(verify_targets) - 1
-                for size in self.verify_sizes:
-                    if capture.supports_verify(size, self.verify_query_len):
+                for width, sizes in self.verify_sizes.items():
+                    captured_requests = []
+                    for size in sizes:
+                        if not capture.supports_verify(size, width):
+                            continue
                         count = len(self.entries)
                         if (
                             self._warm_shape(
@@ -553,7 +565,7 @@ class LoopCudaGraphManager:
                                 capture,
                                 layout,
                                 size,
-                                size * self.verify_query_len,
+                                size * width,
                                 False,
                                 verify_targets,
                             )
@@ -561,12 +573,14 @@ class LoopCudaGraphManager:
                         ):
                             break
                         if len(self.entries) - count == verify_steps:
-                            verify_sizes.append(size)
-                logger.info(
-                    "RLT FULL verify query width=%d request sizes=%s",
-                    self.verify_query_len,
-                    verify_sizes,
-                )
+                            captured_requests.append(size)
+                    if captured_requests:
+                        captured_verify_sizes[width] = tuple(captured_requests)
+                    logger.info(
+                        "RLT FULL verify query width=%d request sizes=%s",
+                        width,
+                        captured_requests,
+                    )
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
@@ -580,7 +594,7 @@ class LoopCudaGraphManager:
             self.warmed_up = not profile_only
             if self.warmed_up:
                 self.full_decode_sizes = tuple(sorted(captured_decode_sizes))
-                self.full_verify_sizes = tuple(verify_sizes)
+                self.full_verify_sizes = captured_verify_sizes
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
         finally:
             self.warming_up = False
@@ -598,10 +612,11 @@ class LoopCudaGraphManager:
             return None
         return self.full_decode_sizes[index]
 
-    def get_padded_verify_num_reqs(self, requests):
-        index = bisect_left(self.full_verify_sizes, requests)
-        if index < len(self.full_verify_sizes):
-            return self.full_verify_sizes[index]
+    def get_padded_verify_num_reqs(self, requests, width):
+        sizes = self.full_verify_sizes.get(width, ())
+        index = bisect_left(sizes, requests)
+        if index < len(sizes):
+            return sizes[index]
         return None
 
     def padded_piecewise_size(self, tokens):

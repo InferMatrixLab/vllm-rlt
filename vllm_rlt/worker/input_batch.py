@@ -605,16 +605,16 @@ class LoopInputBuilder:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
         verify_requests = None
-        if all(
-            span.verifies_block and span.token_count == graphs.verify_query_len
-            for span in step.spans
+        width = step.spans[0].token_count
+        if width > 1 and all(
+            span.verifies_block and span.token_count == width for span in step.spans
         ):
-            verify_requests = graphs.get_padded_verify_num_reqs(len(rows))
+            verify_requests = graphs.get_padded_verify_num_reqs(len(rows), width)
             uniform_decode = verify_requests is not None
         step.is_uniform_decode = uniform_decode
         mode = graphs.mode.decode_mode() if uniform_decode else graphs.mode.mixed_mode()
         if verify_requests is not None:
-            tokens = verify_requests * graphs.verify_query_len
+            tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode and not batch_req_state.has_prefill:
             tokens = graphs.padded_decode_size(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE:
@@ -625,7 +625,7 @@ class LoopInputBuilder:
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
-            query_width = graphs.verify_query_len if verify_requests is not None else 1
+            query_width = width if verify_requests is not None else 1
             batch_desc = replace(
                 batch_desc,
                 cg_mode=mode,
