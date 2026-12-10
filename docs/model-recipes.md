@@ -12,6 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+| Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager correctness scope | Three by default, fixed configured depth |
 
 ## Adaptive Computation
 
@@ -150,6 +151,40 @@ recipe yet):
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
+
+## Looped Qwen4-35B-A3B
+
+Looped Qwen4 wraps upstream `Qwen4Exp` with a fixed `num_passes` Core block
+between Prelude and Coda (`12` Prelude, `16` Core, and `12` Coda layers by
+default for the 40-layer 35B checkpoint, sharing base weights while keeping
+per-pass attention and GDN owners separate). It has no per-request variable
+depth or learned early-exit gate, and inherits PLE host offloading from
+`EngramConfig`.
+
+```bash
+hf download Qwen/Qwen4-35B-A3B-FP8 \
+  --revision 4d35041fcd017a5608bd83bb65388757919d029c --local-dir ./qwen4-35b-base
+hf download sliderforthewin/Looped-Qwen4-35B-A3B \
+  --revision 7b08957d6bf36562a825e3c248285c37f6c361b6 --local-dir ./qwen4-35b-adapter
+VLLM_LOOPED_NUM_PASSES=3 \
+VLLM_LOOPED_CKPT=./qwen4-35b-adapter/ckpt_best_alesha_v3.safetensors \
+VLLM_LOOPED_CD_OMEGA=0.0 \
+VLLM_LOOPED_CD_REF=first \
+vllm-rlt serve ./qwen4-35b-base --served-model-name looped-qwen4 \
+  --hf-overrides '{"architectures":["LoopedQwen4MoeForCausalLM"]}' \
+  --max-model-len 4096 --gpu-memory-utilization 0.92 --enforce-eager
+```
+
+Current support scope (stage-1 adapter and correctness scope; no performance
+recipe yet):
+
+- **Parallelism:** Single-GPU only (`TP=1` and `PP=1` enforced by
+  `LoopedQwen4ExpModel`; `DP=1` enforced by `LoopWorker`).
+- **Serving and batching:** Text-only `vllm-rlt serve` at fixed `num_passes`
+  (A100-80G checks cover `T=1` offline generation and `T=3` `vllm-rlt serve`
+  serial and concurrent requests).
+- **Not yet qualified:** Multimodal image inputs, prefix caching parity,
+  RLT loop CUDA Graph capture, and throughput/latency benchmarks.
 
 ## Choosing a Runtime Configuration
 
