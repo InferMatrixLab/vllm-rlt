@@ -103,7 +103,8 @@ def _arloop_model(monkeypatch, *, seed: int = 0, **overrides):
     from vllm.distributed import parallel_state
     from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 
-    from vllm_rlt.models import arloop as arloop_mod
+    from vllm_rlt.models.arloop import model as arloop_mod
+    from vllm_rlt.models.arloop.config import ARLoopConfig
 
     monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(arloop_mod, "Attention", _ReferenceAttention)
@@ -126,7 +127,7 @@ def _arloop_model(monkeypatch, *, seed: int = 0, **overrides):
         logit_softcap=None,
     )
     kwargs.update(overrides)
-    cfg = arloop_mod.ARLoopConfig(**kwargs)
+    cfg = ARLoopConfig(**kwargs)
     vc = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
         compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),
@@ -195,7 +196,7 @@ def test_arloop_loop_layout():
 
 def test_arloop_config_official_shapes_and_validation():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.arloop import ARLoopConfig
+    from vllm_rlt.models.arloop.config import ARLoopConfig
 
     cfg_06b = ARLoopConfig(
         hidden_size=1536,
@@ -320,7 +321,7 @@ def test_plugin_registers_arloop(monkeypatch):
     from vllm.model_executor.models import ModelRegistry
 
     import vllm_rlt.plugin as plugin
-    from vllm_rlt.models.arloop import ARLoopConfig
+    from vllm_rlt.models.arloop.config import ARLoopConfig
 
     registered_models = {}
     registered_configs = {}
@@ -337,7 +338,10 @@ def test_plugin_registers_arloop(monkeypatch):
         ),
     )
     plugin.register()
-    assert registered_models["ARLoopForCausalLM"] == "vllm_rlt.models.arloop:LoopARLoopForCausalLM"
+    assert (
+        registered_models["ARLoopForCausalLM"]
+        == "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM"
+    )
     assert registered_configs["arloop"] == (ARLoopConfig, True)
 
 
@@ -431,7 +435,7 @@ def test_rope_qk_norm_triton_matches_torch_cuda(head_dim, qk_norm, scale):
 
 def test_arloop_batch_state_unpack_splits_live_spans_ignoring_padding():
     from vllm_rlt.core.loop_types import LoopSpan
-    from vllm_rlt.models.arloop import _ARLoopBatchState
+    from vllm_rlt.models.arloop.model_state import _ARLoopBatchState
 
     padded_slots = torch.arange(4 * 3 * 8, dtype=torch.float32).reshape(4, 3, 8)
     padded_ve = torch.arange(4 * 6, dtype=torch.float32).reshape(4, 6)
@@ -470,8 +474,9 @@ def test_plugin_register_does_not_eagerly_import_arloop_model():
         "import sys; "
         "from vllm_rlt import plugin; "
         "plugin.register(); "
-        "assert 'vllm_rlt.models.arloop_config' in sys.modules; "
-        "assert 'vllm_rlt.models.arloop' not in sys.modules"
+        "assert 'vllm_rlt.models.arloop.config' in sys.modules; "
+        "assert 'vllm_rlt.models.arloop.model' not in sys.modules; "
+        "assert 'vllm_rlt.models.arloop.model_state' not in sys.modules"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 

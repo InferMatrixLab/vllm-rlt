@@ -6,7 +6,7 @@ def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_rlt.compat.request_patch import replace_request_class
-    from vllm_rlt.models.arloop_config import ARLoopConfig
+    from vllm_rlt.models.arloop.config import ARLoopConfig
 
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
@@ -17,5 +17,5 @@ def register() -> None:
     ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
     ModelRegistry.register_model("DoryForCausalLM", "vllm_rlt.models.dory:LoopDoryForCausalLM")
     ModelRegistry.register_model(
-        "ARLoopForCausalLM", "vllm_rlt.models.arloop:LoopARLoopForCausalLM"
+        "ARLoopForCausalLM", "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM"
     )

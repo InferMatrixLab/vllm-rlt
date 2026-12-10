@@ -1,6 +1,6 @@
 """Lightweight Hugging Face configuration for ARLoop (0.6B & 1.2B/1.3B).
 
-Kept separate from ``vllm_rlt.models.arloop`` so ``vllm_rlt.plugin.register``
+Kept separate from ``vllm_rlt.models.arloop.model`` so ``vllm_rlt.plugin.register``
 can register ``model_type="arloop"`` without importing ``torch`` or vLLM model
 layers during plugin discovery.
 """
