@@ -1,0 +1,335 @@
+"""Looped Qwen3.8-27B v3.1 workspace gates, fused sliced LoRA wrapper, and LoopCD-Hidden."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+import torch
+from torch import nn
+
+_MAX_FUSED_ZERO_PAD_BYTES = 4 * 1024 * 1024
+
+
+def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
+    cap = n_slots - 1 if max_slot is None else min(n_slots - 1, max(0, int(max_slot)))
+    return max(0, min(int(idx), cap))
+
+
+def rms_match_fp32(src: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Match per-token RMS norm of ``src`` to ``ref`` in FP32."""
+    sf = src.float()
+    rf = ref.float()
+    src_rms = torch.sqrt(torch.mean(sf * sf, dim=-1, keepdim=True) + eps)
+    ref_rms = torch.sqrt(torch.mean(rf * rf, dim=-1, keepdim=True) + eps)
+    return sf * (ref_rms / src_rms)
+
+
+class StandardRMSNorm(nn.Module):
+    """Unit-centered FP32 RMSNorm (``eps=1e-5``) matching the v3.1 adapter checkpoint."""
+
+    weight: torch.Tensor
+
+    def __init__(self, hidden: int, eps: float = 1e-5) -> None:
+        super().__init__()
+        self.eps = eps
+        self.register_buffer("weight", torch.ones(hidden, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.rsqrt(torch.mean(x * x, dim=-1, keepdim=True) + self.eps) * self.weight
+
+
+class PreFoldedWorkspaceEntry(nn.Module):
+    """Anchor-grounded recurrent entry gate pre-folded for pass ``p >= 1``."""
+
+    entry_a_t: torch.Tensor
+    entry_b_t: torch.Tensor
+    gs_eff: torch.Tensor
+    gm_eff: torch.Tensor
+
+    def __init__(self, hidden: int, rank: int) -> None:
+        super().__init__()
+        self.norm_s = StandardRMSNorm(hidden, eps=1e-5)
+        self.norm_a = StandardRMSNorm(hidden, eps=1e-5)
+        self.register_buffer("entry_a_t", torch.zeros(hidden * 2, rank, dtype=torch.float32))
+        self.register_buffer("entry_b_t", torch.zeros(rank, hidden, dtype=torch.float32))
+        self.register_buffer("gs_eff", torch.zeros(hidden, dtype=torch.float32))
+        self.register_buffer("gm_eff", torch.zeros(hidden, dtype=torch.float32))
+
+    @torch.no_grad()
+    def load_from_ckpt(
+        self,
+        tensors: dict[str, torch.Tensor],
+        *,
+        p_idx: int,
+        rem_idx: int,
+        dev: torch.device,
+        max_slot: int | None = None,
+    ) -> None:
+        gs = tensors["workspace_entry.g_state_base"].float().clone()
+        gm = tensors["workspace_entry.g_mix_base"].float().clone()
+        ns = tensors["workspace_entry.g_state_pass"].shape[0]
+        pi = _clamp_slot(p_idx, ns, max_slot)
+        ri = _clamp_slot(rem_idx, ns, max_slot)
+        gs = (
+            gs
+            + tensors["workspace_entry.g_state_pass"][pi].float()
+            + tensors["workspace_entry.g_state_rem"][ri].float()
+        )
+        gm = (
+            gm
+            + tensors["workspace_entry.g_mix_pass"][pi].float()
+            + tensors["workspace_entry.g_mix_rem"][ri].float()
+        )
+        self.to(dev)
+        self.norm_s.weight.copy_(tensors["workspace_entry.norm_s.weight"].float().to(dev))
+        self.norm_a.weight.copy_(tensors["workspace_entry.norm_a.weight"].float().to(dev))
+        self.entry_a_t.copy_(tensors["workspace_entry.entry_a"].float().t().contiguous().to(dev))
+        self.entry_b_t.copy_(tensors["workspace_entry.entry_b"].float().t().contiguous().to(dev))
+        self.gs_eff.copy_(torch.tanh(gs).to(dev))
+        self.gm_eff.copy_(gm.to(dev))
+
+    def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        af = anchor.float()
+        ns = self.norm_s(s_prev.float())
+        na = self.norm_a(af)
+        s_hat = rms_match_fp32(ns, af, eps=1e-6)
+        delta = (torch.cat([ns, na], dim=-1) @ self.entry_a_t) @ self.entry_b_t
+        out = af + self.gs_eff * (s_hat - af) + self.gm_eff * delta
+        return out.to(anchor.dtype)
+
+
+class PreFoldedCrossPassMixer(nn.Module):
+    """Low-rank cross-pass message gate for ``(pass p >= 1, core layer i)``."""
+
+    mix_a_t: torch.Tensor
+    mix_b_t: torch.Tensor
+    g_eff: torch.Tensor
+    dk_eff: torch.Tensor
+
+    def __init__(self, hidden: int, rank: int) -> None:
+        super().__init__()
+        self.norm = StandardRMSNorm(hidden, eps=1e-5)
+        self.register_buffer("mix_a_t", torch.zeros(hidden, rank, dtype=torch.float32))
+        self.register_buffer("mix_b_t", torch.zeros(rank, hidden, dtype=torch.float32))
+        self.register_buffer("g_eff", torch.zeros(hidden, dtype=torch.float32))
+        self.register_buffer("dk_eff", torch.zeros(hidden, dtype=torch.float32))
+
+    @torch.no_grad()
+    def load_from_ckpt(
+        self,
+        tensors: dict[str, torch.Tensor],
+        *,
+        step_idx: int,
+        p_idx: int,
+        rem_idx: int,
+        dev: torch.device,
+        max_slot: int | None = None,
+    ) -> None:
+        self.to(dev)
+        pfx = f"core_steps.{step_idx}.mixer."
+        g = tensors[f"{pfx}gamma"].float().clone()
+        dk = tensors[f"{pfx}delta_kappa"].float().clone()
+        ns = tensors[f"{pfx}gamma_pass"].shape[0]
+        pi = _clamp_slot(p_idx, ns, max_slot)
+        ri = _clamp_slot(rem_idx, ns, max_slot)
+        g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
+        dk = dk + tensors[f"{pfx}dkappa_pass"][pi].float() + tensors[f"{pfx}dkappa_rem"][ri].float()
+        self.norm.weight.copy_(tensors[f"{pfx}norm.weight"].float().to(dev))
+        self.mix_a_t.copy_(tensors[f"{pfx}mix_a"].float().t().contiguous().to(dev))
+        self.mix_b_t.copy_(tensors[f"{pfx}mix_b"].float().t().contiguous().to(dev))
+        self.g_eff.copy_(g.to(dev))
+        self.dk_eff.copy_(dk.to(dev))
+
+    def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
+        delta = (self.norm(m_prev.float()) @ self.mix_a_t) @ self.mix_b_t
+        xf = x.float()
+        out = xf + self.dk_eff * xf + self.g_eff * delta
+        return out.to(x.dtype)
+
+
+def _infer_out_dim(base: nn.Module) -> int | None:
+    for attr in ("out_features", "output_size_per_partition", "output_size"):
+        val = getattr(base, attr, None)
+        if isinstance(val, int) and val > 0:
+            return val
+    for attr in ("output_partition_sizes", "output_sizes"):
+        sizes = getattr(base, attr, None)
+        if sizes is not None:
+            total = sum(int(s) for s in sizes)
+            if total > 0:
+                return total
+    weight = getattr(base, "weight", None)
+    if isinstance(weight, torch.Tensor) and weight.ndim == 2 and weight.shape[0] > 0:
+        return int(weight.shape[0])
+    return None
+
+
+def _lora_mm_addmm(
+    out: torch.Tensor,
+    x: torch.Tensor,
+    a_t: torch.Tensor,
+    b_t: torch.Tensor,
+) -> torch.Tensor:
+    if out.numel() == 0 or a_t.shape[1] == 0:
+        return out
+    x_in = x if x.dtype == a_t.dtype else x.to(a_t.dtype)
+    x_2d = x_in.reshape(-1, a_t.shape[0])
+    if not (
+        x_2d.is_contiguous()
+        or (x_2d.stride(-1) == 1 and (x_2d.shape[0] <= 1 or x_2d.stride(0) >= x_2d.shape[1]))
+    ):
+        x_2d = x_2d.contiguous()
+    mid = torch.mm(x_2d, a_t)
+    out_dim = b_t.shape[1]
+    if out.device.type != "cpu" and out.dtype == a_t.dtype and out.is_contiguous():
+        return torch.addmm(out.view(-1, out_dim), mid, b_t).view(out.shape)
+    delta = torch.mm(mid, b_t).view(out.shape)
+    if delta.dtype == out.dtype:
+        return out + delta
+    return (out.float() + delta.float()).to(out.dtype)
+
+
+class SlicedLoRALinear(nn.Module):
+    """Wrap a frozen vLLM linear and add pre-folded pass-specific LoRA deltas on column slices."""
+
+    _fused_a_t: torch.Tensor
+    _fused_b_t: torch.Tensor
+
+    def __init__(
+        self,
+        base: nn.Module,
+        slices: Sequence[tuple[int, int, torch.Tensor, torch.Tensor]],
+    ) -> None:
+        super().__init__()
+        self.base = base
+        self.requires_unquantized_input = True
+        self._ranges: list[tuple[int, int]] = []
+        r_cursor = 0
+        rank_offsets: list[tuple[int, int]] = []
+
+        for idx, (start, end, a_t, b_eff_t) in enumerate(slices):
+            s_i, e_i = int(start), int(end)
+            if s_i < 0 or s_i >= e_i:
+                raise ValueError(f"Invalid slice range ({s_i}, {e_i})")
+            self._ranges.append((s_i, e_i))
+            r_i = int(a_t.shape[1])
+            rank_offsets.append((r_cursor, r_cursor + r_i))
+            r_cursor += r_i
+            self.register_buffer(f"a_t_{idx}", a_t.contiguous())
+            self.register_buffer(f"b_t_{idx}", b_eff_t.contiguous())
+
+        self._n_slices = len(self._ranges)
+        self._total_rank = r_cursor
+        self._has_fused = False
+
+        out_dim = _infer_out_dim(base)
+        if self._n_slices > 0 and r_cursor > 0 and out_dim is not None:
+            is_single_full = self._n_slices == 1 and self._ranges[0] == (0, out_dim)
+            if not is_single_full:
+                a0: torch.Tensor = getattr(self, "a_t_0")
+                in0, dt0, dev0 = int(a0.shape[0]), a0.dtype, a0.device
+                active_elems = sum(
+                    (e - s) * (r1 - r0)
+                    for (s, e), (r0, r1) in zip(self._ranges, rank_offsets, strict=True)
+                )
+                zero_bytes = max(0, r_cursor * out_dim - active_elems) * a0.element_size()
+                if (
+                    max(e for _, e in self._ranges) <= out_dim
+                    and zero_bytes <= _MAX_FUSED_ZERO_PAD_BYTES
+                ):
+                    fused_a = torch.empty((in0, r_cursor), dtype=dt0, device=dev0)
+                    fused_b = torch.zeros((r_cursor, out_dim), dtype=dt0, device=dev0)
+                    for idx, ((s0, s1), (r0, r1)) in enumerate(
+                        zip(self._ranges, rank_offsets, strict=True)
+                    ):
+                        fused_a[:, r0:r1].copy_(getattr(self, f"a_t_{idx}"))
+                        fused_b[r0:r1, s0:s1].copy_(getattr(self, f"b_t_{idx}"))
+                    self.register_buffer("_fused_a_t", fused_a, persistent=False)
+                    self.register_buffer("_fused_b_t", fused_b, persistent=False)
+                    self._has_fused = True
+
+    def __getattr__(self, name: str):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            if name == "quant_method":
+                raise
+            base = self._modules.get("base")
+            if base is not None:
+                return getattr(base, name)
+            raise
+
+    def forward(self, x: torch.Tensor):
+        res = self.base(x)
+        out, bias = res if isinstance(res, tuple) else (res, None)
+        is_tuple = isinstance(res, tuple)
+
+        if self._n_slices == 0 or self._total_rank == 0 or out.numel() == 0:
+            return (out, bias) if is_tuple else out
+
+        if self._n_slices == 1 and self._ranges[0] == (0, out.shape[-1]):
+            out = _lora_mm_addmm(out, x, getattr(self, "a_t_0"), getattr(self, "b_t_0"))
+            return (out, bias) if is_tuple else out
+        if self._has_fused and out.shape[-1] == self._fused_b_t.shape[1]:
+            out = _lora_mm_addmm(out, x, self._fused_a_t, self._fused_b_t)
+            return (out, bias) if is_tuple else out
+
+        out = out.clone()
+        for idx, (start, end) in enumerate(self._ranges):
+            a_t: torch.Tensor = getattr(self, f"a_t_{idx}")
+            b_t: torch.Tensor = getattr(self, f"b_t_{idx}")
+            delta = (x @ a_t.to(x.dtype)) @ b_t.to(x.dtype)
+            out[..., start:end] = out[..., start:end] + delta
+        return (out, bias) if is_tuple else out
+
+
+def fold_lora_pair(
+    tensors: dict[str, torch.Tensor],
+    key_prefix: str,
+    *,
+    lora_alpha: float,
+    p_idx: int | None,
+    rem_idx: int | None,
+    dtype: torch.dtype = torch.bfloat16,
+    max_slot: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Load ``(lora_a, lora_b)`` and fold per-pass gates into ``(a_t, b_eff_t)``."""
+    ka, kb = f"{key_prefix}.lora_a", f"{key_prefix}.lora_b"
+    if ka not in tensors or kb not in tensors:
+        return None
+    a = tensors[ka].float()
+    b = tensors[kb].float()
+    rank = a.shape[0]
+    scale = (lora_alpha / float(rank)) if (rank > 0 and lora_alpha > 0.0) else float(rank > 0)
+    gate = torch.ones(rank, dtype=torch.float32)
+    if p_idx is not None and rem_idx is not None:
+        kp, kr = f"{key_prefix}.pass_delta", f"{key_prefix}.rem_delta"
+        if kp in tensors and kr in tensors:
+            ns = tensors[kp].shape[0]
+            pi = _clamp_slot(p_idx, ns, max_slot)
+            ri = _clamp_slot(rem_idx, ns, max_slot)
+            gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
+
+    b_eff = b * (gate * scale).unsqueeze(0)
+    return a.t().to(dtype).contiguous(), b_eff.t().to(dtype).contiguous()
+
+
+def apply_loopcd_hidden(
+    m_prev: torch.Tensor,
+    m_ref: torch.Tensor,
+    *,
+    omega: float,
+    token_mask: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply v3.1 LoopCD-Hidden extrapolation with RMS matching and optional per-token gating."""
+    if omega == 0.0:
+        return m_prev
+    mf = m_prev.float()
+    h_cd = rms_match_fp32(mf + float(omega) * (mf - m_ref.float()), mf, eps=eps)
+    if token_mask is not None:
+        t_mask = token_mask.to(device=mf.device, dtype=torch.bool)
+        while t_mask.ndim < mf.ndim:
+            t_mask = t_mask.unsqueeze(-1)
+        h_cd = torch.where(t_mask, h_cd, mf)
+    return h_cd.to(m_prev.dtype)

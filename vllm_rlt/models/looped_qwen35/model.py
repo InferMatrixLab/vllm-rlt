@@ -1,0 +1,867 @@
+"""Loop-level Prelude/Core/Coda execution for Looped Qwen3.8-27B (v3.1) in vLLM-RLT."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, cast
+
+import safetensors.torch as st_torch
+import torch
+from torch import nn
+from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
+from vllm.logger import init_logger
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.models.qwen3_5 import (
+    Qwen3_5DecoderLayer,
+    Qwen3_5ForCausalLMBase,
+    Qwen3_5Model,
+)
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from vllm.sequence import IntermediateTensors
+
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.models.looped_qwen35.config import (
+    LoopedQwen3_5Config,
+    resolve_looped_qwen_config,
+)
+from vllm_rlt.models.looped_qwen35.layers import (
+    PreFoldedCrossPassMixer,
+    PreFoldedWorkspaceEntry,
+    SlicedLoRALinear,
+    apply_loopcd_hidden,
+    fold_lora_pair,
+)
+from vllm_rlt.worker.loop_execution import (
+    LoopExecution,
+    LoopStateStore,
+    PreparedBatch,
+    loop_execution,
+)
+
+logger = init_logger(__name__)
+
+_KV_SCALE_ATTRS: tuple[str, ...] = (
+    "k_scale",
+    "v_scale",
+    "q_scale",
+    "_k_scale",
+    "_v_scale",
+    "_q_scale",
+    "_k_scale_float",
+    "_v_scale_float",
+    "_q_scale_float",
+)
+
+
+@dataclass(slots=True)
+class _LoopedQwenState:
+    """Per-span recurrent state retained between Prelude, Core passes, and Coda."""
+
+    anchor: torch.Tensor
+    m_prev: torch.Tensor | None = None
+    m_penult: torch.Tensor | None = None
+    executed_passes: int = 0
+
+
+@dataclass(slots=True)
+class _Qwen35BatchState:
+    """Batch-resident ``(3, num_tokens, hidden)`` state for zero-copy same-batch steps."""
+
+    stack: torch.Tensor
+    executed_passes: list[int]
+    spans: tuple[LoopSpan, ...]
+    states_by_request: LoopStateStore
+
+    def unpack(self) -> None:
+        offset = 0
+        for span, ep in zip(self.spans, self.executed_passes, strict=True):
+            end = offset + span.token_count
+            self.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                _LoopedQwenState(
+                    anchor=self.stack[0, offset:end].clone(),
+                    m_prev=self.stack[1, offset:end].clone() if ep > 0 else None,
+                    m_penult=self.stack[2, offset:end].clone() if ep > 0 else None,
+                    executed_passes=ep,
+                )
+            )
+            offset = end
+
+
+def _share_layer_base_modules(
+    dst_layer: Qwen3_5DecoderLayer, src_layer: Qwen3_5DecoderLayer
+) -> None:
+    """Share frozen weight-bearing submodules by reference across extra Core passes.
+
+    Each extra pass keeps its own ``Attention`` and ``QwenGatedDeltaNetAttention``
+    cache/state instances under distinct layer prefixes while reusing pass-0 trunk weights.
+    """
+    dst_layer.input_layernorm = src_layer.input_layernorm
+    dst_layer.post_attention_layernorm = src_layer.post_attention_layernorm
+    dst_layer.mlp.gate_up_proj = src_layer.mlp.gate_up_proj
+    dst_layer.mlp.down_proj = src_layer.mlp.down_proj
+
+    if dst_layer.layer_type == "linear_attention":
+        dst_la = dst_layer.linear_attn
+        src_la = src_layer.linear_attn
+        dst_la.in_proj_qkvz = src_la.in_proj_qkvz
+        dst_la.in_proj_ba = src_la.in_proj_ba
+        dst_la.out_proj = src_la.out_proj
+        dst_la.conv1d = src_la.conv1d
+        dst_la.A_log = src_la.A_log
+        dst_la.dt_bias = src_la.dt_bias
+        dst_la.norm = src_la.norm
+    else:
+        dst_sa = dst_layer.self_attn
+        src_sa = src_layer.self_attn
+        dst_sa.qkv_proj = src_sa.qkv_proj
+        dst_sa.o_proj = src_sa.o_proj
+        dst_sa.q_norm = src_sa.q_norm
+        dst_sa.k_norm = src_sa.k_norm
+        dst_sa.rotary_emb = src_sa.rotary_emb
+
+
+@torch.no_grad()
+def propagate_loop_pass_kv_scales(
+    base_layers: Sequence[nn.Module] | nn.ModuleList,
+    loop_pass_layers: Sequence[Sequence[nn.Module]] | nn.ModuleList,
+    core_start: int,
+    core_end: int,
+) -> int:
+    """Copy calibrated KV-cache scales from pass-0 attention submodules to extra passes."""
+    n_copied = 0
+    for pass_layers_mod in loop_pass_layers:
+        pass_layers = cast(nn.ModuleList, pass_layers_mod)
+        for i in range(core_end - core_start):
+            src_sa = getattr(base_layers[core_start + i], "self_attn", None)
+            dst_sa = getattr(pass_layers[i], "self_attn", None)
+            if src_sa is None or dst_sa is None:
+                continue
+            pairs = [(src_sa, dst_sa)]
+            src_attn = getattr(src_sa, "attn", None)
+            dst_attn = getattr(dst_sa, "attn", None)
+            if src_attn is not None and dst_attn is not None:
+                pairs.append((src_attn, dst_attn))
+            for s_obj, d_obj in pairs:
+                for attr in _KV_SCALE_ATTRS:
+                    if not (hasattr(s_obj, attr) and hasattr(d_obj, attr)):
+                        continue
+                    s_val = getattr(s_obj, attr)
+                    d_val = getattr(d_obj, attr)
+                    if isinstance(s_val, torch.Tensor) and isinstance(d_val, torch.Tensor):
+                        if s_val.shape == d_val.shape and not s_val.is_meta and not d_val.is_meta:
+                            d_val.copy_(s_val.to(device=d_val.device, dtype=d_val.dtype))
+                            n_copied += 1
+                    elif isinstance(s_val, (int, float)):
+                        setattr(d_obj, attr, s_val)
+                        n_copied += 1
+    return n_copied
+
+
+def _attach_layer_loras(
+    layer: Qwen3_5DecoderLayer,
+    tensors: dict[str, torch.Tensor],
+    *,
+    key_prefix: str,
+    lora_alpha: float,
+    p_idx: int | None,
+    rem_idx: int | None,
+    dtype: torch.dtype,
+    device: torch.device,
+    config: Any,
+    max_slot: int | None = None,
+) -> int:
+    """Wrap linear projections on ``layer`` with pre-folded ``SlicedLoRALinear``s."""
+    n_attached = 0
+
+    def _fold(sub_key: str) -> tuple[torch.Tensor, torch.Tensor] | None:
+        pair = fold_lora_pair(
+            tensors,
+            f"{key_prefix}.{sub_key}",
+            lora_alpha=lora_alpha,
+            p_idx=p_idx,
+            rem_idx=rem_idx,
+            dtype=dtype,
+            max_slot=max_slot,
+        )
+        return None if pair is None else (pair[0].to(device=device), pair[1].to(device=device))
+
+    def _wrap(
+        owner: nn.Module,
+        attr: str,
+        slices: list[tuple[int, int, torch.Tensor, torch.Tensor]],
+    ) -> None:
+        mod = getattr(owner, attr)
+        if isinstance(mod, SlicedLoRALinear):
+            mod = mod.base
+        setattr(owner, attr, SlicedLoRALinear(mod, slices))
+
+    if layer.layer_type == "linear_attention":
+        la = layer.linear_attn
+        key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+        val_dim = config.linear_num_value_heads * config.linear_value_head_dim
+        qkv_dim = key_dim + key_dim + val_dim
+        num_v_heads = config.linear_num_value_heads
+
+        if (pair := _fold("linear_attn.in_proj_qkv")) is not None:
+            _wrap(la, "in_proj_qkvz", [(0, qkv_dim, pair[0], pair[1])])
+            n_attached += 1
+
+        ba_slices: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+        if (pb := _fold("linear_attn.in_proj_b")) is not None:
+            ba_slices.append((0, num_v_heads, pb[0], pb[1]))
+        if (pa := _fold("linear_attn.in_proj_a")) is not None:
+            ba_slices.append((num_v_heads, 2 * num_v_heads, pa[0], pa[1]))
+        if ba_slices:
+            _wrap(la, "in_proj_ba", ba_slices)
+            n_attached += len(ba_slices)
+
+        if (po := _fold("linear_attn.out_proj")) is not None:
+            _wrap(la, "out_proj", [(0, config.hidden_size, po[0], po[1])])
+            n_attached += 1
+    else:
+        sa = layer.self_attn
+        q_mult = 2 if getattr(config, "attn_output_gate", True) else 1
+        q_dim = config.num_attention_heads * config.head_dim * q_mult
+        kv_dim = config.num_key_value_heads * config.head_dim
+
+        qkv_slices: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
+        if (pq := _fold("self_attn.q_proj")) is not None:
+            qkv_slices.append((0, q_dim, pq[0], pq[1]))
+        if (pk := _fold("self_attn.k_proj")) is not None:
+            qkv_slices.append((q_dim, q_dim + kv_dim, pk[0], pk[1]))
+        if (pv := _fold("self_attn.v_proj")) is not None:
+            qkv_slices.append((q_dim + kv_dim, q_dim + 2 * kv_dim, pv[0], pv[1]))
+        if qkv_slices:
+            _wrap(sa, "qkv_proj", qkv_slices)
+            n_attached += len(qkv_slices)
+
+        if (po := _fold("self_attn.o_proj")) is not None:
+            _wrap(sa, "o_proj", [(0, config.hidden_size, po[0], po[1])])
+            n_attached += 1
+
+    inter = config.intermediate_size
+    if (pu := _fold("mlp.up_proj")) is not None:
+        _wrap(layer.mlp, "gate_up_proj", [(inter, 2 * inter, pu[0], pu[1])])
+        n_attached += 1
+    if (pd := _fold("mlp.down_proj")) is not None:
+        _wrap(layer.mlp, "down_proj", [(0, config.hidden_size, pd[0], pd[1])])
+        n_attached += 1
+
+    return n_attached
+
+
+def _pad_rows(tensor: torch.Tensor, target_rows: int) -> torch.Tensor:
+    if tensor.shape[0] == target_rows:
+        return tensor
+    if tensor.shape[0] > target_rows:
+        return tensor[:target_rows]
+    pad = tensor.new_zeros((target_rows - tensor.shape[0], *tensor.shape[1:]))
+    return torch.cat((tensor, pad), dim=0)
+
+
+class LoopQwen3_5Model(Qwen3_5Model):
+    """Frozen Qwen3.8-27B trunk wrapped with v3.1 per-pass recurrent workspace adapters."""
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        loop_cfg: LoopedQwen3_5Config | None = None,
+    ) -> None:
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
+        if get_tensor_model_parallel_world_size() != 1:
+            raise ValueError("LoopQwen3_5Model currently requires tensor_parallel_size == 1")
+        if get_pp_group().world_size != 1:
+            raise ValueError("LoopQwen3_5Model currently requires pipeline_parallel_size == 1")
+
+        self.loop_cfg = loop_cfg or resolve_looped_qwen_config(vllm_config.model_config)
+        num_passes = self.loop_cfg.num_passes
+        cs, ce = self.loop_cfg.core_start, self.loop_cfg.core_end
+        hidden = self.config.hidden_size
+
+        self.loop_pass_layers = nn.ModuleList()
+        self.workspace_entries = nn.ModuleList()
+        self.cross_pass_mixers = nn.ModuleList()
+
+        if num_passes > 1:
+            layer_types = self.config.layer_types
+            assert layer_types is not None
+            for p in range(1, num_passes):
+                # Avoid digits before `.layers.{lid}` so extract_layer_index returns lid.
+                pass_tag = chr(ord("a") + p)
+                pass_layers = nn.ModuleList()
+                pass_mixers = nn.ModuleList()
+                for i in range(ce - cs):
+                    lid = cs + i
+                    extra_layer = Qwen3_5DecoderLayer(
+                        vllm_config,
+                        layer_type=layer_types[lid],
+                        prefix=f"{prefix}.loop_pass_{pass_tag}.layers.{lid}",
+                    )
+                    _share_layer_base_modules(
+                        extra_layer, cast(Qwen3_5DecoderLayer, self.layers[lid])
+                    )
+                    pass_layers.append(extra_layer)
+                    pass_mixers.append(PreFoldedCrossPassMixer(hidden, self.loop_cfg.mixer_rank))
+                self.loop_pass_layers.append(pass_layers)
+                self.workspace_entries.append(
+                    PreFoldedWorkspaceEntry(hidden, self.loop_cfg.entry_rank)
+                )
+                self.cross_pass_mixers.append(pass_mixers)
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        self._loop_adapters_loaded = False
+
+    def load_loop_adapters(self) -> None:
+        """Load the local v3.1 adapter checkpoint and pre-fold per-pass gates and LoRAs."""
+        if self._loop_adapters_loaded or self.loop_cfg.num_passes <= 1:
+            return
+        embed_weight = cast(torch.Tensor, self.embed_tokens.weight)
+        dev, dtype = embed_weight.device, embed_weight.dtype
+        ckpt_path = self.loop_cfg.ckpt_path
+
+        if not ckpt_path:
+            for we in self.workspace_entries:
+                we.to(dev)
+            for pass_mixers_mod in self.cross_pass_mixers:
+                for mx in cast(nn.ModuleList, pass_mixers_mod):
+                    mx.to(dev)
+            logger.warning(
+                "LoopQwen3_5Model running with num_passes=%d and no adapter checkpoint; "
+                "adapters stay zero-initialized (exact stock T=1 identity).",
+                self.loop_cfg.num_passes,
+            )
+            self._loop_adapters_loaded = True
+            return
+
+        if not Path(ckpt_path).is_file():
+            raise FileNotFoundError(f"Adapter checkpoint not found: {ckpt_path}")
+
+        tensors = st_torch.load_file(ckpt_path, device="cpu")
+        num_passes = self.loop_cfg.num_passes
+        cs, ce = self.loop_cfg.core_start, self.loop_cfg.core_end
+        max_slot = self.loop_cfg.effective_max_slot()
+        total_loras = 0
+
+        for p in range(1, num_passes):
+            p_idx = p - 1
+            rem_idx = num_passes - 1 - p
+            we = cast(PreFoldedWorkspaceEntry, self.workspace_entries[p - 1])
+            we.load_from_ckpt(tensors, p_idx=p_idx, rem_idx=rem_idx, dev=dev, max_slot=max_slot)
+            pass_mixers = cast(nn.ModuleList, self.cross_pass_mixers[p - 1])
+            pass_layers = cast(nn.ModuleList, self.loop_pass_layers[p - 1])
+            for i in range(ce - cs):
+                mx = cast(PreFoldedCrossPassMixer, pass_mixers[i])
+                mx.load_from_ckpt(
+                    tensors,
+                    step_idx=i,
+                    p_idx=p_idx,
+                    rem_idx=rem_idx,
+                    dev=dev,
+                    max_slot=max_slot,
+                )
+                total_loras += _attach_layer_loras(
+                    cast(Qwen3_5DecoderLayer, pass_layers[i]),
+                    tensors,
+                    key_prefix=f"core_steps.{i}.layer",
+                    lora_alpha=self.loop_cfg.lora_alpha,
+                    p_idx=p_idx,
+                    rem_idx=rem_idx,
+                    dtype=dtype,
+                    device=dev,
+                    config=self.config,
+                    max_slot=max_slot,
+                )
+
+        n_coda_lora = min(self.loop_cfg.coda_lora_layers, len(self.layers) - ce)
+        for j in range(n_coda_lora):
+            total_loras += _attach_layer_loras(
+                cast(Qwen3_5DecoderLayer, self.layers[ce + j]),
+                tensors,
+                key_prefix=f"coda.{j}",
+                lora_alpha=self.loop_cfg.lora_alpha,
+                p_idx=None,
+                rem_idx=None,
+                dtype=dtype,
+                device=dev,
+                config=self.config,
+            )
+
+        self._loop_adapters_loaded = True
+        logger.info(
+            "Loaded Looped Qwen3.8 v3.1 adapters from %s (T=%d, %d LoRA wrappers, omega=%.3f)",
+            ckpt_path,
+            num_passes,
+            total_loras,
+            self.loop_cfg.loop_cd_omega,
+        )
+
+    def forward_prelude(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        residual: torch.Tensor | None = None
+        for lid in range(0, self.loop_cfg.core_start):
+            hidden_states, residual = self.layers[lid](
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=residual,
+            )
+        return hidden_states if residual is None else hidden_states + residual
+
+    def forward_core_pass(
+        self,
+        positions: torch.Tensor,
+        depth: int,
+        anchor: torch.Tensor,
+        m_prev: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        cs, ce = self.loop_cfg.core_start, self.loop_cfg.core_end
+        if depth == 0:
+            hidden_states = anchor
+            residual: torch.Tensor | None = None
+            for lid in range(cs, ce):
+                hidden_states, residual = self.layers[lid](
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    residual=residual,
+                )
+            return hidden_states if residual is None else hidden_states + residual
+
+        assert m_prev is not None
+        x = self.workspace_entries[depth - 1](anchor, m_prev)
+        pass_layers = cast(nn.ModuleList, self.loop_pass_layers[depth - 1])
+        pass_mixers = cast(nn.ModuleList, self.cross_pass_mixers[depth - 1])
+        for i in range(ce - cs):
+            x = pass_mixers[i](x, m_prev)
+            h_out, res_out = pass_layers[i](
+                positions=positions,
+                hidden_states=x,
+                residual=None,
+            )
+            x = h_out if res_out is None else h_out + res_out
+        return x
+
+    def forward_coda(
+        self,
+        positions: torch.Tensor,
+        m_prev: torch.Tensor,
+        m_ref: torch.Tensor | None = None,
+        cd_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        hidden_states = m_prev
+        if self.loop_cfg.loop_cd_omega != 0.0 and m_ref is not None:
+            hidden_states = apply_loopcd_hidden(
+                hidden_states,
+                m_ref,
+                omega=self.loop_cfg.loop_cd_omega,
+                token_mask=cd_mask,
+            )
+
+        residual: torch.Tensor | None = None
+        for lid in range(self.loop_cfg.core_end, len(self.layers)):
+            hidden_states, residual = self.layers[lid](
+                positions=positions,
+                hidden_states=hidden_states,
+                residual=residual,
+            )
+        hidden_states, _ = self.norm(hidden_states, residual)
+        return hidden_states
+
+    def forward_full(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        num_passes = self.loop_cfg.num_passes
+        if num_passes <= 1:
+            return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+        if inputs_embeds is not None:
+            hidden_states = inputs_embeds
+        else:
+            assert input_ids is not None
+            hidden_states = self.embed_input_ids(input_ids)
+        anchor = self.forward_prelude(positions, hidden_states)
+        m_prev = self.forward_core_pass(positions, 0, anchor)
+        m_penult = m_prev
+        for p in range(1, num_passes):
+            m_penult = m_prev
+            m_prev = self.forward_core_pass(positions, p, anchor, m_prev)
+        return self.forward_coda(positions, m_prev, m_penult)
+
+
+class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
+    """Text-only Looped Qwen3.8-27B (v3.1) integrated with the vLLM-RLT loop scheduler."""
+
+    rlt_loop_ops = True
+    rlt_merge_core_by_depth = True
+    model: LoopQwen3_5Model
+
+    @classmethod
+    def get_model_state_cls(cls):
+        from vllm_rlt.models.looped_qwen35.model_state import LoopQwen3_5ModelState
+
+        return LoopQwen3_5ModelState
+
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_prefix={
+            "model.language_model.": "model.",
+            "model.visual.": None,
+            "visual.": None,
+            "mtp.": None,
+        }
+    )
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        nn.Module.__init__(self)
+        config = vllm_config.model_config.hf_text_config
+        self.vllm_config = vllm_config
+        self.model_config = vllm_config.model_config
+        self.scheduler_config = vllm_config.scheduler_config
+        self.quant_config = vllm_config.quant_config
+        self.config = config
+
+        self.model = LoopQwen3_5Model(
+            vllm_config=vllm_config,
+            prefix=maybe_prefix(prefix, "model"),
+        )
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=self.quant_config,
+            prefix=maybe_prefix(prefix, "lm_head"),
+        )
+        if config.tie_word_embeddings:
+            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        self.logits_processor = LogitsProcessor(config.vocab_size)
+        self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
+        self._cd_true_buf: torch.Tensor | None = None
+        self._cd_false_buf: torch.Tensor | None = None
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        loader = AutoWeightsLoader(self)
+        loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        propagate_loop_pass_kv_scales(
+            self.model.layers,
+            self.model.loop_pass_layers,
+            self.model.loop_cfg.core_start,
+            self.model.loop_cfg.core_end,
+        )
+        self.model.load_loop_adapters()
+        for name, _ in self.named_parameters():
+            if name not in loaded:
+                cand = name.replace(".base.", ".")
+                cand = re.sub(r"\.loop_pass_[a-z]+\.layers\.", ".layers.", cand)
+                if cand in loaded:
+                    loaded.add(name)
+        return loaded
+
+    def _const_cd_mask(self, num_tokens: int, value: bool, device: torch.device) -> torch.Tensor:
+        attr = "_cd_true_buf" if value else "_cd_false_buf"
+        buf: torch.Tensor | None = getattr(self, attr, None)
+        if buf is None or buf.device != device or buf.shape[0] < num_tokens:
+            buf = torch.full((max(num_tokens, 64),), value, dtype=torch.bool, device=device)
+            setattr(self, attr, buf)
+        return buf[:num_tokens]
+
+    def _run_op(
+        self,
+        step: LoopExecution,
+        variant: tuple[Any, ...],
+        fn: Any,
+        stack: torch.Tensor,
+        arg1: torch.Tensor | None,
+        arg2: torch.Tensor | None,
+        positions: torch.Tensor,
+        *,
+        stack_input_blocks: int,
+        stack_output_blocks: int,
+    ) -> torch.Tensor:
+        graphs = step.cudagraph_manager
+        if graphs is not None:
+            mode = graphs.mode_for(step)
+            if mode is not CUDAGraphMode.NONE:
+                output, _ = graphs.run(
+                    variant,
+                    step,
+                    fn,
+                    stack,
+                    arg1,
+                    arg2,
+                    positions,
+                    mode=mode,
+                    stack_input_blocks=stack_input_blocks,
+                    stack_output_blocks=stack_output_blocks,
+                    positions_index=3,
+                )
+                return output
+        return fn(stack, arg1, arg2, positions)
+
+    def _exec_prelude_ids(
+        self,
+        stack: torch.Tensor,
+        input_ids: torch.Tensor,
+        _unused: torch.Tensor | None,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden_states = self.model.embed_input_ids(input_ids)
+        anchor = self.model.forward_prelude(positions, hidden_states)
+        stack[0].copy_(anchor)
+        return stack[0]
+
+    def _exec_prelude_embeds(
+        self,
+        stack: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        _unused: torch.Tensor | None,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        anchor = self.model.forward_prelude(positions, inputs_embeds)
+        stack[0].copy_(anchor)
+        return stack[0]
+
+    def _exec_core_pass(
+        self,
+        depth: int,
+        stack: torch.Tensor,
+        _arg1: torch.Tensor | None,
+        _arg2: torch.Tensor | None,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        if depth == 0:
+            m0 = self.model.forward_core_pass(positions, 0, stack[0])
+            stack[1].copy_(m0)
+            stack[2].copy_(m0)
+            return stack[1]
+        m_next = self.model.forward_core_pass(positions, depth, stack[0], stack[1])
+        stack[2].copy_(stack[1])
+        stack[1].copy_(m_next)
+        return stack[1]
+
+    def _exec_coda(
+        self,
+        stack: torch.Tensor,
+        cd_mask: torch.Tensor | None,
+        _unused: torch.Tensor | None,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        m_ref = stack[2] if cd_mask is not None else None
+        return self.model.forward_coda(positions, stack[1], m_ref, cd_mask)
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+        step = loop_execution.get()
+        if step is None:
+            return self.model.forward_full(
+                input_ids, positions, intermediate_tensors, inputs_embeds
+            )
+        prepared = step.prepared_batch
+        if prepared is not None and not prepared.keep_model_state:
+            prepared = None
+        if step.op is LoopOp.PRELUDE:
+            return self._forward_prelude(step, input_ids, positions, inputs_embeds, prepared)
+        if step.op is LoopOp.CORE:
+            return self._forward_core(step, positions, prepared)
+        if step.op is LoopOp.CODA:
+            return self._forward_coda(step, positions, prepared)
+        raise ValueError(f"Unsupported loop operation {step.op!r}")
+
+    def _forward_prelude(
+        self,
+        step: LoopExecution,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+        prepared: PreparedBatch | None,
+    ) -> torch.Tensor:
+        if prepared is not None:
+            prepared.unpack_state()
+        num_tokens = int(positions.shape[-1])
+        if inputs_embeds is not None:
+            dtype, device, hidden = (
+                inputs_embeds.dtype,
+                inputs_embeds.device,
+                inputs_embeds.shape[-1],
+            )
+            fn: Any = self._exec_prelude_embeds
+            arg1: torch.Tensor = inputs_embeds
+            variant: tuple[Any, ...] = ("prelude", "embeds")
+        else:
+            assert input_ids is not None
+            emb_w = cast(torch.Tensor, self.model.embed_tokens.weight)
+            dtype, device, hidden = emb_w.dtype, emb_w.device, emb_w.shape[-1]
+            fn = self._exec_prelude_ids
+            arg1 = input_ids
+            variant = ("prelude", "ids")
+
+        stack = torch.empty((3, num_tokens, hidden), dtype=dtype, device=device)
+        out = self._run_op(
+            step,
+            variant,
+            fn,
+            stack,
+            arg1,
+            None,
+            positions,
+            stack_input_blocks=0,
+            stack_output_blocks=1,
+        )
+        if step.graph_stack is not None:
+            stack = step.graph_stack
+
+        spans = step.ordered_spans
+        batch_state = _Qwen35BatchState(stack, [0] * len(spans), spans, step.states_by_request)
+        if prepared is not None:
+            prepared.packed_state = batch_state
+        else:
+            batch_state.unpack()
+        return out
+
+    def _forward_core(
+        self,
+        step: LoopExecution,
+        positions: torch.Tensor,
+        prepared: PreparedBatch | None,
+    ) -> torch.Tensor:
+        spans = step.ordered_spans
+        depth = spans[0].depth
+        if any(span.depth != depth for span in spans[1:]):
+            raise RuntimeError("LoopQwen3_5ForCausalLM expects homogeneous depth per CORE group")
+
+        num_tokens = int(positions.shape[-1])
+        pending = prepared.packed_state if prepared is not None else None
+        if isinstance(pending, _Qwen35BatchState):
+            assert prepared is not None
+            prepared.packed_state = None
+            stack = pending.stack
+        else:
+            anchors: list[torch.Tensor] = []
+            prevs: list[torch.Tensor] = []
+            for span in spans:
+                req_states = step.states_by_request[span.request_id]
+                state = req_states.pop(span.token_start)
+                if not req_states:
+                    step.states_by_request.pop(span.request_id, None)
+                assert isinstance(state, _LoopedQwenState)
+                anchors.append(state.anchor)
+                if depth > 0:
+                    assert state.m_prev is not None
+                    prevs.append(state.m_prev)
+            anchor_cat = _pad_rows(torch.cat(anchors, dim=0), num_tokens)
+            stack = torch.empty(
+                (3, num_tokens, anchor_cat.shape[-1]),
+                dtype=anchor_cat.dtype,
+                device=anchor_cat.device,
+            )
+            stack[0].copy_(anchor_cat)
+            if depth > 0:
+                stack[1].copy_(_pad_rows(torch.cat(prevs, dim=0), num_tokens))
+
+        def _core_fn(
+            s: torch.Tensor,
+            a1: torch.Tensor | None,
+            a2: torch.Tensor | None,
+            pos: torch.Tensor,
+        ) -> torch.Tensor:
+            return self._exec_core_pass(depth, s, a1, a2, pos)
+
+        out = self._run_op(
+            step,
+            ("core", depth),
+            _core_fn,
+            stack,
+            None,
+            None,
+            positions,
+            stack_input_blocks=1 if depth == 0 else 2,
+            stack_output_blocks=3,
+        )
+        if step.graph_stack is not None:
+            stack = step.graph_stack
+
+        batch_state = _Qwen35BatchState(
+            stack, [depth + 1] * len(spans), spans, step.states_by_request
+        )
+        if prepared is not None:
+            prepared.packed_state = batch_state
+        else:
+            batch_state.unpack()
+        return out
+
+    def _forward_coda(
+        self,
+        step: LoopExecution,
+        positions: torch.Tensor,
+        prepared: PreparedBatch | None,
+    ) -> torch.Tensor:
+        spans = step.ordered_spans
+        num_tokens = int(positions.shape[-1])
+        min_cd_passes = 3 if self.model.loop_cfg.num_passes >= 3 else 2
+
+        pending = prepared.packed_state if prepared is not None else None
+        if isinstance(pending, _Qwen35BatchState):
+            assert prepared is not None
+            prepared.packed_state = None
+            stack = pending.stack
+            ep_list = pending.executed_passes
+        else:
+            prevs: list[torch.Tensor] = []
+            refs: list[torch.Tensor] = []
+            ep_list = []
+            for span in spans:
+                req_states = step.states_by_request[span.request_id]
+                state = req_states.pop(span.token_start)
+                if not req_states:
+                    step.states_by_request.pop(span.request_id, None)
+                assert isinstance(state, _LoopedQwenState)
+                assert state.m_prev is not None
+                prevs.append(state.m_prev)
+                refs.append(state.m_penult if state.m_penult is not None else state.m_prev)
+                ep_list.append(state.executed_passes)
+            m_prev_cat = _pad_rows(torch.cat(prevs, dim=0), num_tokens)
+            stack = torch.empty(
+                (3, num_tokens, m_prev_cat.shape[-1]),
+                dtype=m_prev_cat.dtype,
+                device=m_prev_cat.device,
+            )
+            stack[1].copy_(m_prev_cat)
+            stack[2].copy_(_pad_rows(torch.cat(refs, dim=0), num_tokens))
+
+        cd_mask: torch.Tensor | None = None
+        if self.model.loop_cfg.loop_cd_omega != 0.0:
+            if all(ep >= min_cd_passes for ep in ep_list):
+                cd_mask = self._const_cd_mask(num_tokens, True, stack.device)
+            elif all(ep < min_cd_passes for ep in ep_list):
+                cd_mask = self._const_cd_mask(num_tokens, False, stack.device)
+            else:
+                cd_flags: list[bool] = []
+                for span, ep in zip(spans, ep_list, strict=True):
+                    cd_flags.extend([ep >= min_cd_passes] * span.token_count)
+                padded_flags = cd_flags + [False] * max(0, num_tokens - len(cd_flags))
+                cd_mask = torch.tensor(padded_flags, dtype=torch.bool, device=stack.device)
+
+        return self._run_op(
+            step,
+            ("coda",),
+            self._exec_coda,
+            stack,
+            cd_mask,
+            None,
+            positions,
+            stack_input_blocks=3,
+            stack_output_blocks=0,
+        )

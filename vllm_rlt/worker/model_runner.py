@@ -367,13 +367,21 @@ class LoopModelRunner(GPUModelRunner):
             )
             and self._supports_input_layout(scheduler_output.spans)
         )
-        merge_core = op is LoopOp.CORE and (
-            (ordinary_decode and not mixed_depth)
-            or (
-                contains_prefill
-                and self._prefill_pipeline
-                and partition_core
-                and self._supports_input_layout(scheduler_output.spans)
+        merge_core_by_depth = (
+            op is LoopOp.CORE
+            and not mixed_depth
+            and getattr(self.model, "rlt_merge_core_by_depth", False)
+        )
+        merge_core = merge_core_by_depth or (
+            op is LoopOp.CORE
+            and (
+                (ordinary_decode and not mixed_depth)
+                or (
+                    contains_prefill
+                    and self._prefill_pipeline
+                    and partition_core
+                    and self._supports_input_layout(scheduler_output.spans)
+                )
             )
         )
         if merge_core and mixed_prefill:
