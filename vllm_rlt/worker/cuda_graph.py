@@ -214,12 +214,24 @@ def _configure_full_graph_builders(runner, config, max_tokens: int) -> None:
                                     step.num_tokens_after_padding
                                     or common_attn_metadata.num_actual_tokens
                                 )
-                                full_sizes = (
-                                    graphs.full_decode_sizes
-                                    if getattr(graphs, "warmed_up", False)
-                                    else graphs.decode_sizes
-                                )
-                                full_step = tokens in full_sizes
+                                warmed = getattr(graphs, "warmed_up", False)
+                                if common_attn_metadata.max_query_len > 1:
+                                    query_len = getattr(graphs, "verify_query_len", 0)
+                                    verify_sizes = (
+                                        graphs.full_verify_sizes
+                                        if warmed
+                                        else getattr(graphs, "verify_sizes", ())
+                                    )
+                                    full_step = (
+                                        common_attn_metadata.max_query_len == query_len
+                                        and query_len > 1
+                                        and any(size * query_len == tokens for size in verify_sizes)
+                                    )
+                                else:
+                                    full_sizes = (
+                                        graphs.full_decode_sizes if warmed else graphs.decode_sizes
+                                    )
+                                    full_step = tokens in full_sizes
                             else:
                                 full_step = False
                             previous = _builder.use_full_cuda_graph, _builder.max_num_splits
@@ -542,7 +554,11 @@ class LoopCudaGraphManager:
                         self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
             verify_sizes = []
             if self.verify_sizes and depth > 1:
-                verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
+                verify_targets = (
+                    (depth, *range(2, depth))
+                    if layout.variable_depth and layout.has_coda
+                    else (depth,)
+                )
                 verify_steps = graphs_per_size + len(verify_targets) - 1
                 for size in self.verify_sizes:
                     if capture.supports_verify(size, self.verify_query_len):

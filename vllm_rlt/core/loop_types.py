@@ -39,6 +39,7 @@ class LoopLayout:
                 prefer_running_core=True,
                 full_input_admission=True,
                 async_core_lookahead=True,
+                self_speculation=True,
             )
         if text.model_type == "dory":
             return cls(

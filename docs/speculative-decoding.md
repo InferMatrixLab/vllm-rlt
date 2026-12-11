@@ -1,13 +1,13 @@
 # Speculative Decoding
 
-Inkling can use the early Core state to propose candidate output tokens
-and use deeper passes of the same model to verify them. The scheduler
-tracks which Coda work is drafting or verifying. Draft outputs remain
-uncommitted until target verification.
+Inkling and Ouro can propose candidate tokens from an early Core pass and
+verify them with deeper passes of the same model. The scheduler tracks
+draft and target work. Draft outputs remain uncommitted until target
+verification.
 
 ## Single-Candidate Mode
 
-Enable `--rlt-self-speculation` and use greedy sampling with
+On Inkling, enable `--rlt-self-speculation` and use greedy sampling with
 `temperature=0`. The default draft count is one. An eligible decode step
 runs a shallow Core pass, uses a draft Coda to propose, then resumes the
 target passes on the original span. Target Coda decides the sampled token.
@@ -26,9 +26,13 @@ block. The scheduler can recover ordinary decode when additional KV
 cannot be reserved or the request's shape or sampling options do not fit
 block execution.
 
-The service needs Inkling with per-pass KV, one GPU, the parallel sizes
-and exclusions in [Compatibility](compatibility.md#feature-gates), and
-greedy sampling. In block mode, requests with sampling features such
+Block mode supports Inkling and Ouro with per-pass KV, greedy sampling,
+and the limits in [Compatibility](compatibility.md#feature-gates). Ouro
+reads drafts from its first pass and verifies with the remaining passes
+using the saved first-pass rows; adaptive early-exit and depth-one
+requests stay on ordinary decode. With BF16 Ouro, wider verification can
+round nearly tied logits differently from ordinary decode and change
+the committed token. In block mode, requests with sampling features such
 as generated logprobs, penalties, or constrained token lists may use
 the ordinary path. Larger blocks also require more verification rows and
 temporary cache capacity.
@@ -45,8 +49,8 @@ can be overwritten while the physical pages remain allocated as needed.
 
 ## Scheduling and Graphs
 
-Draft Coda, verification Coda, and ordinary sampling have different
-output contracts. The scheduler groups compatible query widths and
+Drafting, verification, and ordinary sampling have different output
+contracts. The scheduler groups compatible query widths and
 variants. The runner can use captures at supported uniform verification
 shapes and fall back to eager for other shapes. Trace with
 `--rlt-trace-steps` to see draft and block verdicts. Treat the hit rate and

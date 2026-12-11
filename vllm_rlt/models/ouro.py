@@ -92,9 +92,14 @@ class _OuroState:
     survival_probability: torch.Tensor | None = None
 
 
+class _OuroGraphCapture(LoopGraphCapture):
+    def supports_verify(self, requests: int, query_len: int) -> bool:
+        return True
+
+
 class _OuroModelState(DefaultModelState):
     def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
-        return LoopGraphCapture()
+        return _OuroGraphCapture()
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         step = loop_execution.get()
@@ -148,10 +153,20 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         if depth == 0:
             hidden_states = self.model.embed_input_ids(input_ids)
         else:
-            states = [
-                step.states_by_request[span.request_id].pop(span.token_start) for span in spans
-            ]
-            hidden_states = self._pack_hidden_states(states, positions.numel())
+            packed_states: list[_OuroState] = []
+            states = []
+            for span in spans:
+                pending = step.states_by_request[span.request_id]
+                if depth == 1 and span.verifies_block:
+                    # The first pass saved one row per draft and the bonus position.
+                    rows = [pending.pop(pos) for pos in range(span.token_start, span.token_end)]
+                    packed_states.extend(rows)
+                    states.append(rows[0])
+                else:
+                    state = pending.pop(span.token_start)
+                    packed_states.append(state)
+                    states.append(state)
+            hidden_states = self._pack_hidden_states(packed_states, positions.numel())
         (hidden_states, kv), used_graph = self._execute_pass(
             step,
             positions,
