@@ -151,6 +151,31 @@ def bmm_batch_invariant(a, b, *, out=None):
         assert out.dtype == dtype and out.device == a.device, "out tensor mismatch"
         c = out
 
+    grid, cfg = _bmm_launch_config(B, M, N, K, dtype, a.device)
+    bmm_kernel[grid](
+        a,
+        b,
+        c,
+        B,
+        M,
+        N,
+        K,
+        a.stride(0),
+        a.stride(1),
+        a.stride(2),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        c.stride(0),
+        c.stride(1),
+        c.stride(2),
+        **cfg,
+    )
+
+    return c
+
+
+def _bmm_launch_config(B, M, N, K, dtype, device):
     if not _BLOCK_SIZES_RESOLVED:
         _resolve_block_sizes()
     configs = {
@@ -184,7 +209,7 @@ def bmm_batch_invariant(a, b, *, out=None):
         block_m = 16
         while block_m < min(M, 128):
             block_m *= 2
-        num_sms = _NUM_SMS if _NUM_SMS > 0 else num_compute_units(a.device.index)
+        num_sms = _NUM_SMS if _NUM_SMS > 0 else num_compute_units(device.index)
         num_pid_m = triton.cdiv(M, block_m)
         block_n = cfg["BLOCK_SIZE_N"]
         while block_n > 32 and (
@@ -204,31 +229,13 @@ def bmm_batch_invariant(a, b, *, out=None):
         triton.cdiv(M, cfg["BLOCK_SIZE_M"]) * triton.cdiv(N, cfg["BLOCK_SIZE_N"]),
     )
 
-    bmm_kernel[grid](
-        a,
-        b,
-        c,
-        B,
-        M,
-        N,
-        K,
-        a.stride(0),
-        a.stride(1),
-        a.stride(2),
-        b.stride(0),
-        b.stride(1),
-        b.stride(2),
-        c.stride(0),
-        c.stride(1),
-        c.stride(2),
+    cfg.update(
         EVEN_NK=(N % cfg["BLOCK_SIZE_N"] == 0) and (K % cfg["BLOCK_SIZE_K"] == 0),
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
-        **cfg,
+        A_LARGE=B * M * K > 2**31,
+        B_LARGE=B * K * N > 2**31,
+        C_LARGE=B * M * N > 2**31,
     )
-
-    return c
+    return grid, cfg
 
 
 def _resolve_block_sizes():

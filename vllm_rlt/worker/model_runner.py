@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import replace
 from functools import wraps
 from threading import RLock
-from typing import Any, ParamSpec, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeAlias, cast
 
 import torch
 from vllm import envs
@@ -45,6 +45,9 @@ from vllm_rlt.worker.speculative import (
     store_block_drafts,
     verify_speculative_block,
 )
+
+if TYPE_CHECKING:
+    from vllm.models.inkling2.nvidia.loop import Inkling2LoopModel
 
 logger = init_logger("vllm.rlt.loop_model_runner")
 
@@ -107,6 +110,8 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
 class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
 
+    _warm_controller_bmm = False
+
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
@@ -134,6 +139,7 @@ class LoopModelRunner(GPUModelRunner):
             from vllm_rlt.config import validate_controller_config
 
             validate_controller_config(vllm_config, options, device)
+            self._warm_controller_bmm = vllm_config.kernel_config.enable_jit_warmup
         self._early_uva_release = (
             self.parallel_config.world_size == 1
             and vllm_config.kv_transfer_config is None
@@ -183,7 +189,19 @@ class LoopModelRunner(GPUModelRunner):
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().load_model(*args, **kwargs)
+            result = super().load_model(*args, **kwargs)
+        if self._warm_controller_bmm:
+            from vllm_rlt.ops.batch_invariant_bmm_warmup import register_controller_warmup
+
+            graphs = self._loop_cudagraph_manager
+            with self.jit_warmup_registry.activate():
+                register_controller_warmup(
+                    cast("Inkling2LoopModel", self.model.model),
+                    self.max_num_tokens,
+                    graphs.sizes if graphs is not None else (),
+                    self.device,
+                )
+        return result
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
