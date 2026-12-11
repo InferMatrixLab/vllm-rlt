@@ -134,3 +134,28 @@ def test_binding_preserves_layers_and_rejects_partial_install():
         assert keys == tuple(layer.state_dict())
     assert native is Inkling2LoopDecoderLayer.blend and bmm is torch.bmm
     assert all("blend" not in vars(layer) for layer in b.layers[6:])
+
+
+def test_device_and_speculation_guards(monkeypatch):
+    from vllm import envs
+
+    c = config()
+    on = LoopRuntimeConfig(inkling_batch_invariant_bmm=True)
+    for tp, capability in ((2, (8, 6)), (4, (9, 0))):
+        c.parallel_config.tensor_parallel_size = c.parallel_config.world_size = tp
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _, cap=capability: cap)
+        validate_controller_config(c, on, torch.device("cuda", 0))
+    with pytest.raises(ValueError, match="three-pass Direct"):
+        validate_controller_config(
+            c,
+            LoopRuntimeConfig(self_speculation=True, inkling_batch_invariant_bmm=True),
+            torch.device("cuda", 0),
+        )
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    with pytest.raises(ValueError, match="global BI"):
+        validate_controller_config(c, on, torch.device("cuda", 0))
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 0))
+    for device in (torch.device("cpu"), torch.device("cuda", 0)):
+        with pytest.raises(ValueError, match="SM86 or SM90"):
+            validate_controller_config(c, on, device)
