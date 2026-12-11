@@ -130,6 +130,10 @@ class LoopModelRunner(GPUModelRunner):
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
+        if options.inkling_batch_invariant_bmm:
+            from vllm_rlt.config import validate_controller_config
+
+            validate_controller_config(vllm_config, options, device)
         self._early_uva_release = (
             self.parallel_config.world_size == 1
             and vllm_config.kv_transfer_config is None

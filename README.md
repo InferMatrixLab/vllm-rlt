@@ -163,3 +163,11 @@ See [NOTICE](NOTICE) for upstream attributions.
 
 [Apache License 2.0](LICENSE). Model checkpoints retain their own licenses and
 usage conditions.
+
+For single-node BF16 Inkling2 Mini VarLoop TP2/TP4 Direct execution on SM86
+or SM90, set `--additional-config '{"rlt_inkling_batch_invariant_bmm":true}'`
+to use the vLLM #69655 batch-invariant kernel for controller down projections.
+Use three passes, independent per-pass KV and disable prefix caching. This option
+defaults to false. Global batch invariance, speculative decoding, LoRA and KV
+transfer are unsupported in this mode. The up projection still writes FP32.
+Other operators, including TP reductions, can produce shape-dependent results.
