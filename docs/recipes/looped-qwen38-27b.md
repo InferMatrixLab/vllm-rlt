@@ -179,9 +179,21 @@ Output tokens/s (higher is better). Fixed-loop gate requires `B/A >= 95%` on out
 2. **Open Latency Gate Items (Scheduler Policy)**:
    - `W3-C4-N8`, `W3-C16-N32`, and `W4-C32-N64` miss only **TTFT P50** (`87.04%`, `66.75%`, `73.01%`) while outperforming Native on TPOT P50 (`107.0%–112.9%`) and matching throughput (`99.38%–99.99%`). This mirrors the upstream `LoopScheduler` decode-first scheduling tradeoff also observed in the Inkling reference recipe (`61.8% / 66.9%`).
    - `W7-C32-N64` misses only **TPOT P95** (`92.55%`, `101.42 ms` vs `93.87 ms`) while beating Native on TTFT P50 (`166.31%`, `1.38 s` faster) and E2E latency (`40.4 s / 49.1 s` vs `41.2 s / 50.8 s`).
-3. **Dynamic Mixed-Depth Scaling (`C` vs `A` & `B`)**:
+3. **Dynamic Mixed-Depth Scaling (`C` vs `A` & `B`) and `unified_coda=True` Recovery**:
    - **Serial wins (`C=1`)**: `W1-C1-N8` gains **`+14.75%`** (`18.42` vs `16.06 tok/s`) and `W3-C1-N8` gains **`+11.53%`** (`14.81` vs `13.28 tok/s`) with P50 TPOT dropping from `~61.5 ms` to `~56 ms`.
-   - **Concurrent regression (`C >= 4`)**: Mixed `(1, 2, 3)` depths yield `69.6%–93.8%` of fixed-depth throughput. Because `Looped Qwen3.8-27B` is a **27B Dense** model where Prelude (`24L`) + Coda (`24L`) represent **75% (`48/64`) of physical weights**, de-synchronized `(1, 2, 3)` depth cohorts split full-batch `PRELUDE(C)` / `CODA(C)` into smaller sub-batches and multiply Prelude+Coda weight-bandwidth reads by `2×–3×`, outweighing the `16`-layer Core reduction.
+   - **Why the 3-wave table above regressed at `C >= 4` (`69.6%–93.8%`) — and the `unified_coda=True` fix**: In the pre-rebase 3-wave run above, `_unified_coda` defaulted to `False` because `supports_prefill_pipeline()` only matched Inkling's `num_loop_passes` attribute, causing mixed `(1, 2, 3)` cohorts to execute **3 separate 24-layer dense `CODA` passes per decode token** (`48.9 ms` vs `18.4 ms` at `W2-C32`). Because `LoopQwen3_5ForCausalLM._forward_coda` already supports mixed-depth per-row `cd_mask` inside a single `("coda",)` FULL CUDA Graph, enabling `LoopLayout.unified_coda=True` activates upstream's `CORE_FOR_CODA_MERGE` coalescing and eliminates the concurrent regression across all 9 workloads (rebased onto `vllm-rlt-plugin2@7085121`, 1-wave verification on the same A100 GPU 0, `128/128` serial greedy parity preserved):
+
+| Case ID | Pre-fix Dyn C (tok/s) | **`unified_coda=True` Dyn C (tok/s)** | Gain vs Pre-fix | New `C / B` | New `C / A` | P50 TPOT (ms, Old → New) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `W1-C1-N8` | `18.42` | **`18.39`** | `-0.2%` | **`1.14×`** | **`1.14×`** | `55.93 → 56.05` |
+| `W2-C32-N64` | `263.56` | **`356.51`** | **`+35.3%`** | **`1.01×`** | **`1.02×`** | `107.95 → 75.91` |
+| `W3-C1-N8` | `14.81` | **`14.83`** | `+0.1%` | **`1.12×`** | **`1.12×`** | `56.50 → 56.41` |
+| `W3-C4-N8` | `26.08` | **`32.99`** | **`+26.5%`** | **`1.00×`** | **`1.00×`** | `121.30 → 79.09` |
+| `W3-C16-N32` | `47.56` | **`53.04`** | **`+11.5%`** | **`1.00×`** | **`0.99×`** | `247.13 → 205.26` |
+| `W4-C32-N64` | `55.39` | **`58.79`** | **`+6.1%`** | **`1.00×`** | **`0.99×`** | `437.01 → 404.94` |
+| `W5-C8-N32` | `76.23` | **`109.61`** | **`+43.8%`** | **`1.00×`** | **`1.00×`** | `99.74 → 67.80` |
+| `W6-C8-N64` | `73.84` | **`105.24`** | **`+42.5%`** | **`0.99×`** | **`1.00×`** | `99.87 → 68.28` |
+| `W7-C32-N64` | `211.62` | **`289.33`** | **`+36.7%`** | **`1.01×`** | **`1.00×`** | `120.87 → 87.02` |
 4. **Remaining Unmeasured RFC #236 Rows**: The 5 extended repetition rows (`W1-C1-N64`, `W3-C1-N64`, `W5-C8-N64`, `W6-C8-N256`, `W7-C32-N256`) and reduced-depth task accuracy benchmarks remain open.
 
 ## Reproduce the Benchmarks
