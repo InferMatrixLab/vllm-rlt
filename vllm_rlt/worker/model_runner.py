@@ -16,6 +16,7 @@ from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -29,6 +30,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.workspace import lock_workspace
 
 from vllm_rlt.config import (
@@ -42,6 +44,7 @@ from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
+    profile_block_verification,
     store_block_drafts,
     verify_speculative_block,
 )
@@ -147,6 +150,7 @@ class LoopModelRunner(GPUModelRunner):
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
+        self._block_draft_logits: DraftLogitsCache | None = None
         if options.speculative_tokens > 1:
             draft_slots = min(
                 options.speculative_tokens,
@@ -180,6 +184,25 @@ class LoopModelRunner(GPUModelRunner):
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
             return super().load_model(*args, **kwargs)
+
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        if self._block_draft_logits is None and hasattr(self, "_block_draft_token_ids"):
+            # Account for the probability cache before vLLM sizes the KV cache.
+            self._block_draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self._block_draft_token_ids.shape[1],
+                self.vocab_size,
+                dtype=torch.float32,
+                fill=float("-inf"),
+                device=self.device,
+            )
+        super().profile_run(randomize_inputs=randomize_inputs)
+
+    @torch.inference_mode()
+    def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        super()._dummy_sampler_run(hidden_states)
+        if not current_platform.is_cpu():
+            profile_block_verification(self, hidden_states)
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
