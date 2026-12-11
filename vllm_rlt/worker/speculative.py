@@ -5,10 +5,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.sampling_params import SamplingParams
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
-from vllm.v1.worker.gpu.input_batch import expand_idx_mapping
+from vllm.v1.worker.gpu.input_batch import InputBatch, expand_idx_mapping
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sample
@@ -17,10 +18,17 @@ from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution
 
 if TYPE_CHECKING:
-    from vllm.v1.worker.gpu.input_batch import InputBatch
+    import numpy as np
     from vllm.v1.worker.gpu.sample.states import SamplingStates
 
     from vllm_rlt.worker.model_runner import LoopModelRunner
+
+
+def _has_stochastic_rows(runner: LoopModelRunner, batch: InputBatch) -> bool:
+    sampler = getattr(runner, "sampler", None)
+    if sampler is None or getattr(runner, "_block_draft_logits", None) is None:
+        return False
+    return bool((sampler.sampling_states.temperature.np[batch.idx_mapping_np] > 0).any())
 
 
 @torch.inference_mode()
@@ -36,7 +44,7 @@ def store_block_drafts(runner: LoopModelRunner, spans: tuple[LoopSpan, ...]) -> 
     )
     tokens = (
         _sample_block_drafts(runner, batch, hidden, columns)
-        if any(span.stochastic_block for span in spans)
+        if _has_stochastic_rows(runner, batch)
         else _greedy_block_tokens(runner, hidden)
     )
     runner._block_draft_token_ids[batch.idx_mapping.long(), columns] = tokens
@@ -54,13 +62,16 @@ def _greedy_block_tokens(runner: LoopModelRunner, hidden_states: torch.Tensor) -
 
 
 def _filter_block_logits(
-    sampling: SamplingStates, logits: torch.Tensor, batch: InputBatch, slots: torch.Tensor
+    sampling: SamplingStates,
+    logits: torch.Tensor,
+    slots: torch.Tensor,
+    idx_mapping_np: np.ndarray,
 ) -> torch.Tensor:
     # Block eligibility covers sampling controls independent of token history.
-    filtered = logits.to(dtype=torch.float32, copy=True)
-    sampling.apply_temperature(filtered, slots, batch.idx_mapping_np)
-    sampling.apply_min_p(filtered, slots, batch.idx_mapping_np)
-    return sampling.apply_top_k_top_p(filtered, slots, batch.idx_mapping_np)
+    # Callers pass a writable FP32 tensor they own.
+    sampling.apply_temperature(logits, slots, idx_mapping_np)
+    sampling.apply_min_p(logits, slots, idx_mapping_np)
+    return sampling.apply_top_k_top_p(logits, slots, idx_mapping_np)
 
 
 def _sample_block_drafts(
@@ -69,7 +80,9 @@ def _sample_block_drafts(
     assert runner.sampler is not None and runner._block_draft_logits is not None
     sampling = runner.sampler.sampling_states
     logits = _block_logits(runner, hidden).float()
-    filtered = _filter_block_logits(sampling, logits, batch, batch.idx_mapping)
+    filtered = _filter_block_logits(
+        sampling, logits.clone(), batch.idx_mapping, batch.idx_mapping_np
+    )
     # The verifier scales the cache by temperature once. Preserve the sampled
     # support while retaining the original logits of its remaining tokens.
     logits.masked_fill_(filtered.isneginf(), float("-inf"))
@@ -98,7 +111,9 @@ def _sample_block_targets(
     assert runner.sampler is not None and runner._block_draft_logits is not None
     sampling = runner.sampler.sampling_states
     slots, local = expand_idx_mapping(batch.idx_mapping, batch.num_tokens, offsets, width)
-    logits = _filter_block_logits(sampling, _block_logits(runner, hidden), batch, slots)
+    logits = _filter_block_logits(
+        sampling, _block_logits(runner, hidden).float(), slots, batch.idx_mapping_np
+    )
     # A draft proposed by target row i appears at input row i+1 of its span.
     draft_inputs = runner._block_draft_token_ids[slots, (local - 1).clamp_min(0)]
     return rejection_sample(
@@ -115,6 +130,32 @@ def _sample_block_targets(
         width - 1,
         use_fp64=runner.sampler.use_fp64_gumbel,
     )
+
+
+@torch.inference_mode()
+def profile_block_verification(runner: LoopModelRunner, hidden_states: torch.Tensor) -> None:
+    if runner._block_draft_logits is None or runner.sampler is None:
+        return
+    scheduled = getattr(runner.vllm_config.scheduler_config, "max_num_scheduled_tokens", None)
+    token_limit = min(runner.max_num_tokens, scheduled or runner.max_num_tokens)
+    width = min(runner._block_draft_token_ids.shape[1] + 1, token_limit)
+    num_reqs = min(runner.max_num_reqs, token_limit // width) if width > 1 else 0
+    if num_reqs == 0:
+        return
+    rows = num_reqs * width
+    warmup_params = SamplingParams.for_sampler_warmup()
+    for req_idx in range(num_reqs):
+        runner.sampler.add_request(req_idx, warmup_params)
+    runner.sampler.apply_staged_writes()
+    batch = InputBatch.make_dummy(num_reqs, rows, runner.input_buffers)
+    offsets = batch.query_start_loc[: num_reqs + 1]
+    runner._block_draft_token_ids[:num_reqs, : width - 1].zero_()
+    cache_anchor = runner._block_draft_logits.values[:num_reqs, : width - 1, 0]
+    cache_anchor.zero_()
+    try:
+        _sample_block_targets(runner, batch, hidden_states[:1].expand(rows, -1), offsets, width)
+    finally:
+        cache_anchor.fill_(float("-inf"))
 
 
 def _verify_greedy_block(
@@ -137,7 +178,7 @@ def _verify_greedy_block(
 
 
 @torch.inference_mode()
-def verify_speculative_block(runner: LoopModelRunner, *, stochastic: bool = False) -> AsyncOutput:
+def verify_speculative_block(runner: LoopModelRunner) -> AsyncOutput:
     execution, runner.execute_model_state = runner.execute_model_state, None
     assert execution is not None and execution.hidden_states is not None
     batch = execution.input_batch
@@ -147,7 +188,7 @@ def verify_speculative_block(runner: LoopModelRunner, *, stochastic: bool = Fals
     lengths = offsets.diff()
     target, sampled = (
         _sample_block_targets(runner, batch, hidden, offsets, width)
-        if stochastic
+        if _has_stochastic_rows(runner, batch)
         else _verify_greedy_block(runner, batch, hidden, offsets, width, lengths)
     )
     rejected = lengths - sampled

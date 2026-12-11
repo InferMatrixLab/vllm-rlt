@@ -111,7 +111,6 @@ def test_block_speculation_commits_only_verified_positions(
         (span,) = prelude.spans
         assert span.token_start == start + offset
         assert span.block_start == start and span.input_token is None
-        assert span.stochastic_block == (temperature > 0)
         receive_or_queue(prelude)
         shallow = scheduler.schedule()
         assert shallow.op is LoopOp.CORE and shallow.spans[0].depth == 0
@@ -158,7 +157,6 @@ def test_block_speculation_leaves_watermarked_requests_to_the_native_sampler(sch
     assert decode.op is LoopOp.PRELUDE
     (span,) = decode.spans
     assert span.block_start is None
-    assert not span.stochastic_block
 
 
 def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
@@ -222,3 +220,55 @@ def test_scheduler_rejects_return_sampling_mask(scheduler_config_factory):
     config.model_config.return_sampling_mask = True
     with pytest.raises(ValueError, match="return-sampling-mask"):
         LoopScheduler(config, kv_config, None, 4, 4)
+
+
+def test_scheduler_rejects_installed_logits_processor_plugins(
+    scheduler_config_factory, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from vllm_rlt.core import scheduler as scheduler_mod
+
+    config, kv_config = scheduler_config_factory(
+        speculate=True, additional_config={"rlt_speculative_tokens": 4}
+    )
+    monkeypatch.setattr(
+        scheduler_mod,
+        "entry_points",
+        lambda *, group: (
+            (SimpleNamespace(name="custom_lp"),) if group == "vllm.logits_processors" else ()
+        ),
+    )
+    with pytest.raises(ValueError, match="custom_lp"):
+        scheduler_mod.LoopScheduler(config, kv_config, None, 4, 4)
+
+
+def test_block_speculation_waits_for_recompute_tail_before_drafting(scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 4},
+    )
+    req = request("recompute", prompt=[1, 2], max_tokens=16)
+    req.sampling_params.temperature = 0.75
+    req.append_output_token_ids([10, 11, 12, 13, 14, 15, 16])
+    scheduler.add_request(req)
+    state = scheduler._request_states[req.request_id]
+    req.status = RequestStatus.RUNNING
+
+    # Mid-history recompute capped to one token must not open a speculative block.
+    req.num_computed_tokens = 4
+    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
+    assert mid is not None
+    assert (mid.token_start, mid.token_count) == (4, 1)
+    assert not mid.produces_token
+    assert mid.speculative_block is None
+
+    # Once recompute reaches the last known position, drafting can resume normally.
+    req.num_computed_tokens = req.num_tokens - 1
+    tail = scheduler._plan_entry_span(state, budget=1, start=req.num_tokens - 1, pending=None)
+    assert tail is not None
+    assert (tail.token_start, tail.token_count) == (req.num_tokens - 1, 1)
+    assert tail.produces_token
+    assert tail.speculative_block is not None

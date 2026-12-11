@@ -44,6 +44,7 @@ from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
+    profile_block_verification,
     store_block_drafts,
     verify_speculative_block,
 )
@@ -200,13 +201,8 @@ class LoopModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
         super()._dummy_sampler_run(hidden_states)
-        if self._block_draft_logits is not None and not current_platform.is_cpu():
-            rows = min(
-                self.max_num_tokens,
-                self.max_num_reqs * (self._block_draft_token_ids.shape[1] + 1),
-            )
-            logits = self.model_state.compute_sample_logits(hidden_states[:1].expand(rows, -1))
-            logits.to(dtype=torch.float32, copy=True)
+        if not current_platform.is_cpu():
+            profile_block_verification(self, hidden_states)
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
@@ -478,10 +474,7 @@ class LoopModelRunner(GPUModelRunner):
                 context = loop_execution.set(step)
                 try:
                     if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
-                        sample_result = verify_speculative_block(
-                            self,
-                            stochastic=any(span.stochastic_block for span in step.ordered_spans),
-                        )
+                        sample_result = verify_speculative_block(self)
                         if len(groups) == 1:
                             self._pending_loop_output = sample_result
                             return None
