@@ -85,6 +85,33 @@ curl -fsS http://127.0.0.1:8000/v1/completions \
 
 Valid loop budgets are `1`, `2`, and `3`. The budget applies to subsequent decode tokens; prefill and the first output token always use three passes. Requests with shorter budgets may produce different outputs.
 
+### Optional batch-invariant controller down projection
+
+For single-node BF16 Inkling2 Mini VarLoop TP2/TP4 Direct execution on SM86
+or SM90, set `--additional-config '{"rlt_inkling_batch_invariant_bmm":true}'`
+to use the vLLM #69655 batch-invariant kernel for controller down projections.
+Use three passes, independent per-pass KV and disable prefix caching. This option
+defaults to false. Global batch invariance, speculative decoding, LoRA and KV
+transfer are unsupported in this mode. The up projection still writes FP32.
+Other operators, including TP reductions, can produce shape-dependent results.
+
+This option works independently of TP padding (#257). The production binding
+was tested on RTX 3080 TP2. Earlier kernel and experimental integration tests
+covered RTX 3080 TP2 and H100 TP4. SM90 TP4 is allowed, with validation of the
+production binding on H100 still outstanding. The backport assumes homogeneous
+devices with one GPU per worker.
+
+Across six fixed-KV workloads the median throughput change versus the historical
+integration was −0.57%. Dynamic C64 client ITL P95 rose from 120.83 to 214.91 ms.
+The cause of this latency difference remains open. Of the 54 planned 90% memory
+budget windows, 18 were measured and 36 are NOT RUN.
+
+The pinned vLLM predates the optimized kernel from caa1f515b05381754146a8a7db68a2012f903431.
+When upgrading, verify equivalent upstream code before replacing the local kernel
+behind the same RLT interface. Older releases already export a function with the
+same name. Recheck BF16 output bits, CUDA graph replay and the native blend
+implementation before switching.
+
 ## Benchmark Configuration
 
 ### Comparison groups

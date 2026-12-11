@@ -3,6 +3,9 @@
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
+INKLING_MINI_HIDDEN_SIZE = 2304
+INKLING_MINI_CORE = range(6, 18)
+
 POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 
 
@@ -100,8 +103,8 @@ def validate_controller_config(config, options, device):
     if (
         config.model_config.hf_config.model_type != "inkling2_loop"
         or text.num_hidden_layers != 24
-        or text.hidden_size != 2304
-        or text.loop_core_layers != range(6, 18)
+        or text.hidden_size != INKLING_MINI_HIDDEN_SIZE
+        or text.loop_core_layers != INKLING_MINI_CORE
         or text.loop_share_cache
         or config.model_config.dtype != torch.bfloat16
     ):
