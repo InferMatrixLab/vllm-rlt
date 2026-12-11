@@ -9,6 +9,7 @@ from importlib.metadata import entry_points
 from itertools import chain
 from typing import TYPE_CHECKING, cast
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -1094,15 +1095,16 @@ class LoopScheduler(SchedulerInterface):
         params = request.sampling_params
         return (
             params is not None
+            and not envs.VLLM_COMPUTE_NANS_IN_LOGITS
             and params.presence_penalty == params.frequency_penalty == 0
             and params.repetition_penalty == 1
             and params.num_logprobs is None
             and params.prompt_logprobs is None
             and params.structured_outputs is None
             and getattr(params, "thinking_token_budget", None) is None
+            and request.num_output_tokens >= params.min_tokens
             and not (
-                params.min_tokens
-                or params.watermarking
+                params.watermarking
                 or params.allowed_token_ids
                 or params.bad_words
                 or params.logit_bias

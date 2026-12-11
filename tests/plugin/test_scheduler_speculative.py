@@ -272,3 +272,42 @@ def test_block_speculation_waits_for_recompute_tail_before_drafting(scheduler_fa
     assert (tail.token_start, tail.token_count) == (req.num_tokens - 1, 1)
     assert tail.produces_token
     assert tail.speculative_block is not None
+
+
+def test_block_speculation_resumes_once_min_tokens_is_met(scheduler_factory):
+    scheduler = scheduler_factory(speculate=True, additional_config={"rlt_speculative_tokens": 4})
+    decoder = request("min-tokens", max_tokens=8)
+    decoder.sampling_params.temperature = 0.75
+    decoder.sampling_params.min_tokens = 2
+    scheduler.add_request(decoder)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    # After prefill emits token 1, min_tokens=2 is still active -> ordinary decode.
+    ordinary = scheduler.schedule()
+    assert ordinary.op is LoopOp.PRELUDE
+    assert ordinary.spans[0].block_start is None
+    complete(scheduler, ordinary)
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+
+    # After token 2 commits, min_tokens=2 is satisfied -> Block resumes.
+    resumed = scheduler.schedule()
+    assert resumed.op is LoopOp.PRELUDE
+    assert resumed.spans[0].block_start == decoder.num_computed_tokens
+
+
+def test_block_speculation_falls_back_when_logit_nan_diagnostics_enabled(
+    scheduler_factory, monkeypatch
+):
+    scheduler = scheduler_factory(speculate=True, additional_config={"rlt_speculative_tokens": 4})
+    decoder = request("nan-check", max_tokens=8)
+    decoder.sampling_params.temperature = 0.75
+    scheduler.add_request(decoder)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+
+    monkeypatch.setenv("VLLM_RAISE_ON_LOGIT_NANS", "1")
+    decode = scheduler.schedule()
+    assert decode.op is LoopOp.PRELUDE
+    assert decode.spans[0].block_start is None
