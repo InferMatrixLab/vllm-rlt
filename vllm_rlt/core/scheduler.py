@@ -671,7 +671,7 @@ class LoopScheduler(SchedulerInterface):
             if work is not None
         ]
 
-    def _prefill_capacity(self) -> int:
+    def _available_prefill_capacity(self) -> int:
         outstanding = 0
         if self._num_active_prefill_spans:
             outstanding = sum(
@@ -680,17 +680,19 @@ class LoopScheduler(SchedulerInterface):
                 for work in state.spans.values()
                 if work.prefill
             )
-        loops = self.layout.num_loops
-        available = (self.prefill_window - outstanding) // loops
-        refill = min(self.max_num_scheduled_tokens, self.prefill_window // loops)
+        return max((self.prefill_window - outstanding) // self.layout.num_loops, 0)
+
+    def _prefill_capacity(self) -> int:
+        available = self._available_prefill_capacity()
+        refill = min(self.max_num_scheduled_tokens, self.prefill_window // self.layout.num_loops)
         if available <= 0:
             self._prefill_window_blocked = True
         elif available >= refill:
             self._prefill_window_blocked = False
-        return max(available, 0)
+        return available
 
     def _ready_work_hold_filter(
-        self,
+        self, prefill_capacity: int = 0
     ) -> Callable[[_RequestState, _SpanProgress | None, bool], bool] | None:
         return None
 
@@ -759,7 +761,7 @@ class LoopScheduler(SchedulerInterface):
             prefill_capacity,
             failed_entries,
             update_ready_since=True,
-            is_held=self._ready_work_hold_filter(),
+            is_held=self._ready_work_hold_filter(prefill_capacity),
         ):
             if item.progress is None:
                 entries.append(item)
@@ -880,6 +882,84 @@ class LoopScheduler(SchedulerInterface):
             elif update_ready_since:
                 # A capacity-blocked admission is no longer ready.
                 state.ready_since_dispatch = None
+
+    def predict_incoming_waiter_work(
+        self,
+        avg_waiter_tokens: int,
+        horizon: int,
+        *,
+        max_priority: int | None = None,
+    ) -> tuple[int, int]:
+        """Estimate (slots, tokens) of waiting prefills expected within `horizon` dispatches."""
+        if horizon <= 0 or avg_waiter_tokens <= 0:
+            return 0, 0
+        running: list[_RequestState] = []
+        waiting: list[_RequestState] = []
+        draining = 0
+        for state in self._request_states.values():
+            status = state.request.status
+            if status == RequestStatus.RUNNING:
+                running.append(state)
+            elif status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                waiting.append(state)
+            elif state.num_in_flight_spans:
+                draining += 1
+
+        available = max(
+            0,
+            min(
+                self.max_num_active_seqs - len(running),
+                self.max_num_seqs - len(running) - draining,
+            ),
+        )
+        has_backlog = len(waiting) > available
+        beyond: list[_RequestState] = []
+        if has_backlog:
+            if available:
+                waiting.sort(
+                    key=lambda state: (
+                        state.request.priority if self._priority_policy else 0,
+                        state.request.arrival_time,
+                    )
+                )
+            beyond = waiting[available:]
+            if self._priority_policy and max_priority is not None:
+                beyond = [st for st in beyond if st.request.priority <= max_priority]
+            if not beyond:
+                return 0, 0
+
+        soon_free_slots = draining
+        for state in running:
+            req = state.request
+            if req.num_computed_tokens < req.num_prompt_tokens:
+                continue
+            completed_passes = 0
+            if state.spans:
+                work = next(iter(state.spans.values()))
+                if work.prefill:
+                    continue
+                completed_passes = max(0, work.completed_depth + 1)
+            limit, _ = self._decode_limits(req)
+            remaining_tokens = max(
+                0,
+                min(
+                    req.max_tokens - req.num_output_tokens,
+                    self.max_model_len - req.num_tokens,
+                ),
+            )
+            if max(0, remaining_tokens * limit - completed_passes) <= horizon:
+                soon_free_slots += 1
+
+        if soon_free_slots <= 0:
+            return 0, 0
+        if has_backlog:
+            next_req = beyond[0].request
+            next_tokens = min(
+                max(1, next_req.num_tokens - next_req.num_computed_tokens),
+                self.prefill_chunk_size,
+            )
+            return min(len(beyond), soon_free_slots), next_tokens
+        return soon_free_slots, avg_waiter_tokens
 
     def _prefill_window_open(self, state: _RequestState) -> bool:
         if len(state.spans) >= self.layout.num_loops:

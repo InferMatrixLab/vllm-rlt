@@ -181,6 +181,46 @@ class LoopBatchBuilder:
             )
         )
         should_defer = window_clipped and is_hetero and bool(decode_depths)
+        if (
+            not should_defer
+            and is_hetero
+            and (
+                packed_decode
+                or (len(decode_depths) == 1 and len(decode_limits) > 1 and not has_adaptive)
+            )
+            and waiting_prefill_items
+            and not has_running_prefill
+            and aged_waiter is None
+            and waiting_prefill_tokens < full_target
+        ):
+            oldest_ready = min(item.ready_since_dispatch for item in waiting_prefill_items)
+            remaining_age = max(
+                1,
+                oldest_ready + self.config.scheduler_aging_steps - self.scheduler._num_dispatches,
+            )
+            horizon = min(remaining_age, 2 * self.scheduler.layout.num_loops)
+            avg_waiter_tokens = max(1, waiting_prefill_tokens // len(waiting_prefill_items))
+            max_waiter_prio = (
+                min(item.state.request.priority for item in waiting_prefill_items)
+                if prio_policy
+                else None
+            )
+            inc_slots, next_waiter_tokens = self.scheduler.predict_incoming_waiter_work(
+                avg_waiter_tokens, horizon, max_priority=max_waiter_prio
+            )
+            if (
+                inc_slots > 0
+                and estimate_dispatches_saved(
+                    waiting_prefill_tokens,
+                    len(waiting_prefill_items),
+                    next_waiter_tokens,
+                    1,
+                    self.max_num_tokens,
+                    self.max_num_spans,
+                )
+                > 0
+            ):
+                should_defer = True
 
         if not packed_decode:
             has_mixed_decodes = len(all_depths) >= 2 and (all_adaptive or len(all_limits) > 1)
@@ -189,11 +229,7 @@ class LoopBatchBuilder:
         prefer_prefill = (
             has_running_prefill
             or aged_waiter is not None
-            or (
-                waiting_prefill_tokens > 0
-                and not should_defer
-                and waiting_prefill_tokens >= full_target
-            )
+            or (waiting_prefill_tokens > 0 and not should_defer)
         )
         return True, prefer_prefill, False, aged_waiter, min_prefill_prio, min_prio
 

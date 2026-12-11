@@ -492,3 +492,100 @@ def test_ouro_kv_blocked_waiter_falls_back_to_packed_decode_and_reserves_infligh
     s2.add_request(request("p3", prompt=list(range(2 * bs)), max_tokens=4))
     p3_state = s2._request_states["p3"]
     assert s2._reserve_span(p3_state, 2 * bs, [], allow_preemption=False) is not None
+
+
+def test_predict_incoming_waiter_work_draining_horizon_and_priority_backlog(
+    batch_scheduler_factory,
+):
+    from vllm.v1.request import RequestStatus
+
+    # 1. Closed-loop horizon counts draining slots and running decodes finishing within horizon,
+    #    while ignoring long-remaining decodes and running prefills.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    seed(s, "fin_soon", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s, "long_run", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20)
+    seed(s, "run_pref", CORE, 4, depth=0, decode=False, prompt=[1, 2, 3, 4], loops=2, max_tokens=1)
+    drain_state = seed(s, "draining", CORE, 1, depth=1, decode=True, loops=2, max_tokens=2)
+    drain_state.request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    drain_state.num_in_flight_spans = 1
+
+    # fin_soon has remaining_tokens=1, limit=2 -> 2 passes <= horizon=4; draining adds 1.
+    assert s.predict_incoming_waiter_work(8, horizon=4) == (2, 8)
+    # With horizon=1, only the draining slot qualifies.
+    assert s.predict_incoming_waiter_work(8, horizon=1) == (1, 8)
+
+    # 2. Priority backlog: when queued waiters beyond available slots all have strictly lower
+    #    priority than max_priority, return (0, 0) instead of falling back to closed-loop estimate.
+    sp = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16, policy="priority"))
+    seed(sp, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2, priority=-10)
+    seed(sp, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20, priority=-10)
+    sp.add_request(request("w_hi", prompt=[1, 2], max_tokens=4, priority=-10))
+    sp.add_request(request("w_low1", prompt=[1, 2, 3], max_tokens=4, priority=10))
+    sp.add_request(request("w_low2", prompt=[1, 2, 3, 4], max_tokens=4, priority=10))
+    # available = 4 - 2 = 2 -> waiting[2:] = [w_low2] (priority 10 > -10) -> no high-prio incoming.
+    assert sp.predict_incoming_waiter_work(2, horizon=4, max_priority=-10) == (0, 0)
+    # Allowing priority <= 10 sees w_low2 (4 prompt tokens) constrained by soon_free_slots=1.
+    assert sp.predict_incoming_waiter_work(2, horizon=4, max_priority=10) == (1, 4)
+
+
+def test_ouro_predictive_waiter_coalescing_horizon_transient_sync_and_limits(
+    batch_scheduler_factory,
+):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    # 1. No near-term completions (inc_slots == 0): small waiter admits immediately instead of
+    #    idling until scheduler_aging_steps.
+    s_imm = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_imm, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=50)
+    seed(s_imm, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50)
+    s_imm.add_request(request("w_lone", prompt=[1, 2, 3], max_tokens=4))
+    out_imm = s_imm.schedule()
+    assert "w_lone" in {sp.request_id for sp in out_imm.spans if sp.prefill}
+
+    # 2. Transient same-depth alignment in mixed-budget decode: when a running decode finishes
+    #    within horizon and merging saves a dispatch, defer the partial waiter instead of firing
+    #    a fragmented prefill.
+    s_sync = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_sync, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s_sync, "r1", CORE, 1, depth=0, decode=True, loops=4, max_tokens=50)
+    s_sync.add_request(request("w_part", prompt=[1, 2, 3], max_tokens=4))
+    out_sync = s_sync.schedule()
+    assert {sp.request_id for sp in out_sync.spans} == {"r0", "r1"}
+    assert all(not sp.prefill for sp in out_sync.spans)
+
+    # Reaching scheduler_aging_steps overrides transient deferral so waiters cannot starve.
+    s_sync._num_dispatches += s_sync.options.scheduler_aging_steps
+    out_aged = s_sync.schedule()
+    assert "w_part" in {sp.request_id for sp in out_aged.spans if sp.prefill}
+
+    # 3. Non-mergeable waiter (5 + 5 > 8 -> estimate_dispatches_saved == 0) admits immediately even
+    #    when another slot is finishing within horizon.
+    s_nomerge = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_nomerge, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s_nomerge, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50)
+    s_nomerge.add_request(request("w_big", prompt=[1, 2, 3, 4, 5], max_tokens=4))
+    out_nomerge = s_nomerge.schedule()
+    assert "w_big" in {sp.request_id for sp in out_nomerge.spans if sp.prefill}
+
+    # 4. Priority fairness: a high-priority waiter is not deferred when queued backlog is strictly
+    #    lower priority.
+    s_prio = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=4, tokens=8, policy="priority")
+    )
+    seed(s_prio, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2, priority=-10)
+    seed(s_prio, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50, priority=-10)
+    s_prio.add_request(request("w_hi", prompt=[1, 2, 3], max_tokens=4, priority=-10))
+    s_prio.add_request(request("w_low1", prompt=[1, 2], max_tokens=4, priority=10))
+    s_prio.add_request(request("w_low2", prompt=[1, 2], max_tokens=4, priority=10))
+    out_prio = s_prio.schedule()
+    assert "w_hi" in {sp.request_id for sp in out_prio.spans if sp.prefill}
+
+    # 5. Inkling (non-Ouro packed decode disabled) keeps ouro_defer_waiters False.
+    s_ink = batch_scheduler_factory(ouro=False, slots=8, tokens=8)
+    seed(s_ink, "i0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s_ink, "i1", CORE, 1, depth=0, decode=True, loops=3, max_tokens=50)
+    s_ink.add_request(request("iw", prompt=[1, 2, 3], max_tokens=4))
+    b_ink = LoopBatchBuilder(s_ink, ReadyQueueView(s_ink, s_ink._collect_ready_work(False, 8)), 8)
+    assert b_ink.ouro_packed_decode is False
+    assert b_ink.ouro_defer_waiters is False
