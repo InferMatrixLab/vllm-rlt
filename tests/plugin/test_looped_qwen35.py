@@ -61,12 +61,14 @@ def test_loop_layout_recognizes_looped_qwen(monkeypatch):
     cfg = _make_model_config(looped_qwen={"num_passes": 3})
     assert is_looped_qwen_model_config(cfg)
     layout = LoopLayout.from_model_config(cfg)
-    assert layout == LoopLayout(num_loops=3, has_prelude=True, has_coda=True, variable_depth=True)
+    assert layout == LoopLayout(
+        num_loops=3, has_prelude=True, has_coda=True, variable_depth=True, unified_coda=True
+    )
 
     cfg_t1 = _make_model_config(looped_qwen={"num_passes": 1})
     layout_t1 = LoopLayout.from_model_config(cfg_t1)
     assert layout_t1 == LoopLayout(
-        num_loops=1, has_prelude=True, has_coda=True, variable_depth=False
+        num_loops=1, has_prelude=True, has_coda=True, variable_depth=False, unified_coda=True
     )
 
     monkeypatch.setenv("VLLM_LOOPED_NUM_PASSES", "2")
@@ -419,3 +421,53 @@ def test_packed_batch_state_reuse_and_unpack_matches_full_forward():
     out = _run_with_prepared(LoopOp.CODA, 2, False)
     torch.testing.assert_close(out, expected, atol=1e-6, rtol=1e-6)
     assert states == {}
+
+
+def test_unified_coda_coalesces_mixed_depth_decode_without_prefill_pipeline(
+    scheduler_config_factory,
+):
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    text_cfg = SimpleNamespace(
+        model_type="qwen3_5_text",
+        num_hidden_layers=64,
+        looped_qwen={"num_passes": 3},
+    )
+    config, kv_config = scheduler_config_factory(
+        text_config=text_cfg,
+        max_num_seqs=8,
+        max_num_batched_tokens=64,
+    )
+    config.model_config.architectures = [LOOPED_QWEN_ARCH]
+    config.model_config.hf_config = SimpleNamespace(
+        architectures=[LOOPED_QWEN_ARCH],
+        model_type="qwen3_5",
+        looped_qwen={"num_passes": 3},
+    )
+    scheduler = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
+    assert not scheduler._mixed_prefill_core
+    assert scheduler._unified_coda
+
+    for name, loops in (("r1", 1), ("r2", 2), ("r3", 3)):
+        scheduler.add_request(request(name, prompt=[1, 2, 3, 4], loops=loops, max_tokens=3))
+
+    # Finish prefill (all 3 requests run full depth T=3).
+    for expected_op in (LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CORE, LoopOp.CORE, LoopOp.CODA):
+        step = scheduler.schedule()
+        assert step.op is expected_op
+        complete(scheduler, step)
+
+    # Next decode token: unified_coda coalesces T=1, T=2, T=3 into a single CODA(3) batch.
+    ops_and_counts: list[tuple[LoopOp | None, int]] = []
+    for _ in range(5):
+        step = scheduler.schedule()
+        ops_and_counts.append((step.op, len(step.spans)))
+        complete(scheduler, step)
+    assert ops_and_counts == [
+        (LoopOp.PRELUDE, 3),
+        (LoopOp.CORE, 3),
+        (LoopOp.CORE, 2),
+        (LoopOp.CORE, 1),
+        (LoopOp.CODA, 3),
+    ]
