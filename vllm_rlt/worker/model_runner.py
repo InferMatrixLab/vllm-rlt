@@ -334,6 +334,15 @@ class LoopModelRunner(GPUModelRunner):
         )
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
+        packed_ouro = (
+            core_samples
+            and mixed_depth
+            and not contains_prefill
+            and all(span.token_count == 1 for span in scheduler_output.spans)
+            and len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
+            and (can_pack_decode := getattr(self.model, "can_pack_decode", None)) is not None
+            and can_pack_decode(getattr(self, "attn_groups", None))
+        )
         mixed_prefill = (
             op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth
         )
@@ -395,7 +404,7 @@ class LoopModelRunner(GPUModelRunner):
         groups = self._build_execution_groups(
             scheduler_output.spans,
             op,
-            compact_core=compact_core,
+            compact_core=compact_core or packed_ouro,
             core_samples=core_samples,
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
@@ -427,6 +436,7 @@ class LoopModelRunner(GPUModelRunner):
             step.max_model_len = getattr(self, "max_model_len", None)
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
             step.compact_core = compact_core
+            step.packed_core = packed_ouro
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
@@ -448,6 +458,21 @@ class LoopModelRunner(GPUModelRunner):
             if manual_coda or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
+                if packed_ouro:
+                    state = self.execute_model_state
+                    assert state is not None
+                    sample_rows = [
+                        i
+                        for i, span in enumerate(step.ordered_spans)
+                        if span.sample or span.request_id in step.exit_depths
+                    ]
+                    if not sample_rows:
+                        self.execute_model_state = None
+                        continue
+                    batch = self._loop_input_builder.packed_decode_sample_rows(
+                        state.input_batch, sample_rows
+                    )
+                    self.execute_model_state = state._replace(input_batch=batch)
                 context = loop_execution.set(step)
                 try:
                     if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
@@ -459,9 +484,16 @@ class LoopModelRunner(GPUModelRunner):
                         sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
-                if core_samples and len(groups) == 1 and not step.exit_depths:
-                    # The scheduler already knows the planned depths and can
-                    # read the native receipt without merging sampling rows.
+                if (
+                    core_samples
+                    and len(groups) == 1
+                    and (
+                        not step.exit_depths
+                        or (not self._trace_steps and all(span.last_core for span in spans))
+                    )
+                ):
+                    # The scheduler already knows planned depths (including final-loop
+                    # adaptive spans) and can read the native receipt without host merge.
                     self._pending_loop_output = sample_result
                     return None
                 self._collect_group_outputs(
@@ -649,6 +681,7 @@ class LoopModelRunner(GPUModelRunner):
         if (
             step is not None
             and step.op is LoopOp.CORE
+            and not step.packed_core
             and getattr(self.model, "rlt_core_samples", False)
         ):
             # A prefill chunk on its last loop can advance without emitting a token.
