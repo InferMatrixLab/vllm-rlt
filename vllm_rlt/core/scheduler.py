@@ -544,7 +544,7 @@ class LoopScheduler(SchedulerInterface):
         if candidate.batch_work[0].op is not self.layout.first_op:
             return self._make_reserved_spans(candidate.batch_work), set()
         # Only conditional operations at the entry stage need an undo log.
-        conditional = op in (
+        conditional = candidate.require_prefill or op in (
             ScheduleOp.SAME_DEPTH_CORE_FULL,
             ScheduleOp.CROSS_DEPTH_CORE_FULL,
             ScheduleOp.PRELUDE_FOR_CORE_REFILL,
@@ -576,7 +576,7 @@ class LoopScheduler(SchedulerInterface):
 
             if work is None:
                 discard_failed_entry(self._kv_cache_manager, state)
-                if fcfs_entry and conditional:
+                if fcfs_entry and conditional and not candidate.require_prefill:
                     # Roll back and let best effort reconsider the original queue.
                     selected_work.clear()
                     break
@@ -1076,6 +1076,36 @@ class LoopScheduler(SchedulerInterface):
             speculative_block=block,
         )
 
+    def _inflight_prefill_reserved_blocks(self) -> int:
+        """Unallocated KV blocks already committed to running chunked prefills."""
+        kv = self._kv_cache_manager
+        reserved = 0
+        for state in self._request_states.values():
+            req = state.request
+            if req.status != RequestStatus.RUNNING:
+                continue
+            full_num_tokens = min(req.num_tokens, self.max_model_len)
+            last = next(reversed(state.spans.values())) if state.spans else None
+            allocated = (
+                req.num_computed_tokens
+                if last is None
+                else max(req.num_computed_tokens, last.token_start + last.token_count)
+            )
+            if allocated >= full_num_tokens:
+                continue
+            reserved += kv.coordinator.get_num_blocks_to_allocate(
+                request_id=req.request_id,
+                num_tokens=full_num_tokens,
+                new_computed_blocks=kv.empty_kv_cache_blocks.blocks,
+                num_encoder_tokens=0,
+                total_computed_tokens=allocated,
+                num_local_computed_tokens=allocated,
+                num_tokens_main_model=full_num_tokens,
+                apply_admission_cap=True,
+                prefill_end=max(req.num_prompt_tokens, req.num_tokens - 1),
+            )
+        return reserved
+
     def _reserve_span(
         self,
         state: _RequestState,
@@ -1111,15 +1141,15 @@ class LoopScheduler(SchedulerInterface):
         ):
             blocks: KVCacheBlocks | None = kv.empty_kv_cache_blocks
         else:
+            full_fit = self._reserve_full_input and request.status != RequestStatus.RUNNING
             blocks = reserve_slots(
                 kv,
                 request,
                 reserve,
                 hit_blocks,
                 hit_count,
-                full_sequence_must_fit=(
-                    self._reserve_full_input and request.status != RequestStatus.RUNNING
-                ),
+                full_sequence_must_fit=full_fit,
+                reserved_blocks=self._inflight_prefill_reserved_blocks() if full_fit else 0,
             )
         if blocks is None and block is not None:
             # Speculative positions are optional. Keep decode moving under KV pressure.

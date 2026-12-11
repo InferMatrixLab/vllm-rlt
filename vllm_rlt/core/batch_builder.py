@@ -40,6 +40,7 @@ class BatchCandidate:
     merge_target: list[ReadyWork] = field(default_factory=list)
     required_work: ReadyWork | None = None
     coda_step_limit: int = 1
+    require_prefill: bool = False
 
 
 def total_tokens(items: Iterable[ReadyWork]) -> int:
@@ -61,6 +62,7 @@ class LoopBatchBuilder:
         (
             self.ouro_packed_decode,
             self.ouro_prefer_prefill,
+            self.ouro_defer_waiters,
             self.ouro_aged_waiter,
             self.ouro_max_decode_priority,
             self.ouro_min_priority,
@@ -74,11 +76,11 @@ class LoopBatchBuilder:
 
     def _analyze_ouro_decode(
         self,
-    ) -> tuple[bool, bool, ReadyWork | None, tuple[int, int] | None, tuple[int, int] | None]:
+    ) -> tuple[bool, bool, bool, ReadyWork | None, tuple[int, int] | None, tuple[int, int] | None]:
         if not (
             self.scheduler._packed_cross_depth_decode and self.config.scheduler_enable_cross_depth
         ):
-            return False, False, None, None, None
+            return False, False, False, None, None, None
         work = self.queues.ready_core_work
         prio_policy = self.scheduler._priority_policy
         min_prefill_prio = (
@@ -92,6 +94,7 @@ class LoopBatchBuilder:
             else None
         )
         has_running_prefill = False
+        waiting_prefill_items: list[ReadyWork] = []
         waiting_prefill_tokens = 0
         aged_waiter: ReadyWork | None = None
         aging_cutoff = self.scheduler._num_dispatches - self.config.scheduler_aging_steps
@@ -109,6 +112,7 @@ class LoopBatchBuilder:
                         has_running_prefill = True
                 else:
                     if not lower_prio:
+                        waiting_prefill_items.append(item)
                         waiting_prefill_tokens += item.token_count
                     if item.ready_since_dispatch <= aging_cutoff and (
                         aged_waiter is None
@@ -117,7 +121,7 @@ class LoopBatchBuilder:
                         aged_waiter = item
                 continue
             if item.token_count != 1:
-                return False, False, None, None, None
+                return False, False, False, None, None, None
             progress = item.progress
             limit, adaptive = (
                 self.scheduler._decode_limits(item.state.request)
@@ -137,19 +141,61 @@ class LoopBatchBuilder:
             if prio_policy and (min_prefill_prio is not None or top_decode_prio is not None)
             else None
         )
-        if len(decode_depths) < 2 or not (has_adaptive or len(decode_limits) > 1):
+        # Do not force-age a waiting prompt while running prefills already own the
+        # prefill pipeline or while in-flight prefill spans saturate the prefill window.
+        if aged_waiter is not None:
+            waiter_req = aged_waiter.state.request
+            waiter_chunk = min(
+                self.scheduler.prefill_chunk_size,
+                max(1, waiter_req.num_tokens - waiter_req.num_computed_tokens),
+            )
+            if has_running_prefill or (
+                self.scheduler._num_active_prefill_spans > 0
+                and self.prefill_capacity < waiter_chunk
+            ):
+                aged_waiter = None
+
+        is_hetero = has_adaptive or len(decode_limits) > 1
+        packed_decode = len(decode_depths) >= 2 and is_hetero
+        has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
+        full_target = (
+            self.max_num_tokens
+            if has_inflight_prefill
+            else min(self.max_num_tokens, self.prefill_capacity)
+        )
+        window_clipped = (
+            has_inflight_prefill
+            and bool(waiting_prefill_items)
+            and not has_running_prefill
+            and aged_waiter is None
+            and all(
+                self.prefill_capacity
+                < min(
+                    self.scheduler.prefill_chunk_size,
+                    max(
+                        1,
+                        item.state.request.num_tokens - item.state.request.num_computed_tokens,
+                    ),
+                )
+                for item in waiting_prefill_items
+            )
+        )
+        should_defer = window_clipped and is_hetero and bool(decode_depths)
+
+        if not packed_decode:
             has_mixed_decodes = len(all_depths) >= 2 and (all_adaptive or len(all_limits) > 1)
             fallback_prio = min_prio if has_mixed_decodes and min_prefill_prio is not None else None
-            return False, False, None, None, fallback_prio
+            return False, False, should_defer, None, None, fallback_prio
         prefer_prefill = (
             has_running_prefill
             or aged_waiter is not None
             or (
                 waiting_prefill_tokens > 0
-                and waiting_prefill_tokens >= min(self.max_num_tokens, self.prefill_capacity)
+                and not should_defer
+                and waiting_prefill_tokens >= full_target
             )
         )
-        return True, prefer_prefill, aged_waiter, min_prefill_prio, min_prio
+        return True, prefer_prefill, False, aged_waiter, min_prefill_prio, min_prio
 
     def is_batch_full(self, work: Sequence[ReadyWork]) -> bool:
         return is_full(total_tokens(work), len(work), self.max_num_tokens, self.max_num_spans)
@@ -506,6 +552,15 @@ class LoopBatchBuilder:
                 ),
             )
         for group in groups:
+            defer_prefill = self.ouro_defer_waiters and required_work is None and not cross
+            if defer_prefill:
+                ordered = [i for i in group if not i.prefill]
+                if not ordered or (full_only and not self.is_batch_full(ordered)):
+                    continue
+                work, full = self._pack_in_order(ordered)
+                if work and (not full_only or full):
+                    yield work
+                continue
             if (
                 cross
                 and self.ouro_packed_decode
@@ -708,6 +763,8 @@ class LoopBatchBuilder:
     ) -> bool:
         if not work:
             return False
+        if candidate.require_prefill and not any(i.prefill for i in work):
+            return False
         if op is ScheduleOp.AGING_SUBMIT:
             required_work = candidate.required_work
             assert required_work is not None
@@ -881,7 +938,15 @@ class LoopBatchBuilder:
                         )
                         for item in work
                     ):
-                        yield BatchCandidate(work, required_work=self.ouro_aged_waiter)
+                        has_running_prefill = any(
+                            item.prefill and item.state.request.status == RequestStatus.RUNNING
+                            for item in work
+                        )
+                        yield BatchCandidate(
+                            work,
+                            required_work=self.ouro_aged_waiter,
+                            require_prefill=not has_running_prefill,
+                        )
                         break
             if self.best_core_pack:
                 yield BatchCandidate(self.best_core_pack)
