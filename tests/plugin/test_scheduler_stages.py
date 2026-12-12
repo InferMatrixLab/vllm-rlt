@@ -451,3 +451,23 @@ def test_full_prelude_does_not_starve_ready_core(
     complete(scheduler, plan)
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CORE and plan.num_scheduled_tokens == {"a": 16}
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("target", [None, 2, 3])
+def test_tp_padding_requires_full_request_budget_even_at_decode_prelude(
+    scheduler_factory, async_scheduling, target
+):
+    scheduler = scheduler_factory(
+        async_scheduling, additional_config={"rlt_tp_decode_padding": True}
+    )
+    scheduler.add_request(request("sample", loops=target))
+    for _ in range(12):
+        plan = scheduler.schedule()
+        if plan.spans and not plan.spans[0].prefill:
+            assert plan.op is LoopOp.PRELUDE and plan.spans[0].depth == 0
+            assert plan.full_depth_decode is (target != 2)
+            return
+        assert not plan.full_depth_decode
+        complete(scheduler, plan)
+    pytest.fail("request did not reach decode")

@@ -1,7 +1,7 @@
 """Resolve public RLT settings and internal execution defaults."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 
@@ -10,6 +10,7 @@ POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 class LoopRuntimeConfig:
     """RLT runtime settings shared by the scheduler and worker."""
 
+    tp_decode_padding: bool = field(default=False, kw_only=True)
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
@@ -31,7 +32,7 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        trace_steps = self_speculation = False
+        trace_steps = self_speculation = tp_decode_padding = False
         speculative_tokens = 1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
@@ -40,11 +41,13 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
-            elif key in ("rlt_trace_steps", "rlt_self_speculation"):
+            elif key in ("rlt_trace_steps", "rlt_self_speculation", "rlt_tp_decode_padding"):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
                 if key == "rlt_trace_steps":
                     trace_steps = value
+                elif key == "rlt_tp_decode_padding":
+                    tp_decode_padding = value
                 else:
                     self_speculation = value
             else:
@@ -52,6 +55,7 @@ class LoopRuntimeConfig:
         if speculative_tokens > 1 and not self_speculation:
             raise ValueError("rlt_speculative_tokens > 1 requires self-speculation in block mode")
         return cls(
+            tp_decode_padding=tp_decode_padding,
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,

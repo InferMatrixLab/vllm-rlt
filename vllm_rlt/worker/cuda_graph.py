@@ -457,6 +457,8 @@ class LoopCudaGraphManager:
         options = LoopRuntimeConfig.from_additional_config(
             getattr(config, "additional_config", None)
         )
+        self.tp_decode_padding = False
+        self._request_tp_decode_padding = options.tp_decode_padding and not options.self_speculation
         self.verify_query_len = options.speculative_tokens + 1
         verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
         self.verify_sizes = (
@@ -582,9 +584,43 @@ class LoopCudaGraphManager:
                 self.full_decode_sizes = tuple(sorted(captured_decode_sizes))
                 self.full_verify_sizes = tuple(verify_sizes)
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
+                if self._request_tp_decode_padding and full_decode:
+                    self.tp_decode_padding = self._enable_tp_decode_padding(runner, layout)
         finally:
             self.warming_up = False
             self._capture_stacks.clear()
+
+    def _enable_tp_decode_padding(self, runner, layout: LoopLayout) -> bool:
+        from vllm.distributed import get_tp_group
+
+        config = self.config
+        parallel = config.parallel_config
+        tp = parallel.tensor_parallel_size
+        if not (
+            tp in (2, 4)
+            and parallel.world_size == tp
+            and parallel.distributed_executor_backend == "mp"
+            and parallel.nnodes == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.data_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not parallel.enable_expert_parallel
+            and not parallel.use_ubatching
+            and config.speculative_config is None
+            and config.kv_transfer_config is None
+            and config.lora_config is None
+        ):
+            return False
+        supports = getattr(runner.model_state, "supports_tp_decode_padding", None)
+        widths = self.full_decode_sizes if supports and supports(runner, layout) else ()
+        # Gather actual complete widths, including an empty tuple on unsupported
+        # workers. The exchange has the same shape even if local inventories differ.
+        inventories = [None] * tp
+        torch.distributed.all_gather_object(inventories, widths, group=get_tp_group().cpu_group)
+        if any(other != widths for other in inventories):
+            logger.warning("Disabling TP decode padding: incompatible TP graph inventories")
+            return False
+        return bool(widths)
 
     def discard_profile_captures(self) -> None:
         self.entries.clear()
@@ -842,6 +878,19 @@ class LoopCudaGraphManager:
         entry.batch_descriptor = BatchDescriptor(num_tokens=tokens)
         return entry
 
+    @staticmethod
+    def _fallback(step, reason, function, inputs):
+        # Peers may already have launched the captured TP collectives. Let the
+        # executor tear down the group instead of launching local eager work.
+        if step.requires_tp_replay:
+            # The MP executor catches Exception and only replies from the output
+            # rank. SystemExit instead reaches its monitored worker entry point.
+            raise SystemExit(
+                f"Required TP graph replay failed for {step.op.value} "
+                f"at width {step.num_tokens_after_padding}: {reason}"
+            )
+        return function(*inputs), False
+
     def run(
         self,
         variant,
@@ -862,7 +911,7 @@ class LoopCudaGraphManager:
             else sum(span.token_count for span in step.ordered_spans)
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
-            return function(*inputs), False
+            return self._fallback(step, "incompatible dispatch", function, inputs)
 
         padding = context.is_padding
         cache = entry = None
@@ -879,18 +928,18 @@ class LoopCudaGraphManager:
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:
-                    return function(*inputs), False
+                    return self._fallback(step, "missing graph entry", function, inputs)
                 is_new = True
                 entry = self._new_entry(
                     mode, function, inputs, padding, tokens, stack_input_blocks, positions_index
                 )
             if not entry.matches_borrowed_inputs(inputs, padding):
-                return function(*inputs), False
+                return self._fallback(step, "borrowed input mismatch", function, inputs)
         # Even a cached entry can share metadata buffers with an intervening forward.
         # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
-            return function(*inputs), False
+            return self._fallback(step, "incompatible metadata", function, inputs)
         if cache_miss and cache is not None:
             cache.remember(variant_key, entry, inputs, padding)
         entry.stage_inputs(inputs)

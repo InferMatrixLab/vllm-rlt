@@ -303,6 +303,13 @@ class LoopScheduler(SchedulerInterface):
         if submissions:
             self._submissions_by_output_id[id(output)] = tuple(submissions)
             self._num_dispatches += 1
+        if self.options.tp_decode_padding and submissions:
+            output.full_depth_decode = all(
+                not item.work.prefill
+                and not item.work.adaptive
+                and item.work.depth_limit == self.layout.num_loops
+                for item in submissions
+            )
         output.spans = tuple(spans)
         output.total_num_scheduled_tokens = sum(counts.values())
         output.iteration_details = IterationDetails(
