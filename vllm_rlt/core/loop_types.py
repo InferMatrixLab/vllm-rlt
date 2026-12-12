@@ -18,6 +18,9 @@ class LoopLayout:
     variable_depth: bool
     early_exit: bool = False
     self_speculation: bool = False
+    prefer_running_core: bool = False
+    full_input_admission: bool = False
+    async_core_lookahead: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -27,9 +30,24 @@ class LoopLayout:
     def from_model_config(cls, model_config) -> "LoopLayout":
         text = model_config.hf_text_config
         if text.model_type == "arloop":
-            return cls(text.loop_count, False, False, False)
+            return cls(
+                text.loop_count,
+                False,
+                False,
+                False,
+                async_core_lookahead=text.loop_count > 1,
+            )
         if text.model_type == "ouro":
-            return cls(text.total_ut_steps, False, False, True, early_exit=True)
+            return cls(
+                text.total_ut_steps,
+                False,
+                False,
+                True,
+                early_exit=True,
+                prefer_running_core=True,
+                full_input_admission=True,
+                async_core_lookahead=True,
+            )
         if text.model_type == "dory":
             return cls(
                 text.n_recurrent_loops,

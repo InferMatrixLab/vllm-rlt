@@ -342,7 +342,7 @@ class LoopARLoopForCausalLM(nn.Module):
 
     rlt_loop_ops = True
     rlt_core_samples = True
-    rlt_supports_prepared_batch = True
+    rlt_core_fast_path = True
 
     slot_masks: torch.Tensor
     inv_freq: torch.Tensor
@@ -703,7 +703,7 @@ class LoopARLoopForCausalLM(nn.Module):
                     # Pre-allocate persistent VE buffer outside the CUDA graph memory pool
                     # so subsequent depth replays cannot overwrite depth-0 VE outputs.
                     self._get_scratch_ve(tokens, positions)
-                out = graphs.run(
+                out, _ = graphs.run(
                     ("core", 0),
                     step,
                     self._core_graph_fns[0],
@@ -714,6 +714,7 @@ class LoopARLoopForCausalLM(nn.Module):
                     mode=graph_mode,
                     stack_input_blocks=0,
                     stack_output_blocks=0 if is_last else tokens,
+                    positions_index=3,
                 )
                 if is_last:
                     return out
@@ -755,7 +756,7 @@ class LoopARLoopForCausalLM(nn.Module):
 
         if use_full_graph:
             assert graphs is not None
-            out = graphs.run(
+            out, _ = graphs.run(
                 ("core", depth),
                 step,
                 self._core_graph_fns[depth],
@@ -766,6 +767,7 @@ class LoopARLoopForCausalLM(nn.Module):
                 mode=graph_mode,
                 stack_input_blocks=tokens,
                 stack_output_blocks=0 if is_last else tokens,
+                positions_index=3,
             )
             if is_last:
                 return out

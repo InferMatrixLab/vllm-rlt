@@ -27,7 +27,7 @@ class _SpanProgress:
     draft_token: int | None = None
     input_token: int | None = None
     tentative: bool = False
-    awaiting_coda_at: int | None = None
+    awaiting_commit_at: int | None = None
     coda_tail: bool = False
     chunk_id: int = 0
     speculative_block: _SpeculativeBlock | None = None
@@ -38,7 +38,6 @@ class _SpanProgress:
 class _RequestState:
     request: LoopRequest
     spans: dict[int, _SpanProgress] = field(default_factory=dict)
-    known_to_worker: bool = False
     num_in_flight_spans: int = 0
     new_block_ids: tuple[list[int], ...] | None = None
     next_chunk_id: int = 0

@@ -401,14 +401,6 @@ class LoopModelRunner(GPUModelRunner):
             merge_block_l1=merge_block_l1,
             merge_core=merge_core,
         )
-        # Single-group fixed-depth CORE steps that only sample terminal rows can
-        # delegate directly to MRv2's async sample_tokens() without host sync.
-        async_core_sample = (
-            core_samples
-            and not manual_coda
-            and len(groups) == 1
-            and all(span.last_core and not span.check_exit for span in scheduler_output.spans)
-        )
         # Worker request/block deltas apply once even when several groups execute.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
@@ -453,9 +445,6 @@ class LoopModelRunner(GPUModelRunner):
             ):
                 store_block_drafts(self, step.ordered_spans)
                 continue
-            if async_core_sample and not step.exit_depths:
-                continue
-            async_core_sample = False
             if manual_coda or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
@@ -470,6 +459,11 @@ class LoopModelRunner(GPUModelRunner):
                         sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
+                if core_samples and len(groups) == 1 and not step.exit_depths:
+                    # The scheduler already knows the planned depths and can
+                    # read the native receipt without merging sampling rows.
+                    self._pending_loop_output = sample_result
+                    return None
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )
@@ -485,7 +479,7 @@ class LoopModelRunner(GPUModelRunner):
             elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
-        if (op is not LoopOp.CODA or manual_coda) and not async_core_sample:
+        if op is not LoopOp.CODA or manual_coda:
             req_ids = list(scheduler_output.num_scheduled_tokens)
             self._pending_loop_output = LoopModelRunnerOutput(
                 req_ids=req_ids,

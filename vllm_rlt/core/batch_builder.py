@@ -9,6 +9,8 @@ from functools import cached_property
 from itertools import chain
 from typing import TYPE_CHECKING
 
+from vllm.v1.request import RequestStatus
+
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.ready_queue import (
     CodaKey,
@@ -78,6 +80,9 @@ class LoopBatchBuilder:
             for item in self.queues.ready_core_work:
                 by_key[item.depth, block_batch_key(item)].append(item)
             groups = by_key.values()
+        if self.scheduler._core_fcfs:
+            # ReadyQueueView already inserts Ouro candidates in FCFS order.
+            return list(groups)
         # Among equally entitled heads, choose the one waiting longest.
         return sorted(
             groups,
@@ -368,15 +373,25 @@ class LoopBatchBuilder:
         preferred = {id(i) for i in prefer}
         groups = self.core_groups
         if len(groups) > 1 and not full_only and not preferred and required_work is None:
-            groups = sorted(
-                groups,
-                key=lambda g: (
-                    g[0].priority_key,
-                    -min(len(g), self.max_num_spans),
-                    -g[0].depth,
-                    g[0].ready_since_dispatch,
-                ),
-            )
+            if self.scheduler._core_fcfs:
+                # Drain admitted mid-pass work before starting depth-0 work or admitting waiters.
+                groups = sorted(
+                    groups,
+                    key=lambda g: (
+                        not any(i.state.request.status == RequestStatus.RUNNING for i in g),
+                        -g[0].depth,
+                    ),
+                )
+            else:
+                groups = sorted(
+                    groups,
+                    key=lambda g: (
+                        g[0].priority_key,
+                        -min(len(g), self.max_num_spans),
+                        -g[0].depth,
+                        g[0].ready_since_dispatch,
+                    ),
+                )
         elif len(groups) > 1 and cross and not preferred and required_work is None:
             groups = sorted(
                 groups,
@@ -486,12 +501,12 @@ class LoopBatchBuilder:
             state,
             item.token_count,
             start,
-            self.scheduler._get_pending_coda_for_lookahead(state),
+            self.scheduler._get_pending_span_for_lookahead(state),
         )
 
     def _predict_first_core_work(self, item: ReadyWork) -> ReadyWork | None:
         work = self._get_or_plan_span_progress(item)
-        if work is None or work.awaiting_coda_at is not None:
+        if work is None or work.awaiting_commit_at is not None:
             return None
         previous = None
         for previous_work in item.state.spans.values():
@@ -687,6 +702,14 @@ class LoopBatchBuilder:
                 )
         elif op is ScheduleOp.SAME_DEPTH_CORE_FULL:
             for work in self._core_packs(cross=False, full_only=True):
+                # Do not admit waiters at depth 0 ahead of mid-pass admitted work.
+                if (
+                    self.scheduler._core_fcfs
+                    and work[0].depth == 0
+                    and any(queue.ordered_work for queue in q.core_by_depth[1:])
+                    and any(item.state.request.status != RequestStatus.RUNNING for item in work)
+                ):
+                    continue
                 yield BatchCandidate(work)
         elif op is ScheduleOp.CORE_BEST_EFFORT:
             if self.best_core_pack:

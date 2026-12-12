@@ -2,7 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from tests.plugin._scheduler_helpers import complete, request
+from tests.plugin._scheduler_helpers import complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp
 
 
@@ -31,6 +31,89 @@ def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(sche
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CORE and plan.spans[0].last_core
     assert not plan.spans[0].prefill
+
+
+def test_admission_events_are_renewed_after_preemption_but_not_between_chunks(scheduler_factory):
+    from vllm.v1.engine import EngineCoreEventType
+
+    scheduler = scheduler_factory(
+        ouro=True, prefix=True, long_prefill_token_threshold=4, collect_stats=True
+    )
+    req = request("a", prompt=list(range(12)))
+    scheduler.add_request(req)
+    first = scheduler.schedule()
+    assert [row.req_id for row in first.scheduled_new_reqs] == ["a"]
+    complete(scheduler, first)
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    readmitted = scheduler.schedule()
+    assert readmitted.finished_req_ids == {"a"}
+    assert [row.req_id for row in readmitted.scheduled_new_reqs] == ["a"]
+    assert not readmitted.scheduled_cached_reqs.req_ids
+    assert [event.type for event in req.events] == [
+        EngineCoreEventType.QUEUED,
+        EngineCoreEventType.SCHEDULED,
+        EngineCoreEventType.PREEMPTED,
+        EngineCoreEventType.SCHEDULED,
+    ]
+    complete(scheduler, readmitted)
+    for depth in range(1, 4):
+        plan = scheduler.schedule()
+        assert plan.spans[0].depth == depth
+        complete(scheduler, plan)
+
+    second_chunk = scheduler.schedule()
+    (span,) = second_chunk.spans
+    assert (span.depth, span.token_start) == (0, 4)
+    assert second_chunk.scheduled_cached_reqs.req_ids == ["a"]
+    assert not second_chunk.scheduled_new_reqs
+    assert req.events[-1].type is EngineCoreEventType.SCHEDULED and len(req.events) == 4
+
+
+def test_cancelled_before_admission_sends_no_worker_update(scheduler_factory):
+    from vllm.v1.engine import EngineCoreEventType
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(ouro=True, collect_stats=True)
+    req = request("waiting")
+    scheduler.add_request(req)
+    assert scheduler.finish_requests("waiting", RequestStatus.FINISHED_ABORTED) == [req]
+    plan = scheduler.schedule()
+    assert not plan.spans and not plan.finished_req_ids and not plan.scheduled_new_reqs
+    assert [event.type for event in req.events] == [EngineCoreEventType.QUEUED]
+
+
+def test_cancelled_admitted_request_keeps_kv_until_all_receipts(scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        ouro=True,
+        async_scheduling=True,
+        max_num_seqs=1,
+        max_num_batched_tokens=4,
+        num_kv_blocks=2,
+    )
+    scheduler.add_request(request("admitted", prompt=[1, 2, 3, 4]))
+    first, second = scheduler.schedule(), scheduler.schedule()
+    assert [row.req_id for row in first.scheduled_new_reqs] == ["admitted"]
+    assert second.spans[0].depth == 1 and not second.scheduled_new_reqs
+    kv = scheduler._kv_cache_manager
+    blocks = kv.get_block_ids("admitted")
+    assert any(blocks) and kv.block_pool.get_num_free_blocks() == 0
+    scheduler.finish_requests("admitted", RequestStatus.FINISHED_ABORTED)
+    scheduler.add_request(request("waiting", prompt=[5, 6, 7, 8]))
+
+    for receipt in (first, second):
+        idle = scheduler.schedule()
+        assert not idle.spans and not idle.finished_req_ids
+        assert kv.get_block_ids("admitted") == blocks
+        complete(scheduler, receipt)
+
+    assert kv.block_pool.get_num_free_blocks() == 1
+    next_plan = scheduler.schedule()
+    assert next_plan.finished_req_ids == {"admitted"}
+    assert [row.req_id for row in next_plan.scheduled_new_reqs] == ["waiting"]
+    assert not scheduler.schedule().finished_req_ids
 
 
 def test_waiting_prefill_cannot_preempt_running_request(scheduler_factory, monkeypatch):
@@ -257,3 +340,50 @@ def test_scheduler_stats_count_prefix_hits_once_per_admission(scheduler_factory,
         "preempted_queries": 12,
         "preempted_hits": 0,
     }
+
+
+@pytest.mark.parametrize("reserve_full_input", [False, True])
+def test_chunked_prefill_admission_checks_full_input(scheduler_factory, reserve_full_input):
+    scheduler = scheduler_factory(
+        ouro=True,
+        max_num_batched_tokens=8,
+        long_prefill_token_threshold=4,
+        num_kv_blocks=5,
+        reserve_full_input=reserve_full_input,
+    )
+    seed(scheduler, "running", LoopOp.CORE, rows=4, max_tokens=1)
+    scheduler.add_request(request("waiting", prompt=list(range(16)), max_tokens=1))
+
+    first = scheduler.schedule()
+    assert ("waiting" in first.num_scheduled_tokens) is not reserve_full_input
+    assert all(span.depth == 0 and not span.last_core for span in first.spans)
+    complete(scheduler, first)
+    for depth in range(1, 4):
+        stage = scheduler.schedule()
+        assert all(span.depth == depth for span in stage.spans)
+        complete(scheduler, stage)
+    assert not scheduler.has_request("running")
+    (span,) = scheduler.schedule().spans
+    assert (span.request_id, span.token_count, span.depth) == ("waiting", 4, 0)
+    assert span.token_start == (0 if reserve_full_input else 4)
+
+
+def test_ouro_samples_fixed_budgets_on_their_own_core_pass(scheduler_factory):
+    scheduler = scheduler_factory(ouro=True, max_num_seqs=3, max_num_batched_tokens=6)
+    short = request("short", loops=2, max_tokens=2)
+    full = request("full", max_tokens=2)
+    scheduler.add_request(short)
+    scheduler.add_request(full)
+    for depth in range(4):
+        prefill = scheduler.schedule()
+        assert all(span.depth == depth and span.prefill for span in prefill.spans)
+        complete(scheduler, prefill)
+    samples = {}
+    for depth in range(4):
+        decode = scheduler.schedule()
+        assert decode.spans and all(span.depth == depth for span in decode.spans)
+        outputs = complete(scheduler, decode)
+        for client in outputs.values():
+            samples.update((out.request_id, depth) for out in client.outputs)
+    assert samples == {"short": 1, "full": 3}
+    assert short.num_computed_tokens == full.num_computed_tokens == 4

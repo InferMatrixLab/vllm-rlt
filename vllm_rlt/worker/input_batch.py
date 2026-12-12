@@ -157,8 +157,9 @@ class SingleLogitInputBuilder:
         self.logit_counts = torch.arange(size + 1, device=device, dtype=torch.int32)
         self.local_pos = torch.zeros(size, device=device, dtype=torch.int32)
         self.cpu_counts = np.arange(size + 1, dtype=np.int32)
-        self._decode_pack: tuple[tuple[int, np.dtype, bytes], np.ndarray, torch.Tensor] | None
-        self._decode_pack = None
+        self._decode_packs: dict[
+            int, tuple[tuple[int, np.dtype, bytes], np.ndarray, torch.Tensor]
+        ] = {}
 
     def prepare(
         self,
@@ -169,6 +170,7 @@ class SingleLogitInputBuilder:
         prepare_decode_slots: bool = False,
         positions: np.ndarray | None = None,
         draft_inputs: tuple[torch.Tensor, list[int]] | None = None,
+        decode_depth: int = 0,
     ) -> InputBatch:
         num_reqs = len(state.req_ids)
         num_tokens = state.num_tokens
@@ -189,13 +191,12 @@ class SingleLogitInputBuilder:
             # Scheduled rows are positive. Unit query lengths fix the offsets,
             # and the kernel reads current computed positions by slot.
             decode_key = (num_reqs, mapping.dtype, mapping.tobytes())
-        cached = self._decode_pack
+        cached = self._decode_packs.get(decode_depth)
         if decode_key is not None and cached is not None and decode_key == cached[0]:
             _, cpu_offsets, staged = cached
         else:
-            # Cache only adjacent eligible builds. Replace the allocation on a
-            # miss so any older InputBatch can keep using its original views.
-            self._decode_pack = None
+            # Successive exits can alternate different row layouts. Keep one
+            # immutable pack per depth and replace it when that layout changes.
             cpu_offsets = np.empty(buf.max_num_reqs + 1, dtype=np.int32)
             cpu_offsets[0] = 0
             np.cumsum(counts, out=cpu_offsets[1 : num_reqs + 1])
@@ -215,8 +216,10 @@ class SingleLogitInputBuilder:
             if draft_inputs is not None:
                 pack[-1, :num_reqs] = draft_inputs[1]
             staged = async_tensor_h2d(pack, device=buf.device)
-            if decode_key is not None:
-                self._decode_pack = (decode_key, cpu_offsets, staged)
+            if decode_key is None:
+                self._decode_packs.pop(decode_depth, None)
+            else:
+                self._decode_packs[decode_depth] = (decode_key, cpu_offsets, staged)
         indices, offsets = staged[0], staged[1]
         token_tile = 256
         max_length = max(int(counts.max()), padded - num_tokens)
@@ -494,6 +497,9 @@ class LoopInputBuilder:
                 batch_desc,
                 prepare_decode_slots=prepare_decode_slots,
                 draft_inputs=built_draft_inputs,
+                decode_depth=step.spans[0].depth
+                if getattr(runner.model, "rlt_core_fast_path", False)
+                else 0,
             )
         else:
             batch = GPUModelRunner.prepare_inputs(
@@ -683,14 +689,12 @@ class LoopInputBuilder:
     def supports_layout(
         self, runner: LoopModelRunner, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
     ) -> bool:
-        supports_prepared = getattr(
-            runner.model,
-            "rlt_supports_prepared_batch",
-            not getattr(runner.model, "rlt_core_samples", False),
-        )
         return (
             not runner._decode_pipeline
-            and bool(supports_prepared)
+            and (
+                not getattr(runner.model, "rlt_core_samples", False)
+                or getattr(runner.model, "rlt_core_fast_path", False)
+            )
             and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None

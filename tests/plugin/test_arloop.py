@@ -193,9 +193,14 @@ def test_arloop_loop_layout():
     layout = LoopLayout.from_model_config(
         SimpleNamespace(hf_text_config=_arloop_text_config(loop_count=3))
     )
-    assert layout == LoopLayout(3, False, False, False, False, False)
+    assert layout == LoopLayout(3, False, False, False, async_core_lookahead=True)
     assert layout.first_op is LoopOp.CORE
     assert layout.self_speculation is False
+
+    single = LoopLayout.from_model_config(
+        SimpleNamespace(hf_text_config=_arloop_text_config(loop_count=1))
+    )
+    assert single == LoopLayout(1, False, False, False, async_core_lookahead=False)
 
 
 def test_arloop_config_official_shapes_and_validation():
@@ -299,7 +304,7 @@ def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
     scheduler = scheduler_factory(text_config=_arloop_text_config(loop_count=3))
-    assert scheduler.layout == LoopLayout(3, False, False, False, False, False)
+    assert scheduler.layout == LoopLayout(3, False, False, False, async_core_lookahead=True)
 
     with pytest.raises(VLLMValidationError, match="fixed loop depth"):
         scheduler._validate_request(request("bad-target", loops=2))
@@ -485,7 +490,7 @@ def test_plugin_register_does_not_eagerly_import_arloop_model():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_loop_model_runner_async_core_sample_contract(monkeypatch):
+def test_loop_model_runner_arloop_core_receipt_contract(monkeypatch):
     from types import SimpleNamespace
 
     from vllm.v1.outputs import ModelRunnerOutput
@@ -500,7 +505,7 @@ def test_loop_model_runner_async_core_sample_contract(monkeypatch):
         runner.model = SimpleNamespace(
             rlt_loop_ops=True,
             rlt_core_samples=True,
-            rlt_supports_prepared_batch=True,
+            rlt_core_fast_path=True,
             rlt_partition_core_variants=False,
         )
         runner._trace_steps = False
@@ -521,43 +526,104 @@ def test_loop_model_runner_async_core_sample_contract(monkeypatch):
     def _make_output(span: LoopSpan) -> LoopSchedulerOutput:
         return LoopSchedulerOutput.for_step(LoopOp.CORE, (span,))
 
-    sync_sample_calls: list[object] = []
+    sample_calls: list[object] = []
 
     def fake_submit(self, output, *args, **kwargs):
         return None
 
     def fake_super_sample(self, grammar_output):
-        sync_sample_calls.append(grammar_output)
+        sample_calls.append(grammar_output)
         return ModelRunnerOutput(req_ids=["r1"], sampled_token_ids=[[7]])
 
     monkeypatch.setattr(LoopModelRunner, "_submit_forward", fake_submit)
     monkeypatch.setattr(GPUModelRunner, "sample_tokens", fake_super_sample)
 
-    # 1. Fixed-depth all-terminal CORE delegates to async super().sample_tokens(grammar_output).
+    # 1. Single-group terminal CORE returns MRv2's native receipt directly (no host sync merge).
     runner = _make_runner()
     terminal_span = LoopSpan("r1", 3, 1, depth=2, last_core=True, sample=True)
     assert runner.execute_model(_make_output(terminal_span)) is None
-    assert runner._pending_loop_output is None
-    assert sync_sample_calls == []
-    sentinel_grammar = object()
-    res = runner.sample_tokens(sentinel_grammar)  # type: ignore[arg-type]
+    assert sample_calls == [None]
+    res = runner.sample_tokens(None)
     assert isinstance(res, ModelRunnerOutput) and not isinstance(res, LoopModelRunnerOutput)
-    assert sync_sample_calls == [sentinel_grammar]
 
-    # 2. Adaptive exit-checked CORE still collects synchronously into LoopModelRunnerOutput.
-    sync_sample_calls.clear()
-    runner = _make_runner()
-    exit_span = LoopSpan("r1", 3, 1, depth=2, last_core=True, sample=True, exit_threshold=0.5)
-    assert runner.execute_model(_make_output(exit_span)) is None
-    assert isinstance(runner._pending_loop_output, LoopModelRunnerOutput)
-    assert sync_sample_calls == [None]
-
-    # 3. Non-terminal CORE clears execute_model_state and returns empty LoopModelRunnerOutput.
-    sync_sample_calls.clear()
+    # 2. Non-terminal CORE clears execute_model_state and returns empty LoopModelRunnerOutput.
+    sample_calls.clear()
     runner = _make_runner()
     mid_span = LoopSpan("r1", 3, 1, depth=1, last_core=False, sample=False)
     assert runner.execute_model(_make_output(mid_span)) is None
     assert runner.execute_model_state is None
     assert isinstance(runner._pending_loop_output, LoopModelRunnerOutput)
     assert runner._pending_loop_output.sampled_token_ids == [[]]
-    assert sync_sample_calls == []
+    assert sample_calls == []
+
+
+@pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
+def test_arloop_async_decode_lookahead(scheduler_factory, outcome):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        text_config=_arloop_text_config(loop_count=3),
+    )
+    requested = request(
+        "a",
+        max_tokens=2 if outcome == "length" else 3,
+        stop_token_ids=[43] if outcome == "stop" else None,
+    )
+    scheduler.add_request(requested)
+    for depth in range(3):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        complete(scheduler, plan)
+    assert list(requested.output_token_ids) == [42]
+
+    for depth in range(2):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE and plan.spans[0].depth == depth
+        complete(scheduler, plan)
+    last = scheduler.schedule()
+    assert last.op is LoopOp.CORE and last.spans[0].last_core and last.spans[0].sample
+    assert requested.num_output_placeholders == 1
+
+    lookahead = scheduler.schedule()
+    if outcome == "length":
+        assert lookahead.op is None
+        assert complete(scheduler, last)[0].outputs[0].new_token_ids == [42]
+        assert not scheduler.has_request("a")
+        return
+
+    assert lookahead.op is LoopOp.CORE and lookahead.spans[0].depth == 0
+    assert lookahead.spans[0].token_start == 4 and lookahead.spans[0].input_token is None
+    assert scheduler.schedule().op is None
+
+    if outcome == "abort":
+        scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    outputs = complete(scheduler, last, token=43)
+    assert scheduler.has_request("a")
+    if outcome == "abort":
+        assert not outputs
+    else:
+        assert outputs[0].outputs[0].new_token_ids == [43]
+        assert requested.num_computed_tokens == 4 and requested.num_output_placeholders == 0
+    assert not complete(scheduler, lookahead)
+
+    if outcome == "continue":
+        nxt = scheduler.schedule()
+        assert nxt.op is LoopOp.CORE and nxt.spans[0].depth == 1
+        assert nxt.spans[0].token_start == 4
+    else:
+        assert not scheduler.has_request("a")
+        assert scheduler.schedule().finished_req_ids == {"a"}
+
+
+def test_arloop_async_lookahead_skips_single_loop(scheduler_factory):
+    single = scheduler_factory(
+        async_scheduling=True,
+        text_config=_arloop_text_config(loop_count=1),
+    )
+    req_single = request("s", max_tokens=3)
+    single.add_request(req_single)
+    complete(single, single.schedule())
+    decode = single.schedule()
+    assert decode.op is LoopOp.CORE and decode.spans[0].last_core and decode.spans[0].sample
+    assert single.schedule().op is None
