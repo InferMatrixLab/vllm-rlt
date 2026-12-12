@@ -295,13 +295,15 @@ def test_explicit_position_update_preserves_mrv2_admission_staging(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("explicit_positions", "prefill", "draft_op"),
+    ("explicit_positions", "prefill", "draft_op", "tp"),
     (
-        (False, True, None),
-        (True, True, None),
-        (True, False, None),
-        (False, False, LoopOp.CORE),
-        (False, False, LoopOp.CODA),
+        (False, True, None, 1),
+        (True, True, None, 1),
+        (True, False, None, 1),
+        (False, False, LoopOp.CORE, 1),
+        (False, False, LoopOp.CODA, 1),
+        (False, False, None, 2),
+        (False, False, None, 4),
     ),
 )
 def test_graph_padding_preserves_actual_token_positions(
@@ -309,6 +311,7 @@ def test_graph_padding_preserves_actual_token_positions(
     explicit_positions,
     prefill,
     draft_op,
+    tp,
 ):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
@@ -321,12 +324,13 @@ def test_graph_padding_preserves_actual_token_positions(
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     runner = _make_runner()
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1)
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=tp)
     runner._decode_pipeline = False
     runner.model = object()
     runner.fast_prefill = runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.dcp_size = 1
     runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    runner._loop_cudagraph_manager.tp_decode_padding = tp > 1
     runner._loop_cudagraph_manager.mode = CUDAGraphMode.FULL_AND_PIECEWISE
     runner._loop_cudagraph_manager.piecewise_sizes = (8, 16, 32)
     runner._loop_cudagraph_manager.full_decode_sizes = (1, 2, 4)
@@ -380,7 +384,7 @@ def test_graph_padding_preserves_actual_token_positions(
     token = loop_execution.set(step)
     try:
         desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, state.num_tokens, len(spans))
-        inputs = runner.prepare_inputs(None, state, desc, 0)
+        inputs = runner.prepare_inputs(SimpleNamespace(full_depth_decode=True), state, desc, 0)
         model_state.prepare_attn(inputs, desc.cg_mode, (), None, [], None)
     finally:
         loop_execution.reset(token)
@@ -600,3 +604,65 @@ def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
     ephemeral_tensor = ref(attention.scheduler_metadata)
     del attention, layers
     assert original_attention() is None and ephemeral_tensor() is None
+
+
+@pytest.mark.parametrize(
+    "case", ["exact", "over", "disabled", "prefill", "early", "draft", "mixed"]
+)
+def test_tp_direct_padding_preserves_ineligible_descriptor(case):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    graphs = object.__new__(LoopCudaGraphManager)
+    runner._loop_cudagraph_manager = graphs
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.tp_decode_padding = case != "disabled"
+    graphs.full_decode_sizes = (1, 2, 4)
+    width = {"exact": 4, "over": 5}.get(case, 3)
+    spans = tuple(
+        LoopSpan(
+            str(i),
+            51,
+            1,
+            int(case == "mixed" and i == 0),
+            prefill=case == "prefill",
+            last_core=case == "early",
+            propose_draft=case == "draft",
+        )
+        for i in range(width)
+    )
+    step = LoopExecution(LoopOp.CORE, spans, {}, {})
+    rows = tuple((s.request_id, i, s.token_start, 1, s.prefill) for i, s in enumerate(spans))
+    state = SimpleNamespace(num_tokens=width, has_prefill=case == "prefill")
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, width, width)
+    assert runner._loop_input_builder._pad_graph_inputs(runner, step, state, desc, rows) is desc
+    assert step.num_tokens_after_padding is None and step.cudagraph_mode_override is None
+
+
+def test_missing_local_rows_cannot_change_the_shared_tp_bucket():
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2)
+    graphs = object.__new__(LoopCudaGraphManager)
+    runner._loop_cudagraph_manager = graphs
+    graphs.tp_decode_padding = True
+    graphs.full_decode_sizes = (1, 2, 4)
+    step = LoopExecution(
+        LoopOp.PRELUDE, tuple(LoopSpan(str(i), 32, 1, 0) for i in range(3)), {}, {}
+    )
+    batch = SimpleNamespace(num_tokens=3, has_prefill=False)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 3, 3)
+    with pytest.raises(SystemExit, match="Cannot bind 3 scheduled TP decode rows to width 4"):
+        runner._loop_input_builder._pad_graph_inputs(runner, step, batch, desc, None)

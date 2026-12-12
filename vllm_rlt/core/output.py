@@ -16,6 +16,9 @@ class LoopSchedulerOutput(SchedulerOutput):
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
+    # Shared TP decision. A Prelude alone does not expose the request's exit policy.
+    full_depth_decode: bool = False
+
     if TYPE_CHECKING:
         # vLLM constructs using cls even though its return type names the base class.
         @classmethod

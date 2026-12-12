@@ -40,6 +40,25 @@ class LoopInklingModelState(DefaultModelState):
 
     _packed_loop_cache: PackedInklingCache | None = None
 
+    def supports_tp_decode_padding(self, runner: LoopModelRunner, layout: LoopLayout) -> bool:
+        from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+        from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
+
+        text = self.vllm_config.model_config.hf_text_config
+        backends = {g.backend for groups in runner.attn_groups for g in groups}
+        # This is the qualification envelope, not a GEMM divisibility rule.
+        return (
+            layout.num_loops == 3
+            and layout.has_prelude
+            and layout.has_coda
+            and layout.variable_depth
+            and not layout.early_exit
+            and not text.loop_share_cache
+            and (text.num_hidden_layers, text.hidden_size, text.loop_core_layers)
+            == (24, 2304, range(6, 18))
+            and backends == {Inkling2AttentionBackend, InklingSconvBackend}
+        )
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:
