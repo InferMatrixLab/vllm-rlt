@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm.v1.worker.gpu.ubatch_utils import UBatchSlice, _slice_input_batch
 from vllm.v1.worker.utils import groups_with_metadata_builders
 
+from vllm_rlt.config import LoopRuntimeConfig, validate_controller_config
 from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
 from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
@@ -39,6 +40,17 @@ class LoopInklingModelState(DefaultModelState):
     """Prepare per-operation state while preserving MRv2 buffer ownership."""
 
     _packed_loop_cache: PackedInklingCache | None = None
+
+    def __init__(self, vllm_config, model, encoder_cache, device):
+        super().__init__(vllm_config, model, encoder_cache, device)
+        additional = vllm_config.additional_config or {}
+        if additional.get("rlt_inkling_batch_invariant_bmm", False) is False:
+            return
+        options = LoopRuntimeConfig.from_additional_config(additional)
+        validate_controller_config(vllm_config, options, device)
+        from vllm_rlt.models.inkling2.controller import configure_model_controllers
+
+        configure_model_controllers(model.model, device)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
