@@ -12,6 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+| ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
 
 ## Adaptive Computation
 
@@ -150,6 +151,34 @@ recipe yet):
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
+
+## ARLoop (0.6B / 1.2B)
+
+ARLoop repeats a shared physical transformer stack `loop_count` times (`3` by
+default: `18` physical / `54` effective layers on `ARLoop-0.6B`, `24` physical /
+`72` effective layers on `ARLoop-1.2B`/`1.3B`) with sliding-window AttnRes
+depth routing, shared token-dependent value embeddings, adjacent-pair RoPE +
+post-RoPE QK RMSNorm, and per-pass KV caches. `ARLoopConfig` and
+`ARLoopForCausalLM` are registered natively by the RLT plugin, so
+`--trust-remote-code` is not required.
+
+```bash
+vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 --no-enforce-eager
+```
+
+- **Loop depth:** Fixed configured `loop_count` (`variable_depth=False`,
+  `early_exit=False`, `has_prelude=False`, `has_coda=False`).
+- **Execution & kernels:** Uses fused Triton AttnRes routing
+  (`vllm_rlt/models/arloop/attnres.py`), fused RoPE + QK-RMSNorm
+  (`vllm_rlt/models/arloop/rope_qk_norm.py` with
+  `vllm._custom_ops.fused_qk_norm_rope` fast path for `head_dim=128`),
+  asynchronous terminal-core sampling + decode lookahead, and FULL-decode loop
+  CUDA Graphs (`LoopARLoopModelState`) when `--no-enforce-eager` (or
+  `--compilation-config '{"cudagraph_mode":"FULL"}'`) is passed. Omit
+  `--no-enforce-eager` (or pass `--enforce-eager`) for eager reference runs.
+- **Context length:** Released checkpoints set `max_position_embeddings=4096`.
+- **Parallelism:** Single-GPU (`DP=1`, `PP=1` enforced by `LoopWorker`;
+  validated at `TP=1` on H100).
 
 ## Choosing a Runtime Configuration
 

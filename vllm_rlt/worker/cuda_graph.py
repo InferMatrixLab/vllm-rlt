@@ -57,6 +57,8 @@ class _LiveGraphMetadata:
 class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
 
+    supports_piecewise: bool = True
+
     def persistent_metadata_storage(self) -> set[int]:
         return set()
 
@@ -365,7 +367,7 @@ class _GraphEntry:
 
     def stage_inputs(self, inputs):
         copies = []
-        if self.inputs[0] is not inputs[0]:
+        if self.stack_input_blocks and self.inputs[0] is not inputs[0]:
             blocks = self.stack_input_blocks
             copies.append((self.inputs[0][:blocks], inputs[0][:blocks]))
         for index, buffer in self.copy_targets:
@@ -523,7 +525,7 @@ class LoopCudaGraphManager:
                             captured,
                             graphs_per_size,
                         )
-            for tokens in reversed(self.prefill_sizes):
+            for tokens in reversed(self.prefill_sizes) if capture.supports_piecewise else ():
                 requests = cdiv(tokens, self.config.model_config.max_model_len)
                 self._warm_shape(runner, capture, layout, requests, tokens, True, (depth,))
                 captured = sum(
