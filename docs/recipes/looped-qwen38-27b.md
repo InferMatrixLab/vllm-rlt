@@ -111,7 +111,7 @@ All three groups run on the **same physical GPU** (`GPU 0`, NVIDIA A100 80GB PCI
 
 ## Performance (A100 80GB PCIe, 3-Wave Medians)
 
-Covered **9 workloads** across W1–W7 (all 8 cases from the Inkling reference recipe plus `W3-C4-N8`), replaying a frozen ShareGPT-derived token-ID corpus (SHA-256 `7d6c46270bca8b91cb3130862e4a61db5aa772f60cedd55aa2ffc191c67e5acb`).
+Covered **9 workloads** across W1–W7 (all 8 cases from the Inkling reference recipe plus `W3-C4-N8`), replaying a frozen ShareGPT-derived token-ID corpus (SHA-256 `7d6c46270bca8b91cb3130862e4a61db5aa772f60cedd55aa2ffc191c67e5acb`). Groups B and C reflect the rebased `vllm-rlt-plugin2@7085121` build with `LoopLayout.unified_coda=True` (`128/128` serial greedy parity against Group A verified in the same run).
 
 ### Throughput and RFC #236 95% Gate Summary
 
@@ -119,15 +119,15 @@ Output tokens/s (higher is better). Fixed-loop gate requires `B/A >= 95%` on out
 
 | Case ID | Prompt / Out | `(C, N)` / EOS | Native A | RLT Fixed B | RLT Dynamic C | Fixed `B / A` | Dyn `C / A` | Dyn `C / B` | Fixed 95% Gate |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| `W1-C1-N8` | `128 / 128` | `(1, 8)` / Ignore | `16.07` | `16.06` | **`18.42`** | **`99.91%`** | **`114.64%`** | **`+14.75%`** | **PASS** |
-| `W2-C32-N64` | `128 / 128` | `(32, 64)` / Ignore | `351.19` | **`355.24`** | `263.56` | **`101.15%`** | `75.05%` | `-25.81%` | **PASS** |
-| `W3-C1-N8` | `4096 / 128` | `(1, 8)` / Ignore | `13.28` | `13.28` | **`14.81`** | **`99.95%`** | **`111.47%`** | **`+11.53%`** | **PASS** |
-| `W3-C4-N8` | `4096 / 128` | `(4, 8)` / Ignore | `32.93` | `32.93` | `26.08` | **`99.99%`** | `79.19%` | `-20.80%` | Open (`TTFT P50: 87.04%`) |
-| `W3-C16-N32` | `4096 / 128` | `(16, 32)` / Ignore | `53.40` | `53.07` | `47.56` | **`99.38%`** | `89.05%` | `-10.39%` | Open (`TTFT P50: 66.75%`) |
-| `W4-C32-N64` | `4096 / 128` | `(32, 64)` / Ignore | `59.22` | `59.07` | `55.39` | **`99.75%`** | `93.53%` | `-6.23%` | Open (`TTFT P50: 73.01%`) |
-| `W5-C8-N32` | `1024 / 512` | `(8, 32)` / Ignore | `109.47` | **`109.56`** | `76.23` | **`100.08%`** | `69.64%` | `-30.42%` | **PASS** |
-| `W6-C8-N64` | `16–2436 / 512` | `(8, 64)` / Allow | `105.07` | **`105.89`** | `73.84` | **`100.78%`** | `70.27%` | `-30.27%` | **PASS** |
-| `W7-C32-N64` | `16–2436 / 512` | `(32, 64)` / Allow | `290.21` | `286.17` | `211.62` | **`98.61%`** | `72.92%` | `-26.05%` | Open (`TPOT P95: 92.55%`) |
+| `W1-C1-N8` | `128 / 128` | `(1, 8)` / Ignore | `16.07` | `16.00` | **`18.37`** | **`99.59%`** | **`114.33%`** | **`+14.80%`** | **PASS** |
+| `W2-C32-N64` | `128 / 128` | `(32, 64)` / Ignore | `351.19` | **`354.21`** | **`358.04`** | **`100.86%`** | **`101.95%`** | **`+1.08%`** | **PASS** |
+| `W3-C1-N8` | `4096 / 128` | `(1, 8)` / Ignore | `13.28` | `13.25` | **`14.81`** | **`99.78%`** | **`111.53%`** | **`+11.77%`** | **PASS** |
+| `W3-C4-N8` | `4096 / 128` | `(4, 8)` / Ignore | `32.93` | `32.92` | **`32.98`** | **`99.96%`** | **`100.15%`** | **`+0.19%`** | Open (`TTFT P50: 87.00%`) |
+| `W3-C16-N32` | `4096 / 128` | `(16, 32)` / Ignore | `53.40` | `52.96` | `53.06` | **`99.16%`** | **`99.35%`** | **`+0.19%`** | Open (`TTFT P50: 66.52%`) |
+| `W4-C32-N64` | `4096 / 128` | `(32, 64)` / Ignore | `59.22` | `58.93` | `58.80` | **`99.52%`** | **`99.30%`** | `-0.22%` | Open (`TTFT P50: 72.88%`) |
+| `W5-C8-N32` | `1024 / 512` | `(8, 32)` / Ignore | `109.47` | `109.40` | **`109.60`** | **`99.94%`** | **`100.11%`** | **`+0.18%`** | **PASS** |
+| `W6-C8-N64` | `16–2436 / 512` | `(8, 64)` / Allow | `105.07` | **`105.85`** | `105.22` | **`100.74%`** | **`100.14%`** | `-0.59%` | **PASS** |
+| `W7-C32-N64` | `16–2436 / 512` | `(32, 64)` / Allow | `290.21` | `286.06` | **`292.50`** | **`98.57%`** | **`100.79%`** | **`+2.25%`** | **PASS** |
 
 ### Latency (P50 / P95 in ms, lower is better)
 
@@ -135,66 +135,68 @@ Output tokens/s (higher is better). Fixed-loop gate requires `B/A >= 95%` on out
 
 | Case ID | Native A | RLT Fixed B | RLT Dynamic C | Ratio `A / B` (P50 / P95) |
 | --- | ---: | ---: | ---: | ---: |
-| `W1-C1-N8` | `184.0 / 188.2` | `186.4 / 190.9` | `184.6 / 186.8` | `98.74% / 98.57%` |
-| `W2-C32-N64` | `1,942.6 / 1,971.0` | **`1,827.1 / 1,833.4`** | `1,831.4 / 1,849.5` | **`106.32% / 107.51%`** |
-| `W3-C1-N8` | `1,805.4 / 1,866.4` | `1,804.4 / 1,870.3` | `1,812.8 / 1,873.3` | `100.06% / 99.79%` |
-| `W3-C4-N8` | `5,589.4 / 7,419.8` | `6,421.9 / 7,371.2` | `4,109.3 / 7,415.5` | `87.04% / 100.66%` |
-| `W3-C16-N32` | `7,366.6 / 29,124.7` | `11,036.8 / 28,865.9` | `11,513.7 / 29,938.1` | `66.75% / 100.90%` |
-| `W4-C32-N64` | `9,154.3 / 56,518.8` | `12,538.2 / 57,629.4` | `14,019.4 / 55,110.8` | `73.01% / 98.07%` |
-| `W5-C8-N32` | `2,997.5 / 3,678.0` | **`2,728.9 / 3,691.3`** | `2,741.2 / 3,731.6` | **`109.85% / 99.64%`** |
-| `W6-C8-N64` | `469.8 / 2,492.6` | **`296.1 / 1,206.2`** | `349.3 / 1,260.7` | **`158.65% / 206.65%`** |
-| `W7-C32-N64` | `3,465.8 / 5,909.8` | **`2,084.0 / 5,812.6`** | `2,042.8 / 5,586.5` | **`166.31% / 101.67%`** |
+| `W1-C1-N8` | `184.0 / 188.2` | `187.0 / 190.3` | `185.2 / 187.3` | `98.40% / 98.90%` |
+| `W2-C32-N64` | `1,942.6 / 1,971.0` | **`1,836.3 / 1,839.7`** | `1,837.0 / 1,838.9` | **`105.79% / 107.14%`** |
+| `W3-C1-N8` | `1,805.4 / 1,866.4` | `1,806.5 / 1,874.9` | `1,813.3 / 1,865.4` | `99.94% / 99.54%` |
+| `W3-C4-N8` | `5,589.4 / 7,419.8` | `6,424.7 / 7,380.2` | **`5,426.6 / 7,387.2`** | `87.00% / 100.54%` |
+| `W3-C16-N32` | `7,366.6 / 29,124.7` | `11,074.1 / 28,940.8` | `11,657.0 / 27,910.0` | `66.52% / 100.64%` |
+| `W4-C32-N64` | `9,154.3 / 56,518.8` | `12,561.1 / 57,814.9` | `17,065.9 / 56,437.8` | `72.88% / 97.76%` |
+| `W5-C8-N32` | `2,997.5 / 3,678.0` | **`2,741.3 / 3,704.1`** | `2,745.5 / 3,706.0` | **`109.35% / 99.29%`** |
+| `W6-C8-N64` | `469.8 / 2,492.6` | **`294.6 / 1,212.0`** | `358.7 / 1,790.2` | **`159.46% / 205.65%`** |
+| `W7-C32-N64` | `3,465.8 / 5,909.8` | **`2,080.9 / 5,845.7`** | **`2,069.2 / 5,544.0`** | **`166.56% / 101.10%`** |
 
 #### Time Per Output Token (TPOT)
 
 | Case ID | Native A | RLT Fixed B | RLT Dynamic C | Ratio `A / B` (P50 / P95) |
 | --- | ---: | ---: | ---: | ---: |
-| `W1-C1-N8` | `61.28 / 61.28` | `61.30 / 61.31` | **`55.93 / 61.33`** | `99.96% / 99.95%` |
-| `W2-C32-N64` | `76.40 / 76.47` | **`76.39 / 76.44`** | `107.95 / 108.25` | **`100.01% / 100.05%`** |
-| `W3-C1-N8` | `61.68 / 61.68` | `61.72 / 61.73` | **`56.50 / 61.94`** | `99.93% / 99.92%` |
-| `W3-C4-N8` | `76.46 / 92.93` | **`71.46 / 87.94`** | `121.30 / 124.75` | **`107.00% / 105.67%`** |
-| `W3-C16-N32` | `241.02 / 255.89` | **`213.44 / 257.11`** | `247.13 / 316.40` | **`112.92% / 99.52%`** |
-| `W4-C32-N64` | `469.80 / 488.52` | **`438.35 / 477.71`** | `437.01 / 549.33` | **`107.17% / 102.26%`** |
-| `W5-C8-N32` | `67.08 / 68.98` | `67.83 / 71.36` | `99.74 / 103.13` | `98.90% / 96.67%` |
-| `W6-C8-N64` | `67.57 / 73.78` | `68.06 / 75.33` | `99.87 / 106.72` | `99.29% / 97.94%` |
-| `W7-C32-N64` | `85.58 / 93.87` | `86.06 / 101.42` | `120.87 / 132.81` | `99.44% / 92.55%` |
+| `W1-C1-N8` | `61.28 / 61.28` | `61.48 / 61.50` | **`56.09 / 61.50`** | `99.66% / 99.64%` |
+| `W2-C32-N64` | `76.40 / 76.47` | `76.58 / 76.64` | **`75.61 / 75.66`** | `99.76% / 99.78%` |
+| `W3-C1-N8` | `61.68 / 61.68` | `61.82 / 61.82` | **`56.51 / 61.98`** | `99.77% / 99.77%` |
+| `W3-C4-N8` | `76.46 / 92.93` | **`71.43 / 87.90`** | `79.11 / 92.66` | **`107.04% / 105.72%`** |
+| `W3-C16-N32` | `241.02 / 255.89` | **`213.99 / 257.65`** | **`205.16 / 269.83`** | **`112.63% / 99.32%`** |
+| `W4-C32-N64` | `469.80 / 488.52` | **`439.14 / 478.71`** | **`404.61 / 508.05`** | **`106.98% / 102.05%`** |
+| `W5-C8-N32` | `67.08 / 68.98` | `67.93 / 71.45` | `67.80 / 71.35` | `98.75% / 96.54%` |
+| `W6-C8-N64` | `67.57 / 73.78` | `68.06 / 75.39` | `68.23 / 74.51` | `99.29% / 97.87%` |
+| `W7-C32-N64` | `85.58 / 93.87` | `86.11 / 98.60` | **`85.10 / 105.45`** | `99.39% / 95.20%` |
 
 #### End-to-End Latency (E2E) and Output Tokens
 
 | Case ID | Native A (ms) | RLT Fixed B (ms) | RLT Dynamic C (ms) | Median Output Tokens (A / B / C) |
 | --- | ---: | ---: | ---: | ---: |
-| `W1-C1-N8` | `7,965.7 / 7,969.0` | `7,971.8 / 7,974.9` | **`7,288.6 / 7,974.3`** | `1,024 / 1,024 / 1,024` |
-| `W2-C32-N64` | `11,643.7 / 11,679.3` | **`11,525.9 / 11,537.9`** | `15,523.3 / 15,578.7` | `8,192 / 8,192 / 8,192` |
-| `W3-C1-N8` | `9,635.2 / 9,640.2` | `9,642.1 / 9,643.0` | **`8,990.2 / 9,678.2`** | `1,024 / 1,024 / 1,024` |
-| `W3-C4-N8` | `15,420.3 / 18,311.4` | `15,514.9 / 16,736.0` | `19,477.9 / 23,242.6` | `1,024 / 1,024 / 1,024` |
-| `W3-C16-N32` | `37,800.1 / 60,389.0` | `38,314.6 / 55,972.8` | `42,074.5 / 59,590.8` | `4,096 / 4,096 / 4,096` |
-| `W4-C32-N64` | `67,973.8 / 117,452.5` | `68,519.4 / 111,565.1` | `71,681.7 / 116,104.1` | `8,192 / 8,192 / 8,192` |
-| `W5-C8-N32` | `37,414.0 / 37,895.2` | **`37,372.9 / 37,449.9`** | `53,703.1 / 54,661.0` | `16,384 / 16,384 / 16,384` |
-| `W6-C8-N64` | `34,534.8 / 37,401.8` | `34,893.3 / 37,429.6` | `50,686.4 / 53,841.3` | `25,250 / 25,301 / 25,138` |
-| `W7-C32-N64` | `41,173.0 / 50,844.5` | **`40,419.6 / 49,067.2`** | `57,063.4 / 68,093.2` | `25,900 / 25,525 / 25,910` |
+| `W1-C1-N8` | `7,965.7 / 7,969.0` | `7,997.2 / 7,999.5` | **`7,309.2 / 7,995.5`** | `1,024 / 1,024 / 1,024` |
+| `W2-C32-N64` | `11,643.7 / 11,679.3` | `11,559.4 / 11,570.9` | **`11,435.9 / 11,444.8`** | `8,192 / 8,192 / 8,192` |
+| `W3-C1-N8` | `9,635.2 / 9,640.2` | `9,657.2 / 9,661.3` | **`8,986.2 / 9,687.3`** | `1,024 / 1,024 / 1,024` |
+| `W3-C4-N8` | `15,420.3 / 18,311.4` | `15,520.0 / 16,745.1` | `15,501.3 / 18,491.2` | `1,024 / 1,024 / 1,024` |
+| `W3-C16-N32` | `37,800.1 / 60,389.0` | `38,401.6 / 56,108.7` | **`38,189.6 / 53,152.6`** | `4,096 / 4,096 / 4,096` |
+| `W4-C32-N64` | `67,973.8 / 117,452.5` | `68,678.5 / 111,853.2` | **`68,621.6 / 107,248.6`** | `8,192 / 8,192 / 8,192` |
+| `W5-C8-N32` | `37,414.0 / 37,895.2` | `37,438.1 / 37,505.3` | **`37,372.0 / 37,477.8`** | `16,384 / 16,384 / 16,384` |
+| `W6-C8-N64` | `34,534.8 / 37,401.8` | `34,898.7 / 37,459.1` | `34,876.7 / 38,333.1` | `25,250 / 25,301 / 26,153` |
+| `W7-C32-N64` | `41,173.0 / 50,844.5` | `40,433.5 / 49,120.4` | **`40,679.0 / 48,358.7`** | `25,900 / 25,523 / 25,985` |
 
 ### Key Takeaways & Open Items
 
-1. **Fixed Full-Depth Execution Parity**: Output throughput reaches **`98.61%–101.15%`** of Native vLLM across all 9 workloads, P95 TTFT reaches **`98.07%–206.65%`**, and P50 TPOT reaches **`98.90%–112.92%`**. Five workloads (`W1-C1-N8`, `W2-C32-N64`, `W3-C1-N8`, `W5-C8-N32`, `W6-C8-N64`) pass every 95% gate.
-2. **Open Latency Gate Items (Scheduler Policy)**:
-   - `W3-C4-N8`, `W3-C16-N32`, and `W4-C32-N64` miss only **TTFT P50** (`87.04%`, `66.75%`, `73.01%`) while outperforming Native on TPOT P50 (`107.0%–112.9%`) and matching throughput (`99.38%–99.99%`). This mirrors the upstream `LoopScheduler` decode-first scheduling tradeoff also observed in the Inkling reference recipe (`61.8% / 66.9%`).
-   - `W7-C32-N64` misses only **TPOT P95** (`92.55%`, `101.42 ms` vs `93.87 ms`) while beating Native on TTFT P50 (`166.31%`, `1.38 s` faster) and E2E latency (`40.4 s / 49.1 s` vs `41.2 s / 50.8 s`).
-3. **Dynamic Mixed-Depth Scaling (`C` vs `A` & `B`) and `unified_coda=True` Recovery**:
-   - **Serial wins (`C=1`)**: `W1-C1-N8` gains **`+14.75%`** (`18.42` vs `16.06 tok/s`) and `W3-C1-N8` gains **`+11.53%`** (`14.81` vs `13.28 tok/s`) with P50 TPOT dropping from `~61.5 ms` to `~56 ms`.
-   - **Why the 3-wave table above regressed at `C >= 4` (`69.6%–93.8%`) — and the `unified_coda=True` fix**: In the pre-rebase 3-wave run above, `_unified_coda` defaulted to `False` because `supports_prefill_pipeline()` only matched Inkling's `num_loop_passes` attribute, causing mixed `(1, 2, 3)` cohorts to execute **3 separate 24-layer dense `CODA` passes per decode token** (`48.9 ms` vs `18.4 ms` at `W2-C32`). Because `LoopQwen3_5ForCausalLM._forward_coda` already supports mixed-depth per-row `cd_mask` inside a single `("coda",)` FULL CUDA Graph, enabling `LoopLayout.unified_coda=True` activates upstream's `CORE_FOR_CODA_MERGE` coalescing and eliminates the concurrent regression across all 9 workloads (rebased onto `vllm-rlt-plugin2@7085121`, 1-wave verification on the same A100 GPU 0, `128/128` serial greedy parity preserved):
+1. **Fixed Full-Depth Execution Parity (`6 / 9` All-Gate PASS)**: Output throughput reaches **`98.57%–100.86%`** of Native vLLM across all 9 workloads, P95 TTFT reaches **`97.76%–205.65%`**, P50 TPOT reaches **`98.75%–112.63%`**, and P95 TPOT reaches **`95.20%–105.72%`**. Six workloads (`W1-C1-N8`, `W2-C32-N64`, `W3-C1-N8`, `W5-C8-N32`, `W6-C8-N64`, and `W7-C32-N64`) pass every RFC #236 95% gate.
+2. **Open Latency Gate Items (Upstream Scheduler Policy)**:
+   - `W3-C4-N8`, `W3-C16-N32`, and `W4-C32-N64` miss only **TTFT P50** (`87.00%`, `66.52%`, `72.88%`) while outperforming Native on TPOT P50 (`106.98%–112.63%`), matching TTFT P95 (`97.76%–100.64%`), and matching throughput (`99.16%–99.96%`). This mirrors the upstream `LoopScheduler` decode-first scheduling tradeoff also observed in the Inkling reference recipe (`61.8% / 66.9%`).
+3. **Dynamic Mixed-Depth Scaling (`C` vs `A` & `B`) and `unified_coda=True`**:
+   - **Serial wins (`C=1`)**: `W1-C1-N8` gains **`+14.80%`** (`18.37` vs `16.00 tok/s`) and `W3-C1-N8` gains **`+11.77%`** (`14.81` vs `13.25 tok/s`) with P50 TPOT dropping from `~61.7 ms` to `~56.1–56.5 ms`.
+   - **Concurrent mixed-depth (`C >= 4`)**: Enabling `LoopLayout.unified_coda=True` activates upstream `CORE_FOR_CODA_MERGE` coalescing so mixed `(1, 2, 3)` decode cohorts share a single 24-layer dense `("coda",)` FULL CUDA Graph with per-row `cd_mask` instead of launching 3 separate `CODA` passes per token. Across `W2–W7`, this lifts Dynamic C throughput by **`+6.2%` to `+43.8%`** over non-unified Coda (`W2-C32`: `263.56 → 358.04 tok/s`, `W5-C8`: `76.23 → 109.60`, `W6-C8`: `73.84 → 105.22`, `W7-C32`: `211.62 → 292.50`), eliminating the concurrent regression (`99.30%–101.95%` of Native A across all concurrent workloads).
+4. **Remaining Unmeasured RFC #236 Rows**: The 5 extended repetition rows (`W1-C1-N64`, `W3-C1-N64`, `W5-C8-N64`, `W6-C8-N256`, `W7-C32-N256`) remain open.
 
-| Case ID | Pre-fix Dyn C (tok/s) | **`unified_coda=True` Dyn C (tok/s)** | Gain vs Pre-fix | New `C / B` | New `C / A` | P50 TPOT (ms, Old → New) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `W1-C1-N8` | `18.42` | **`18.39`** | `-0.2%` | **`1.14×`** | **`1.14×`** | `55.93 → 56.05` |
-| `W2-C32-N64` | `263.56` | **`356.51`** | **`+35.3%`** | **`1.01×`** | **`1.02×`** | `107.95 → 75.91` |
-| `W3-C1-N8` | `14.81` | **`14.83`** | `+0.1%` | **`1.12×`** | **`1.12×`** | `56.50 → 56.41` |
-| `W3-C4-N8` | `26.08` | **`32.99`** | **`+26.5%`** | **`1.00×`** | **`1.00×`** | `121.30 → 79.09` |
-| `W3-C16-N32` | `47.56` | **`53.04`** | **`+11.5%`** | **`1.00×`** | **`0.99×`** | `247.13 → 205.26` |
-| `W4-C32-N64` | `55.39` | **`58.79`** | **`+6.1%`** | **`1.00×`** | **`0.99×`** | `437.01 → 404.94` |
-| `W5-C8-N32` | `76.23` | **`109.61`** | **`+43.8%`** | **`1.00×`** | **`1.00×`** | `99.74 → 67.80` |
-| `W6-C8-N64` | `73.84` | **`105.24`** | **`+42.5%`** | **`0.99×`** | **`1.00×`** | `99.87 → 68.28` |
-| `W7-C32-N64` | `211.62` | **`289.33`** | **`+36.7%`** | **`1.01×`** | **`1.00×`** | `120.87 → 87.02` |
-4. **Remaining Unmeasured RFC #236 Rows**: The 5 extended repetition rows (`W1-C1-N64`, `W3-C1-N64`, `W5-C8-N64`, `W6-C8-N256`, `W7-C32-N256`) and reduced-depth task accuracy benchmarks remain open.
+## Reduced-Depth Task Accuracy (GSM8K-87)
+
+Evaluated on the fixed 87 GSM8K `test` questions selected by [gsm8k-87.json](../../benchmarks/fixtures/gsm8k-87.json) (`source_ids`) against one live `vllm-rlt serve` instance (`num_passes=3`, `FULL_DECODE_ONLY`, BF16, A100 80GB PCIe, `temperature=0`, `seed=0`, concurrency `16`), switching decode depth per request via `vllm_xargs.rlt_target_loops`. Prompts used Qwen3.8's official chat template with `"Put your final numerical answer in \\boxed{}."`, scored strictly via `Decimal` comparison on `\boxed{...}` (after `</think>` in thinking mode). Every run had `0` unparseable answers and `0` length truncations.
+
+| Mode (`max_tokens`) | Decode Depth (`T`) | Score | Exact Match vs `T=3` | Mean / Median Output Tokens | Wall Time | Uniform Throughput |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| **Direct** (`1024`, `enable_thinking=False`) | `T=3` (default) | `86/87` (`98.85%`) | reference | `280.9 / 266` | `142.15 s` | `171.91 tok/s` (`1.00×`) |
+| **Direct** (`1024`, `enable_thinking=False`) | `T=2` (`rlt_target_loops=2`) | **`86/87` (`98.85%`)** | **`87/87` (`100.0%`)** | **`266.8 / 265`** (`-5.0%`) | `106.55 s` | `217.85 tok/s` (`1.27×`) |
+| **Direct** (`1024`, `enable_thinking=False`) | `T=1` (`rlt_target_loops=1`) | `86/87` (`98.85%`) | `86/87` (`98.85%`) | `322.6 / 295` (`+14.8%`) | **`103.49 s`** | **`271.22 tok/s` (`1.58×`)** |
+| **Thinking** (`4096`, `enable_thinking=True`) | `T=3` (default) | `85/87` (`97.70%`) | reference | `305.3 / 290` | `143.64 s` | `184.95 tok/s` (`1.00×`) |
+| **Thinking** (`4096`, `enable_thinking=True`) | `T=2` (`rlt_target_loops=2`) | **`87/87` (`100.00%`)** | `84/87` (`96.55%`) | **`305.0 / 286`** (`-0.1%`) | `121.53 s` | `218.31 tok/s` (`1.18×`) |
+| **Thinking** (`4096`, `enable_thinking=True`) | `T=1` (`rlt_target_loops=1`) | `86/87` (`98.85%`) | `85/87` (`97.70%`) | `355.7 / 308` (`+16.5%`) | **`120.03 s`** | **`257.84 tok/s` (`1.39×`)** |
+
+Reducing decode depth to `T=2` preserves or improves GSM8K-87 accuracy (`98.85%` direct with `100%` answer agreement vs `T=3`; `100.0%` thinking) while cutting wall time by `15%–25%` (`1.18×–1.27×` uniform throughput) and avoiding the `+14.8%–16.5%` output-length expansion seen at `T=1` (consistent with the adapter's latent-depth token compression).
 
 ## Reproduce the Benchmarks
 

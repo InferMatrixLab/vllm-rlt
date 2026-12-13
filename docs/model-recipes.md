@@ -12,6 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+| Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 qualification scope | Three by default, configurable per request (`1–3`) |
 
 ## Adaptive Computation
 
@@ -22,7 +23,7 @@ configured depth.
 | Mode | How later decode depth is chosen |
 | --- | --- |
 | Fixed depth | Run the configured number of passes. Inkling Fixed Loop requires this depth. |
-| Request-level budget | Set `rlt_target_loops` once for a VarLoop or Ouro request. Its later tokens use that budget. |
+| Request-level budget | Set `rlt_target_loops` once for a VarLoop, Ouro, or Looped Qwen3.8-27B request. Its later tokens use that budget. |
 | Learned exit | Enable Ouro's gate with `rlt_exit_threshold`. The gate may exit at a different depth for each decode token within the selected bounds. |
 
 A shorter decode can change output quality. Use the same checkpoint and
@@ -150,6 +151,36 @@ recipe yet):
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
+
+## Looped Qwen3.8-27B (v3.1)
+
+Looped Qwen3.8-27B retrofits a lightweight `v3.1` `gated_workspace` adapter
+(`~240 MiB`, `62.8M` parameters) onto frozen `Qwen/Qwen3.8-27B`, splitting the
+64 hybrid layers into 24 Prelude (`L0..23`), 16 recurrent Core (`L24..39`, 12
+GDN + 4 full attention), and 24 Coda (`L40..63`) layers (`64 / 80 / 96`
+effective layers for `1 / 2 / 3` passes). Frozen pass-0 Core weights are shared
+by reference across passes with zero extra base-weight VRAM, while per-pass
+attention KV caches and GDN recurrent states stay isolated.
+
+```bash
+vllm-rlt serve /path/to/Qwen3.8-27B \
+  --served-model-name looped-qwen38-27b --dtype bfloat16 \
+  --generation-config vllm --seed 0 --async-scheduling \
+  --enable-chunked-prefill --no-enable-prefix-caching \
+  --max-model-len 8192 --max-num-seqs 32 --max-num-batched-tokens 4096 \
+  --gpu-memory-utilization 0.93 \
+  -cc '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,24,32]}' \
+  --hf-overrides '{"architectures":["LoopedQwen3_5ForCausalLM"],"looped_qwen":{"ckpt_path":"/path/to/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors","num_passes":3}}'
+```
+
+Send `vllm_xargs.rlt_target_loops` (`1`, `2`, or `3`) to control per-request
+decode depth after the first output token; prefill and the first token always
+run at full configured depth. The adapter enables `unified_coda=True` so
+mixed-depth decode cohorts share a single batched `CODA` forward and supports
+`FULL_DECODE_ONLY` per-op CUDA Graphs. Single-GPU (`TP=1`) only; RLT
+self-speculation and packed Core are not supported.
+[Full A100 qualification recipe](recipes/looped-qwen38-27b.md) ·
+[Compatibility](compatibility.md#feature-gates)
 
 ## Choosing a Runtime Configuration
 

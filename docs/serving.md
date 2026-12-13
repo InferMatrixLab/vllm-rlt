@@ -55,7 +55,7 @@ they are carried under `extra_args`.
 
 | Option | Format and effect | Applicable checkpoints |
 | --- | --- | --- |
-| `rlt_target_loops` | Positive integer at most the configured depth. Sets later decode depth. | VarLoop and Ouro. Fixed Inkling accepts only the configured count. |
+| `rlt_target_loops` | Positive integer at most the configured depth. Sets later decode depth. | VarLoop, Ouro, and Looped Qwen3.8-27B. Fixed Inkling and Dory accept only the configured count. |
 | `rlt_exit_threshold` | Number in `[0, 1]`. Enables learned decode exit below 1. | Ouro |
 | `rlt_min_loops` | Positive integer at most the configured depth. Earliest allowed gate exit. | Ouro |
 | `rlt_max_loops` | Positive integer at most the configured depth. Caps decode depth in the adaptive option set. | Ouro |
