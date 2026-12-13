@@ -1381,7 +1381,11 @@ class LoopScheduler(SchedulerInterface):
                 finished_requests=self._finished_req_ids_by_client.get(client),
             )
             if not _OUTPUT_HAS_NEW_LOGPROBS and (lp_entries := grouped_logprobs.get(client)):
-                eco.packed_logprobs = _pack_client_logprobs(lp_entries, len(client_outputs))
+                setattr(
+                    eco,
+                    "packed_logprobs",
+                    _pack_client_logprobs(lp_entries, len(client_outputs)),
+                )
             results[client] = eco
         self._finished_req_ids_by_client.clear()
         if (stats := self.make_stats()) is not None:

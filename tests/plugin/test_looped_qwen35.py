@@ -471,3 +471,35 @@ def test_unified_coda_coalesces_mixed_depth_decode_without_prefill_pipeline(
         (LoopOp.CORE, 1),
         (LoopOp.CODA, 3),
     ]
+
+
+@pytest.mark.parametrize(
+    "additional_config",
+    [
+        {"rlt_self_speculation": True},
+        {"rlt_self_speculation": True, "rlt_speculative_tokens": 2},
+    ],
+    ids=["single_draft", "block_spec"],
+)
+def test_looped_qwen_rejects_unsupported_self_speculation(
+    scheduler_config_factory, additional_config
+):
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    text_cfg = SimpleNamespace(
+        model_type="qwen3_5_text",
+        num_hidden_layers=64,
+        looped_qwen={"num_passes": 3},
+    )
+    config, kv_config = scheduler_config_factory(
+        text_config=text_cfg,
+        additional_config=additional_config,
+    )
+    config.model_config.architectures = [LOOPED_QWEN_ARCH]
+    config.model_config.hf_config = SimpleNamespace(
+        architectures=[LOOPED_QWEN_ARCH],
+        model_type="qwen3_5",
+        looped_qwen={"num_passes": 3},
+    )
+    with pytest.raises(ValueError, match="This model does not support RLT self-speculation."):
+        LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]

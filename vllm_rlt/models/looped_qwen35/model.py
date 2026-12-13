@@ -63,7 +63,7 @@ _KV_SCALE_ATTRS: tuple[str, ...] = (
 class _LoopedQwenState:
     """Per-span recurrent state retained between Prelude, Core passes, and Coda."""
 
-    anchor: torch.Tensor
+    anchor: torch.Tensor | None
     m_prev: torch.Tensor | None = None
     m_penult: torch.Tensor | None = None
     executed_passes: int = 0
@@ -74,19 +74,20 @@ class _Qwen35BatchState:
     """Batch-resident ``(3, num_tokens, hidden)`` state for zero-copy same-batch steps."""
 
     stack: torch.Tensor
-    executed_passes: list[int]
+    executed_passes: int
     spans: tuple[LoopSpan, ...]
     states_by_request: LoopStateStore
 
     def unpack(self) -> None:
+        ep = self.executed_passes
         offset = 0
-        for span, ep in zip(self.spans, self.executed_passes, strict=True):
+        for span in self.spans:
             end = offset + span.token_count
             self.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
                 _LoopedQwenState(
-                    anchor=self.stack[0, offset:end].clone(),
+                    anchor=None if span.last_core else self.stack[0, offset:end].clone(),
                     m_prev=self.stack[1, offset:end].clone() if ep > 0 else None,
-                    m_penult=self.stack[2, offset:end].clone() if ep > 0 else None,
+                    m_penult=self.stack[2, offset:end].clone() if ep > 1 else None,
                     executed_passes=ep,
                 )
             )
@@ -724,7 +725,7 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
             stack = step.graph_stack
 
         spans = step.ordered_spans
-        batch_state = _Qwen35BatchState(stack, [0] * len(spans), spans, step.states_by_request)
+        batch_state = _Qwen35BatchState(stack, 0, spans, step.states_by_request)
         if prepared is not None:
             prepared.packed_state = batch_state
         else:
@@ -757,6 +758,7 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
                 if not req_states:
                     step.states_by_request.pop(span.request_id, None)
                 assert isinstance(state, _LoopedQwenState)
+                assert state.anchor is not None
                 anchors.append(state.anchor)
                 if depth > 0:
                     assert state.m_prev is not None
@@ -793,9 +795,7 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
         if step.graph_stack is not None:
             stack = step.graph_stack
 
-        batch_state = _Qwen35BatchState(
-            stack, [depth + 1] * len(spans), spans, step.states_by_request
-        )
+        batch_state = _Qwen35BatchState(stack, depth + 1, spans, step.states_by_request)
         if prepared is not None:
             prepared.packed_state = batch_state
         else:
@@ -813,11 +813,13 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
         min_cd_passes = 3 if self.model.loop_cfg.num_passes >= 3 else 2
 
         pending = prepared.packed_state if prepared is not None else None
+        ep_uniform: int | None = None
+        ep_list: list[int] | None = None
         if isinstance(pending, _Qwen35BatchState):
             assert prepared is not None
             prepared.packed_state = None
             stack = pending.stack
-            ep_list = pending.executed_passes
+            ep_uniform = pending.executed_passes
         else:
             prevs: list[torch.Tensor] = []
             refs: list[torch.Tensor] = []
@@ -843,16 +845,20 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
 
         cd_mask: torch.Tensor | None = None
         if self.model.loop_cfg.loop_cd_omega != 0.0:
-            if all(ep >= min_cd_passes for ep in ep_list):
-                cd_mask = self._const_cd_mask(num_tokens, True, stack.device)
-            elif all(ep < min_cd_passes for ep in ep_list):
-                cd_mask = self._const_cd_mask(num_tokens, False, stack.device)
+            if ep_uniform is not None:
+                cd_mask = self._const_cd_mask(num_tokens, ep_uniform >= min_cd_passes, stack.device)
             else:
-                cd_flags: list[bool] = []
-                for span, ep in zip(spans, ep_list, strict=True):
-                    cd_flags.extend([ep >= min_cd_passes] * span.token_count)
-                padded_flags = cd_flags + [False] * max(0, num_tokens - len(cd_flags))
-                cd_mask = torch.tensor(padded_flags, dtype=torch.bool, device=stack.device)
+                assert ep_list is not None
+                if all(ep >= min_cd_passes for ep in ep_list):
+                    cd_mask = self._const_cd_mask(num_tokens, True, stack.device)
+                elif all(ep < min_cd_passes for ep in ep_list):
+                    cd_mask = self._const_cd_mask(num_tokens, False, stack.device)
+                else:
+                    cd_flags: list[bool] = []
+                    for span, ep in zip(spans, ep_list, strict=True):
+                        cd_flags.extend([ep >= min_cd_passes] * span.token_count)
+                    padded_flags = cd_flags + [False] * max(0, num_tokens - len(cd_flags))
+                    cd_mask = torch.tensor(padded_flags, dtype=torch.bool, device=stack.device)
 
         return self._run_op(
             step,
