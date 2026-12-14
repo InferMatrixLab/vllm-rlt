@@ -45,13 +45,16 @@ def _make_model_config(
     architectures: list[str] | None = None,
     hf_architectures: list[str] | None = None,
     looped_qwen: dict[str, Any] | None = None,
+    text_looped_qwen: dict[str, Any] | None = None,
     num_hidden_layers: int = 64,
     model_type: str = "qwen3_5_text",
+    model: str | None = None,
+    hf_overrides: dict[str, Any] | None = None,
 ):
     text_cfg = SimpleNamespace(
         model_type=model_type,
         num_hidden_layers=num_hidden_layers,
-        looped_qwen=looped_qwen,
+        looped_qwen=text_looped_qwen,
     )
     hf_cfg = SimpleNamespace(
         architectures=hf_architectures if hf_architectures is not None else [LOOPED_QWEN_ARCH],
@@ -62,11 +65,12 @@ def _make_model_config(
         architectures=architectures if architectures is not None else [LOOPED_QWEN_ARCH],
         hf_config=hf_cfg,
         hf_text_config=text_cfg,
+        model=model,
+        hf_overrides=hf_overrides or {},
     )
 
 
-def test_loop_layout_recognizes_looped_qwen(monkeypatch):
-    monkeypatch.delenv("VLLM_LOOPED_NUM_PASSES", raising=False)
+def test_loop_layout_recognizes_looped_qwen(tmp_path: Path):
     cfg = _make_model_config(looped_qwen={"num_passes": 3})
     assert is_looped_qwen_model_config(cfg)
     layout = LoopLayout.from_model_config(cfg)
@@ -75,8 +79,6 @@ def test_loop_layout_recognizes_looped_qwen(monkeypatch):
         has_prelude=True,
         has_coda=True,
         variable_depth=True,
-        unified_coda=True,
-        supports_prefix_caching=False,
     )
 
     # Empty top-level architectures falls back to hf_config.architectures.
@@ -90,27 +92,83 @@ def test_loop_layout_recognizes_looped_qwen(monkeypatch):
         has_prelude=True,
         has_coda=True,
         variable_depth=False,
-        unified_coda=True,
-        supports_prefix_caching=False,
     )
 
-    monkeypatch.setenv("VLLM_LOOPED_NUM_PASSES", "2")
-    assert LoopLayout.from_model_config(cfg).num_loops == 2
+    # Reject out-of-range and non-integer num_passes (including 0 and bool).
+    for bad in (0, -1, 9, False, True, None):
+        with pytest.raises(ValueError, match="num_passes"):
+            LoopLayout.from_model_config(_make_model_config(looped_qwen={"num_passes": bad}))
 
-    monkeypatch.setenv("VLLM_LOOPED_NUM_PASSES", "9")
-    with pytest.raises(ValueError, match="must be in \\[1, 8\\]"):
-        LoopLayout.from_model_config(cfg)
+    # Per-field --hf-overrides preserves omitted config.json fields and enforces
+    # text_config < top-level < explicit override precedence (including T_max/t_max).
+    model_dir = tmp_path / "base_model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": [LOOPED_QWEN_ARCH],
+                "model_type": "qwen3_5",
+                "text_config": {
+                    "model_type": "qwen3_5_text",
+                    "num_hidden_layers": 64,
+                    "looped_qwen": {"num_passes": 3, "t_max": 5},
+                },
+                "looped_qwen": {"num_passes": 2, "loop_cd_omega": 0.12, "t_max": 4},
+            }
+        )
+    )
+    ckpt_file = tmp_path / "ckpt_200.safetensors"
+    st_torch.save_file({"dummy": torch.zeros(1)}, str(ckpt_file))
+    # Simulate ModelConfig._apply_dict_overrides replacing hf_config.looped_qwen wholesale.
+    partial_override = {"looped_qwen": {"ckpt_path": str(ckpt_file), "T_max": 2}}
+    cfg_partial = _make_model_config(
+        looped_qwen={"ckpt_path": str(ckpt_file), "T_max": 2},
+        text_looped_qwen={"num_passes": 3, "t_max": 5},
+        model=str(model_dir),
+        hf_overrides=partial_override,
+    )
+    assert LoopLayout.from_model_config(cfg_partial).num_loops == 2
+    resolved = resolve_looped_qwen_config(cfg_partial)
+    assert resolved.num_passes == 2
+    assert resolved.t_max == 2
+    assert resolved.ckpt_path == str(ckpt_file.resolve())
+    assert resolved.loop_cd_omega == pytest.approx(0.12)
+
+    # Top-level invalid num_passes=0 in config.json is not masked by text_config.num_passes=2.
+    bad_dir = tmp_path / "bad_model"
+    bad_dir.mkdir()
+    (bad_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": [LOOPED_QWEN_ARCH],
+                "model_type": "qwen3_5",
+                "text_config": {"looped_qwen": {"num_passes": 2}},
+                "looped_qwen": {"num_passes": 0},
+            }
+        )
+    )
+    cfg_bad_top = _make_model_config(
+        looped_qwen={"ckpt_path": str(ckpt_file)},
+        text_looped_qwen={"num_passes": 2},
+        model=str(bad_dir),
+        hf_overrides={"looped_qwen": {"ckpt_path": str(ckpt_file)}},
+    )
+    with pytest.raises(ValueError, match="num_passes"):
+        LoopLayout.from_model_config(cfg_bad_top)
 
 
-def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path, monkeypatch):
-    monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
-    monkeypatch.delenv("VLLM_LOOPED_NUM_PASSES", raising=False)
-    monkeypatch.delenv("VLLM_LOOPED_CD_OMEGA", raising=False)
-
+def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path):
     assert resolve_local_adapter_checkpoint(None) is None
-    assert resolve_local_adapter_checkpoint("none") is None
+    assert resolve_local_adapter_checkpoint("zero") is None
     with pytest.raises(FileNotFoundError):
         resolve_local_adapter_checkpoint(str(tmp_path / "missing.safetensors"))
+    # Non-string or non-"zero" sentinels must not silently enable zero-init.
+    for bad_ckpt in (False, 0):
+        with pytest.raises(ValueError, match="ckpt_path must be a string"):
+            resolve_looped_qwen_config(_make_model_config(looped_qwen={"ckpt_path": bad_ckpt}))
+    for bad_sentinel in ("none", "off", "false", "0"):
+        with pytest.raises(FileNotFoundError):
+            resolve_looped_qwen_config(_make_model_config(looped_qwen={"ckpt_path": bad_sentinel}))
 
     # Omitting ckpt_path at num_passes > 1 fails unless zero-init is explicitly requested.
     with pytest.raises(ValueError, match="requires a local v3.1 adapter checkpoint"):
@@ -122,7 +180,6 @@ def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path, monkeypatch
     assert zero_cfg.ckpt_path is None
     assert zero_cfg.allow_zero_init is True
 
-    # Empty VLLM_LOOPED_CKPT env var falls back cleanly to hf_overrides.
     adapter_dir = tmp_path / "Looped-Qwen3.8-27B"
     v31_dir = adapter_dir / "v3.1"
     v31_dir.mkdir(parents=True)
@@ -144,7 +201,6 @@ def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path, monkeypatch
         )
     )
 
-    monkeypatch.setenv("VLLM_LOOPED_CKPT", "   ")
     assert resolve_local_adapter_checkpoint(str(adapter_dir)) == str(ckpt_file.resolve())
     cfg = resolve_looped_qwen_config(
         _make_model_config(looped_qwen={"ckpt_path": str(adapter_dir)})
@@ -155,11 +211,15 @@ def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path, monkeypatch
     assert cfg.effective_max_slot() == 2
     assert cfg.loop_cd_omega == pytest.approx(0.15)
 
-    # Explicit hf_overrides T_max takes precedence over sibling ckpt_200.json.
-    cfg_override = resolve_looped_qwen_config(
+    # Lowercase model override t_max=2 beats adapter top-level T_max=4 after normalization.
+    cfg_t_max_override = resolve_looped_qwen_config(
+        _make_model_config(looped_qwen={"ckpt_path": str(adapter_dir), "t_max": 2})
+    )
+    assert cfg_t_max_override.t_max == 2
+    cfg_upper_override = resolve_looped_qwen_config(
         _make_model_config(looped_qwen={"ckpt_path": str(adapter_dir), "T_max": 6})
     )
-    assert cfg_override.t_max == 6
+    assert cfg_upper_override.t_max == 6
 
     # Reject empty Coda (core_end == num_hidden_layers) and non-v3.1 per_pass_conditioning=False.
     with pytest.raises(ValueError, match="non-empty Coda"):
@@ -360,7 +420,11 @@ def _write_synthetic_v31_ckpt(path: Path, *, hidden: int, rank: int, inter: int)
     _add_lora("core_steps.1.layer.mlp.up_proj", hidden, inter, cond=True)
     _add_lora("core_steps.1.layer.mlp.down_proj", inter, hidden, cond=True)
 
+    _add_lora("coda.0.self_attn.q_proj", hidden, 16, cond=False)
+    _add_lora("coda.0.self_attn.k_proj", hidden, 4, cond=False)
+    _add_lora("coda.0.self_attn.v_proj", hidden, 4, cond=False)
     _add_lora("coda.0.self_attn.o_proj", hidden, hidden, cond=False)
+    _add_lora("coda.0.mlp.up_proj", hidden, inter, cond=False)
     _add_lora("coda.0.mlp.down_proj", inter, hidden, cond=False)
     st_torch.save_file(tensors, str(path))
 
@@ -437,18 +501,25 @@ def test_synthetic_v31_checkpoint_load_share_kv_scales_and_reload(tmp_path: Path
     assert torch.isfinite(model.workspace_entries[0].gs_eff).all()
     assert model.workspace_entries[0].gs_eff.abs().sum().item() > 0.0
 
-    # Unwrap restores base projections for clean weight reload, then re-attaches idempotently.
-    model.unwrap_loop_adapters()
-    assert not model._loop_adapters_loaded
-    assert isinstance(base_coda0.self_attn.o_proj, nn.Linear)
-    assert isinstance(model.loop_pass_layers[0][1].self_attn.qkv_proj, nn.Linear)
+    # Re-calling load_loop_adapters() once loaded is a safe no-op.
     model.load_loop_adapters()
     assert isinstance(base_coda0.self_attn.o_proj, SlicedLoRALinear)
 
-    # Reject empty/corrupt checkpoint missing required workspace keys.
+    # Reject partially missing checkpoint missing an entire required LoRA projection pair.
+    partial_tensors = st_torch.load_file(str(ckpt_path), device="cpu")
+    for suffix in ("lora_a", "lora_b", "pass_delta", "rem_delta"):
+        partial_tensors.pop(f"core_steps.0.layer.mlp.up_proj.{suffix}")
+    partial_ckpt = tmp_path / "partial.safetensors"
+    st_torch.save_file(partial_tensors, str(partial_ckpt))
+    model._loop_adapters_loaded = False
+    model.loop_cfg.ckpt_path = str(partial_ckpt)
+    with pytest.raises(ValueError, match="Missing required v3.1 LoRA projection"):
+        model.load_loop_adapters()
+
+    # Reject empty/corrupt checkpoint missing required workspace keys on fresh load.
     bad_ckpt = tmp_path / "bad.safetensors"
     st_torch.save_file({"unrelated": torch.zeros(1)}, str(bad_ckpt))
-    model.unwrap_loop_adapters()
+    model._loop_adapters_loaded = False
     model.loop_cfg.ckpt_path = str(bad_ckpt)
     with pytest.raises(ValueError, match="Missing required v3.1 adapter tensor"):
         model.load_loop_adapters()
@@ -581,6 +652,7 @@ def _run_stock_t1(model: LoopQwen3_5ForCausalLM, input_ids: torch.Tensor, positi
 
 
 @pytest.mark.parametrize("num_passes", [1, 2, 3, 4])
+@torch.inference_mode()
 def test_stepwise_loop_ops_match_full_forward_across_depths(num_passes: int):
     dtype = torch.bfloat16 if num_passes == 1 else torch.float32
     model = _build_synthetic_loop_qwen(hidden=16, num_passes=num_passes, dtype=dtype)
@@ -630,6 +702,7 @@ def test_stepwise_loop_ops_match_full_forward_across_depths(num_passes: int):
     assert states == {}
 
 
+@torch.inference_mode()
 def test_mixed_dynamic_depths_1_2_3_in_shared_coda_batch():
     model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
     ids_a = torch.tensor([5], dtype=torch.long)
@@ -725,6 +798,7 @@ def test_mixed_dynamic_depths_1_2_3_in_shared_coda_batch():
     assert states == {}
 
 
+@torch.inference_mode()
 def test_packed_batch_state_reuse_and_mixed_last_core_unpack():
     from vllm_rlt.models.looped_qwen35.model_state import LoopQwen3_5ModelState
 
@@ -775,25 +849,286 @@ def test_packed_batch_state_reuse_and_mixed_last_core_unpack():
     assert st_r0.m_prev is not None and st_r0.m_penult is None
     assert isinstance(st_r1, _LoopedQwenState) and st_r1.anchor is not None
 
-    # Finish r1 through CORE(1), CORE(2) and check parity on r1 rows.
-    for depth in (1, 2):
-        sp = (LoopSpan("r1", 1, 2, depth, last_core=depth == 2),)
-        step = LoopExecution(LoopOp.CORE, sp, states, drafts)
+    # Mixed last_core unpack at depth=1 (ep=2): continuing span skips m_penult clone,
+    # terminal span keeps m_penult and drops anchor.
+    sp_depth1 = (
+        LoopSpan("r1", 1, 1, 1, last_core=True),
+        LoopSpan("r2", 2, 1, 1, last_core=False),
+    )
+    # Seed r1 & r2 at depth=1 via unpack of depth=0 first.
+    step_d1 = LoopExecution(LoopOp.CORE, sp_depth1, states, drafts)
+    step_d1.ordered_spans = sp_depth1
+    step_d1.prepared_batch = prepared
+    # Put r2 into states from r1's slice so we test mixed depth=1 unpack directly.
+    st_r1_src = states["r1"].pop(1)
+    assert isinstance(st_r1_src, _LoopedQwenState)
+    assert st_r1_src.anchor is not None and st_r1_src.m_prev is not None
+    states["r1"][1] = _LoopedQwenState(st_r1_src.anchor[:1], st_r1_src.m_prev[:1], None, 1)
+    states["r2"] = {2: _LoopedQwenState(st_r1_src.anchor[1:2], st_r1_src.m_prev[1:2], None, 1)}
+    tok = loop_execution.set(step_d1)
+    try:
+        model(ids[1:], pos[1:])
+    finally:
+        loop_execution.reset(tok)
+    prepared.unpack_state()
+    st_term = states["r1"][1]
+    st_cont = states["r2"][2]
+    assert isinstance(st_term, _LoopedQwenState)
+    assert st_term.anchor is None and st_term.m_prev is not None and st_term.m_penult is not None
+    assert isinstance(st_cont, _LoopedQwenState)
+    assert st_cont.anchor is not None and st_cont.m_prev is not None and st_cont.m_penult is None
+
+    # Finish r2 through CORE(2) and CODA and check parity on row 2.
+    sp_d2 = (LoopSpan("r2", 2, 1, 2, last_core=True),)
+    step_d2 = LoopExecution(LoopOp.CORE, sp_d2, states, drafts)
+    step_d2.ordered_spans = sp_d2
+    tok = loop_execution.set(step_d2)
+    try:
+        model(ids[2:], pos[2:])
+    finally:
+        loop_execution.reset(tok)
+    coda_sp = (LoopSpan("r2", 2, 1, 2),)
+    step_coda = LoopExecution(LoopOp.CODA, coda_sp, states, drafts)
+    step_coda.ordered_spans = coda_sp
+    tok = loop_execution.set(step_coda)
+    try:
+        out_r2 = model(ids[2:], pos[2:])
+    finally:
+        loop_execution.reset(tok)
+    torch.testing.assert_close(out_r2, expected[2:], atol=1e-6, rtol=1e-6)
+
+
+@torch.inference_mode()
+def test_eager_coda_skips_loopcd_below_min_passes_while_full_graph_keeps_mask(monkeypatch):
+    from vllm.config.compilation import CUDAGraphMode
+
+    model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
+    calls: list[torch.Tensor | None] = []
+    orig_apply = apply_loopcd_hidden
+
+    def _spy(m_prev, m_ref, *, omega=0.15, token_mask=None):
+        calls.append(token_mask)
+        return orig_apply(m_prev, m_ref, omega=omega, token_mask=token_mask)
+
+    monkeypatch.setattr("vllm_rlt.models.looped_qwen35.model.apply_loopcd_hidden", _spy)
+
+    ids = torch.tensor([5, 8], dtype=torch.long)
+    pos = torch.tensor([0, 1], dtype=torch.long)
+    pre_spans = (LoopSpan("a", 0, 1, 0), LoopSpan("b", 1, 1, 0))
+    core_spans = (LoopSpan("a", 0, 1, 0, last_core=True), LoopSpan("b", 1, 1, 0, last_core=True))
+    coda_spans = (LoopSpan("a", 0, 1, 0), LoopSpan("b", 1, 1, 0))
+
+    # 1. Eager unpacked path (ep=1 < min_cd_passes=3): skips apply_loopcd_hidden completely.
+    states: dict[str, dict[int, object]] = {}
+    drafts: dict[str, dict[int, object]] = {}
+    for op, sp in (
+        (LoopOp.PRELUDE, pre_spans),
+        (LoopOp.CORE, core_spans),
+        (LoopOp.CODA, coda_spans),
+    ):
+        step = LoopExecution(op, sp, states, drafts)
         step.ordered_spans = sp
         tok = loop_execution.set(step)
         try:
-            model(ids[1:], pos[1:])
+            model(ids, pos)
         finally:
             loop_execution.reset(tok)
-    coda_sp = (LoopSpan("r1", 1, 2, 2),)
-    step = LoopExecution(LoopOp.CODA, coda_sp, states, drafts)
-    step.ordered_spans = coda_sp
-    tok = loop_execution.set(step)
-    try:
-        out_r1 = model(ids[1:], pos[1:])
-    finally:
-        loop_execution.reset(tok)
-    torch.testing.assert_close(out_r1, expected[1:], atol=1e-6, rtol=1e-6)
+    assert calls == []
+
+    # 2. Eager uniform packed_state path (ep=1 < 3): also skips apply_loopcd_hidden.
+    prepared = PreparedBatch(
+        row_keys=(),
+        descriptor=SimpleNamespace(),  # type: ignore[arg-type]
+        input_batch=SimpleNamespace(),  # type: ignore[arg-type]
+        keep_model_state=True,
+    )
+    for op, sp in (
+        (LoopOp.PRELUDE, pre_spans),
+        (LoopOp.CORE, core_spans),
+        (LoopOp.CODA, coda_spans),
+    ):
+        step = LoopExecution(op, sp, states, drafts)
+        step.ordered_spans = sp
+        step.prepared_batch = prepared
+        tok = loop_execution.set(step)
+        try:
+            model(ids, pos)
+        finally:
+            loop_execution.reset(tok)
+    assert calls == []
+
+    # 3. FULL graph mode retains bool mask input layout even when all spans are below min_cd_passes.
+    recorded_args: list[tuple[Any, ...]] = []
+
+    class _FakeGraphMgr:
+        def __init__(self, sizes: tuple[int, ...]) -> None:
+            self.sizes = set(sizes)
+
+        def mode_for(self, _step: LoopExecution) -> CUDAGraphMode:
+            return CUDAGraphMode.FULL
+
+        def run(self, variant, step, fn, *inputs, **kwargs):
+            recorded_args.append((variant, kwargs["positions_index"], len(inputs), inputs))
+            return fn(*inputs), True
+
+    # 3. Uncaptured size under FULL mode falls back to eager and still skips LoopCD.
+    uncaptured_mgr = _FakeGraphMgr(sizes=(1,))
+    for op, sp in (
+        (LoopOp.PRELUDE, pre_spans),
+        (LoopOp.CORE, core_spans),
+        (LoopOp.CODA, coda_spans),
+    ):
+        step = LoopExecution(op, sp, states, drafts, uncaptured_mgr)  # type: ignore[arg-type]
+        step.ordered_spans = sp
+        tok = loop_execution.set(step)
+        try:
+            model(ids, pos)
+        finally:
+            loop_execution.reset(tok)
+    assert recorded_args == []
+    assert calls == []
+
+    # 4. Captured FULL graph size retains bool mask input layout:
+    #    - on eager fallback (not capturing), LoopCD is still skipped;
+    #    - during graph capture, the bool mask reaches apply_loopcd_hidden.
+    fake_mgr = _FakeGraphMgr(sizes=(2,))
+    for op, sp in (
+        (LoopOp.PRELUDE, pre_spans),
+        (LoopOp.CORE, core_spans),
+        (LoopOp.CODA, coda_spans),
+    ):
+        step = LoopExecution(op, sp, states, drafts, fake_mgr)  # type: ignore[arg-type]
+        step.ordered_spans = sp
+        tok = loop_execution.set(step)
+        try:
+            model(ids, pos)
+        finally:
+            loop_execution.reset(tok)
+    # PRELUDE: (stack, pos, ids); CORE: (stack, pos); CODA: (stack, pos, cd_mask)
+    assert [(v, pos_idx, n) for v, pos_idx, n, _ in recorded_args] == [
+        (("prelude", "ids"), 1, 3),
+        (("core", 0), 1, 2),
+        (("coda",), 1, 3),
+    ]
+    assert calls == []
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    for op, sp in (
+        (LoopOp.PRELUDE, pre_spans),
+        (LoopOp.CORE, core_spans),
+        (LoopOp.CODA, coda_spans),
+    ):
+        step = LoopExecution(op, sp, states, drafts, fake_mgr)  # type: ignore[arg-type]
+        step.ordered_spans = sp
+        tok = loop_execution.set(step)
+        try:
+            model(ids, pos)
+        finally:
+            loop_execution.reset(tok)
+    assert len(calls) == 1 and calls[0] is not None and not calls[0].any()
+
+
+@torch.inference_mode()
+def test_split_prefill_coda_slices_and_retains_remainder():
+    model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
+    ids = torch.tensor([2, 4, 6, 8], dtype=torch.long)
+    pos = torch.tensor([0, 1, 2, 3], dtype=torch.long)
+    expected = model.model.forward(ids, pos)
+
+    states: dict[str, dict[int, object]] = {}
+    drafts: dict[str, dict[int, object]] = {}
+
+    def _run(op: LoopOp, spans: tuple[LoopSpan, ...], cur_ids: torch.Tensor, cur_pos: torch.Tensor):
+        step = LoopExecution(op, spans, states, drafts)
+        step.ordered_spans = spans
+        tok = loop_execution.set(step)
+        try:
+            return model(cur_ids, cur_pos)
+        finally:
+            loop_execution.reset(tok)
+
+    _run(LoopOp.PRELUDE, (LoopSpan("p", 0, 4, 0, prefill=True),), ids, pos)
+    for d in range(3):
+        _run(LoopOp.CORE, (LoopSpan("p", 0, 4, d, prefill=True, last_core=d == 2),), ids, pos)
+
+    out1 = _run(
+        LoopOp.CODA,
+        (LoopSpan("p", 0, 3, 2, prefill=True, coda_remainder=1),),
+        ids[:3],
+        pos[:3],
+    )
+    assert 3 in states["p"]
+    out2 = _run(LoopOp.CODA, (LoopSpan("p", 3, 1, 2, prefill=True),), ids[3:], pos[3:])
+    assert states == {}
+    torch.testing.assert_close(torch.cat([out1, out2], dim=0), expected, atol=1e-6, rtol=1e-6)
+
+
+def test_prepare_cached_attn_metadata_reuses_and_invalidates():
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker.loop_execution import prepare_cached_attn_metadata
+
+    input_batch = SimpleNamespace()
+    block_tables = (torch.zeros(1, dtype=torch.int32),)
+    slot_mappings = torch.zeros(1, dtype=torch.int64)
+    prepared = PreparedBatch(
+        row_keys=(),
+        descriptor=SimpleNamespace(cg_mode=CUDAGraphMode.FULL),  # type: ignore[arg-type]
+        input_batch=input_batch,  # type: ignore[arg-type]
+        attn_inputs=(block_tables, slot_mappings),
+    )
+    step = LoopExecution(LoopOp.CORE, (), {}, {})
+    step.prepared_batch = prepared
+    step.cudagraph_mode_override = CUDAGraphMode.FULL
+
+    builds: list[CUDAGraphMode] = []
+
+    def _build(mode: CUDAGraphMode) -> dict[str, Any]:
+        builds.append(mode)
+        return {"mode": mode, "n": len(builds)}
+
+    first = prepare_cached_attn_metadata(
+        step,
+        input_batch,  # type: ignore[arg-type]
+        CUDAGraphMode.NONE,
+        block_tables,
+        slot_mappings,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+        build=_build,
+    )
+    second = prepare_cached_attn_metadata(
+        step,
+        input_batch,  # type: ignore[arg-type]
+        CUDAGraphMode.NONE,
+        block_tables,
+        slot_mappings,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+        build=_build,
+    )
+    assert first is second
+    assert builds == [CUDAGraphMode.FULL]
+
+    # Changing slot_mappings invalidates both attn_metadata and graph_cache.
+    prepared.graph_cache = object()  # type: ignore[assignment]
+    third = prepare_cached_attn_metadata(
+        step,
+        input_batch,  # type: ignore[arg-type]
+        CUDAGraphMode.NONE,
+        block_tables,
+        torch.zeros(1, dtype=torch.int64),
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+        build=_build,
+    )
+    assert third is not first
+    assert prepared.attn_metadata is None
+    assert prepared.graph_cache is None
+    assert builds == [CUDAGraphMode.FULL, CUDAGraphMode.FULL]
 
 
 def test_runtime_guards_reject_unsupported_configs(monkeypatch):
@@ -816,8 +1151,7 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
             ),
             "lora_config": None,
             "speculative_config": None,
-            "cache_config": SimpleNamespace(use_replayssm=False),
-            "use_replayssm_trackers": False,
+            "cache_config": SimpleNamespace(use_replayssm=False, enable_prefix_caching=False),
         }
         base.update(overrides)
         return SimpleNamespace(**base)
@@ -854,7 +1188,13 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
     with pytest.raises(ValueError, match="speculative decoding"):
         _validate_runtime_config(_cfg(speculative_config=object()))
     with pytest.raises(ValueError, match="ReplaySSM"):
-        _validate_runtime_config(_cfg(cache_config=SimpleNamespace(use_replayssm=True)))
+        _validate_runtime_config(
+            _cfg(cache_config=SimpleNamespace(use_replayssm=True, enable_prefix_caching=False))
+        )
+    with pytest.raises(ValueError, match="prefix caching"):
+        _validate_runtime_config(
+            _cfg(cache_config=SimpleNamespace(use_replayssm=False, enable_prefix_caching=True))
+        )
     with pytest.raises(ValueError, match="ubatching"):
         _validate_runtime_config(
             _cfg(
@@ -867,12 +1207,25 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
         )
 
 
-def test_unified_coda_coalesces_mixed_depth_decode_without_prefill_pipeline(
+def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
     scheduler_config_factory,
+    scheduler_factory,
 ):
     from tests.plugin._scheduler_helpers import complete, request
     from vllm_rlt.core.scheduler import LoopScheduler
 
+    # 1. Inkling with shared_kv=True (_mixed_prefill_core=False) obeys unified_coda.
+    inkling_on = scheduler_factory(shared_kv=True, runtime_overrides={"unified_coda": True})
+    assert not inkling_on._mixed_prefill_core
+    assert inkling_on._unified_coda
+    inkling_off = scheduler_factory(shared_kv=True, runtime_overrides={"unified_coda": False})
+    assert not inkling_off._unified_coda
+
+    # 2. Models without CODA (Ouro) keep _unified_coda disabled.
+    ouro = scheduler_factory(ouro=True)
+    assert not ouro._unified_coda
+
+    # 3. Looped Qwen obeys the same LoopRuntimeConfig.unified_coda switch without prefill pipeline.
     text_cfg = SimpleNamespace(
         model_type="qwen3_5_text",
         num_hidden_layers=64,
@@ -893,6 +1246,18 @@ def test_unified_coda_coalesces_mixed_depth_decode_without_prefill_pipeline(
     scheduler = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
     assert not scheduler._mixed_prefill_core
     assert scheduler._unified_coda
+
+    from unittest.mock import patch
+
+    from vllm_rlt.config import LoopRuntimeConfig
+
+    with patch.object(
+        LoopRuntimeConfig,
+        "from_additional_config",
+        return_value=LoopRuntimeConfig(unified_coda=False),
+    ):
+        qwen_off = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
+    assert not qwen_off._unified_coda
 
     for name, loops in (("r1", 1), ("r2", 2), ("r3", 3)):
         scheduler.add_request(request(name, prompt=[1, 2, 3, 4], loops=loops, max_tokens=3))
@@ -918,7 +1283,7 @@ def test_unified_coda_coalesces_mixed_depth_decode_without_prefill_pipeline(
     ]
 
 
-def test_looped_qwen_rejects_prefix_caching_and_invalid_request_options(scheduler_config_factory):
+def test_looped_qwen_rejects_invalid_request_options(scheduler_config_factory):
     from tests.plugin._scheduler_helpers import request
     from vllm_rlt.core.scheduler import LoopScheduler
 
@@ -927,20 +1292,13 @@ def test_looped_qwen_rejects_prefix_caching_and_invalid_request_options(schedule
         num_hidden_layers=64,
         looped_qwen={"num_passes": 3},
     )
-    config, kv_config = scheduler_config_factory(text_config=text_cfg, prefix=True)
-    config.model_config.architectures = [LOOPED_QWEN_ARCH]
-    config.model_config.hf_config = SimpleNamespace(
+    config_ok, kv_ok = scheduler_config_factory(text_config=text_cfg, prefix=False)
+    config_ok.model_config.architectures = [LOOPED_QWEN_ARCH]
+    config_ok.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",
         looped_qwen={"num_passes": 3},
     )
-    with pytest.raises(ValueError, match="prefix caching"):
-        LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
-
-    # With prefix caching off, validate request-level loop bounds and exit_threshold rejection.
-    config_ok, kv_ok = scheduler_config_factory(text_config=text_cfg, prefix=False)
-    config_ok.model_config.architectures = [LOOPED_QWEN_ARCH]
-    config_ok.model_config.hf_config = config.model_config.hf_config
     scheduler = LoopScheduler(config_ok, kv_ok, None, 4, None)  # type: ignore[arg-type]
     scheduler.add_request(request("bad-loops", prompt=[1, 2], loops=4, max_tokens=2))
     scheduler.add_request(request("bad-exit", prompt=[1, 2], threshold=0.5, max_tokens=2))

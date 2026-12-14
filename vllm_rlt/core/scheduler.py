@@ -125,9 +125,7 @@ class LoopScheduler(SchedulerInterface):
         )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
-        self._unified_coda = options.unified_coda and (
-            self._mixed_prefill_core or self.layout.unified_coda
-        )
+        self._unified_coda = options.unified_coda and self.layout.has_coda
         if self.decode_pipeline and (
             not self.self_speculation
             or self.speculative_tokens > 1
@@ -139,14 +137,6 @@ class LoopScheduler(SchedulerInterface):
             )
         if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
             raise ValueError("This model does not support RLT self-speculation.")
-        if (
-            getattr(vllm_config.cache_config, "enable_prefix_caching", False)
-            and not self.layout.supports_prefix_caching
-        ):
-            raise ValueError(
-                "This model does not yet support prefix caching in vLLM-RLT; "
-                "pass --no-enable-prefix-caching."
-            )
         if self.speculative_tokens > 1 and (
             vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1

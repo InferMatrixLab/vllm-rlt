@@ -9,7 +9,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
 from vllm_rlt.worker.cuda_graph import LoopGraphCapture
-from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -33,10 +33,6 @@ class LoopQwen3_5ModelState(MambaHybridModelState):
         encoder_cache: EncoderCache | None,
         device: torch.device,
     ) -> None:
-        if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
-            vllm_config, "use_replayssm_trackers", False
-        ):
-            raise ValueError("LoopedQwen3_5ForCausalLM does not yet support ReplaySSM in vLLM-RLT.")
         super().__init__(vllm_config, model, encoder_cache, device)
         # LoopQwen3_5ForCausalLM is text-only; 1D positions hit MRotaryEmbedding's
         # fast text RoPE path and match LoopCudaGraphManager's persistent buffer view.
@@ -70,38 +66,24 @@ class LoopQwen3_5ModelState(MambaHybridModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        step = loop_execution.get()
-        prepared = step.prepared_batch if step is not None else None
-        if step is not None and step.cudagraph_mode_override is not None:
-            cudagraph_mode = step.cudagraph_mode_override
-        eligible = (
-            prepared is not None
-            and prepared.input_batch is input_batch
-            and prepared.descriptor.cg_mode is cudagraph_mode
-            and prepared.attn_inputs is not None
-            and prepared.attn_inputs[0] is block_tables
-            and prepared.attn_inputs[1] is slot_mappings
-            and not for_capture
-            and not ubatch_idx
-            and model_specific_attn_metadata is None
-        )
-        if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
-            return prepared.attn_metadata  # type: ignore[union-attr]
-        if prepared is not None:
-            prepared.attn_metadata = None
-            prepared.graph_cache = None
-
-        metadata = super().prepare_attn(
+        return prepare_cached_attn_metadata(
+            loop_execution.get(),
             input_batch,
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            attn_groups,
-            kv_cache_config,
-            for_capture,
-            ubatch_idx,
-            model_specific_attn_metadata,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            build=lambda mode: super(LoopQwen3_5ModelState, self).prepare_attn(
+                input_batch,
+                mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture,
+                ubatch_idx,
+                model_specific_attn_metadata,
+            ),
         )
-        if eligible:
-            prepared.attn_metadata = metadata  # type: ignore[union-attr]
-        return metadata

@@ -173,21 +173,27 @@ VLLM_PLUGINS=rlt vllm-rlt serve /path/to/Qwen3.8-27B \
   --hf-overrides '{"architectures":["LoopedQwen3_5ForCausalLM"],"looped_qwen":{"ckpt_path":"/path/to/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors","num_passes":3}}'
 ```
 
-Set `VLLM_PLUGINS=rlt` if `vllm_looped_qwen38` is also installed in the same
-environment (both register `LoopedQwen3_5ForCausalLM`). Send
+Configure `looped_qwen.ckpt_path` (and optional fields such as `num_passes`,
+`loop_cd_omega`, or `t_max`) via `--hf-overrides` or the model's `config.json`
+(`--hf-overrides` merges per field so omitted `config.json` fields are
+preserved). Set `VLLM_PLUGINS=rlt` if `vllm_looped_qwen38` is also installed in
+the same environment (both register `LoopedQwen3_5ForCausalLM`). Send
 `vllm_xargs.rlt_target_loops` (`1..T`) to control per-request decode depth
 after the first output token; prefill and the first token always run at full
 configured depth, and reduced-depth decode reuses the server's `num_passes`-folded
-`rem_idx` gates and Coda LoRAs while gating `LoopCD-Hidden` per token. The
-adapter enables `unified_coda=True` so mixed-depth decode cohorts share a single
-batched `CODA` forward and supports `FULL_DECODE_ONLY` per-op CUDA Graphs.
-Single-GPU (`TP=1`) only; `--no-enable-prefix-caching` is required (`LoopScheduler`
-rejects prefix caching for this hybrid model), and RLT self-speculation,
-ReplaySSM, runtime LoRA, Eagle3, live multi-pass weight reload, and packed Core
-are not supported. Live A100 `FULL_DECODE_ONLY` GPU smoke parity (`128/128`
-serial + `64/64` post-turnover exact match) is verified on pinned
-`vllm==0.35.0rc0`; the archived 3-wave serving benchmark table used vLLM dev
-(`0.35.0rc1.dev316`).
+`rem_idx` gates and Coda LoRAs while gating `LoopCD-Hidden` per token.
+Mixed-depth CODA batching is enabled whenever `LoopRuntimeConfig.unified_coda`
+is `True` (default) on models with a CODA stage, allowing mixed-depth decode
+cohorts to share a single batched `CODA` forward, and the model supports
+`FULL_DECODE_ONLY` per-op CUDA Graphs. Single-GPU (`TP=1`) only;
+`--no-enable-prefix-caching` is required (`_validate_runtime_config()` rejects
+prefix caching because `MambaManager.cache_blocks_on_free()` can still publish
+shallow-decode GDN blocks that contaminate a second full-depth continuation),
+and RLT self-speculation, ReplaySSM, runtime LoRA, Eagle3, live multi-pass
+weight reload, and packed Core are not supported. Live A100 `FULL_DECODE_ONLY`
+GPU smoke parity (`128/128` serial + `64/64` post-turnover exact match) is
+verified on pinned `vllm==0.35.0rc0`; the archived 3-wave serving benchmark
+table used vLLM dev (`0.35.0rc1.dev316`).
 [Full A100 qualification recipe](recipes/looped-qwen38-27b.md) ·
 [Compatibility](compatibility.md#feature-gates)
 
