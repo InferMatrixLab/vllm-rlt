@@ -208,6 +208,16 @@ def test_sliced_lora_linear_fused_matches_reference_and_state_dict_reload():
     assert fast._fused_b_t.data_ptr() == b_ptr
     torch.testing.assert_close(fast(x), other(x), atol=0.0, rtol=0.0)
 
+    # Reject malformed 1-row lora_b width (prevents silent broadcasting across a wider slice).
+    with pytest.raises(ValueError, match="does not match slice range"):
+        SlicedLoRALinear(base, [(0, 8, a0, torch.randn(4, 1, dtype=torch.bfloat16))])
+
+    # Fused forward rejects mismatched output dimension cleanly (not AttributeError on a_t_0).
+    wrong_base = nn.Linear(16, 20, bias=False, dtype=torch.bfloat16)
+    fast.base = wrong_base
+    with pytest.raises(ValueError, match="output dim 20 != fused LoRA dim 24"):
+        fast(x)
+
 
 def test_fold_lora_pair_validation_and_loopcd():
     tensors = {
@@ -478,11 +488,11 @@ class _DummyDecoderLayer(nn.Module):
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Mimic Gemma fused-add RMSNorm: accumulate in FP32 when residual is carried.
+        # Mimic in-place fused-add RMSNorm (aliasing residual) to guard copy order.
         if residual is None:
-            residual = hidden_states
+            residual = hidden_states.clone()
         else:
-            residual = (hidden_states.float() + residual.float()).to(hidden_states.dtype)
+            residual.copy_((hidden_states.float() + residual.float()).to(hidden_states.dtype))
         pos_bias = (positions[-1] if positions.ndim == 2 else positions).to(hidden_states.dtype)
         delta = self.proj(residual) + pos_bias.unsqueeze(-1) * 1e-3
         return delta, residual
@@ -799,6 +809,7 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
         base: dict[str, Any] = {
             "model_config": _make_model_config(),
             "parallel_config": SimpleNamespace(
+                data_parallel_size=1,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
                 use_ubatching=False,
@@ -813,6 +824,29 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
 
     _validate_runtime_config(_cfg())
 
+    # LoopQwen3_5Model opts out of inherited @support_torch_compile to avoid stale LoopCD caches.
+    from vllm.compilation.decorators import IGNORE_COMPILE_KEY
+
+    assert getattr(LoopQwen3_5Model, IGNORE_COMPILE_KEY, False) is True
+
+    # Multi-pass weight reload is refused cleanly via WeightReloadValidator before tensor mutation.
+    t3_model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
+    with pytest.raises(NotImplementedError, match="live weight reloading"):
+        t3_model.validate_weight_reload()
+    t1_model = _build_synthetic_loop_qwen(hidden=16, num_passes=1)
+    t1_model.validate_weight_reload()
+
+    with pytest.raises(ValueError, match="data_parallel_size == 1"):
+        _validate_runtime_config(
+            _cfg(
+                parallel_config=SimpleNamespace(
+                    data_parallel_size=2,
+                    prefill_context_parallel_size=1,
+                    decode_context_parallel_size=1,
+                    use_ubatching=False,
+                )
+            )
+        )
     with pytest.raises(ValueError, match="qwen3_5_text"):
         _validate_runtime_config(_cfg(model_config=_make_model_config(model_type="qwen3_5_moe")))
     with pytest.raises(ValueError, match="runtime LoRA"):

@@ -4,7 +4,7 @@
 
 vLLM-RLT executes `LoopedQwen3_5ForCausalLM` at `PRELUDE`, `CORE`, and `CODA` operation boundaries, shares frozen pass-0 trunk weights by reference across extra passes (zero extra steady-state base-weight VRAM after construction), preserves distinct per-pass `Attention` KV caches (`24`) and `QwenGatedDeltaNetAttention` recurrent states (`72`), captures `FULL_DECODE_ONLY` per-op CUDA Graphs (`num_passes + 2` graphs per decode batch size; `5` at default `T=3`), and supports request-level dynamic loop budgets (`vllm_xargs.rlt_target_loops`).
 
-This recipe covers single-GPU BF16 text serving and partial RFC #236 same-card qualification on NVIDIA A100 80GB PCIe against vLLM dev (`0.35.0rc1.dev316+g43dbbf4cd`) and `vllm-rlt-plugin2` (CPU CI and package metadata target pinned `vllm==0.35.0rc0`).
+This recipe covers single-GPU BF16 text serving on NVIDIA A100 80GB PCIe: live `FULL_DECODE_ONLY` CUDA Graph parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0`, plus partial RFC #236 3-wave serving qualification against vLLM dev (`0.35.0rc1.dev316+g43dbbf4cd`).
 
 ## Model Overview
 
@@ -106,12 +106,15 @@ All three groups run on the **same physical GPU** (`GPU 0`, NVIDIA A100 80GB PCI
 
 ### Correctness Verification
 
-- **Serial greedy parity (`FULL_DECODE_ONLY` CUDA Graph, 2 × 64 tokens, A vs B)**: **128/128 exact token match** (`64/64` + `64/64`). Both arms load the same `LoopedQwen3_5ForCausalLM` adapter (Native A runs `forward()` through stock vLLM scheduling; RLT B runs loop-op execution through `LoopAsyncScheduler`), isolating loop-scheduler and per-op graph parity.
+- **Live GPU `FULL_DECODE_ONLY` smoke on pinned `vllm==0.35.0rc0` (A100 80GB PCIe, `T=3`, `20` per-op FULL graphs captured for `[1,2,4,8]`, `50.46 GiB` loaded weights)**:
+  - **Serial greedy parity (`2 × 64` tokens, A vs B)**: **128/128 exact token match** (`64/64` + `64/64`).
+  - **Mixed-depth `(T=1, T=2, T=3)` concurrent batch (`unified_coda=True`, padded to batch size `4` FULL graph)**: all 3 requests completed `64` tokens with exact first-token parity (`2/2` checked), followed by **64/64 exact post-turnover parity** on prompt 0.
+- **Dev-build (`0.35.0rc1.dev316`) serial greedy parity (`FULL_DECODE_ONLY`, 2 × 64 tokens, A vs B)**: **128/128 exact token match** (`64/64` + `64/64`). Both arms load the same `LoopedQwen3_5ForCausalLM` adapter (Native A runs `forward()` through stock vLLM scheduling; RLT B runs loop-op execution through `LoopAsyncScheduler`), isolating loop-scheduler and per-op graph parity.
 - **Prefix caching**: Hybrid Mamba/GDN prefix caching is **not yet qualified** under `LoopScheduler` (CoW copies, step hooks, and shallow-decode release bounds are not wired for hybrid states); `LoopScheduler` explicitly rejects `enable_prefix_caching=True` for this model so `--no-enable-prefix-caching` is enforced.
 
 ## Performance (A100 80GB PCIe, Partial RFC #236 Qualification, 3-Wave Medians)
 
-Covered **9 of 14 required RFC #236 workloads** across W1–W7 (all 8 cases from the Inkling reference recipe plus `W3-C4-N8`), replaying a frozen ShareGPT-derived token-ID corpus (SHA-256 `7d6c46270bca8b91cb3130862e4a61db5aa772f60cedd55aa2ffc191c67e5acb`). Group A medians were collected on `2026-12-05` on GPU 0; Groups B and C were re-run on `2026-12-13` on the same physical GPU 0 and vLLM dev build (`0.35.0rc1.dev316+g43dbbf4cd`) with `LoopLayout.unified_coda=True` (rebased onto `vllm-rlt-plugin2@7085121`; `128/128` serial greedy parity against Group A verified on the saved outputs).
+Covered **9 of 14 required RFC #236 workloads** across W1–W7 (all 8 cases from the Inkling reference recipe plus `W3-C4-N8`), replaying a frozen ShareGPT-derived token-ID corpus (SHA-256 `7d6c46270bca8b91cb3130862e4a61db5aa772f60cedd55aa2ffc191c67e5acb`). Group A medians were collected on `2026-12-05` on GPU 0; Groups B and C were re-run on `2026-12-13` on the same physical GPU 0 and vLLM dev build (`0.35.0rc1.dev316+g43dbbf4cd`) with `LoopLayout.unified_coda=True` (rebased onto `vllm-rlt-plugin2@7085121`; `128/128` serial greedy parity against Group A verified on the saved outputs). Note: those archived timed waves (`0a0a785` harness) timestamped nonempty text chunks on timed waves; the current `benchmarks/qual_looped_qwen38_27b.py` passes `return_token_ids=True` on every wave and enforces streamed token-ID count parity against `usage`.
 
 ### Throughput and RFC #236 95% Gate Summary
 

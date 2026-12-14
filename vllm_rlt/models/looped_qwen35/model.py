@@ -11,12 +11,14 @@ from typing import Any, cast
 import safetensors.torch as st_torch
 import torch
 from torch import nn
+from vllm.compilation.decorators import ignore_torch_compile
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+from vllm.model_executor.model_loader.reload.types import WeightReloadValidator
 from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5DecoderLayer,
     Qwen3_5ForCausalLMBase,
@@ -314,6 +316,8 @@ def _validate_runtime_config(vllm_config: VllmConfig) -> None:
     if get_pp_group().world_size != 1:
         raise ValueError("LoopQwen3_5Model currently requires pipeline_parallel_size == 1")
     parallel_cfg = getattr(vllm_config, "parallel_config", None)
+    if getattr(parallel_cfg, "data_parallel_size", 1) != 1:
+        raise ValueError("LoopQwen3_5Model currently requires data_parallel_size == 1")
     if getattr(parallel_cfg, "prefill_context_parallel_size", 1) != 1:
         raise ValueError("LoopQwen3_5Model requires prefill_context_parallel_size == 1")
     if getattr(parallel_cfg, "decode_context_parallel_size", 1) != 1:
@@ -331,6 +335,7 @@ def _validate_runtime_config(vllm_config: VllmConfig) -> None:
         raise ValueError("LoopQwen3_5Model does not yet support ReplaySSM in vLLM-RLT")
 
 
+@ignore_torch_compile
 class LoopQwen3_5Model(Qwen3_5Model):
     """Frozen Qwen3.8-27B trunk wrapped with v3.1 per-pass recurrent workspace adapters."""
 
@@ -598,7 +603,7 @@ class LoopQwen3_5Model(Qwen3_5Model):
     forward_full = forward
 
 
-class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
+class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase, WeightReloadValidator):
     """Text-only Looped Qwen3.8-27B (v3.1) integrated with the vLLM-RLT loop scheduler."""
 
     rlt_loop_ops = True
@@ -646,8 +651,18 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
         self._cd_true_buf: torch.Tensor | None = None
         self._cd_false_buf: torch.Tensor | None = None
 
+    def validate_weight_reload(self) -> None:
+        if self.model.loop_cfg.num_passes > 1:
+            raise NotImplementedError(
+                "LoopedQwen3_5ForCausalLM does not support live weight reloading when "
+                "num_passes > 1 because extra passes share base trunk weights and wrap "
+                "projections in pre-folded SlicedLoRALinear modules."
+            )
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        self.model.unwrap_loop_adapters()
+        if self.model._loop_adapters_loaded:
+            self.validate_weight_reload()
+            self.model.unwrap_loop_adapters()
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
         propagate_loop_pass_kv_scales(
@@ -748,9 +763,9 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase):
         if depth == 0 and self._preserve_residual():
             r_in = stack[1] if self.model.loop_cfg.core_start > 0 else None
             h_core, r_core = self.model._run_core0_layers(positions, stack[0], r_in)
-            stack[1].copy_(h_core)
             if r_core is not None:
                 stack[2].copy_(r_core)
+            stack[1].copy_(h_core)
             return stack[1]
         if depth == 0:
             m0 = self.model.forward_core_pass(positions, 0, stack[0])

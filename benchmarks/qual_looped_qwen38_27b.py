@@ -233,8 +233,8 @@ async def send_one_completion(
     t_submit = time.perf_counter()
     t_first: float | None = None
     t_last: float | None = None
-    chunk_times: list[float] = []
     usage_completion_tokens: int | None = None
+    streamed_token_count = 0
     token_ids: list[int] = []
     finish_reason: str | None = None
     saw_done = False
@@ -275,13 +275,14 @@ async def send_one_completion(
                         if t_first is None:
                             t_first = now
                         t_last = now
-                        chunk_times.append(now)
-                        if capture_tokens and tids:
-                            token_ids.extend(int(t) for t in tids)
+                        if tids:
+                            streamed_token_count += len(tids)
+                            if capture_tokens:
+                                token_ids.extend(int(t) for t in tids)
 
-    if not saw_done or finish_reason is None or usage_completion_tokens is None:
+    if not saw_done or finish_reason not in ("stop", "length") or usage_completion_tokens is None:
         raise RuntimeError(
-            "Incomplete streaming completion: "
+            "Invalid or incomplete streaming completion: "
             f"saw_done={saw_done}, finish_reason={finish_reason!r}, "
             f"usage_completion_tokens={usage_completion_tokens!r}"
         )
@@ -290,6 +291,12 @@ async def send_one_completion(
             f"Completion produced no output tokens (usage={usage_completion_tokens})"
         )
     out_tokens = usage_completion_tokens
+    if streamed_token_count != out_tokens:
+        raise RuntimeError(
+            f"Streamed token_ids count ({streamed_token_count}) != usage tokens ({out_tokens})"
+        )
+    if ignore_eos and out_tokens != max_tokens:
+        raise RuntimeError(f"ignore_eos=True expected {max_tokens} output tokens, got {out_tokens}")
     if capture_tokens and len(token_ids) != out_tokens:
         raise RuntimeError(
             f"Captured token_ids count ({len(token_ids)}) != usage tokens ({out_tokens})"
@@ -540,7 +547,10 @@ def main() -> None:
         if args.cases == "all"
         else [CASE_BY_ID[c.strip()] for c in args.cases.split(",") if c.strip()]
     )
-    # Fail fast if any requested case lacks prompts in the selected corpus.
+    # Fail fast if parity prompts or any requested case lack rows in the selected corpus.
+    parity_prompts = corpus.get("fixed_128_64")
+    if not isinstance(parity_prompts, list) or len(parity_prompts) < 2:
+        raise ValueError("Corpus must provide at least 2 prompts under 'fixed_128_64' for parity")
     for case in cases:
         load_case_prompts(corpus, case)
 

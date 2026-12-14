@@ -12,7 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
-| Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 partial qualification scope (vLLM dev; CPU CI on pinned `0.35.0rc0`) | Three by default (`1..T`, `T <= 8`) |
+| Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 
 ## Adaptive Computation
 
@@ -183,10 +183,11 @@ adapter enables `unified_coda=True` so mixed-depth decode cohorts share a single
 batched `CODA` forward and supports `FULL_DECODE_ONLY` per-op CUDA Graphs.
 Single-GPU (`TP=1`) only; `--no-enable-prefix-caching` is required (`LoopScheduler`
 rejects prefix caching for this hybrid model), and RLT self-speculation,
-ReplaySSM, runtime LoRA, Eagle3, and packed Core are not supported. Note that
-the published A100 serving benchmarks were collected on vLLM dev
-(`0.35.0rc1.dev316`), whereas package metadata and CPU CI target pinned
-`vllm==0.35.0rc0`.
+ReplaySSM, runtime LoRA, Eagle3, live multi-pass weight reload, and packed Core
+are not supported. Live A100 `FULL_DECODE_ONLY` GPU smoke parity (`128/128`
+serial + `64/64` post-turnover exact match) is verified on pinned
+`vllm==0.35.0rc0`; the archived 3-wave serving benchmark table used vLLM dev
+(`0.35.0rc1.dev316`).
 [Full A100 qualification recipe](recipes/looped-qwen38-27b.md) ·
 [Compatibility](compatibility.md#feature-gates)
 

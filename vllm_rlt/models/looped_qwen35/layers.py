@@ -269,10 +269,28 @@ class SlicedLoRALinear(nn.Module):
         rank_offsets: list[tuple[int, int]] = []
         parsed: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
 
+        expected_in_dim: int | None = None
         for start, end, a_t, b_eff_t in slices:
             s_i, e_i = int(start), int(end)
             if s_i < 0 or s_i >= e_i:
                 raise ValueError(f"Invalid slice range ({s_i}, {e_i})")
+            if a_t.ndim != 2 or b_eff_t.ndim != 2 or a_t.shape[1] != b_eff_t.shape[0]:
+                raise ValueError(
+                    f"Incompatible LoRA slice shapes a_t={tuple(a_t.shape)}, "
+                    f"b_eff_t={tuple(b_eff_t.shape)} for range ({s_i}, {e_i})"
+                )
+            slice_width = e_i - s_i
+            if int(b_eff_t.shape[1]) != slice_width:
+                raise ValueError(
+                    f"LoRA slice output width {int(b_eff_t.shape[1])} does not match "
+                    f"slice range ({s_i}, {e_i}) width {slice_width}"
+                )
+            if expected_in_dim is None:
+                expected_in_dim = int(a_t.shape[0])
+            elif int(a_t.shape[0]) != expected_in_dim:
+                raise ValueError(
+                    f"Inconsistent LoRA slice input width {int(a_t.shape[0])} != {expected_in_dim}"
+                )
             self._ranges.append((s_i, e_i))
             r_i = int(a_t.shape[1])
             rank_offsets.append((r_cursor, r_cursor + r_i))
@@ -337,10 +355,15 @@ class SlicedLoRALinear(nn.Module):
         if self._n_slices == 0 or self._total_rank == 0 or out.numel() == 0:
             return (out, bias) if is_tuple else out
 
-        if self._has_fused and out.shape[-1] == self._fused_b_t.shape[1]:
+        if self._has_fused:
+            if out.shape[-1] != self._fused_b_t.shape[1]:
+                raise ValueError(
+                    f"SlicedLoRALinear output dim {out.shape[-1]} != "
+                    f"fused LoRA dim {self._fused_b_t.shape[1]}"
+                )
             out = _lora_mm_addmm(out, x, self._fused_a_t, self._fused_b_t)
             return (out, bias) if is_tuple else out
-        if not self._has_fused and self._n_slices == 1 and self._ranges[0] == (0, out.shape[-1]):
+        if self._n_slices == 1 and self._ranges[0] == (0, out.shape[-1]):
             out = _lora_mm_addmm(out, x, getattr(self, "a_t_0"), getattr(self, "b_t_0"))
             return (out, bias) if is_tuple else out
 
