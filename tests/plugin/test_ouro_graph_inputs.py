@@ -88,6 +88,7 @@ def test_ouro_graph_miss_and_lora_use_eager_without_kv_capture_or_clone(monkeypa
     graphs = cuda_graph.LoopCudaGraphManager.__new__(cuda_graph.LoopCudaGraphManager)
     graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
     graphs.warming_up = False
+    graphs.warmed_up = False
     graphs.sizes = frozenset({1, 2} if case == "uncaptured-size" else {3})
     graphs.config = SimpleNamespace(lora_config=object() if case == "lora-enabled" else None)
 
@@ -366,17 +367,23 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
         block_tables=SimpleNamespace(slot_mappings=slot_buf, input_block_tables=(bt_buf,)),
         attn_groups=[[SimpleNamespace(metadata_builders=[builder])]],
     )
-    cuda_graph._configure_full_graph_builders(
-        runner, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4)), max_tokens=4
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    config = SimpleNamespace(
+        additional_config={"rlt_self_speculation": True, "rlt_speculative_tokens": 4},
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[1, 2, 4],
+            prefill_cudagraph_capture_token_sizes=[],
+            max_cudagraph_capture_size=10,
+            max_decode_cudagraph_capture_tokens=10,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=10),
+        model_config=SimpleNamespace(max_model_len=4096),
     )
-    graphs = SimpleNamespace(
-        mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-        decode_sizes=(2, 4),
-        full_decode_sizes=(2, 4),
-        full_verify_sizes=(),
-        warmed_up=True,
-        mode_for=lambda st: CUDAGraphMode.FULL if st.is_uniform_decode else CUDAGraphMode.PIECEWISE,
-    )
+    cuda_graph._configure_full_graph_builders(runner, config, max_tokens=10)
+    graphs = cuda_graph.LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    graphs.full_decode_sizes = graphs.decode_sizes
+    graphs.full_verify_sizes = graphs.verify_sizes
+    graphs.warmed_up = True
 
     def build_step(meta_common, *, capturing=False, decode=True, padded=None):
         if capturing:
@@ -386,7 +393,11 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
             finally:
                 cuda_graph._capturing_full_graph.reset(tok)
         st = LoopExecution(
-            LoopOp.CORE, (LoopSpan("r0", 31, 1, 0, prefill=not decode),), {}, {}, graphs
+            LoopOp.CORE,
+            (LoopSpan("r0", 31, meta_common.max_query_len, 0, prefill=not decode),),
+            {},
+            {},
+            graphs,
         )
         st.is_uniform_decode, st.num_tokens_after_padding = decode, padded
         ctx = loop_execution.set(st)
