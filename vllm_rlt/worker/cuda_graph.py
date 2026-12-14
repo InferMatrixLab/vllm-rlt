@@ -159,13 +159,30 @@ def _persistent_metadata_storage(runner, capture):
     } | capture.persistent_metadata_storage()
 
 
-def _supports_full_graph_metadata(metadata) -> bool:
-    # Native FlashInfer FIDecode holds a non-graph wrapper whose plan()
-    # replaces internal page-offset/page-length buffers outside top-level fields.
-    return all(
-        getattr(getattr(value, "decode", None), "wrapper", None) is None
-        for value in metadata.values()
-    )
+def _nested_block_tables(value):
+    for attr in ("decode", "prefill"):
+        sub = getattr(value, attr, None)
+        tables = getattr(sub, "block_tables", None)
+        if isinstance(tables, torch.Tensor):
+            yield attr, tables
+
+
+def _supports_full_graph_metadata(metadata, persistent_storage=None) -> bool:
+    # Native FlashInfer decode/prefill hold non-graph wrappers whose plan()
+    # replaces internal buffers, and FP8 TRTLLM prefill dequant allocates a
+    # context-dependent block_tables tensor outside persistent storage.
+    for value in metadata.values():
+        if (
+            getattr(getattr(value, "decode", None), "wrapper", None) is not None
+            or getattr(getattr(value, "prefill", None), "wrapper", None) is not None
+        ):
+            return False
+        if persistent_storage and any(
+            tables.untyped_storage().data_ptr() not in persistent_storage
+            for _, tables in _nested_block_tables(value)
+        ):
+            return False
+    return True
 
 
 def _configure_full_graph_builders(runner, config, max_tokens: int) -> None:
@@ -276,6 +293,7 @@ class _FullGraphMetadata:
         self.metadata = {}
         self.bindings = []
         self.aliases = []
+        self.persistent_storage = persistent_storage
         by_source = {}
         for layer, value in metadata.items():
             if id(value) not in by_source:
@@ -287,7 +305,14 @@ class _FullGraphMetadata:
                     else:
                         buffers[name] = tensor.clone()
                 by_source[id(value)] = layer, replace(value, **buffers) if buffers else value
-                self.bindings.append((layer, tuple(buffers.items()), tuple(borrowed.items())))
+                self.bindings.append(
+                    (
+                        layer,
+                        tuple(buffers.items()),
+                        tuple(borrowed.items()),
+                        tuple(_nested_block_tables(value)),
+                    )
+                )
             original_layer, self.metadata[layer] = by_source[id(value)]
             if layer != original_layer:
                 self.aliases.append((layer, original_layer))
@@ -298,7 +323,7 @@ class _FullGraphMetadata:
         if metadata is not self.source:
             self.source = metadata
             valid = (
-                _supports_full_graph_metadata(metadata)
+                _supports_full_graph_metadata(metadata, self.persistent_storage)
                 and all(
                     metadata.get(layer) is metadata.get(original)
                     for layer, original in self.aliases
@@ -309,12 +334,22 @@ class _FullGraphMetadata:
                         same_tensor_view(target, getattr(metadata[layer], name))
                         for name, target in borrowed
                     )
-                    for layer, _, borrowed in self.bindings
+                    and all(
+                        isinstance(
+                            live := getattr(
+                                getattr(metadata[layer], attr, None), "block_tables", None
+                            ),
+                            torch.Tensor,
+                        )
+                        and same_tensor_view(target, live)
+                        for attr, target in nested
+                    )
+                    for layer, _, borrowed, nested in self.bindings
                 )
             )
             self.staged = self.metadata if valid else None
             if valid:
-                for layer, fields, _ in self.bindings:
+                for layer, fields, _, _ in self.bindings:
                     value = metadata[layer]
                     for name, target in fields:
                         target.copy_(getattr(value, name))
@@ -736,6 +771,9 @@ class LoopCudaGraphManager:
                 self._capture_inputs = inputs
                 storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
+                if not _supports_full_graph_metadata(attn.attn_metadata, storage):
+                    self._capture_inputs = None
+                    return False
                 self._capture_metadata = _FullGraphMetadata(attn.attn_metadata, storage)
             else:
                 self._capture_metadata = capture.piecewise_metadata(
@@ -789,26 +827,26 @@ class LoopCudaGraphManager:
         return True
 
     def mode_for(self, step):
+        spans = step.ordered_spans or step.spans
         uniform_decode = step.is_uniform_decode
         if uniform_decode is None:
-            uniform_decode = all(
-                not span.prefill and span.token_count == 1 for span in step.ordered_spans
-            )
+            uniform_decode = all(not span.prefill and span.token_count == 1 for span in spans)
         if uniform_decode:
             mode = self.mode.decode_mode()
-            if (
-                mode is CUDAGraphMode.FULL
-                and getattr(self, "warmed_up", False)
-                and not self.full_decode_sizes
-                and not self.full_verify_sizes
-            ):
-                return CUDAGraphMode.NONE
+            if mode is CUDAGraphMode.FULL and getattr(self, "warmed_up", False):
+                query_len = spans[0].token_count if spans else 1
+                if query_len == 1 and not self.full_decode_sizes:
+                    return CUDAGraphMode.NONE
+                if query_len > 1 and (
+                    query_len != getattr(self, "verify_query_len", 0) or not self.full_verify_sizes
+                ):
+                    return CUDAGraphMode.NONE
             return mode
         mode = self.mode.mixed_mode()
         # Prefill attention plans use live host sequence lengths.
         return CUDAGraphMode.NONE if mode is CUDAGraphMode.FULL else mode
 
-    def _entry_key(self, mode, variant, tokens, inputs, padding, metadata, cache):
+    def _entry_key(self, mode, variant, tokens, inputs, padding, metadata, cache, query_len=1):
         layout = None
         if mode is CUDAGraphMode.FULL:
             layout = cache.full_layout_id if cache is not None else None
@@ -830,6 +868,7 @@ class LoopCudaGraphManager:
             mode,
             variant,
             tokens,
+            query_len if mode is CUDAGraphMode.FULL else None,
             tuple(map(_graph_input_layout, inputs)),
             layout,
             _tensor_layout(padding) if padding is not None else None,
@@ -879,6 +918,18 @@ class LoopCudaGraphManager:
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return function(*inputs), False
+        spans = step.ordered_spans or step.spans
+        query_len = spans[0].token_count if spans else 1
+        if mode is CUDAGraphMode.FULL and getattr(self, "warmed_up", False):
+            if query_len == 1:
+                if tokens not in self.full_decode_sizes:
+                    return function(*inputs), False
+            elif (
+                query_len != self.verify_query_len
+                or tokens % query_len != 0
+                or tokens // query_len not in self.full_verify_sizes
+            ):
+                return function(*inputs), False
 
         padding = context.is_padding
         cache = entry = None
@@ -887,11 +938,13 @@ class LoopCudaGraphManager:
             cache = prepared.graph_cache
             if cache is None or cache.source is not metadata:
                 cache = prepared.graph_cache = _PreparedGraphCache(metadata)
-            variant_key = mode, variant, tokens
+            variant_key = mode, variant, tokens, query_len
             entry = cache.match(variant_key, inputs, padding)
         cache_miss = entry is None
         if cache_miss:
-            key = self._entry_key(mode, variant, tokens, inputs, padding, metadata, cache)
+            key = self._entry_key(
+                mode, variant, tokens, inputs, padding, metadata, cache, query_len
+            )
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:

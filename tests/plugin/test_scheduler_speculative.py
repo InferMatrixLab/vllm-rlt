@@ -175,10 +175,13 @@ def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     assert span.block_start is None
 
 
+@pytest.mark.parametrize("stop_token_ids", [None, [7]], ids=["full-commit", "early-stop"])
 def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(
     scheduler_factory,
     caplog,
+    stop_token_ids,
 ):
+    from vllm_rlt.core import scheduler as scheduler_mod
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
     scheduler = scheduler_factory(
@@ -187,7 +190,7 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(
         speculate=True,
         additional_config={"rlt_speculative_tokens": 2, "rlt_trace_steps": True},
     )
-    decoder = request("a", max_tokens=8)
+    decoder = request("a", max_tokens=8, stop_token_ids=stop_token_ids)
     scheduler.add_request(decoder)
     prefill = [scheduler.schedule() for _ in range(4)]
     assert prefill[-1].spans[0].sample
@@ -204,14 +207,15 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(
     for plan in pending:
         assert not complete(scheduler, plan)
     caplog.clear()
-    with caplog.at_level("INFO", logger="vllm_rlt.core.scheduler"):
+    with caplog.at_level("INFO", logger=scheduler_mod.logger.name):
         scheduler.update_from_output(
             verify,
             LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[7, 8, 43]]),
         )
+    expected_offsets = (1,) if stop_token_ids else (1, 2, 3)
     commits = [r.getMessage() for r in caplog.records if "rlt commit" in r.getMessage()]
     assert commits == [
-        f"rlt commit request=a position={start + offset} depth=4" for offset in (1, 2, 3)
+        f"rlt commit request=a position={start + offset} depth=4" for offset in expected_offsets
     ]
 
 
