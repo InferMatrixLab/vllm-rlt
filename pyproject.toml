@@ -62,6 +62,7 @@ files = [
     "vllm_rlt/models/arloop/config.py",
     "vllm_rlt/models/arloop/model.py",
     "vllm_rlt/models/arloop/model_state.py",
+    "vllm_rlt/models/arloop/npu_state.py",
     "vllm_rlt/models/inkling2/metadata.py",
     "vllm_rlt/models/inkling2/model_state.py",
     "vllm_rlt/models/inkling2/state.py",
