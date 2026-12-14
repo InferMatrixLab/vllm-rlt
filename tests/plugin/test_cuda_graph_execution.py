@@ -881,3 +881,108 @@ def test_prepared_graph_selects_each_captured_metadata_layout(monkeypatch):
     assert case.run() == "second graph"
     prepared.attn_metadata = case.ctx.attn_metadata = first
     assert case.run() == "graph"
+
+
+def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
+    pytest.importorskip("vllm")
+    from contextlib import contextmanager
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import cuda_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, LoopGraphCapture
+
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            prefill_cudagraph_capture_token_sizes=[8],
+            max_cudagraph_capture_size=16,
+            max_decode_cudagraph_capture_tokens=4,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=16),
+        model_config=SimpleNamespace(max_model_len=64),
+    )
+    graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    events = []
+    fake_device = torch.device("cpu")
+
+    @contextmanager
+    def fake_graph_capture(device, stream):
+        assert device == fake_device
+        assert stream is graphs.capture_stream
+        events.append("enter")
+        try:
+            yield
+        finally:
+            events.append("exit")
+
+    monkeypatch.setattr(cuda_graph, "model_parallel_is_initialized", lambda: True)
+    monkeypatch.setattr(cuda_graph, "graph_capture", fake_graph_capture)
+    monkeypatch.setattr(cuda_graph, "_configure_full_graph_builders", lambda *args: None)
+    monkeypatch.setattr(
+        graphs,
+        "_warm_shape",
+        lambda *args: events.append(("warm", args[4], args[5])) or True,
+    )
+    runner = SimpleNamespace(
+        device=fake_device,
+        model_state=SimpleNamespace(
+            create_loop_graph_capture=lambda *args, **kwargs: LoopGraphCapture()
+        ),
+    )
+    graphs.warmup(runner, LoopLayout(2, True, True, False))
+    assert events[0] == "enter"
+    assert events[-1] == "exit"
+    assert ("warm", 2, False) in events and ("warm", 8, True) in events
+
+
+def test_run_defers_graph_replay_until_after_warmup(monkeypatch):
+    case = _prepared_replay(monkeypatch, "FULL")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import cuda_graph
+
+    seen_modes = []
+    real_forward = case.entry.forward
+
+    def record_forward(*args):
+        seen_modes.append(case.ctx.cudagraph_runtime_mode)
+        return real_forward(*args)
+
+    monkeypatch.setattr(case.entry, "forward", record_forward)
+
+    # Cached hits while warming_up=True must not replay graphs before
+    # graph_capture() exits and registers CustomAllReduce IPC buffers.
+    case.graphs.warming_up = True
+    assert case.run() == "graph"
+    assert seen_modes == [CUDAGraphMode.NONE]
+
+    # Once warmup completes, hits replay normally in the captured graph mode.
+    case.graphs.warming_up = False
+    assert case.run() == "graph"
+    assert seen_modes == [CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+
+    # A brand-new capture when already on capture_stream runs warmup (NONE)
+    # and capture (FULL) once, without an extra immediate replay.
+    new_modes = []
+    case.graphs.warming_up = True
+    case.graphs.entries.clear()
+    case.step.prepared_batch = None
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: case.graphs.capture_stream)
+    monkeypatch.setattr(
+        cuda_graph,
+        "_GraphEntry",
+        lambda *args, **kwargs: SimpleNamespace(
+            inputs=case.entry.inputs,
+            padding=case.entry.padding,
+            borrowed_padding=case.entry.borrowed_padding,
+            metadata=case.entry.metadata,
+            batch_descriptor=case.entry.batch_descriptor,
+            matches_borrowed_inputs=lambda *a: True,
+            stage_inputs=lambda *a: None,
+            forward=lambda *a: new_modes.append(case.ctx.cudagraph_runtime_mode) or "captured",
+        ),
+    )
+    assert case.run(body=lambda *_: "captured") == "captured"
+    assert new_modes == [CUDAGraphMode.NONE, CUDAGraphMode.FULL]

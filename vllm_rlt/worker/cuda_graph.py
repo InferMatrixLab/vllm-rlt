@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 from collections.abc import Callable
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from functools import cache, cached_property
@@ -15,6 +16,7 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_max_tokens,
     decode_cudagraph_capture_shapes,
 )
+from vllm.distributed.parallel_state import graph_capture, model_parallel_is_initialized
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -424,6 +426,13 @@ class _PreparedGraphCache:
         self.hits[key] = entry, views, padding_view
 
 
+def _graph_capture_context(runner, stream):
+    device = getattr(runner, "device", None)
+    if device is None or not model_parallel_is_initialized():
+        return nullcontext()
+    return graph_capture(device, stream)
+
+
 class LoopCudaGraphManager:
     def __init__(self, config, mode):
         self.config = config
@@ -505,68 +514,72 @@ class LoopCudaGraphManager:
                     )
                 )
                 _configure_full_graph_builders(runner, self.config, max_full_tokens)
-            for tokens in reversed(self.decode_sizes):
-                before = len(self.entries)
-                if (
-                    self._warm_shape(runner, capture, layout, tokens, tokens, False, (depth,))
-                    is False
-                ):
-                    break
-                if full_decode:
-                    captured = len(self.entries) - before
-                    if captured == graphs_per_size:
-                        captured_decode_sizes.append(tokens)
-                    else:
-                        logger.warning(
-                            "RLT FULL batch %d captured %d/%d per-op graphs",
-                            tokens,
-                            captured,
-                            graphs_per_size,
-                        )
-            for tokens in reversed(self.prefill_sizes):
-                requests = cdiv(tokens, self.config.model_config.max_model_len)
-                self._warm_shape(runner, capture, layout, requests, tokens, True, (depth,))
-                captured = sum(
-                    key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens for key in self.entries
-                )
-                if captured >= graphs_per_size:
-                    captured_piecewise_sizes.append(tokens)
-                core_capture = capture.core_graph(tokens)
-                if core_capture is not None:
-                    entry = self._capture_core_graph(
-                        runner, tokens, core_capture.forward, *core_capture.workspaces
-                    )
-                    if core_capture.packed_replay is None:
-                        self.compact_core_graphs[tokens] = entry, core_capture.workspaces
-                    else:
-                        self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
-            verify_sizes = []
-            if self.verify_sizes and depth > 1:
-                verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
-                verify_steps = graphs_per_size + len(verify_targets) - 1
-                for size in self.verify_sizes:
-                    if capture.supports_verify(size, self.verify_query_len):
-                        count = len(self.entries)
-                        if (
-                            self._warm_shape(
-                                runner,
-                                capture,
-                                layout,
-                                size,
-                                size * self.verify_query_len,
-                                False,
-                                verify_targets,
+            with _graph_capture_context(runner, self.capture_stream):
+                for tokens in reversed(self.decode_sizes):
+                    before = len(self.entries)
+                    if (
+                        self._warm_shape(runner, capture, layout, tokens, tokens, False, (depth,))
+                        is False
+                    ):
+                        break
+                    if full_decode:
+                        captured = len(self.entries) - before
+                        if captured == graphs_per_size:
+                            captured_decode_sizes.append(tokens)
+                        else:
+                            logger.warning(
+                                "RLT FULL batch %d captured %d/%d per-op graphs",
+                                tokens,
+                                captured,
+                                graphs_per_size,
                             )
-                            is False
-                        ):
-                            break
-                        if len(self.entries) - count == verify_steps:
-                            verify_sizes.append(size)
-                logger.info(
-                    "RLT FULL verify query width=%d request sizes=%s",
-                    self.verify_query_len,
-                    verify_sizes,
-                )
+                for tokens in reversed(self.prefill_sizes):
+                    requests = cdiv(tokens, self.config.model_config.max_model_len)
+                    self._warm_shape(runner, capture, layout, requests, tokens, True, (depth,))
+                    captured = sum(
+                        key[0] is CUDAGraphMode.PIECEWISE and key[2] == tokens
+                        for key in self.entries
+                    )
+                    if captured >= graphs_per_size:
+                        captured_piecewise_sizes.append(tokens)
+                    core_capture = capture.core_graph(tokens)
+                    if core_capture is not None:
+                        entry = self._capture_core_graph(
+                            runner, tokens, core_capture.forward, *core_capture.workspaces
+                        )
+                        if core_capture.packed_replay is None:
+                            self.compact_core_graphs[tokens] = entry, core_capture.workspaces
+                        else:
+                            self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
+                verify_sizes = []
+                if self.verify_sizes and depth > 1:
+                    verify_targets = (
+                        (depth, *range(2, depth)) if layout.variable_depth else (depth,)
+                    )
+                    verify_steps = graphs_per_size + len(verify_targets) - 1
+                    for size in self.verify_sizes:
+                        if capture.supports_verify(size, self.verify_query_len):
+                            count = len(self.entries)
+                            if (
+                                self._warm_shape(
+                                    runner,
+                                    capture,
+                                    layout,
+                                    size,
+                                    size * self.verify_query_len,
+                                    False,
+                                    verify_targets,
+                                )
+                                is False
+                            ):
+                                break
+                            if len(self.entries) - count == verify_steps:
+                                verify_sizes.append(size)
+                    logger.info(
+                        "RLT FULL verify query width=%d request sizes=%s",
+                        self.verify_query_len,
+                        verify_sizes,
+                    )
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
                 "FULL decode batches=%s with %d graphs per batch, "
@@ -649,10 +662,13 @@ class LoopCudaGraphManager:
             entry(*workspaces)
             get_forward_context().cudagraph_runtime_mode = mode
             current = torch.cuda.current_stream()
-            self.capture_stream.wait_stream(current)
-            with torch.cuda.stream(self.capture_stream):
+            if current != self.capture_stream:
+                self.capture_stream.wait_stream(current)
+                with torch.cuda.stream(self.capture_stream):
+                    entry(*workspaces)
+                current.wait_stream(self.capture_stream)
+            else:
                 entry(*workspaces)
-            current.wait_stream(self.capture_stream)
         return entry
 
     def replay_compact_core(self, tokens):
@@ -910,10 +926,13 @@ class LoopCudaGraphManager:
                 entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 current = torch.cuda.current_stream()
-                self.capture_stream.wait_stream(current)
-                with torch.cuda.stream(self.capture_stream):
-                    entry.forward(*entry.inputs)
-                current.wait_stream(self.capture_stream)
+                if current != self.capture_stream:
+                    self.capture_stream.wait_stream(current)
+                    with torch.cuda.stream(self.capture_stream):
+                        output = entry.forward(*entry.inputs)
+                    current.wait_stream(self.capture_stream)
+                else:
+                    output = entry.forward(*entry.inputs)
                 self.entries[key] = entry
                 span = step.ordered_spans[0]
                 logger.debug(
@@ -924,8 +943,11 @@ class LoopCudaGraphManager:
                     span.depth,
                     span.last_core,
                 )
-            context.cudagraph_runtime_mode = mode
-            output = entry.forward(*entry.inputs)
+            else:
+                # Never replay a freshly captured graph before graph_capture() exits
+                # and registers CustomAllReduce IPC graph buffers.
+                context.cudagraph_runtime_mode = CUDAGraphMode.NONE if self.warming_up else mode
+                output = entry.forward(*entry.inputs)
             if stack_output_blocks:
                 if prepared is not None and prepared.keep_model_state:
                     # A batch change unpacks live state before another replay
