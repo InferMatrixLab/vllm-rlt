@@ -1,0 +1,999 @@
+"""CPU contracts for Looped Qwen4Exp, using the pinned upstream model skeleton."""
+
+from __future__ import annotations
+
+import importlib.machinery
+import importlib.util
+import json
+import sys
+from dataclasses import replace
+from enum import IntEnum, auto
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import safetensors.torch as st_torch
+import torch
+from torch import nn
+
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.models.looped_qwen_layers import (
+    HCPreFoldedCrossPassMixer,
+    HCPreFoldedWorkspaceEntry,
+    SlicedLoRALinear,
+    _clamp_slot,
+    fold_lora_pair,
+    resolve_looped_qwen_config,
+    zero_loop_modules,
+)
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+
+def _make_qwen4_vllm_config(*, looped_qwen, **kwargs):
+    text = SimpleNamespace(model_type="qwen4_exp_text", looped_qwen=looped_qwen, **kwargs)
+    return SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text, hf_config=text))
+
+
+def test_loop_layout_from_model_config_qwen4(tmp_path: Path):
+    cfg = _make_qwen4_vllm_config(looped_qwen={"num_passes": 4}).model_config
+    assert LoopLayout.from_model_config(cfg) == LoopLayout(4, True, True, False)
+    assert LoopLayout.from_model_config(cfg).self_speculation is False
+
+    ckpt_file = tmp_path / "ckpt_best_alesha_v3.safetensors"
+    ckpt_file.write_bytes(b"")
+    (tmp_path / "ckpt_best_alesha_v3.json").write_text(
+        json.dumps({"loop_config": {"num_passes": 5}}), encoding="utf-8"
+    )
+    cfg_json = _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_file)}).model_config
+    assert LoopLayout.from_model_config(cfg_json) == LoopLayout(5, True, True, False)
+
+    cfg_default = _make_qwen4_vllm_config(looped_qwen={}).model_config
+    assert LoopLayout.from_model_config(cfg_default) == LoopLayout(3, True, True, False)
+
+    cfg_arch_override = _make_qwen4_vllm_config(
+        looped_qwen=None, architectures=["LoopedQwen4MoeForCausalLM"]
+    ).model_config
+    assert LoopLayout.from_model_config(cfg_arch_override) == LoopLayout(3, True, True, False)
+
+    cfg_plain = _make_qwen4_vllm_config(
+        looped_qwen=None, architectures=["Qwen4ExpForCausalLM"]
+    ).model_config
+    with pytest.raises(ValueError, match="qwen4_exp_text"):
+        LoopLayout.from_model_config(cfg_plain)
+
+
+def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
+    monkeypatch.delenv("VLLM_LOOPED_NUM_PASSES", raising=False)
+    monkeypatch.delenv("VLLM_LOOPED_CD_OMEGA", raising=False)
+
+    ckpt_path = tmp_path / "alesha_v3.safetensors"
+    ckpt_path.write_bytes(b"")
+    (tmp_path / "alesha_v3.json").write_text(
+        json.dumps(
+            {
+                "loop_config": {
+                    "num_passes": 4,
+                    "core_start": 1,
+                    "core_end": 3,
+                    "coda_lora_layers": 1,
+                    "loop_cd_omega": 0.15,
+                    "riccati_rho_guard": 0.58,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_with_json = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(
+            num_hidden_layers=40,
+            looped_qwen={"ckpt_path": str(ckpt_path), "coda_lora_layers": 6},
+        ),
+        default_core_start=12,
+        default_core_end=28,
+        default_coda_lora_layers=8,
+    )
+    assert cfg_with_json.ckpt_path == str(ckpt_path.resolve())
+    assert cfg_with_json.num_passes == 4
+    assert cfg_with_json.core_start == 1
+    assert cfg_with_json.core_end == 3
+    assert cfg_with_json.coda_lora_layers == 6
+    assert cfg_with_json.loop_cd_omega == pytest.approx(0.15)
+    assert cfg_with_json.riccati_rho_guard == pytest.approx(0.58)
+
+
+def test_resolve_qwen4_t_max_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
+    monkeypatch.delenv("VLLM_LOOPED_T_MAX", raising=False)
+
+    # 1. Outer metadata T_max takes precedence over inner loop_config T_max/t_max.
+    ckpt_outer = tmp_path / "outer.safetensors"
+    ckpt_outer.write_bytes(b"")
+    (tmp_path / "outer.json").write_text(
+        json.dumps({"T_max": 3, "loop_config": {"num_passes": 4, "T_max": 5, "t_max": 6}}),
+        encoding="utf-8",
+    )
+    cfg_outer = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_outer), "t_max": 7})
+    )
+    assert cfg_outer.t_max == 3
+    assert cfg_outer.effective_max_slot() == 1
+    assert _clamp_slot(2, 3, cfg_outer.effective_max_slot()) == 1
+
+    # 2. Inner T_max beats lowercase t_max when outer T_max is absent.
+    cfg_inner_upper = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "T_max": 3, "t_max": 5})
+    )
+    assert cfg_inner_upper.t_max == 3
+    assert cfg_inner_upper.effective_max_slot() == 1
+    assert _clamp_slot(2, 3, cfg_inner_upper.effective_max_slot()) == 1
+
+    # 3. Lowercase t_max still works as fallback and env var overrides all.
+    cfg_lower = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "t_max": 3})
+    )
+    assert cfg_lower.t_max == 3
+    assert cfg_lower.effective_max_slot() == 1
+
+    monkeypatch.setenv("VLLM_LOOPED_T_MAX", "4")
+    cfg_env = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_outer)})
+    )
+    assert cfg_env.t_max == 4
+    assert cfg_env.effective_max_slot() == 2
+
+
+def _stub_missing_torchvision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub torchvision when CPU CI omits it so text-only Qwen4Exp imports succeed."""
+    if importlib.util.find_spec("torchvision") is not None:
+        return
+
+    class _InterpolationMode(IntEnum):
+        NEAREST = auto()
+        LANCZOS = auto()
+        BILINEAR = auto()
+        BICUBIC = auto()
+        BOX = auto()
+        HAMMING = auto()
+        NEAREST_EXACT = auto()
+
+    def _stub_mod(name: str, *, is_pkg: bool = False) -> ModuleType:
+        mod = ModuleType(name)
+        mod.__spec__ = importlib.machinery.ModuleSpec(name, None, is_package=is_pkg)
+        if is_pkg:
+            mod.__path__ = []
+        return mod
+
+    tv = _stub_mod("torchvision", is_pkg=True)
+    tv.__dict__["__version__"] = "0.0.0"
+    tv_io = _stub_mod("torchvision.io")
+    tv_t = _stub_mod("torchvision.transforms", is_pkg=True)
+    tv_tf = _stub_mod("torchvision.transforms.functional")
+    tv_v2 = _stub_mod("torchvision.transforms.v2", is_pkg=True)
+    tv_v2_f = _stub_mod("torchvision.transforms.v2.functional")
+
+    tv_t.InterpolationMode = _InterpolationMode  # type: ignore[attr-defined]
+    tv_tf.pil_to_tensor = lambda *a, **k: None  # type: ignore[attr-defined]
+    tv_v2.InterpolationMode = _InterpolationMode  # type: ignore[attr-defined]
+    tv_v2.functional = tv_v2_f  # type: ignore[attr-defined]
+    tv_t.functional = tv_tf  # type: ignore[attr-defined]
+    tv_t.v2 = tv_v2  # type: ignore[attr-defined]
+    tv.io = tv_io  # type: ignore[attr-defined]
+    tv.transforms = tv_t  # type: ignore[attr-defined]
+
+    for mod in (tv, tv_io, tv_t, tv_tf, tv_v2, tv_v2_f):
+        monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+def test_real_vllm_qwen4_exp_registration_and_class_hierarchy(monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip(
+        "vllm",
+        reason="vllm is not installed locally; run in the vllm==0.35.0rc0 CPU test environment",
+    )
+    _stub_missing_torchvision(monkeypatch)
+    sys.modules.pop("vllm_rlt.models.looped_qwen4", None)
+    sys.modules.pop("vllm_rlt.compat.request_patch", None)
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.models.qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration
+
+    from vllm_rlt import plugin
+    from vllm_rlt.models.looped_qwen4 import (
+        LoopedQwen4ExpForCausalLM,
+        LoopedQwen4ExpForConditionalGeneration,
+    )
+
+    plugin.register()
+    for arch in (
+        "LoopedQwen4ExpForCausalLM",
+        "LoopedQwen4ExpForConditionalGeneration",
+        "LoopedQwen4MoeForCausalLM",
+        "LoopedQwen4MoeForConditionalGeneration",
+    ):
+        assert arch in ModelRegistry.get_supported_archs()
+    assert issubclass(LoopedQwen4ExpForCausalLM, Qwen4ExpForCausalLM)
+    assert issubclass(LoopedQwen4ExpForConditionalGeneration, Qwen4ExpForConditionalGeneration)
+    assert LoopedQwen4ExpForCausalLM.rlt_loop_ops is True
+    assert LoopedQwen4ExpForConditionalGeneration.rlt_loop_ops is True
+
+
+def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
+    from types import ModuleType
+
+    from vllm_rlt import plugin
+
+    registered_models: dict[str, str] = {}
+    config_calls: list[tuple[str, object]] = []
+    qwen4_cfg_cls = type("Qwen4ExpForConditionalGenerationConfig", (), {})
+    models_config_map: dict[str, object] = {
+        "Qwen4ExpForCausalLM": qwen4_cfg_cls,
+        "Qwen4ExpForConditionalGeneration": qwen4_cfg_cls,
+    }
+    ngram_fields: dict[str, str] = {
+        "Qwen4ExpForCausalLM": "ple_layer_ids",
+        "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
+    }
+
+    class _FakeModelRegistry:
+        @staticmethod
+        def register_model(arch: str, target: str) -> None:
+            registered_models[arch] = target
+
+    def _register_model_config(arch: str, cfg_cls: object) -> None:
+        config_calls.append((arch, cfg_cls))
+        models_config_map[arch] = cfg_cls
+
+    vllm_mod = ModuleType("vllm")
+    vllm_me = ModuleType("vllm.model_executor")
+    vllm_models = ModuleType("vllm.model_executor.models")
+    vllm_models_cfg = ModuleType("vllm.model_executor.models.config")
+    vllm_cfg = ModuleType("vllm.config")
+    vllm_engram = ModuleType("vllm.config.engram")
+    compat_patch = ModuleType("vllm_rlt.compat.request_patch")
+
+    vllm_models.ModelRegistry = _FakeModelRegistry
+    vllm_models_cfg.MODELS_CONFIG_MAP = models_config_map
+    vllm_models_cfg.register_model_config = _register_model_config
+    vllm_engram._NGRAM_LAYER_FIELDS = ngram_fields
+    compat_patch.replace_request_class = lambda: None
+
+    vllm_mod.model_executor = vllm_me
+    vllm_me.models = vllm_models
+    vllm_models.config = vllm_models_cfg
+    vllm_mod.config = vllm_cfg
+    vllm_cfg.engram = vllm_engram
+
+    for name, mod in (
+        ("vllm", vllm_mod),
+        ("vllm.model_executor", vllm_me),
+        ("vllm.model_executor.models", vllm_models),
+        ("vllm.model_executor.models.config", vllm_models_cfg),
+        ("vllm.config", vllm_cfg),
+        ("vllm.config.engram", vllm_engram),
+        ("vllm_rlt.compat.request_patch", compat_patch),
+    ):
+        monkeypatch.setitem(sys.modules, name, mod)
+
+    plugin.register()
+    plugin.register()
+
+    expected_archs = (
+        "LoopedQwen4ExpForCausalLM",
+        "LoopedQwen4ExpForConditionalGeneration",
+        "LoopedQwen4MoeForCausalLM",
+        "LoopedQwen4MoeForConditionalGeneration",
+    )
+    for arch in expected_archs:
+        assert arch in registered_models
+        assert models_config_map[arch] is qwen4_cfg_cls
+        assert ngram_fields[arch] == "ple_layer_ids"
+    assert len(config_calls) == len(expected_archs) * 2
+
+
+@pytest.mark.parametrize(
+    "arch",
+    [
+        "LoopedQwen4ExpForCausalLM",
+        "LoopedQwen4ExpForConditionalGeneration",
+        "LoopedQwen4MoeForCausalLM",
+        "LoopedQwen4MoeForConditionalGeneration",
+    ],
+)
+def test_real_vllm_qwen4_engram_and_cache_config_contract(arch):
+    pytest.importorskip(
+        "vllm",
+        reason="vllm is not installed locally; run in the vllm==0.35.0rc0 CPU test environment",
+    )
+    from vllm.config import EngramConfig, VllmConfig
+    from vllm.config.engram import _NGRAM_LAYER_FIELDS, model_has_engram_layers
+    from vllm.model_executor.models.config import (
+        MODELS_CONFIG_MAP,
+        Qwen4ExpForConditionalGenerationConfig,
+    )
+
+    from vllm_rlt import plugin
+
+    plugin.register()
+    assert MODELS_CONFIG_MAP[arch] is Qwen4ExpForConditionalGenerationConfig
+    assert _NGRAM_LAYER_FIELDS[arch] == "ple_layer_ids"
+
+    text_cfg = SimpleNamespace(
+        ple_layer_ids=[1, 2],
+        hc_count=4,
+        mamba_ssm_dtype="float32",
+    )
+    model_cfg = SimpleNamespace(
+        architecture=arch,
+        hf_text_config=text_cfg,
+        config_updated=False,
+        is_hybrid=False,
+        convert_type="none",
+    )
+    assert model_has_engram_layers(model_cfg) is True
+    engram_cfg = EngramConfig()
+    assert engram_cfg.cpu_offload is True
+    engram_cfg.verify_model_config(model_cfg)
+
+    empty_ple_cfg = SimpleNamespace(
+        architecture=arch,
+        hf_text_config=SimpleNamespace(ple_layer_ids=[]),
+    )
+    assert model_has_engram_layers(empty_ple_cfg) is False
+    with pytest.raises(ValueError, match="EngramConfig requires"):
+        engram_cfg.verify_model_config(empty_ple_cfg)
+
+    fake_vllm_cfg = SimpleNamespace(
+        model_config=model_cfg,
+        cache_config=SimpleNamespace(mamba_ssm_cache_dtype="auto"),
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=False,
+            pipeline_parallel_size=1,
+            enable_dbo=False,
+            ubatch_size=1,
+            use_ubatching=False,
+            data_parallel_size=1,
+            enable_elastic_ep=False,
+            tensor_parallel_size=1,
+        ),
+        speculative_config=None,
+        engram_config=None,
+    )
+    VllmConfig.try_verify_and_update_config(fake_vllm_cfg)
+    assert fake_vllm_cfg.cache_config.mamba_ssm_cache_dtype == "float32"
+
+    VllmConfig._resolve_and_verify_engram_config(fake_vllm_cfg)
+    assert isinstance(fake_vllm_cfg.engram_config, EngramConfig)
+    assert fake_vllm_cfg.engram_config.cpu_offload is True
+
+
+@pytest.fixture
+def make_model(monkeypatch):
+    pytest.importorskip("vllm", reason="requires the vllm==0.35.0rc0 CPU environment")
+    _stub_missing_torchvision(monkeypatch)
+    sys.modules.pop("vllm_rlt.models.looped_qwen4", None)
+    from transformers import Qwen4ExpTextConfig
+    from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.models.qwen4_exp.nvidia import hyperconnection as q4_hc
+    from vllm.models.qwen4_exp.nvidia import model as q4_nv
+
+    from vllm_rlt.models.looped_qwen4 import LoopedQwen4ExpForCausalLM
+
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(
+        parallel_state,
+        "_PP",
+        SimpleNamespace(world_size=1, rank_in_group=0, is_first_rank=True, is_last_rank=True),
+    )
+
+    def _cpu_grouped_gemma_rmsnorm(
+        x: torch.Tensor, weight: torch.Tensor, eps: float, num_groups: int
+    ) -> torch.Tensor:
+        d = x.shape[-1] // num_groups
+        xg = x.float().reshape(x.shape[0], num_groups, d)
+        rrms = torch.rsqrt(xg.pow(2).mean(dim=-1, keepdim=True) + eps)
+        w = (
+            weight.float().reshape(1, num_groups, d)
+            if weight.numel() == x.shape[-1]
+            else weight.float().reshape(1, 1, d)
+        )
+        return (xg * rrms * (1.0 + w)).reshape(x.shape).to(x.dtype)
+
+    def _cpu_hc_silu(x: torch.Tensor, hc_count: int) -> torch.Tensor:
+        xf = x.float() / hc_count
+        return (xf * torch.sigmoid(xf)).to(x.dtype)
+
+    def _cpu_hc_gate_mix(x: torch.Tensor, gate: torch.Tensor, hc_count: int) -> torch.Tensor:
+        d = gate.shape[-1] // hc_count
+        xg = x.float().reshape(x.shape[0], hc_count, d)
+        gg = gate.float().reshape(gate.shape[0], hc_count, d)
+        return (torch.sigmoid(gg) * xg).mean(dim=1).to(x.dtype)
+
+    def _cpu_hc_combine(
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection_logits: torch.Tensor | None,
+        hc_count: int,
+    ) -> torch.Tensor:
+        d = residual.shape[-1] // hc_count
+        res = residual.float().reshape(residual.shape[0], hc_count, d)
+        blk = block_output.float().unsqueeze(1)
+        if injection_logits is not None:
+            blk = blk * (2.0 * torch.sigmoid(injection_logits.float() / hc_count)).unsqueeze(-1)
+        return (res + blk).reshape(residual.shape).to(residual.dtype)
+
+    def _cpu_hc_combine_norm(
+        residual: torch.Tensor,
+        block_output: torch.Tensor,
+        injection_logits: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        eps: float,
+        hc_count: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        out = _cpu_hc_combine(residual, block_output, injection_logits, hc_count)
+        return out, _cpu_grouped_gemma_rmsnorm(out, norm_weight, eps, hc_count)
+
+    monkeypatch.setattr(q4_hc, "grouped_gemma_rmsnorm", _cpu_grouped_gemma_rmsnorm)
+    monkeypatch.setattr(q4_hc, "hc_silu", _cpu_hc_silu)
+    monkeypatch.setattr(q4_hc, "hc_gate_mix", _cpu_hc_gate_mix)
+    monkeypatch.setattr(q4_hc, "hc_combine", _cpu_hc_combine)
+    monkeypatch.setattr(q4_hc, "hc_combine_norm", _cpu_hc_combine_norm)
+
+    # Avoid allocating 512x40-layer MoE/GDN kernels on CPU by substituting lightweight
+    # pure-PyTorch leaves while still executing real Qwen4ExpModel & GatedResidual.
+    class _CpuLinearAttnStub(nn.Module):
+        def __init__(self, config, *, vllm_config, prefix="", **kwargs):
+            super().__init__()
+            self.prefix = prefix
+            key_dim = config.linear_num_key_heads * config.linear_key_head_dim
+            val_dim = config.linear_num_value_heads * config.linear_value_head_dim
+            self.in_proj_qkvz = nn.Linear(config.hidden_size, 2 * key_dim + 2 * val_dim, bias=False)
+            self.in_proj_ba = nn.Linear(
+                config.hidden_size, config.linear_num_value_heads * 2, bias=False
+            )
+            self.out_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            self.conv1d = nn.Conv1d(config.hidden_size, config.hidden_size, kernel_size=1)
+            self.A_log = nn.Parameter(torch.zeros(config.linear_num_value_heads))
+            self.dt_bias = nn.Parameter(torch.zeros(config.linear_num_value_heads))
+            self.norm = nn.LayerNorm(config.hidden_size)
+
+        def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+            qkvz = self.in_proj_qkvz(hidden_states)[..., : hidden_states.shape[-1]]
+            ba = self.in_proj_ba(hidden_states).sum(-1, keepdim=True)
+            return self.out_proj(qkvz + ba)
+
+    class _CpuFullAttnStub(nn.Module):
+        def __init__(self, config, *, prefix="", **kwargs):
+            super().__init__()
+            self.prefix = prefix
+            q_dim = config.num_attention_heads * config.head_dim * 2
+            kv_dim = config.num_key_value_heads * config.head_dim
+            self.qkv_proj = nn.Linear(config.hidden_size, q_dim + 2 * kv_dim, bias=False)
+            self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
+            self.q_norm = nn.Identity()
+            self.k_norm = nn.Identity()
+            self.rotary_emb = nn.Identity()
+            self.attn = SimpleNamespace(prefix=f"{prefix}.attn")
+
+        def forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+            return self.o_proj(self.qkv_proj(hidden_states)[..., : hidden_states.shape[-1]])
+
+    class _SharedExpert(nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.gate_up_proj = nn.Linear(
+                cfg.hidden_size, 2 * cfg.shared_expert_intermediate_size, bias=False
+            )
+            self.down_proj = nn.Linear(
+                cfg.shared_expert_intermediate_size, cfg.hidden_size, bias=False
+            )
+
+        def forward(self, x):
+            gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
+            return self.down_proj(torch.nn.functional.silu(gate) * up)
+
+    class _CpuMoeStub(nn.Module):
+        def __init__(self, *, vllm_config, prefix="", **kwargs):
+            super().__init__()
+            cfg = vllm_config.model_config.hf_text_config
+            self.n_shared_experts = 1
+            self.n_logical_experts = cfg.num_experts
+            self.n_physical_experts = cfg.num_experts
+            self.n_local_physical_experts = cfg.num_experts
+            self.n_routed_experts = cfg.num_experts
+            self.n_redundant_experts = 0
+            self.gate = nn.Linear(cfg.hidden_size, cfg.num_experts, bias=False)
+            self.experts = SimpleNamespace(
+                layer_name=f"{prefix}.experts",
+                routed_experts=nn.Parameter(
+                    torch.randn(cfg.num_experts, cfg.moe_intermediate_size, cfg.hidden_size) * 0.02
+                ),
+                gate=self.gate,
+            )
+            self.shared_expert_gate = nn.Linear(cfg.hidden_size, 1, bias=False)
+            self.shared_expert = _SharedExpert(cfg)
+
+        def forward(self, x: torch.Tensor, **kwargs) -> torch.Tensor:
+            return self.shared_expert(x) * torch.sigmoid(self.gate(x).mean(-1, keepdim=True))
+
+    monkeypatch.setattr(q4_nv, "QwenGatedDeltaNetAttention", _CpuLinearAttnStub)
+    monkeypatch.setattr(q4_nv, "Qwen3NextAttention", _CpuFullAttnStub)
+    monkeypatch.setattr(q4_nv, "Qwen4ExpSparseMoeBlock", _CpuMoeStub)
+    monkeypatch.setattr(q4_nv, "enable_qwen4_exp_low_latency_gemm", lambda *a, **k: None)
+
+    def make_model(*, ple_layer_ids=(), **loop_config):
+        text_cfg = Qwen4ExpTextConfig(
+            vocab_size=32,
+            eos_token_id=0,
+            hidden_size=16,
+            hc_count=4,
+            hc_lowrank=8,
+            intermediate_size=16,
+            moe_intermediate_size=16,
+            shared_expert_intermediate_size=16,
+            num_hidden_layers=4,
+            num_experts=4,
+            num_experts_per_tok=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+            linear_num_key_heads=2,
+            linear_key_head_dim=4,
+            linear_num_value_heads=2,
+            linear_value_head_dim=4,
+            layer_types=[
+                "linear_attention",
+                "linear_attention",
+                "indexed_attention",
+                "linear_attention",
+            ],
+            ple_layer_ids=list(ple_layer_ids),
+            rms_norm_eps=1e-6,
+        )
+        text_cfg.looped_qwen = {
+            "num_passes": 3,
+            "core_start": 1,
+            "core_end": 3,
+            "coda_lora_layers": 1,
+            "mixer_rank": 4,
+            "entry_rank": 4,
+            **loop_config,
+        }
+
+        vc = VllmConfig(
+            device_config=DeviceConfig(device="cpu"),
+            compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),
+        )
+        vc.model_config = SimpleNamespace(
+            hf_config=text_cfg,
+            hf_text_config=text_cfg,
+            dtype=torch.float32,
+            head_dtype=None,
+        )
+        vc.scheduler_config = SimpleNamespace(max_num_batched_tokens=32)
+
+        with set_current_vllm_config(vc):
+            lm = LoopedQwen4ExpForCausalLM(vllm_config=vc, prefix="")
+
+        lm = lm.float()
+        with torch.no_grad():
+            for param in lm.parameters():
+                param.normal_(std=0.02)
+        for module in lm.modules():
+            method = getattr(module, "quant_method", None)
+            if isinstance(method, QuantizeMethodBase):
+                method.process_weights_after_loading(module)
+        return lm
+
+    return make_model
+
+
+def _write_qwen4_test_adapter_ckpt(
+    ckpt_path: Path,
+    *,
+    hidden: int = 16,
+    hc_count: int = 4,
+    se_inter: int = 16,
+    num_experts: int = 4,
+    rank: int = 4,
+):
+    hc_hidden = hidden * hc_count
+    key_dim = 2 * 4
+    val_dim = 2 * 4
+    qkv_dim = 2 * key_dim + val_dim
+    num_v_heads = 2
+    q_dim = 2 * 8 * 2
+
+    tensors: dict[str, torch.Tensor] = {
+        "workspace_entry.norm_s.weight": torch.ones(hc_hidden, dtype=torch.float32),
+        "workspace_entry.norm_a.weight": torch.ones(hc_hidden, dtype=torch.float32),
+        "workspace_entry.entry_a": 0.05 * torch.randn(rank, 2 * hc_hidden),
+        "workspace_entry.entry_b": 0.05 * torch.randn(hc_hidden, rank),
+        "workspace_entry.g_state_base": 0.1 * torch.ones(hc_hidden),
+        "workspace_entry.g_mix_base": 0.1 * torch.ones(hc_hidden),
+        "workspace_entry.g_state_pass": torch.zeros(4, hc_hidden),
+        "workspace_entry.g_state_rem": torch.zeros(4, hc_hidden),
+        "workspace_entry.g_mix_pass": torch.zeros(4, hc_hidden),
+        "workspace_entry.g_mix_rem": torch.zeros(4, hc_hidden),
+    }
+
+    def _add_lora(prefix: str, in_dim: int, out_dim: int) -> None:
+        tensors[f"{prefix}.lora_a"] = 0.05 * torch.randn(rank, in_dim)
+        tensors[f"{prefix}.lora_b"] = 0.05 * torch.randn(out_dim, rank)
+        tensors[f"{prefix}.pass_delta"] = torch.zeros(4, rank)
+        tensors[f"{prefix}.rem_delta"] = torch.zeros(4, rank)
+
+    for step_idx, layer_type in ((0, "linear_attention"), (1, "indexed_attention")):
+        pfx = f"core_steps.{step_idx}.mixer"
+        tensors[f"{pfx}.norm.weight"] = torch.ones(hc_hidden)
+        tensors[f"{pfx}.mix_a"] = 0.05 * torch.randn(rank, hc_hidden)
+        tensors[f"{pfx}.mix_b"] = 0.05 * torch.randn(hc_hidden, rank)
+        tensors[f"{pfx}.gamma"] = 0.1 * torch.ones(hc_hidden)
+        tensors[f"{pfx}.delta_kappa"] = 0.05 * torch.ones(hc_hidden)
+        for name in ("gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"):
+            tensors[f"{pfx}.{name}"] = torch.zeros(4, hc_hidden)
+        if layer_type == "linear_attention":
+            _add_lora(f"core_steps.{step_idx}.layer.linear_attn.in_proj_qkv", hidden, qkv_dim)
+            _add_lora(f"core_steps.{step_idx}.layer.linear_attn.in_proj_b", hidden, num_v_heads)
+            _add_lora(f"core_steps.{step_idx}.layer.linear_attn.in_proj_a", hidden, num_v_heads)
+            _add_lora(f"core_steps.{step_idx}.layer.linear_attn.out_proj", hidden, hidden)
+        else:
+            _add_lora(f"core_steps.{step_idx}.layer.self_attn.q_proj", hidden, q_dim)
+            _add_lora(f"core_steps.{step_idx}.layer.self_attn.o_proj", hidden, hidden)
+        _add_lora(f"core_steps.{step_idx}.layer.mlp.gate", hidden, num_experts)
+        _add_lora(f"core_steps.{step_idx}.layer.mlp.shared_expert.up_proj", hidden, se_inter)
+        _add_lora(f"core_steps.{step_idx}.layer.mlp.shared_expert.down_proj", se_inter, hidden)
+
+    _add_lora("coda.0.mlp.shared_expert.up_proj", hidden, se_inter)
+    _add_lora("coda.0.mlp.shared_expert.down_proj", se_inter, hidden)
+
+    st_torch.save_file(tensors, str(ckpt_path))
+    ckpt_path.with_suffix(".json").write_text(
+        json.dumps(
+            {
+                "loop_config": {
+                    "num_passes": 3,
+                    "core_start": 1,
+                    "core_end": 3,
+                    "coda_lora_layers": 1,
+                    "mixer_rank": rank,
+                    "entry_rank": rank,
+                    "lora_rank": rank,
+                    "lora_alpha": 8.0,
+                    "loop_cd_omega": 0.15,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_upstream_layers_share_weights_but_own_cache_prefixes(make_model):
+    lm = make_model()
+    model = lm.model
+    for i, lid in enumerate((1, 2)):
+        base = model.layers[lid]
+        for pass_layers in model.loop_pass_layers:
+            extra = pass_layers[i]
+            assert type(extra) is type(base)
+            assert extra.attn_hyper_connection is base.attn_hyper_connection
+            assert extra.mlp.experts is not base.mlp.experts
+            assert extra.mlp.experts.routed_experts is base.mlp.experts.routed_experts
+            assert extra.mlp.shared_expert.gate_up_proj is base.mlp.shared_expert.gate_up_proj
+            attr = "linear_attn" if base.layer_type == "linear_attention" else "self_attn"
+            assert getattr(extra, attr) is not getattr(base, attr)
+        prefixes = [getattr(layer[i], attr).prefix for layer in model.loop_pass_layers]
+        prefixes.append(getattr(base, attr).prefix)
+        assert len(set(prefixes)) == len(prefixes)
+    model.load_loop_adapters()
+    assert torch.count_nonzero(model.workspace_entries[0].gs_eff) == 0
+
+
+def test_multimodal_weight_loader_delegates_to_looped_backbone(make_model, tmp_path):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt))
+    from vllm_rlt.models.looped_qwen4 import LoopedQwen4ExpForConditionalGeneration
+
+    # Exercise the inherited loader without allocating an unrelated vision tower.
+    wrapper = LoopedQwen4ExpForConditionalGeneration.__new__(LoopedQwen4ExpForConditionalGeneration)
+    nn.Module.__init__(wrapper)
+    wrapper.language_model = lm
+    wrapper.language_model_only = True
+    weight = torch.randn(lm.config.vocab_size, lm.config.hidden_size)
+    loaded = wrapper.load_weights(iter([("lm_head.weight", weight)]))
+    assert "language_model.lm_head.weight" in loaded
+    torch.testing.assert_close(lm.lm_head.weight[: lm.config.vocab_size], weight)
+    assert lm.model._loop_adapters_loaded
+    assert torch.count_nonzero(lm.model.workspace_entries[0].gs_eff) > 0
+
+
+@pytest.mark.parametrize("visual_prefix", ["visual.", "model.visual."])
+def test_text_loader_skips_multimodal_checkpoint_weights(make_model, visual_prefix):
+    lm = make_model(num_passes=1)
+    weight = torch.randn(lm.config.vocab_size, lm.config.hidden_size)
+    loaded = lm.load_weights(
+        iter(
+            [
+                (f"{visual_prefix}patch_embed.proj.weight", torch.zeros(1)),
+                ("lm_head.weight", weight),
+                (f"{visual_prefix}blocks.0.attn.qkv.weight", torch.zeros(1)),
+                ("mtp.layers.0.weight", torch.zeros(1)),
+            ]
+        )
+    )
+    assert loaded == {"lm_head.weight"}
+    torch.testing.assert_close(lm.lm_head.weight[: lm.config.vocab_size], weight)
+    with pytest.raises(ValueError, match="unexpected"):
+        lm.load_weights(iter([("model.unexpected.weight", torch.zeros(1))]))
+
+
+@pytest.mark.parametrize("num_passes", [1, 3])
+def test_qwen4_steps_match_eager_with_adapters(make_model, tmp_path, num_passes):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt), num_passes=num_passes)
+    lm.model.load_loop_adapters()
+    if num_passes > 1:
+        assert isinstance(
+            lm.model.loop_pass_layers[0][0].linear_attn.in_proj_qkvz, SlicedLoRALinear
+        )
+        assert isinstance(lm.model.loop_pass_layers[0][1].self_attn.qkv_proj, SlicedLoRALinear)
+        assert torch.count_nonzero(lm.model.workspace_entries[0].gs_eff) > 0
+    ids = torch.tensor([1, 4, 2, 6, 3])
+    positions = torch.tensor([0, 1, 2, 0, 1])
+    spans = (LoopSpan("a", 0, 3, 0, prefill=True), LoopSpan("b", 0, 2, 0, prefill=True))
+    states = {}
+    with torch.no_grad():
+        ref = lm(ids, positions)
+        for op, depth in [
+            (LoopOp.PRELUDE, 0),
+            *[(LoopOp.CORE, d) for d in range(num_passes)],
+            (LoopOp.CODA, num_passes),
+        ]:
+            current = tuple(replace(span, depth=depth) for span in spans)
+            token = loop_execution.set(LoopExecution(op, current, states, {}))
+            try:
+                actual = lm(ids if op is LoopOp.PRELUDE else None, positions)
+            finally:
+                loop_execution.reset(token)
+    torch.testing.assert_close(actual, ref)
+    assert torch.isfinite(actual).all()
+    assert states == {"a": {}, "b": {}}
+
+
+@pytest.mark.parametrize(
+    "missing",
+    [
+        "workspace_entry.g_state_pass",
+        "core_steps.0.mixer.delta_kappa",
+        "core_steps.0.layer.linear_attn.in_proj_qkv.lora_b",
+        "core_steps.0.layer.linear_attn.in_proj_qkv.rem_delta",
+    ],
+)
+def test_incomplete_checkpoint_keeps_live_adapters(make_model, tmp_path, missing):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt))
+    lm.model.load_loop_adapters()
+    before = {name: buf.clone() for name, buf in lm.model.named_buffers()}
+    tensors = st_torch.load_file(ckpt)
+    tensors.pop(missing)
+    bad = tmp_path / "bad.safetensors"
+    st_torch.save_file(tensors, bad)
+    with pytest.raises(KeyError, match=missing):
+        lm.model.load_loop_adapters(str(bad))
+    for name, buf in lm.model.named_buffers():
+        torch.testing.assert_close(buf, before[name])
+
+
+def test_reload_cannot_change_allocated_topology(make_model, tmp_path):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt))
+    lm.model.load_loop_adapters()
+    ckpt.with_suffix(".json").write_text(json.dumps({"num_passes": 4}))
+    with pytest.raises(ValueError, match="cannot change num_passes"):
+        lm.model.load_loop_adapters(str(ckpt))
+    assert lm.loop_cfg.num_passes == 3
+
+
+@pytest.mark.parametrize("missing", ["lora_a", "lora_b", "pass_delta", "rem_delta"])
+def test_fold_lora_rejects_missing_parameters(missing):
+    tensors = {
+        "proj.lora_a": torch.ones(2, 4),
+        "proj.lora_b": torch.ones(6, 2),
+        "proj.pass_delta": torch.zeros(2, 2),
+        "proj.rem_delta": torch.zeros(2, 2),
+    }
+    tensors.pop(f"proj.{missing}")
+    with pytest.raises(KeyError, match=f"proj.{missing}"):
+        fold_lora_pair(tensors, "proj", lora_alpha=2, p_idx=0, rem_idx=1, per_pass=True)
+
+
+def test_folded_lora_matches_unfused_equation():
+    torch.manual_seed(7)
+    tensors = {
+        "proj.lora_a": torch.randn(2, 4),
+        "proj.lora_b": torch.randn(6, 2),
+        "proj.pass_delta": torch.randn(2, 2),
+        "proj.rem_delta": torch.randn(2, 2),
+    }
+    a, b = fold_lora_pair(
+        tensors, "proj", lora_alpha=4, p_idx=0, rem_idx=1, per_pass=True, dtype=torch.float32
+    )
+    base = nn.Linear(4, 6, bias=False)
+    wrapped = SlicedLoRALinear(base, [(0, 6, a, b)])
+    x = torch.randn(3, 4)
+    gate = 1 + tensors["proj.pass_delta"][0] + tensors["proj.rem_delta"][1]
+    expected = base(x) + ((x @ tensors["proj.lora_a"].T) * gate) @ tensors["proj.lora_b"].T * 2
+    torch.testing.assert_close(wrapped(x), expected)
+
+
+def test_required_hc_checkpoint_keys():
+    entry = HCPreFoldedWorkspaceEntry(4, 2, 2)
+    with pytest.raises(KeyError, match="workspace_entry.g_state_base"):
+        entry.stage_from_ckpt({}, p_idx=0, rem_idx=1, per_pass=True)
+
+
+def test_absent_mixer_step_is_identity():
+    # Released checkpoints only carry mixers for loop_config.mixer_layers.
+    mixer = HCPreFoldedCrossPassMixer(4, 2, 2)
+    assert mixer.has_mixer_slot is False
+    staged = mixer.stage_from_ckpt({}, step_idx=0, p_idx=0, rem_idx=1, per_pass=True)
+    mixer.commit_staged(staged, dev=torch.device("cpu"))
+    assert mixer.has_mixer_slot is False
+    x, m_prev = torch.randn(3, 8), torch.randn(3, 8)
+    torch.testing.assert_close(mixer(x, m_prev), x)
+
+
+def test_mixer_slot_commits_atomically_and_resets():
+    mixer = HCPreFoldedCrossPassMixer(4, 2, 2)
+    hc_hidden = 8
+    tensors = {
+        "core_steps.0.mixer.norm.weight": torch.ones(hc_hidden),
+        "core_steps.0.mixer.mix_a": torch.zeros(2, hc_hidden),
+        "core_steps.0.mixer.mix_b": torch.zeros(hc_hidden, 2),
+        "core_steps.0.mixer.gamma": torch.ones(hc_hidden),
+        "core_steps.0.mixer.delta_kappa": torch.zeros(hc_hidden),
+    }
+    staged = mixer.stage_from_ckpt(tensors, step_idx=0, p_idx=0, rem_idx=1, per_pass=False)
+    assert mixer.has_mixer_slot is False
+    mixer.commit_staged(staged, dev=torch.device("cpu"))
+    assert mixer.has_mixer_slot is True
+    zero_loop_modules([], [[mixer]], [], [])
+    assert mixer.has_mixer_slot is False
+
+
+def test_sparse_mixer_preserves_fused_hc_until_active_slot(make_model, tmp_path):
+    ckpt = tmp_path / "sparse_mixer.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    tensors = st_torch.load_file(ckpt)
+    for key in [k for k in tensors if k.startswith("core_steps.0.mixer.")]:
+        tensors.pop(key)
+    st_torch.save_file(tensors, ckpt)
+
+    lm = make_model(ckpt_path=str(ckpt), num_passes=3)
+    lm.model.load_loop_adapters()
+    assert lm.model.cross_pass_mixers[0][0].has_mixer_slot is False
+    assert lm.model.cross_pass_mixers[0][1].has_mixer_slot is True
+
+    seen_prev_bo: dict[int, bool] = {}
+    for idx, layer in enumerate(lm.model.loop_pass_layers[0]):
+        orig_fwd = layer.forward
+
+        def _wrap(orig=orig_fwd, layer_i=idx, **kw):
+            seen_prev_bo[layer_i] = kw.get("prev_block_output") is not None
+            return orig(**kw)
+
+        layer.forward = _wrap  # type: ignore[method-assign]
+
+    lm.model.cross_pass_mixers[0][1].has_mixer_slot = False
+    ids = torch.tensor([1, 4, 2])
+    positions = torch.tensor([0, 1, 2])
+    with torch.no_grad():
+        lm(ids, positions)
+    assert seen_prev_bo == {0: False, 1: True}
+
+    seen_prev_bo.clear()
+    lm.model.cross_pass_mixers[0][1].has_mixer_slot = True
+    with torch.no_grad():
+        lm(ids, positions)
+    assert seen_prev_bo == {0: False, 1: False}
+
+
+@pytest.mark.parametrize("control_t1", [False, True])
+def test_scheduler_and_model_share_config_precedence(tmp_path, monkeypatch, control_t1):
+    cfg = _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "ckpt_path": "missing"})
+    ckpt = tmp_path / "env.safetensors"
+    ckpt.with_suffix(".json").write_text(json.dumps({"num_passes": 2}))
+    monkeypatch.setenv("VLLM_LOOPED_CKPT", str(ckpt))
+    monkeypatch.setenv("VLLM_LOOPED_CONTROL_T1", str(int(control_t1)))
+    expected = 1 if control_t1 else 4
+    assert resolve_looped_qwen_config(cfg).num_passes == expected
+    assert LoopLayout.from_model_config(cfg.model_config).num_loops == expected
+
+
+def test_single_pass_control_attaches_core_lora(make_model, tmp_path):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt), control_t1=True)
+    lm.model.load_loop_adapters()
+    assert lm.loop_cfg.num_passes == 1
+    assert len(lm.model.loop_pass_layers) == 0
+    assert isinstance(lm.model.layers[1].linear_attn.in_proj_qkvz, SlicedLoRALinear)
+    assert isinstance(lm.model.layers[2].self_attn.qkv_proj, SlicedLoRALinear)
+
+
+@pytest.mark.parametrize(
+    "config, message",
+    [
+        ({"num_passes": 0}, "num_passes must be positive"),
+        ({"core_start": 3, "core_end": 1}, "Invalid core slice"),
+        ({"mode": "unknown"}, "Unsupported loop mode"),
+        ({"ple_layer_ids": [2]}, "must precede core_start"),
+    ],
+)
+def test_invalid_loop_geometry_fails_before_extra_layers(make_model, config, message):
+    with pytest.raises(ValueError, match=message):
+        make_model(**config)
+
+
+@pytest.mark.parametrize(
+    "additional_config",
+    [
+        {"rlt_self_speculation": True},
+        {"rlt_self_speculation": True, "rlt_speculative_tokens": 2},
+    ],
+)
+def test_qwen4_rejects_self_speculation(additional_config):
+    pytest.importorskip("vllm", reason="requires the vllm==0.35.0rc0 CPU environment")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    text_cfg = SimpleNamespace(
+        model_type="qwen4_moe_text",
+        architectures=["LoopedQwen4MoeForCausalLM"],
+        vocab_size=32,
+        num_hidden_layers=40,
+    )
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4,
+            max_num_batched_tokens=64,
+            async_scheduling=False,
+            policy="fcfs",
+            long_prefill_token_threshold=0,
+        ),
+        model_config=SimpleNamespace(
+            hf_config=text_cfg,
+            hf_text_config=text_cfg,
+            architecture="LoopedQwen4MoeForCausalLM",
+            max_model_len=128,
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+        kv_transfer_config=None,
+        lora_config=None,
+        speculative_config=None,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.NONE,
+            decode_cudagraph_capture_request_sizes=(),
+            prefill_cudagraph_capture_token_sizes=(),
+            max_cudagraph_capture_size=0,
+            max_decode_cudagraph_capture_tokens=None,
+        ),
+        additional_config=additional_config,
+    )
+    spec = AttentionSpec(block_size=4, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+    with pytest.raises(ValueError, match=r"^This model does not support RLT self-speculation\.$"):
+        LoopScheduler(config, KVCacheConfig(64, [], groups), None, 4, 4)
