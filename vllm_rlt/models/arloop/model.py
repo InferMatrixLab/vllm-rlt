@@ -29,6 +29,7 @@ from vllm.model_executor.models.utils import (
     WeightsMapper,
     maybe_prefix,
 )
+from vllm.platforms import current_platform
 
 from vllm_rlt.models.arloop.attnres import attnres_route
 from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
@@ -219,9 +220,11 @@ class ARLoopAttention(nn.Module):
                     vllm_ops.rms_norm(qk_out, qk, None, _QK_NORM_EPS)
                     qk = qk_out
             else:
+                # Preserve ARLoop's FP32 rotation before the BF16 cast on Ascend.
+                on_npu = qk.device.type == "npu"
                 qk, _ = RotaryEmbedding.forward_static(
                     positions_i64,
-                    qk,
+                    qk.float() if on_npu else qk,
                     None,
                     self.head_dim,
                     self.head_dim,
@@ -229,7 +232,11 @@ class ARLoopAttention(nn.Module):
                     False,
                 )
                 qk = qk.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
-                if self.qk_norm is not None:
+                if on_npu:
+                    qk = qk.to(qkv.dtype)
+                    if self.qk_norm is not None:
+                        qk = nn.functional.rms_norm(qk, (self.head_dim,))
+                elif self.qk_norm is not None:
                     qk = self.qk_norm(qk)
             q_2d, k_2d = qk.reshape(num_tokens, qk_size).split([self.q_size, self.kv_size], dim=-1)
 
@@ -301,7 +308,11 @@ class LoopARLoopForCausalLM(nn.Module):
     qk_norm_weight: torch.Tensor | None
 
     @staticmethod
-    def get_model_state_cls() -> type[LoopARLoopModelState]:
+    def get_model_state_cls() -> type:
+        if getattr(current_platform, "device_type", None) == "npu":
+            from vllm_rlt.models.arloop.npu_state import LoopARLoopAscendModelState
+
+            return LoopARLoopAscendModelState
         return LoopARLoopModelState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
