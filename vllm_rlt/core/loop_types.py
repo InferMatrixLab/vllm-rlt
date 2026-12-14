@@ -29,6 +29,14 @@ class LoopLayout:
     @classmethod
     def from_model_config(cls, model_config) -> "LoopLayout":
         text = model_config.hf_text_config
+        if text.model_type == "arloop":
+            return cls(
+                text.loop_count,
+                False,
+                False,
+                False,
+                async_core_lookahead=text.loop_count > 1,
+            )
         if text.model_type == "ouro":
             return cls(
                 text.total_ut_steps,
