@@ -969,3 +969,22 @@ def test_ascend_warmup_cleanup_scopes_and_profile_only(monkeypatch):
     assert mgr4.full_decode_sizes == ()
     assert {bs for _, bs in mgr4.graphs} == {4, 1}
     assert any(e[0] == "backfill_kv" for e in events4)
+
+
+def test_arloop_npu_dispatches_three_distinct_core_steps(scheduler_factory):
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.entrypoints.runtime_args import _default_worker_cls
+
+    assert _default_worker_cls() == "vllm_rlt.worker.npu_worker.LoopNPUWorker"
+    scheduler = scheduler_factory(
+        async_scheduling=False,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+    )
+    scheduler.add_request(request("arloop"))
+    for depth in range(3):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        (span,) = plan.spans
+        assert (span.depth, span.sample) == (depth, depth == 2)
+        complete(scheduler, plan)
