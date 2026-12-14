@@ -199,6 +199,8 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
     )
 
     cfg = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(model_type="ouro")),
+        additional_config={},
         compilation_config=SimpleNamespace(
             decode_cudagraph_capture_request_sizes=(1, 2),
             cudagraph_capture_sizes=None,
@@ -214,6 +216,13 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
     mgr = npu_runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
     assert isinstance(mgr, LoopAscendGraphManager)
     assert npu_runner.update_stream == "npu_stream"
+
+    from vllm_rlt.models.arloop.npu_graph import ARLoopAscendGraphManager
+
+    cfg.model_config.hf_text_config.model_type = "arloop"
+    arloop_mgr = npu_runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
+    assert isinstance(arloop_mgr, ARLoopAscendGraphManager)
+    assert arloop_mgr.update_stream is npu_runner.update_stream
 
 
 def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_factory):
@@ -1001,8 +1010,8 @@ def arloop_ascend_state(monkeypatch):
         def initialize_kv_cache(self, config, block_tables):
             events.append((config, block_tables))
 
-        def prepare_attn(self, input_batch):
-            return SimpleNamespace(_seq_lens_cpu=input_batch.seq_lens_cpu)
+        def prepare_attn(self, input_batch, cudagraph_mode):
+            return SimpleNamespace(_seq_lens_cpu=input_batch.seq_lens_cpu, mode=cudagraph_mode)
 
     default_module = "vllm_ascend.worker.v2.model_states.default"
     stub = ModuleType(default_module)
@@ -1029,14 +1038,30 @@ def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(
     monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="npu"))
     cls = select()
     assert issubclass(cls, base_cls)
-    assert not hasattr(cls, "create_loop_graph_capture")
+    assert hasattr(cls, "create_loop_graph_capture")
     state = cls()
     state.vllm_config = SimpleNamespace(additional_config={})
     state.model = SimpleNamespace(clear_scratch_buffers=lambda: events.append("clear"))
     state.initialize_kv_cache("config", block_tables="tables")
     assert events == [("config", "tables"), "clear"]
     batch = SimpleNamespace(seq_lens_cpu=torch.tensor([3, 1]))
-    assert state.prepare_attn(batch)._seq_lens_cpu is batch.seq_lens_cpu
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+    eager = state.prepare_attn(batch, CUDAGraphMode.NONE)
+    assert eager._seq_lens_cpu is batch.seq_lens_cpu
+    assert eager.mode is CUDAGraphMode.NONE
+    step = LoopExecution(LoopOp.CORE, (), {}, {})
+    step.cudagraph_mode_override = CUDAGraphMode.FULL
+    token = loop_execution.set(step)
+    try:
+        replay = state.prepare_attn(batch, CUDAGraphMode.NONE)
+        assert replay._seq_lens_cpu is batch.seq_lens_cpu
+        assert replay.mode is CUDAGraphMode.FULL
+    finally:
+        loop_execution.reset(token)
 
 
 def test_arloop_npu_kv_trace_counts_distinct_layers_once(monkeypatch, arloop_ascend_state):
