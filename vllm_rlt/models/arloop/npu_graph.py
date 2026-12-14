@@ -80,19 +80,28 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
         tables, mappings = runner.prepare_dummy_attn(batch)
         by_layer = build_slot_mappings_by_layer(mappings, runner.kv_cache_config)
         metadata = runner.model_state.prepare_attn(
-            batch, CUDAGraphMode.FULL, tables, mappings, runner.attn_groups,
-            runner.kv_cache_config, for_capture=True,
+            batch,
+            CUDAGraphMode.FULL,
+            tables,
+            mappings,
+            runner.attn_groups,
+            runner.kv_cache_config,
+            for_capture=True,
         )
 
         def context(mode: CUDAGraphMode) -> Any:
             return set_forward_context(
-                metadata, self.config, num_tokens=size, cudagraph_runtime_mode=mode,
+                metadata,
+                self.config,
+                num_tokens=size,
+                cudagraph_runtime_mode=mode,
                 slot_mapping=by_layer,
             )
 
         # Persistent graph inputs live outside the shared graph memory pool.
         buffers = _Inputs(
-            batch.input_ids.clone(), batch.positions.clone(),
+            batch.input_ids.clone(),
+            batch.positions.clone(),
             model._get_scratch_slots(size, batch.positions),
             model._get_scratch_ve(size, batch.positions),
         )
@@ -121,7 +130,9 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
             if self._trace:
                 logger.info(
                     "rlt arloop aclgraph capture depth=%d batch=%d profile=%s",
-                    depth, size, profile_only,
+                    depth,
+                    size,
+                    profile_only,
                 )
 
     def mode_for(self, step: LoopExecution) -> CUDAGraphMode:
@@ -133,7 +144,10 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
             reason = "prefill" if any(span.prefill for span in spans) else "ineligible"
             logger.info(
                 "rlt arloop aclgraph eager depth=%d batch=%d request_ids=%s reason=%s",
-                depth, len(spans), [s.request_id for s in spans], reason,
+                depth,
+                len(spans),
+                [s.request_id for s in spans],
+                reason,
             )
         return CUDAGraphMode.NONE
 
@@ -170,6 +184,8 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
         if self._trace:
             logger.info(
                 "rlt arloop aclgraph replay depth=%d batch=%d request_ids=%s",
-                depth, size, [s.request_id for s in step.ordered_spans],
+                depth,
+                size,
+                [s.request_id for s in step.ordered_spans],
             )
         return output, None

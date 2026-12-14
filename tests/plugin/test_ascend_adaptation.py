@@ -2421,8 +2421,8 @@ def arloop_ascend_state(monkeypatch):
         def initialize_kv_cache(self, config, block_tables):
             events.append((config, block_tables))
 
-        def prepare_attn(self, input_batch):
-            return SimpleNamespace(_seq_lens_cpu=input_batch.seq_lens_cpu)
+        def prepare_attn(self, input_batch, cudagraph_mode):
+            return SimpleNamespace(_seq_lens_cpu=input_batch.seq_lens_cpu, mode=cudagraph_mode)
 
     default_module = "vllm_ascend.worker.v2.model_states.default"
     stub = ModuleType(default_module)
@@ -2449,14 +2449,30 @@ def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(
     monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="npu"))
     cls = select()
     assert issubclass(cls, base_cls)
-    assert not hasattr(cls, "create_loop_graph_capture")
+    assert hasattr(cls, "create_loop_graph_capture")
     state = cls()
     state.vllm_config = SimpleNamespace(additional_config={})
     state.model = SimpleNamespace(clear_scratch_buffers=lambda: events.append("clear"))
     state.initialize_kv_cache("config", block_tables="tables")
     assert events == [("config", "tables"), "clear"]
     batch = SimpleNamespace(seq_lens_cpu=torch.tensor([3, 1]))
-    assert state.prepare_attn(batch)._seq_lens_cpu is batch.seq_lens_cpu
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+    eager = state.prepare_attn(batch, CUDAGraphMode.NONE)
+    assert eager._seq_lens_cpu is batch.seq_lens_cpu
+    assert eager.mode is CUDAGraphMode.NONE
+    step = LoopExecution(LoopOp.CORE, (), {}, {})
+    step.cudagraph_mode_override = CUDAGraphMode.FULL
+    token = loop_execution.set(step)
+    try:
+        replay = state.prepare_attn(batch, CUDAGraphMode.NONE)
+        assert replay._seq_lens_cpu is batch.seq_lens_cpu
+        assert replay.mode is CUDAGraphMode.FULL
+    finally:
+        loop_execution.reset(token)
 
 
 def test_arloop_npu_kv_trace_counts_distinct_layers_once(monkeypatch, arloop_ascend_state):
