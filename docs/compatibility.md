@@ -12,7 +12,7 @@ of the checks available for it.
 | Python | Python 3.11 through 3.14 in package metadata. CI and the published installation example use 3.12. |
 | PyTorch | Use the build compatible with the vLLM tag. Its CUDA requirements pin PyTorch 2.14.0, and CPU CI uses the 2.14.0 CPU wheel. [Pinned CUDA requirements](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/requirements/cuda.txt) |
 | CUDA | A CUDA-enabled vLLM build and a compatible driver are required for serving. Building from source also needs a CUDA toolkit and compiler. The single-GPU B300 checks used CUDA 13-compatible PyTorch. [Pinned vLLM build instructions](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/docs/getting_started/installation/gpu.cuda.inc.md) |
-| Platform | The RLT runner targets the NVIDIA GPU worker and the NVIDIA Inkling adapter. CPU CI validates contracts and algorithms. Current checkpoint checks are scoped to NVIDIA B300. |
+| Platform | The RLT runner targets the NVIDIA GPU worker. CPU CI validates contracts and algorithms. The checkpoint recipes record Inkling on B300, Ouro on H20e, and Dory single-GPU eager parity. |
 | Parallelism | The loop worker requires DP=1 and PP=1. TP is subject to the model backend and the feature restrictions below. Single-GPU is the documented recipe. |
 
 ## Model and Feature Matrix
@@ -23,7 +23,7 @@ of the checks available for it.
 | Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only |
 | Learned per-token early exit | No | No | Yes, for decode | No |
 | Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path |
-| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe | Not qualified (no loop capture hooks; runs eager) |
+| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | FULL decode and eligible PIECEWISE prefill | Not qualified (no loop capture hooks; runs eager) |
 | RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation | Not qualified (rejected by scheduler validation) |
 
 Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
