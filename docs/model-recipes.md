@@ -1,7 +1,8 @@
 # Model Recipes
 
-Use these commands as reproducible starting configurations. The recipes use
-the pinned vLLM environment, one NVIDIA GPU, and text input. Tune capacity
+Use these commands as reproducible starting configurations. Unless specified
+otherwise, the recipes use the pinned vLLM environment, one NVIDIA GPU,
+and text input. Tune capacity
 and execution mode for the actual workload after checking output at the
 chosen loop depth.
 [Setup](getting-started.md) · [Compatibility](compatibility.md)
@@ -12,6 +13,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Ouro (Ascend NPU) | ByteDance/Ouro-{1.4B,2.6B}{,-Thinking} | Ascend 910B3 (A2), FULL ACLGraph + async scheduling | Four by default, fixed budget or learned exit on decode ([Ascend recipe](recipes/ouro-ascend.md)) |
+| [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device synchronous BF16 eager | Three fixed passes with independent per-pass KV |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 
 ## Adaptive Computation
