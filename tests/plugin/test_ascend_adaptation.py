@@ -988,3 +988,42 @@ def test_arloop_npu_dispatches_three_distinct_core_steps(scheduler_factory):
         (span,) = plan.spans
         assert (span.depth, span.sample) == (depth, depth == 2)
         complete(scheduler, plan)
+
+
+def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models import arloop
+    from vllm_rlt.models.arloop import model
+
+    events = []
+
+    class AscendState:
+        def initialize_kv_cache(self, config, block_tables):
+            events.append((config, block_tables))
+
+        def prepare_attn(self, input_batch):
+            return SimpleNamespace(_seq_lens_cpu=input_batch.seq_lens_cpu)
+
+    default_module = "vllm_ascend.worker.v2.model_states.default"
+    stub = ModuleType(default_module)
+    stub.AscendModelState = AscendState
+    monkeypatch.setitem(sys.modules, default_module, stub)
+    # Force a fresh lazy import without retaining the fake base in later tests.
+    state_module = "vllm_rlt.models.arloop.npu_state"
+    monkeypatch.setattr(arloop, "npu_state", None, raising=False)
+    monkeypatch.setitem(sys.modules, state_module, None)
+    monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="cuda"))
+    select = model.LoopARLoopForCausalLM.get_model_state_cls
+    assert select() is model.LoopARLoopModelState
+
+    del sys.modules[state_module]
+    monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="npu"))
+    cls = select()
+    assert issubclass(cls, AscendState)
+    assert not hasattr(cls, "create_loop_graph_capture")
+    state = cls()
+    state.model = SimpleNamespace(clear_scratch_buffers=lambda: events.append("clear"))
+    state.initialize_kv_cache("config", block_tables="tables")
+    assert events == [("config", "tables"), "clear"]
+    batch = SimpleNamespace(seq_lens_cpu=torch.tensor([3, 1]))
+    assert state.prepare_attn(batch)._seq_lens_cpu is batch.seq_lens_cpu
