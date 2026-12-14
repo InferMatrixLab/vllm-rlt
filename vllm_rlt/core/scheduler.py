@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from importlib.metadata import entry_points
 from itertools import chain
 from typing import TYPE_CHECKING, cast
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -134,21 +136,35 @@ class LoopScheduler(SchedulerInterface):
             raise ValueError(
                 "Decode pipelining requires async single-draft speculation and per-pass KV"
             )
-        if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
-            raise ValueError("This model does not support RLT self-speculation.")
-        if self.speculative_tokens > 1 and (
-            vllm_config.parallel_config.tensor_parallel_size != 1
-            or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
-            or vllm_config.kv_transfer_config is not None
-            or vllm_config.lora_config is not None
-            or vllm_config.speculative_config is not None
-            or getattr(model_config, "logits_processors", None)
-            or getattr(model_config.hf_text_config, "loop_share_cache", False)
+        if self.self_speculation and (
+            not self.layout.self_speculation
+            or (self.speculative_tokens == 1 and not self.layout.has_coda)
         ):
-            raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
+            raise ValueError("This model does not support RLT self-speculation.")
+        if getattr(model_config, "return_sampling_mask", False):
+            raise ValueError("rlt scheduler does not yet support --return-sampling-mask")
+        if self.speculative_tokens > 1:
+            if (
+                vllm_config.parallel_config.tensor_parallel_size != 1
+                or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
+                or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
+                or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
+                or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
+                or vllm_config.kv_transfer_config is not None
+                or vllm_config.lora_config is not None
+                or vllm_config.speculative_config is not None
+                or getattr(model_config, "logits_processors", None)
+                or getattr(model_config.hf_text_config, "loop_share_cache", False)
+            ):
+                raise ValueError(
+                    "rlt block speculation requires single-GPU execution with per-pass KV"
+                )
+            if plugins := tuple(entry_points(group="vllm.logits_processors")):
+                names = ", ".join(plugin.name for plugin in plugins)
+                raise ValueError(
+                    "rlt block speculation does not support custom logits processor plugins: "
+                    f"{names}"
+                )
         self.collect_stats = collect_stats
         self._num_preempted_reqs = 0
         self._kv_cache_manager: KVCacheManager = LoopKVCacheManager(
@@ -227,7 +243,7 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("the checkpoint has no adaptive exit gate")
         if request.use_structured_output:
             raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
-        if self.self_speculation and request.sampling_params.temperature != 0:
+        if self.self_speculation and self.speculative_tokens == 1 and sampling.temperature != 0:
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
@@ -975,6 +991,7 @@ class LoopScheduler(SchedulerInterface):
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
+        produces = produces_token or start + count == request.num_tokens
         depth_limit, adaptive = (
             (self.layout.num_loops, False) if prefill else self._decode_limits(request)
         )
@@ -982,6 +999,7 @@ class LoopScheduler(SchedulerInterface):
         if (
             self.speculative_tokens > 1
             and not prefill
+            and produces
             and not adaptive
             and depth_limit > 1
             and count == 1
@@ -991,7 +1009,7 @@ class LoopScheduler(SchedulerInterface):
                 self.speculative_tokens + 1,
                 self.max_num_scheduled_tokens,
                 request.max_tokens - request.num_output_tokens,
-                self.max_model_len - start,
+                self.max_model_len - start - 1,
             )
             if width > 1:
                 block = _SpeculativeBlock(start, width)
@@ -1000,7 +1018,7 @@ class LoopScheduler(SchedulerInterface):
             count,
             depth_limit,
             prefill,
-            produces_token or start + count == request.num_tokens,
+            produces,
             adaptive,
             self.layout.first_op,
             input_token=input_token,
@@ -1078,22 +1096,20 @@ class LoopScheduler(SchedulerInterface):
     @staticmethod
     def _can_sample_block(request: LoopRequest) -> bool:
         params = request.sampling_params
+        assert params is not None
         return (
-            params is not None
-            and params.temperature == 0
+            not envs.VLLM_COMPUTE_NANS_IN_LOGITS
             and params.presence_penalty == params.frequency_penalty == 0
             and params.repetition_penalty == 1
-            and params.logprobs is None
-            and params.prompt_logprobs is None
-            and params.structured_outputs is None
-            and getattr(params, "thinking_token_budget", None) is None
+            and params.num_logprobs is None
+            and params.thinking_token_budget is None
+            and request.num_output_tokens >= params.min_tokens
             and not (
-                params.min_tokens
+                params.watermarking
                 or params.allowed_token_ids
                 or params.bad_words
                 or params.logit_bias
-                or params.logprob_token_ids
-                or getattr(params, "trace_decode_token_ids", None)
+                or params.trace_decode_token_ids
             )
         )
 
@@ -1150,8 +1166,11 @@ class LoopScheduler(SchedulerInterface):
             work.next_op = LoopOp.CORE
         elif op is LoopOp.CORE:
             if span.propose_draft:
-                work.draft_coda = True
-                work.next_op = LoopOp.CODA
+                if self.layout.has_coda:
+                    work.draft_coda = True
+                    work.next_op = LoopOp.CODA
+                else:
+                    self._advance_block_draft(state, work)
             elif span.last_core or exited:
                 work.next_op = LoopOp.CODA if self.layout.has_coda else None
             else:
@@ -1167,15 +1186,18 @@ class LoopScheduler(SchedulerInterface):
         elif span.draft_coda:
             work.draft_coda = False
             if work.speculative_block is not None:
-                del state.spans[work.token_start]
-                work.token_start += 1
-                work.next_depth = 0
-                work.completed_depth = -1
-                work.next_op = LoopOp.PRELUDE
-                state.spans[work.token_start] = work
+                self._advance_block_draft(state, work)
             else:
                 work.next_depth = 1
                 work.next_op = LoopOp.CORE
+
+    def _advance_block_draft(self, state: _RequestState, work: _SpanProgress) -> None:
+        del state.spans[work.token_start]
+        work.token_start += 1
+        work.next_depth = 0
+        work.completed_depth = -1
+        work.next_op = self.layout.first_op
+        state.spans[work.token_start] = work
 
     def update_from_output(
         self,
@@ -1265,13 +1287,6 @@ class LoopScheduler(SchedulerInterface):
                         )
                     if accepted:
                         tokens[0] = work.draft_token
-                if self.trace_steps and not self.layout.has_coda:
-                    logger.info(
-                        "rlt commit request=%s position=%d depth=%d",
-                        span.request_id,
-                        span.token_end,
-                        work.completed_depth + 1,
-                    )
                 logprobs = None
                 assert request.sampling_params is not None
                 if request.sampling_params.num_logprobs is not None:
@@ -1295,7 +1310,16 @@ class LoopScheduler(SchedulerInterface):
                     else:
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
-                self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                committed = self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                if self.trace_steps and not self.layout.has_coda:
+                    first_position = span.token_start + 1 if span.verifies_block else span.token_end
+                    for offset in range(committed):
+                        logger.info(
+                            "rlt commit request=%s position=%d depth=%d",
+                            span.request_id,
+                            first_position + offset,
+                            work.completed_depth + 1,
+                        )
             if (
                 self._kv_cache_manager.enable_caching
                 and self._publish_generated_prefix
@@ -1348,7 +1372,7 @@ class LoopScheduler(SchedulerInterface):
         grouped: dict[int, list[EngineCoreOutput]],
         *,
         logprobs: LogprobsLists | None,
-    ) -> None:
+    ) -> int:
         accepted = []
         self._resolve_output_placeholder(request)
         for token in tokens:
@@ -1372,6 +1396,7 @@ class LoopScheduler(SchedulerInterface):
                 prefill_stats=prefill_stats,
             )
         )
+        return len(accepted)
 
     def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         pass

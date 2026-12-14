@@ -483,7 +483,7 @@ class LoopInputBuilder:
                 and runner.block_tables.cp_size == 1
                 and runner.block_tables.num_kv_cache_groups > 0
             )
-            if block_rows and step.op is LoopOp.PRELUDE:
+            if block_rows and self._reads_block_input_ids(runner, step):
                 drafted = {
                     span.request_id: span.token_start - span.block_start - 1  # type: ignore[operator]
                     for span in step.spans
@@ -649,6 +649,7 @@ class LoopInputBuilder:
         step.ordered_spans = tuple(
             span for request_id in batch.req_ids for span in by_id[request_id]
         )
+        reads_block_input = self._reads_block_input_ids(runner, step)
         draft_inputs = []
         offset = 0
         for span in step.ordered_spans:
@@ -656,7 +657,7 @@ class LoopInputBuilder:
                 batch.input_ids[offset] = span.input_token
             elif (
                 built_draft_inputs is None
-                and step.op is LoopOp.PRELUDE
+                and reads_block_input
                 and span.block_start is not None
                 and span.token_start > span.block_start
             ):
@@ -676,6 +677,14 @@ class LoopInputBuilder:
             ).unbind(1)
             tokens = runner._block_draft_token_ids[slots, drafts]
             batch.input_ids.index_copy_(0, rows, tokens.to(batch.input_ids.dtype))
+
+    @staticmethod
+    def _reads_block_input_ids(runner: LoopModelRunner, step: LoopExecution) -> bool:
+        return step.op is LoopOp.PRELUDE or (
+            step.op is LoopOp.CORE
+            and step.spans[0].depth == 0
+            and getattr(runner.model, "rlt_core_samples", False)
+        )
 
     @staticmethod
     def _can_build_single_logit_inputs(rows: tuple[InputRowKey, ...], state: BatchReqState) -> bool:
