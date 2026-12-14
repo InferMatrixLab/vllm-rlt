@@ -1,9 +1,9 @@
 # ARLoop on Ascend A5
 
 Use the Ascend MRv2 worker with a local ARLoop checkpoint on one Ascend
-950DT. This recipe covers synchronous BF16 eager inference only. The model
-has three fixed passes in both prefill and decode. Leave per-request loop
-overrides and early exit unset.
+950DT. This recipe covers synchronous BF16 eager inference and ACLGraph
+decode. The model has three fixed passes in both prefill and decode.
+Leave per-request loop overrides and early exit unset.
 
 | Model | Snapshot | Blocks | Head dimension | KV layers |
 | --- | --- | ---: | ---: | ---: |
@@ -52,6 +52,43 @@ The example binds to loopback port 18341. It uses a 512-token model limit,
 scheduling, graph capture and prefix caching. The RLT server reads the local
 checkpoint using its registered adapter without executing model repository
 code. Stop the foreground process with Ctrl+C.
+
+## Enable ARLoop ACLGraph decode
+
+Keep the same environment and choose `arloop-ascend-graph` in place of
+`arloop-ascend`. Start each run in a fresh directory with the previous
+server stopped.
+
+```bash
+export RUN="$(mktemp -d)"
+cd "$RUN"
+bash "$REPO/examples/serve.sh" arloop-ascend-graph "$MODELS/ARLoop-$SIZE" \
+  --served-model-name "arloop-$SIZE" --rlt-trace-steps >service.log 2>&1
+```
+
+This variant uses memory utilization 0.20 and passes
+`--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}'`.
+The CLI uses vLLM's CUDA-named options on Ascend. The RLT worker captures
+one NPU graph per depth and exact batch size. The outer scheduler, sampling,
+prefill and batches containing any prefill work stay eager. The original
+`arloop-ascend` variant sets `--enforce-eager` to disable graph execution.
+
+After running the checks below, inspect the trace in the run directory.
+
+```bash
+grep 'rlt arloop aclgraph capture .*profile=False' service.log
+grep 'rlt arloop aclgraph replay ' service.log | \
+  sed -E 's/^.*replay //; s/ request_ids=.*//' | sort | uniq -c
+grep -m 3 'rlt arloop aclgraph eager .*reason=prefill' service.log
+```
+
+Expect six captures and replay counts for depths 0, 1 and 2 at batch
+sizes 1 and 2. The counts depend on request scheduling. Match the ID in
+each saved completion to the prefixes in `request_ids` and `rlt step core`.
+Check the returned token IDs against the eager run and a local reference.
+Capture alone cannot establish that a request used the graph. A warning
+about unsupported configuration or a stream resource limit can leave
+some or all batches running eagerly.
 
 ## Check the endpoint
 
@@ -142,5 +179,7 @@ depth 3, the number of completed passes. With 32 outputs there are 96 core
 spans, including the prefill that emits the first token. A mixed batch
 can contain multiple spans on the same line.
 
-This recipe does not qualify ACLGraph, async scheduling, performance,
-prefix reuse, distributed inference, or other checkpoint revisions.
+This recipe covers the two listed checkpoints on a single device.
+Async scheduling, speculative decoding, LoRA, prefix reuse, distributed
+inference and other checkpoint revisions are outside its scope. Disable
+step tracing for timing measurements.
