@@ -315,7 +315,6 @@ class LoopScheduler(SchedulerInterface):
         )
         if kv_cache_block_copies:
             output.kv_cache_block_copies = kv_cache_block_copies
-        if cow_retained_blocks:
             if submissions:
                 self._cow_retained_by_output_id[id(output)] = cow_retained_blocks
             else:
@@ -1199,9 +1198,7 @@ class LoopScheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
-        output_id = id(scheduler_output)
-        submissions = self._submissions_by_output_id.pop(output_id, ())
-        cow_retained = self._cow_retained_by_output_id.pop(output_id, None)
+        submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
         grouped, self._rejected_outputs_by_client = (
             self._rejected_outputs_by_client,
             defaultdict(list),
@@ -1341,6 +1338,7 @@ class LoopScheduler(SchedulerInterface):
                 lookahead.awaiting_commit_at = None
             self._release_finished_request(state, was_admitted=True)
 
+        cow_retained = self._cow_retained_by_output_id.pop(id(scheduler_output), None)
         if cow_retained:
             self._kv_cache_manager.block_pool.free_blocks(cow_retained)
 
