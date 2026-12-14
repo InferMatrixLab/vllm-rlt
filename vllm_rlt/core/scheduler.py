@@ -1210,6 +1210,8 @@ class LoopScheduler(SchedulerInterface):
                 continue
             state.num_in_flight_spans -= 1
             if request.is_finished():
+                if span.sample:
+                    self._resolve_output_placeholder(request)
                 self._release_finished_request(state, was_admitted=True)
                 continue
 
