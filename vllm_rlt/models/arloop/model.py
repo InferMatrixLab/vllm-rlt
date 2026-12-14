@@ -24,6 +24,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.platforms import current_platform
 
 from vllm_rlt.models.arloop.attnres import attnres_route
 from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
@@ -352,7 +353,11 @@ class LoopARLoopForCausalLM(nn.Module):
     qk_norm_weight: torch.Tensor
 
     @staticmethod
-    def get_model_state_cls() -> type[LoopARLoopModelState]:
+    def get_model_state_cls() -> type:
+        if getattr(current_platform, "device_type", None) == "npu":
+            from vllm_rlt.models.arloop.npu_state import LoopARLoopAscendModelState
+
+            return LoopARLoopAscendModelState
         return LoopARLoopModelState
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
@@ -682,6 +687,8 @@ class LoopARLoopForCausalLM(nn.Module):
             prepared = None
 
         graphs = step.cudagraph_manager
+        if graphs is not None and getattr(current_platform, "device_type", None) == "npu":
+            raise ValueError("ARLoop on Ascend requires --enforce-eager")
         graph_mode = graphs.mode_for(step) if graphs is not None else CUDAGraphMode.NONE
         use_full_graph = (
             graphs is not None
