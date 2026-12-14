@@ -1,12 +1,14 @@
-"""Eager ARLoop state for Ascend MRv2, imported only on NPU."""
+"""ARLoop state for Ascend MRv2, imported only on NPU."""
 
 from typing import Any
 
+from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.worker.loop_execution import loop_execution
 
 logger = init_logger("vllm.rlt.arloop")
 
@@ -45,3 +47,39 @@ class LoopARLoopAscendModelState(AscendModelState):
             " ".join(f"pass{i}={count}" for i, count in enumerate(counts)),
         )
         self._kv_layout_logged = True
+
+    def create_loop_graph_capture(self, runner: Any, *, has_prefill_shapes: bool) -> bool:
+        from vllm_ascend.utils import use_updatable_graph
+
+        config = self.vllm_config
+        supported = (
+            not has_prefill_shapes
+            and runner.device.type == "npu"
+            and runner.parallel_config.world_size == 1
+            and runner.pcp_manager is None
+            and runner.dcp_size == 1
+            and runner.ubatch_runner is None
+            and not config.scheduler_config.async_scheduling
+            and config.kv_transfer_config is None
+            and config.speculative_config is None
+            and config.lora_config is None
+            and not self.model_config.enable_sleep_mode
+            and getattr(self.model_config, "rswa_window", None) is None
+            and all(
+                use_updatable_graph(group.backend)
+                for groups in runner.attn_groups
+                for group in groups
+            )
+        )
+        if not supported:
+            logger.warning("ARLoop runs decode eagerly on Ascend for this configuration")
+        return supported
+
+    def prepare_attn(
+        self, input_batch: Any, cudagraph_mode: CUDAGraphMode, *args: Any, **kwargs: Any
+    ) -> dict[str, Any]:
+        # The outer MRv2 runner is eager. Only eligible decode steps have a FULL override.
+        step = loop_execution.get()
+        if step is not None and step.cudagraph_mode_override is CUDAGraphMode.FULL:
+            cudagraph_mode = CUDAGraphMode.FULL
+        return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)

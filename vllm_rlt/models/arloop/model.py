@@ -26,6 +26,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.platforms import current_platform
 
+from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.arloop.attnres import attnres_route
 from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
 from vllm_rlt.models.arloop.model_state import (
@@ -460,6 +461,30 @@ class LoopARLoopForCausalLM(nn.Module):
             self._make_core_graph_fn(depth) for depth in range(config.loop_count)
         )
 
+    @staticmethod
+    def rlt_can_replay_decode_graph(step: LoopExecution) -> bool:
+        """Only the NPU input builder uses this exact-size decode predicate."""
+        graphs = step.cudagraph_manager
+        if (
+            graphs is None
+            or step.op is not LoopOp.CORE
+            or not step.spans
+            or len(step.spans) not in graphs.full_decode_sizes
+            or step.explicit_positions
+        ):
+            return False
+        depth = step.spans[0].depth
+        return all(
+            span.depth == depth
+            and not span.prefill
+            and span.token_count == 1
+            and span.fused_loops == 1
+            and not span.check_exit
+            and span.block_start is None
+            and span.input_token is None
+            for span in step.spans
+        )
+
     def _make_core_graph_fn(self, depth: int) -> Callable[..., torch.Tensor]:
         if depth == 0 and self.config.loop_count == 1:
             return self._graph_core_single
@@ -687,8 +712,6 @@ class LoopARLoopForCausalLM(nn.Module):
             prepared = None
 
         graphs = step.cudagraph_manager
-        if graphs is not None and getattr(current_platform, "device_type", None) == "npu":
-            raise ValueError("ARLoop on Ascend requires --enforce-eager")
         graph_mode = graphs.mode_for(step) if graphs is not None else CUDAGraphMode.NONE
         use_full_graph = (
             graphs is not None
