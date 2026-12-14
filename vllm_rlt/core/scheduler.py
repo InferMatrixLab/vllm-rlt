@@ -136,7 +136,10 @@ class LoopScheduler(SchedulerInterface):
             raise ValueError(
                 "Decode pipelining requires async single-draft speculation and per-pass KV"
             )
-        if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
+        if self.self_speculation and (
+            not self.layout.self_speculation
+            or (self.speculative_tokens == 1 and not self.layout.has_coda)
+        ):
             raise ValueError("This model does not support RLT self-speculation.")
         if getattr(model_config, "return_sampling_mask", False):
             raise ValueError("rlt scheduler does not yet support --return-sampling-mask")
@@ -154,7 +157,7 @@ class LoopScheduler(SchedulerInterface):
                 or getattr(model_config.hf_text_config, "loop_share_cache", False)
             ):
                 raise ValueError(
-                    "rlt block speculation requires single-GPU Inkling with per-pass KV"
+                    "rlt block speculation requires single-GPU execution with per-pass KV"
                 )
             if plugins := tuple(entry_points(group="vllm.logits_processors")):
                 names = ", ".join(plugin.name for plugin in plugins)
@@ -1163,8 +1166,11 @@ class LoopScheduler(SchedulerInterface):
             work.next_op = LoopOp.CORE
         elif op is LoopOp.CORE:
             if span.propose_draft:
-                work.draft_coda = True
-                work.next_op = LoopOp.CODA
+                if self.layout.has_coda:
+                    work.draft_coda = True
+                    work.next_op = LoopOp.CODA
+                else:
+                    self._advance_block_draft(state, work)
             elif span.last_core or exited:
                 work.next_op = LoopOp.CODA if self.layout.has_coda else None
             else:
@@ -1180,15 +1186,18 @@ class LoopScheduler(SchedulerInterface):
         elif span.draft_coda:
             work.draft_coda = False
             if work.speculative_block is not None:
-                del state.spans[work.token_start]
-                work.token_start += 1
-                work.next_depth = 0
-                work.completed_depth = -1
-                work.next_op = LoopOp.PRELUDE
-                state.spans[work.token_start] = work
+                self._advance_block_draft(state, work)
             else:
                 work.next_depth = 1
                 work.next_op = LoopOp.CORE
+
+    def _advance_block_draft(self, state: _RequestState, work: _SpanProgress) -> None:
+        del state.spans[work.token_start]
+        work.token_start += 1
+        work.next_depth = 0
+        work.completed_depth = -1
+        work.next_op = self.layout.first_op
+        state.spans[work.token_start] = work
 
     def update_from_output(
         self,
@@ -1276,13 +1285,6 @@ class LoopScheduler(SchedulerInterface):
                         )
                     if accepted:
                         tokens[0] = work.draft_token
-                if self.trace_steps and not self.layout.has_coda:
-                    logger.info(
-                        "rlt commit request=%s position=%d depth=%d",
-                        span.request_id,
-                        span.token_end,
-                        work.completed_depth + 1,
-                    )
                 logprobs = None
                 assert request.sampling_params is not None
                 if request.sampling_params.num_logprobs is not None:
@@ -1306,7 +1308,16 @@ class LoopScheduler(SchedulerInterface):
                     else:
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
-                self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                committed = self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                if self.trace_steps and not self.layout.has_coda:
+                    first_position = span.token_start + 1 if span.verifies_block else span.token_end
+                    for offset in range(committed):
+                        logger.info(
+                            "rlt commit request=%s position=%d depth=%d",
+                            span.request_id,
+                            first_position + offset,
+                            work.completed_depth + 1,
+                        )
             if (
                 self._kv_cache_manager.enable_caching
                 and self._publish_generated_prefix
@@ -1359,7 +1370,7 @@ class LoopScheduler(SchedulerInterface):
         grouped: dict[int, list[EngineCoreOutput]],
         *,
         logprobs: LogprobsLists | None,
-    ) -> None:
+    ) -> int:
         accepted = []
         self._resolve_output_placeholder(request)
         for token in tokens:
@@ -1383,6 +1394,7 @@ class LoopScheduler(SchedulerInterface):
                 prefill_stats=prefill_stats,
             )
         )
+        return len(accepted)
 
     def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         pass

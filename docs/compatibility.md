@@ -24,7 +24,7 @@ of the checks available for it.
 | Learned per-token early exit | No | No | Yes, for decode | No |
 | Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path |
 | RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe | Not qualified (no loop capture hooks; runs eager) |
-| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation | Not qualified (rejected by scheduler validation) |
+| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | Block mode with more than one candidate | Not qualified (rejected by scheduler validation) |
 
 Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
 with the pinned vLLM build. Graph, batching, and speculation entries describe
@@ -41,7 +41,7 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
 - The RLT scheduler rejects `--return-sampling-mask` across both ordinary and
   speculative paths.
 - RLT block verification requires a single GPU with
-  TP/DP/PP and both context parallel sizes equal to one, and Inkling with
+  TP/DP/PP and both context parallel sizes equal to one, and a supported checkpoint with
   per-pass KV. KV transfer, LoRA, upstream speculation, and custom logits
   processors (configured or installed via `vllm.logits_processors` entry
   points) are excluded by the scheduler's checks.
