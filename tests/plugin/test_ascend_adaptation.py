@@ -2387,3 +2387,24 @@ def test_loop_input_builder_supports_layout_skips_npu():
 
     assert builder.supports_layout(make_runner("npu"), spans) is False
     assert builder.supports_layout(make_runner("cuda"), spans) is True
+
+
+def test_arloop_npu_dispatches_three_distinct_core_steps(scheduler_factory):
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.entrypoints.runtime_args import _default_worker_cls
+
+    assert _default_worker_cls() == "vllm_rlt.worker.npu_worker.LoopNPUWorker"
+    scheduler = scheduler_factory(
+        async_scheduling=False,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+        npu_ouro=None,
+    )
+    assert not scheduler.npu_fused_ouro
+    scheduler.add_request(request("arloop"))
+    for depth in range(3):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        (span,) = plan.spans
+        assert (span.depth, span.fused_loops, span.sample) == (depth, 1, depth == 2)
+        complete(scheduler, plan)

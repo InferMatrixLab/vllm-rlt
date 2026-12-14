@@ -300,6 +300,31 @@ def test_loop_arloop_batched_spans_and_state_cleanup(monkeypatch):
     torch.testing.assert_close(actual[4:], expected_b, atol=2e-5, rtol=2e-4)
 
 
+@torch.inference_mode()
+def test_arloop_eager_shares_projection_weights_but_not_kv(monkeypatch):
+    model, _ = _arloop_model(monkeypatch, loop_count=3)
+    blocks = model.transformer["h"]
+    projections = [block.attn.qkv_proj for block in blocks]
+    caches = [attn.history for block in blocks for attn in block.attn.pass_attns]
+    assert len({id(cache) for cache in caches}) == model.config.physical_layers * 3
+    assert model.lm_head.weight is model.transformer["wte"].weight
+
+    visits = []
+
+    def record(module, args):
+        visits.append(id(module.weight))
+
+    for projection in projections:
+        projection.register_forward_pre_hook(record)
+    states = {}
+    _run_span(model, states, "a", 0, torch.tensor([2, 3]), 0, prefill=True)
+    assert visits == [id(projection.weight) for projection in projections] * 3
+    assert all(cache[0][0].shape[1] == 2 for cache in caches)
+    _run_span(model, states, "a", 0, torch.tensor([5]), 2, prefill=False)
+    assert all(cache[0][0].shape[1] == 3 for cache in caches)
+    assert states == {"a": {}}
+
+
 def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
