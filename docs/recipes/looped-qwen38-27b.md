@@ -2,9 +2,9 @@
 
 [Looped Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) retrofits recurrent latent depth onto the frozen dense hybrid model [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) using a lightweight (`~240 MiB`, `62.8M` parameters) `v3.1` `gated_workspace` adapter wrapped around middle layers `24..39`.
 
-vLLM-RLT executes `LoopedQwen3_5ForCausalLM` at `PRELUDE`, `CORE`, and `CODA` operation boundaries, shares frozen pass-0 trunk weights by reference across extra passes (zero extra base-weight VRAM), preserves distinct per-pass `Attention` KV caches (`24`) and `QwenGatedDeltaNetAttention` recurrent states (`72`), captures `FULL_DECODE_ONLY` per-op CUDA Graphs (`5` graphs per decode batch size), and supports request-level dynamic loop budgets (`vllm_xargs.rlt_target_loops`).
+vLLM-RLT executes `LoopedQwen3_5ForCausalLM` at `PRELUDE`, `CORE`, and `CODA` operation boundaries, shares frozen pass-0 trunk weights by reference across extra passes (zero extra steady-state base-weight VRAM after construction), preserves distinct per-pass `Attention` KV caches (`24`) and `QwenGatedDeltaNetAttention` recurrent states (`72`), captures `FULL_DECODE_ONLY` per-op CUDA Graphs (`num_passes + 2` graphs per decode batch size; `5` at default `T=3`), and supports request-level dynamic loop budgets (`vllm_xargs.rlt_target_loops`).
 
-This recipe covers single-GPU BF16 text serving and controlled same-card qualification on NVIDIA A100 80GB PCIe against latest vLLM dev (`0.35.0rc1.dev316+g43dbbf4cd`) and `vllm-rlt-plugin2`.
+This recipe covers single-GPU BF16 text serving and partial RFC #236 same-card qualification on NVIDIA A100 80GB PCIe against vLLM dev (`0.35.0rc1.dev316+g43dbbf4cd`) and `vllm-rlt-plugin2` (CPU CI and package metadata target pinned `vllm==0.35.0rc0`).
 
 ## Model Overview
 
@@ -28,10 +28,10 @@ This recipe covers single-GPU BF16 text serving and controlled same-card qualifi
 
 ### Start the server (1 × NVIDIA A100 80GB PCIe, BF16)
 
-Point `ckpt_path` (or `VLLM_LOOPED_CKPT`) at a local `v3.1/ckpt_200.safetensors` file or adapter directory:
+Point `ckpt_path` (or `VLLM_LOOPED_CKPT`) at a local `v3.1/ckpt_200.safetensors` file or adapter directory, and set `VLLM_PLUGINS=rlt` if `vllm_looped_qwen38` is also installed:
 
 ```bash
-vllm-rlt serve /path/to/Qwen3.8-27B \
+VLLM_PLUGINS=rlt vllm-rlt serve /path/to/Qwen3.8-27B \
   --host 127.0.0.1 --port 8000 --served-model-name looped-qwen38-27b \
   --dtype bfloat16 --generation-config vllm --seed 0 \
   --async-scheduling --enable-chunked-prefill --no-enable-prefix-caching \
@@ -106,12 +106,12 @@ All three groups run on the **same physical GPU** (`GPU 0`, NVIDIA A100 80GB PCI
 
 ### Correctness Verification
 
-- **Serial greedy parity (`FULL_DECODE_ONLY` CUDA Graph, 2 × 64 tokens, A vs B)**: **128/128 exact token match** (`64/64` + `64/64`).
-- **Offline eager + prefix caching + async scheduling (`2 × 64` fixed + `(1, 2, 3)` concurrent dynamic)**: **128/128** fixed exact match; dynamic first token **3/3** exact match and `T=3` arm **32/32** exact match vs native.
+- **Serial greedy parity (`FULL_DECODE_ONLY` CUDA Graph, 2 × 64 tokens, A vs B)**: **128/128 exact token match** (`64/64` + `64/64`). Both arms load the same `LoopedQwen3_5ForCausalLM` adapter (Native A runs `forward()` through stock vLLM scheduling; RLT B runs loop-op execution through `LoopAsyncScheduler`), isolating loop-scheduler and per-op graph parity.
+- **Prefix caching**: Hybrid Mamba/GDN prefix caching is **not yet qualified** under `LoopScheduler` (CoW copies, step hooks, and shallow-decode release bounds are not wired for hybrid states); `LoopScheduler` explicitly rejects `enable_prefix_caching=True` for this model so `--no-enable-prefix-caching` is enforced.
 
-## Performance (A100 80GB PCIe, 3-Wave Medians)
+## Performance (A100 80GB PCIe, Partial RFC #236 Qualification, 3-Wave Medians)
 
-Covered **9 workloads** across W1–W7 (all 8 cases from the Inkling reference recipe plus `W3-C4-N8`), replaying a frozen ShareGPT-derived token-ID corpus (SHA-256 `7d6c46270bca8b91cb3130862e4a61db5aa772f60cedd55aa2ffc191c67e5acb`). Groups B and C reflect the rebased `vllm-rlt-plugin2@7085121` build with `LoopLayout.unified_coda=True` (`128/128` serial greedy parity against Group A verified in the same run).
+Covered **9 of 14 required RFC #236 workloads** across W1–W7 (all 8 cases from the Inkling reference recipe plus `W3-C4-N8`), replaying a frozen ShareGPT-derived token-ID corpus (SHA-256 `7d6c46270bca8b91cb3130862e4a61db5aa772f60cedd55aa2ffc191c67e5acb`). Group A medians were collected on `2026-12-05` on GPU 0; Groups B and C were re-run on `2026-12-13` on the same physical GPU 0 and vLLM dev build (`0.35.0rc1.dev316+g43dbbf4cd`) with `LoopLayout.unified_coda=True` (rebased onto `vllm-rlt-plugin2@7085121`; `128/128` serial greedy parity against Group A verified on the saved outputs).
 
 ### Throughput and RFC #236 95% Gate Summary
 
@@ -173,41 +173,42 @@ Output tokens/s (higher is better). Fixed-loop gate requires `B/A >= 95%` on out
 | `W6-C8-N64` | `34,534.8 / 37,401.8` | `34,898.7 / 37,459.1` | `34,876.7 / 38,333.1` | `25,250 / 25,301 / 26,153` |
 | `W7-C32-N64` | `41,173.0 / 50,844.5` | `40,433.5 / 49,120.4` | **`40,679.0 / 48,358.7`** | `25,900 / 25,523 / 25,985` |
 
-### Key Takeaways & Open Items
+### Key Takeaways & Open Items (Partial RFC #236 Status: 6 Pass / 3 Fail / 5 Unmeasured)
 
-1. **Fixed Full-Depth Execution Parity (`6 / 9` All-Gate PASS)**: Output throughput reaches **`98.57%–100.86%`** of Native vLLM across all 9 workloads, P95 TTFT reaches **`97.76%–205.65%`**, P50 TPOT reaches **`98.75%–112.63%`**, and P95 TPOT reaches **`95.20%–105.72%`**. Six workloads (`W1-C1-N8`, `W2-C32-N64`, `W3-C1-N8`, `W5-C8-N32`, `W6-C8-N64`, and `W7-C32-N64`) pass every RFC #236 95% gate.
-2. **Open Latency Gate Items (Upstream Scheduler Policy)**:
-   - `W3-C4-N8`, `W3-C16-N32`, and `W4-C32-N64` miss only **TTFT P50** (`87.00%`, `66.52%`, `72.88%`) while outperforming Native on TPOT P50 (`106.98%–112.63%`), matching TTFT P95 (`97.76%–100.64%`), and matching throughput (`99.16%–99.96%`). This mirrors the upstream `LoopScheduler` decode-first scheduling tradeoff also observed in the Inkling reference recipe (`61.8% / 66.9%`).
+1. **Fixed Full-Depth Execution Parity (`6 / 9` Measured Workloads PASS)**: Output throughput reaches **`98.57%–100.86%`** of Native vLLM across all 9 measured workloads, P95 TTFT reaches **`97.76%–205.65%`**, P50 TPOT reaches **`98.75%–112.63%`**, and P95 TPOT reaches **`95.20%–105.72%`**. Six workloads (`W1-C1-N8`, `W2-C32-N64`, `W3-C1-N8`, `W5-C8-N32`, `W6-C8-N64`, and `W7-C32-N64`) pass every RFC #236 95% gate.
+2. **Failed Latency Gates on Long-Prompt Concurrent Cases (3 / 9 Measured)**:
+   - `W3-C4-N8`, `W3-C16-N32`, and `W4-C32-N64` miss only **TTFT P50** (`87.00%`, `66.52%`, `72.88%`) while outperforming Native on TPOT P50 (`106.98%–112.63%`), passing TTFT P95 (`97.76%–100.64%`), and matching throughput (`99.16%–99.96%`). A similar long-prompt concurrent TTFT P50 regression is also reported in the Inkling reference recipe (`61.8% / 66.9%`).
 3. **Dynamic Mixed-Depth Scaling (`C` vs `A` & `B`) and `unified_coda=True`**:
    - **Serial wins (`C=1`)**: `W1-C1-N8` gains **`+14.80%`** (`18.37` vs `16.00 tok/s`) and `W3-C1-N8` gains **`+11.77%`** (`14.81` vs `13.25 tok/s`) with P50 TPOT dropping from `~61.7 ms` to `~56.1–56.5 ms`.
    - **Concurrent mixed-depth (`C >= 4`)**: Enabling `LoopLayout.unified_coda=True` activates upstream `CORE_FOR_CODA_MERGE` coalescing so mixed `(1, 2, 3)` decode cohorts share a single 24-layer dense `("coda",)` FULL CUDA Graph with per-row `cd_mask` instead of launching 3 separate `CODA` passes per token. Across `W2–W7`, this lifts Dynamic C throughput by **`+6.2%` to `+43.8%`** over non-unified Coda (`W2-C32`: `263.56 → 358.04 tok/s`, `W5-C8`: `76.23 → 109.60`, `W6-C8`: `73.84 → 105.22`, `W7-C32`: `211.62 → 292.50`), eliminating the concurrent regression (`99.30%–101.95%` of Native A across all concurrent workloads).
-4. **Remaining Unmeasured RFC #236 Rows**: The 5 extended repetition rows (`W1-C1-N64`, `W3-C1-N64`, `W5-C8-N64`, `W6-C8-N256`, `W7-C32-N256`) remain open.
+4. **Unmeasured Required RFC #236 Rows (5 / 14)**: The 5 extended repetition configurations (`W1-C1-N64`, `W3-C1-N64`, `W5-C8-N64`, `W6-C8-N256`, `W7-C32-N256`) are not yet measured.
 
 ## Reduced-Depth Task Accuracy (GSM8K-87)
 
-Evaluated on the fixed 87 GSM8K `test` questions selected by [gsm8k-87.json](../../benchmarks/fixtures/gsm8k-87.json) (`source_ids`) against one live `vllm-rlt serve` instance (`num_passes=3`, `FULL_DECODE_ONLY`, BF16, A100 80GB PCIe, `temperature=0`, `seed=0`, concurrency `16`), switching decode depth per request via `vllm_xargs.rlt_target_loops`. Prompts used Qwen3.8's official chat template with `"Put your final numerical answer in \\boxed{}."`, scored strictly via `Decimal` comparison on `\boxed{...}` (after `</think>` in thinking mode). Every run had `0` unparseable answers and `0` length truncations.
+Evaluated on the fixed 87 GSM8K `test` questions selected by [gsm8k-87.json](../../benchmarks/fixtures/gsm8k-87.json) (`source_ids`) against one live `vllm-rlt serve` instance (`num_passes=3`, `FULL_DECODE_ONLY`, BF16, A100 80GB PCIe, `temperature=0`, `seed=0`, concurrency `16`), switching decode depth per request via `vllm_xargs.rlt_target_loops`. Prompts used Qwen3.8's official chat template with `"Put your final numerical answer in \\boxed{}."`; responses were parsed from the last balanced `\boxed{...}` with a terminal `#### <number>` fallback (after `</think>` in thinking mode) and scored by exact `Decimal` equality. Every run had `0` unparseable answers and `0` length truncations.
 
-| Mode (`max_tokens`) | Decode Depth (`T`) | Score | Exact Match vs `T=3` | Mean / Median Output Tokens | Wall Time | Uniform Throughput |
+| Mode (`max_tokens`) | Decode Depth (`T`) | Score | Numerical Agreement vs `T=3` | Mean / Median Output Tokens | Wall Time | Uniform Throughput |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | **Direct** (`1024`, `enable_thinking=False`) | `T=3` (default) | `86/87` (`98.85%`) | reference | `280.9 / 266` | `142.15 s` | `171.91 tok/s` (`1.00×`) |
 | **Direct** (`1024`, `enable_thinking=False`) | `T=2` (`rlt_target_loops=2`) | **`86/87` (`98.85%`)** | **`87/87` (`100.0%`)** | **`266.8 / 265`** (`-5.0%`) | `106.55 s` | `217.85 tok/s` (`1.27×`) |
-| **Direct** (`1024`, `enable_thinking=False`) | `T=1` (`rlt_target_loops=1`) | `86/87` (`98.85%`) | `86/87` (`98.85%`) | `322.6 / 295` (`+14.8%`) | **`103.49 s`** | **`271.22 tok/s` (`1.58×`)** |
+| **Direct** (`1024`, `enable_thinking=False`) | `T=1` (`rlt_target_loops=1`) | `86/87` (`98.85%`) | **`87/87` (`100.0%`)** | `322.6 / 295` (`+14.8%`) | **`103.49 s`** | **`271.22 tok/s` (`1.58×`)** |
 | **Thinking** (`4096`, `enable_thinking=True`) | `T=3` (default) | `85/87` (`97.70%`) | reference | `305.3 / 290` | `143.64 s` | `184.95 tok/s` (`1.00×`) |
-| **Thinking** (`4096`, `enable_thinking=True`) | `T=2` (`rlt_target_loops=2`) | **`87/87` (`100.00%`)** | `84/87` (`96.55%`) | **`305.0 / 286`** (`-0.1%`) | `121.53 s` | `218.31 tok/s` (`1.18×`) |
-| **Thinking** (`4096`, `enable_thinking=True`) | `T=1` (`rlt_target_loops=1`) | `86/87` (`98.85%`) | `85/87` (`97.70%`) | `355.7 / 308` (`+16.5%`) | **`120.03 s`** | **`257.84 tok/s` (`1.39×`)** |
+| **Thinking** (`4096`, `enable_thinking=True`) | `T=2` (`rlt_target_loops=2`) | **`87/87` (`100.00%`)** | `85/87` (`97.70%`) | **`305.0 / 286`** (`-0.1%`) | `121.53 s` | `218.31 tok/s` (`1.18×`) |
+| **Thinking** (`4096`, `enable_thinking=True`) | `T=1` (`rlt_target_loops=1`) | `86/87` (`98.85%`) | `86/87` (`98.85%`) | `355.7 / 308` (`+16.5%`) | **`120.03 s`** | **`257.84 tok/s` (`1.39×`)** |
 
-Reducing decode depth to `T=2` preserves or improves GSM8K-87 accuracy (`98.85%` direct with `100%` answer agreement vs `T=3`; `100.0%` thinking) while cutting wall time by `15%–25%` (`1.18×–1.27×` uniform throughput) and avoiding the `+14.8%–16.5%` output-length expansion seen at `T=1` (consistent with the adapter's latent-depth token compression).
+Reducing decode depth to `T=2` preserves or improves GSM8K-87 accuracy (`98.85%` direct with `100%` numerical agreement vs `T=3`; `100.0%` thinking) while cutting wall time by `15%–25%` (`1.18×–1.27×` uniform throughput) and avoiding the `+14.8%–16.5%` output-length expansion seen at `T=1` (consistent with the adapter's latent-depth token compression).
 
 ## Reproduce the Benchmarks
 
-Use [qual_looped_qwen38_27b.py](../../benchmarks/qual_looped_qwen38_27b.py) with a frozen tokenized ShareGPT/W1–W5 corpus JSON:
+Use [qual_looped_qwen38_27b.py](../../benchmarks/qual_looped_qwen38_27b.py) with either `--synthetic-corpus` (deterministic W1–W5 token IDs) or a frozen ShareGPT-derived corpus JSON (`fixed_128_64`, `fixed_1024_64`, `fixed_4096_64`, and `sharegpt_256` entries with `prompt_token_ids`):
 
 ```bash
+# Reproducible W1–W5 with built-in deterministic synthetic prompts:
 python benchmarks/qual_looped_qwen38_27b.py \
   --model-dir /path/to/Qwen3.8-27B \
   --adapter-ckpt /path/to/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors \
-  --corpus /path/to/frozen_qwen38_corpus_v1.json \
-  --cases W1-C1-N8,W2-C32-N64,W3-C1-N8,W3-C4-N8,W3-C16-N32,W4-C32-N64,W5-C8-N32,W6-C8-N64,W7-C32-N64 \
+  --synthetic-corpus \
+  --cases W1-C1-N8,W2-C32-N64,W3-C1-N8,W3-C4-N8,W3-C16-N32,W4-C32-N64,W5-C8-N32 \
   --engines native,rlt \
   --max-num-batched-tokens 4096 \
   --kv-cache-bytes 19327352832 \
@@ -217,6 +218,8 @@ python benchmarks/qual_looped_qwen38_27b.py \
 
 ## Current Scope & Limitations
 
-- Single-GPU (`tensor_parallel_size == 1`, `pipeline_parallel_size == 1`) text-only inference (`LoopedQwen3_5ForCausalLM`) targeting the `v3.1` (`gated_workspace`, `per_pass_conditioning=True`) adapter checkpoint (`v3.1/ckpt_200.safetensors`).
-- Offline-first adapter loading: `VLLM_LOOPED_CKPT` / `looped_qwen.ckpt_path` resolves a local `.safetensors` file or adapter directory containing `v3.1/ckpt_200.safetensors` and never initiates implicit network downloads.
+- Single-GPU (`TP=PP=DP=PCP=DCP=1`, `use_ubatching=False`) text-only inference (`LoopedQwen3_5ForCausalLM`, `model_type == "qwen3_5_text"`) targeting the `v3.1` (`gated_workspace`, `per_pass_conditioning=True`) adapter checkpoint (`v3.1/ckpt_200.safetensors`).
+- Offline-first adapter loading: `VLLM_LOOPED_CKPT` / `looped_qwen.ckpt_path` resolves a local `.safetensors` file or adapter directory containing `v3.1/ckpt_200.safetensors`, validates required v3.1 tensors, and never initiates implicit network downloads.
+- Prefix caching (`--no-enable-prefix-caching` enforced by `LoopScheduler`), `PIECEWISE` CUDA Graph capture (falls back to eager), `use_replayssm`, runtime LoRA, Eagle3/speculative decoding, and RLT self-speculation are not supported.
+- Under extreme KV memory pressure, active reduced-depth requests (`rlt_target_loops < num_passes`) are non-preemptible because full-depth replay would alter their execution history.
 - Pre-folded per-pass gates (`p_idx`, `rem_idx`) are folded for the server's configured `num_passes`; dynamic `rlt_target_loops < num_passes` reuses the pre-folded pass weights up to the requested depth and gates `LoopCD-Hidden` per token.

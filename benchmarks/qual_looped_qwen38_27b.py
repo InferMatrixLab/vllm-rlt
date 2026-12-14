@@ -71,10 +71,30 @@ def build_dynamic_targets(prompts: list[list[int]]) -> list[int | None]:
 
 
 def load_case_prompts(corpus: dict[str, Any], case: WorkloadCase) -> list[list[int]]:
-    raw = corpus[case.prompt_key]
+    raw = corpus.get(case.prompt_key)
+    if not isinstance(raw, list) or len(raw) < case.requests:
+        got = len(raw) if isinstance(raw, list) else 0
+        raise ValueError(
+            f"Corpus key {case.prompt_key!r} has {got} prompts, "
+            f"but {case.case_id} requires {case.requests}"
+        )
     if case.prompt_key == "sharegpt_256":
         return [item["prompt_token_ids"] for item in raw[: case.requests]]
     return list(raw[: case.requests])
+
+
+def build_synthetic_corpus(seed: int = 0) -> dict[str, Any]:
+    """Generate a deterministic token-ID corpus for W1–W5 when no ShareGPT corpus is supplied."""
+    rng = np.random.default_rng(seed)
+
+    def _make_fixed(length: int, count: int) -> list[list[int]]:
+        return rng.integers(100, 10_000, size=(count, length), dtype=np.int64).tolist()
+
+    return {
+        "fixed_128_64": _make_fixed(128, 64),
+        "fixed_1024_64": _make_fixed(1024, 64),
+        "fixed_4096_64": _make_fixed(4096, 64),
+    }
 
 
 def build_server_cmd(
@@ -204,10 +224,9 @@ async def send_one_completion(
         "seed": 0,
         "ignore_eos": ignore_eos,
         "stream": True,
+        "return_token_ids": True,
         "stream_options": {"include_usage": True},
     }
-    if capture_tokens:
-        payload["return_token_ids"] = True
     if target_loops is not None:
         payload["vllm_xargs"] = {"rlt_target_loops": target_loops}
 
@@ -218,6 +237,7 @@ async def send_one_completion(
     usage_completion_tokens: int | None = None
     token_ids: list[int] = []
     finish_reason: str | None = None
+    saw_done = False
 
     async with session.post(
         f"{base_url}/v1/completions",
@@ -237,6 +257,7 @@ async def send_one_completion(
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    saw_done = True
                     continue
                 now = time.perf_counter()
                 obj = json.loads(data_str)
@@ -258,14 +279,22 @@ async def send_one_completion(
                         if capture_tokens and tids:
                             token_ids.extend(int(t) for t in tids)
 
-    t_done = t_last or time.perf_counter()
-    if t_first is None:
-        t_first = t_done
-    out_tokens = (
-        usage_completion_tokens
-        if usage_completion_tokens is not None
-        else max(len(token_ids), len(chunk_times))
-    )
+    if not saw_done or finish_reason is None or usage_completion_tokens is None:
+        raise RuntimeError(
+            "Incomplete streaming completion: "
+            f"saw_done={saw_done}, finish_reason={finish_reason!r}, "
+            f"usage_completion_tokens={usage_completion_tokens!r}"
+        )
+    if t_first is None or t_last is None or usage_completion_tokens <= 0:
+        raise RuntimeError(
+            f"Completion produced no output tokens (usage={usage_completion_tokens})"
+        )
+    out_tokens = usage_completion_tokens
+    if capture_tokens and len(token_ids) != out_tokens:
+        raise RuntimeError(
+            f"Captured token_ids count ({len(token_ids)}) != usage tokens ({out_tokens})"
+        )
+    t_done = t_last
     ttft_ms = (t_first - t_submit) * 1000.0
     e2e_ms = (t_done - t_submit) * 1000.0
     tpot_ms = ((t_done - t_first) * 1000.0 / (out_tokens - 1)) if out_tokens > 1 else 0.0
@@ -477,7 +506,15 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Looped Qwen3.8-27B A100 qualification harness")
     parser.add_argument("--model-dir", required=True, help="Local Qwen3.8-27B checkpoint dir")
     parser.add_argument("--adapter-ckpt", required=True, help="Local v3.1/ckpt_200.safetensors")
-    parser.add_argument("--corpus", required=True, help="Frozen tokenized replay corpus JSON")
+    parser.add_argument(
+        "--corpus",
+        help="Frozen replay corpus JSON (required for W6/W7; optional with --synthetic-corpus)",
+    )
+    parser.add_argument(
+        "--synthetic-corpus",
+        action="store_true",
+        help="Generate deterministic synthetic W1–W5 prompts instead of reading --corpus",
+    )
     parser.add_argument("--served-name", default="looped-qwen38-27b")
     parser.add_argument("--cases", default="all", help="Comma-separated case IDs or 'all'")
     parser.add_argument("--engines", default="native,rlt")
@@ -492,16 +529,37 @@ def main() -> None:
     parser.add_argument("--out-dir", required=True)
     args = parser.parse_args()
 
-    corpus = json.loads(Path(args.corpus).read_text())
+    if args.synthetic_corpus:
+        corpus = build_synthetic_corpus(seed=0)
+    elif args.corpus:
+        corpus = json.loads(Path(args.corpus).read_text())
+    else:
+        parser.error("Provide --corpus <path> or --synthetic-corpus")
     cases = (
         list(ALL_CASES)
         if args.cases == "all"
         else [CASE_BY_ID[c.strip()] for c in args.cases.split(",") if c.strip()]
     )
+    # Fail fast if any requested case lacks prompts in the selected corpus.
+    for case in cases:
+        load_case_prompts(corpus, case)
 
     async def _run() -> None:
+        summaries: dict[str, dict[str, Any]] = {}
         for eng in [e.strip() for e in args.engines.split(",") if e.strip()]:
-            await run_engine_suite(eng, cases, corpus, args)
+            summaries[eng] = await run_engine_suite(eng, cases, corpus, args)
+        if "native" in summaries and "rlt" in summaries:
+            p_nat = summaries["native"]["parity_check"]
+            p_rlt = summaries["rlt"]["parity_check"]
+            if len(p_nat) != 2 or len(p_rlt) != 2:
+                raise RuntimeError("Expected exactly 2 serial parity prompts per engine")
+            for idx, (a, b) in enumerate(zip(p_nat, p_rlt, strict=True)):
+                ta, tb = a.get("token_ids", []), b.get("token_ids", [])
+                if len(ta) != 64 or ta != tb:
+                    raise RuntimeError(
+                        f"Serial greedy parity mismatch on prompt {idx}: "
+                        f"native={len(ta)} tokens, rlt={len(tb)} tokens"
+                    )
 
     asyncio.run(_run())
 

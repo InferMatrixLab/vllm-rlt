@@ -12,7 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
-| Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 qualification scope | Three by default, configurable per request (`1–3`) |
+| Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 partial qualification scope (vLLM dev; CPU CI on pinned `0.35.0rc0`) | Three by default (`1..T`, `T <= 8`) |
 
 ## Adaptive Computation
 
@@ -159,11 +159,11 @@ Looped Qwen3.8-27B retrofits a lightweight `v3.1` `gated_workspace` adapter
 64 hybrid layers into 24 Prelude (`L0..23`), 16 recurrent Core (`L24..39`, 12
 GDN + 4 full attention), and 24 Coda (`L40..63`) layers (`64 / 80 / 96`
 effective layers for `1 / 2 / 3` passes). Frozen pass-0 Core weights are shared
-by reference across passes with zero extra base-weight VRAM, while per-pass
-attention KV caches and GDN recurrent states stay isolated.
+by reference across extra passes (zero extra steady-state base-weight VRAM),
+while per-pass attention KV caches and GDN recurrent states stay isolated.
 
 ```bash
-vllm-rlt serve /path/to/Qwen3.8-27B \
+VLLM_PLUGINS=rlt vllm-rlt serve /path/to/Qwen3.8-27B \
   --served-model-name looped-qwen38-27b --dtype bfloat16 \
   --generation-config vllm --seed 0 --async-scheduling \
   --enable-chunked-prefill --no-enable-prefix-caching \
@@ -173,12 +173,20 @@ vllm-rlt serve /path/to/Qwen3.8-27B \
   --hf-overrides '{"architectures":["LoopedQwen3_5ForCausalLM"],"looped_qwen":{"ckpt_path":"/path/to/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors","num_passes":3}}'
 ```
 
-Send `vllm_xargs.rlt_target_loops` (`1`, `2`, or `3`) to control per-request
-decode depth after the first output token; prefill and the first token always
-run at full configured depth. The adapter enables `unified_coda=True` so
-mixed-depth decode cohorts share a single batched `CODA` forward and supports
-`FULL_DECODE_ONLY` per-op CUDA Graphs. Single-GPU (`TP=1`) only; RLT
-self-speculation and packed Core are not supported.
+Set `VLLM_PLUGINS=rlt` if `vllm_looped_qwen38` is also installed in the same
+environment (both register `LoopedQwen3_5ForCausalLM`). Send
+`vllm_xargs.rlt_target_loops` (`1..T`) to control per-request decode depth
+after the first output token; prefill and the first token always run at full
+configured depth, and reduced-depth decode reuses the server's `num_passes`-folded
+`rem_idx` gates and Coda LoRAs while gating `LoopCD-Hidden` per token. The
+adapter enables `unified_coda=True` so mixed-depth decode cohorts share a single
+batched `CODA` forward and supports `FULL_DECODE_ONLY` per-op CUDA Graphs.
+Single-GPU (`TP=1`) only; `--no-enable-prefix-caching` is required (`LoopScheduler`
+rejects prefix caching for this hybrid model), and RLT self-speculation,
+ReplaySSM, runtime LoRA, Eagle3, and packed Core are not supported. Note that
+the published A100 serving benchmarks were collected on vLLM dev
+(`0.35.0rc1.dev316`), whereas package metadata and CPU CI target pinned
+`vllm==0.35.0rc0`.
 [Full A100 qualification recipe](recipes/looped-qwen38-27b.md) ·
 [Compatibility](compatibility.md#feature-gates)
 
