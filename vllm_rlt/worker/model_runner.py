@@ -448,18 +448,19 @@ class LoopModelRunner(GPUModelRunner):
             ):
                 context = loop_execution.set(step)
                 try:
-                    if key == "block_verify":
-                        sample_result = verify_speculative_block(self)
-                        if len(groups) == 1:
-                            self._pending_loop_output = sample_result
-                            return None
-                    else:
-                        sample_result = super().sample_tokens(None)
+                    sample_result = (
+                        verify_speculative_block(self)
+                        if key == "block_verify"
+                        else super().sample_tokens(None)
+                    )
                 finally:
                     loop_execution.reset(context)
-                if core_samples and len(groups) == 1 and not step.exit_depths:
-                    # The scheduler already knows the planned depths and can
-                    # read the native receipt without merging sampling rows.
+                if (
+                    len(groups) == 1
+                    and not step.exit_depths
+                    and (core_samples or key == "block_verify")
+                ):
+                    # Forward the async receipt when no group or exit rows need merging.
                     self._pending_loop_output = sample_result
                     return None
                 self._collect_group_outputs(

@@ -75,6 +75,33 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
         assert following.op is LoopOp.PRELUDE and following.spans[0].input_token is None
 
 
+def test_ouro_block_waits_for_recompute_tail_after_preemption(scheduler_factory):
+    scheduler = scheduler_factory(
+        ouro=True,
+        speculate=True,
+        long_prefill_token_threshold=4,
+        additional_config={"rlt_speculative_tokens": 2},
+    )
+    req = request("recompute", prompt=[1, 2, 3, 4], max_tokens=8)
+    scheduler.add_request(req)
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    req.append_output_token_ids([43, 44])
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    for _ in range(4):
+        complete(scheduler, scheduler.schedule())
+    assert req.num_preemptions == 1 and req.num_computed_tokens == 4
+
+    # A one-token budget in the generated history must only rebuild KV.
+    state = scheduler._request_states[req.request_id]
+    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
+    assert mid is not None and not mid.produces_token
+    assert mid.speculative_block is None
+    tail = scheduler._plan_entry_span(state, budget=1, start=req.num_tokens - 1, pending=None)
+    assert tail is not None and tail.produces_token
+    assert tail.speculative_block is not None
+
+
 @pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("ouro", [False, True], ids=["inkling", "ouro"])

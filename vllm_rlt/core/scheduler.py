@@ -988,6 +988,7 @@ class LoopScheduler(SchedulerInterface):
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
+        produces = produces_token or start + count == request.num_tokens
         depth_limit, adaptive = (
             (self.layout.num_loops, False) if prefill else self._decode_limits(request)
         )
@@ -995,6 +996,7 @@ class LoopScheduler(SchedulerInterface):
         if (
             self.speculative_tokens > 1
             and not prefill
+            and produces
             and not adaptive
             and depth_limit > 1
             and count == 1
@@ -1013,7 +1015,7 @@ class LoopScheduler(SchedulerInterface):
             count,
             depth_limit,
             prefill,
-            produces_token or start + count == request.num_tokens,
+            produces,
             adaptive,
             self.layout.first_op,
             input_token=input_token,

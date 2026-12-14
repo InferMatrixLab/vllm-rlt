@@ -580,6 +580,7 @@ def _ordinary_tau_fixture(monkeypatch):
     graphs.entries = {}
     graphs._full_layout_ids = {}
     graphs.warming_up = True
+    graphs.warmed_up = False
     graphs.capture_stream = stream
     graphs._capture_stacks = {}
     metadata = SimpleNamespace(reject=False)

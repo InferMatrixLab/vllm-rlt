@@ -167,15 +167,19 @@ def _nested_block_tables(value):
             yield attr, tables
 
 
+def _has_graph_wrapper(value) -> bool:
+    return (
+        getattr(getattr(value, "decode", None), "wrapper", None) is not None
+        or getattr(getattr(value, "prefill", None), "wrapper", None) is not None
+    )
+
+
 def _supports_full_graph_metadata(metadata, persistent_storage=None) -> bool:
     # Native FlashInfer decode/prefill hold non-graph wrappers whose plan()
     # replaces internal buffers, and FP8 TRTLLM prefill dequant allocates a
     # context-dependent block_tables tensor outside persistent storage.
     for value in metadata.values():
-        if (
-            getattr(getattr(value, "decode", None), "wrapper", None) is not None
-            or getattr(getattr(value, "prefill", None), "wrapper", None) is not None
-        ):
+        if _has_graph_wrapper(value):
             return False
         if persistent_storage and any(
             tables.untyped_storage().data_ptr() not in persistent_storage
@@ -227,28 +231,11 @@ def _configure_full_graph_builders(runner, config, max_tokens: int) -> None:
                                 and graphs is not None
                                 and graphs.mode_for(step) is CUDAGraphMode.FULL
                             ):
-                                tokens = (
+                                full_step = graphs._has_full_graph(
+                                    common_attn_metadata.max_query_len,
                                     step.num_tokens_after_padding
-                                    or common_attn_metadata.num_actual_tokens
+                                    or common_attn_metadata.num_actual_tokens,
                                 )
-                                warmed = getattr(graphs, "warmed_up", False)
-                                if common_attn_metadata.max_query_len > 1:
-                                    query_len = getattr(graphs, "verify_query_len", 0)
-                                    verify_sizes = (
-                                        graphs.full_verify_sizes
-                                        if warmed
-                                        else getattr(graphs, "verify_sizes", ())
-                                    )
-                                    full_step = (
-                                        common_attn_metadata.max_query_len == query_len
-                                        and query_len > 1
-                                        and any(size * query_len == tokens for size in verify_sizes)
-                                    )
-                                else:
-                                    full_sizes = (
-                                        graphs.full_decode_sizes if warmed else graphs.decode_sizes
-                                    )
-                                    full_step = tokens in full_sizes
                             else:
                                 full_step = False
                             previous = _builder.use_full_cuda_graph, _builder.max_num_splits
@@ -293,7 +280,6 @@ class _FullGraphMetadata:
         self.metadata = {}
         self.bindings = []
         self.aliases = []
-        self.persistent_storage = persistent_storage
         by_source = {}
         for layer, value in metadata.items():
             if id(value) not in by_source:
@@ -322,30 +308,19 @@ class _FullGraphMetadata:
     def stage(self, metadata):
         if metadata is not self.source:
             self.source = metadata
-            valid = (
-                _supports_full_graph_metadata(metadata, self.persistent_storage)
+            valid = all(
+                metadata.get(layer) is metadata.get(original) for layer, original in self.aliases
+            ) and all(
+                type(value := metadata.get(layer)) is type(self.metadata[layer])
+                and not _has_graph_wrapper(value)
+                and all(same_tensor_view(target, getattr(value, name)) for name, target in borrowed)
                 and all(
-                    metadata.get(layer) is metadata.get(original)
-                    for layer, original in self.aliases
-                )
-                and all(
-                    type(metadata.get(layer)) is type(self.metadata[layer])
-                    and all(
-                        same_tensor_view(target, getattr(metadata[layer], name))
-                        for name, target in borrowed
+                    same_tensor_view(
+                        target, getattr(getattr(value, attr, None), "block_tables", None)
                     )
-                    and all(
-                        isinstance(
-                            live := getattr(
-                                getattr(metadata[layer], attr, None), "block_tables", None
-                            ),
-                            torch.Tensor,
-                        )
-                        and same_tensor_view(target, live)
-                        for attr, target in nested
-                    )
-                    for layer, _, borrowed, nested in self.bindings
+                    for attr, target in nested
                 )
+                for layer, _, borrowed, nested in self.bindings
             )
             self.staged = self.metadata if valid else None
             if valid:
@@ -764,8 +739,6 @@ class LoopCudaGraphManager:
             CUDAGraphMode.FULL,
             CUDAGraphMode.PIECEWISE,
         ):
-            if mode is CUDAGraphMode.FULL and not _supports_full_graph_metadata(attn.attn_metadata):
-                return False
             storage = set()
             if runner.pcp_manager is None and runner.dcp_size == 1 and runner.ubatch_runner is None:
                 self._capture_inputs = inputs
@@ -826,6 +799,16 @@ class LoopCudaGraphManager:
             self._capture_inputs = None
         return True
 
+    def _has_full_graph(self, query_len: int, tokens: int | None = None) -> bool:
+        if query_len == 1:
+            sizes = self.full_decode_sizes if self.warmed_up else self.decode_sizes
+            return bool(sizes) if tokens is None else tokens in sizes
+        verify = self.full_verify_sizes if self.warmed_up else self.verify_sizes
+        sizes = verify if query_len == self.verify_query_len else ()
+        if tokens is None:
+            return bool(sizes)
+        return tokens % query_len == 0 and tokens // query_len in sizes
+
     def mode_for(self, step):
         spans = step.ordered_spans or step.spans
         uniform_decode = step.is_uniform_decode
@@ -833,14 +816,12 @@ class LoopCudaGraphManager:
             uniform_decode = all(not span.prefill and span.token_count == 1 for span in spans)
         if uniform_decode:
             mode = self.mode.decode_mode()
-            if mode is CUDAGraphMode.FULL and getattr(self, "warmed_up", False):
-                query_len = spans[0].token_count if spans else 1
-                if query_len == 1 and not self.full_decode_sizes:
-                    return CUDAGraphMode.NONE
-                if query_len > 1 and (
-                    query_len != getattr(self, "verify_query_len", 0) or not self.full_verify_sizes
-                ):
-                    return CUDAGraphMode.NONE
+            if (
+                mode is CUDAGraphMode.FULL
+                and self.warmed_up
+                and not self._has_full_graph(spans[0].token_count)
+            ):
+                return CUDAGraphMode.NONE
             return mode
         mode = self.mode.mixed_mode()
         # Prefill attention plans use live host sequence lengths.
@@ -920,16 +901,12 @@ class LoopCudaGraphManager:
             return function(*inputs), False
         spans = step.ordered_spans or step.spans
         query_len = spans[0].token_count if spans else 1
-        if mode is CUDAGraphMode.FULL and getattr(self, "warmed_up", False):
-            if query_len == 1:
-                if tokens not in self.full_decode_sizes:
-                    return function(*inputs), False
-            elif (
-                query_len != self.verify_query_len
-                or tokens % query_len != 0
-                or tokens // query_len not in self.full_verify_sizes
-            ):
-                return function(*inputs), False
+        if (
+            mode is CUDAGraphMode.FULL
+            and self.warmed_up
+            and not self._has_full_graph(query_len, tokens)
+        ):
+            return function(*inputs), False
 
         padding = context.is_padding
         cache = entry = None
