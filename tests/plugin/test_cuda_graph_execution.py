@@ -19,7 +19,11 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
 
     monkeypatch.setattr(torch.cuda, "Stream", object)
     config = SimpleNamespace(
-        additional_config={"rlt_self_speculation": True, "rlt_speculative_tokens": 8},
+        additional_config={
+            "rlt_self_speculation": True,
+            "rlt_speculative_tokens": 8,
+            "rlt_tp_decode_padding": True,
+        },
         compilation_config=SimpleNamespace(
             decode_cudagraph_capture_request_sizes=[1, 2, 4, 8],
             prefill_cudagraph_capture_token_sizes=[8, 16, 32, 64],
@@ -30,6 +34,7 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
         model_config=SimpleNamespace(max_model_len=200),
     )
     graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    assert not graphs._request_tp_decode_padding
     assert graphs.verify_sizes == (1, 2, 4)
     assert {9, 18, 36} <= graphs.sizes
     assert 72 not in graphs.sizes
@@ -37,6 +42,10 @@ def test_block_verify_graphs_respect_the_decode_token_limit(monkeypatch):
     graphs.full_verify_sizes = (1, 4)
     assert graphs.get_padded_verify_num_reqs(2) == 4
     assert graphs.get_padded_verify_num_reqs(5) is None
+
+    config.additional_config = {"rlt_tp_decode_padding": True}
+    ordinary = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    assert ordinary._request_tp_decode_padding
 
 
 def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypatch):
@@ -881,3 +890,102 @@ def test_prepared_graph_selects_each_captured_metadata_layout(monkeypatch):
     assert case.run() == "second graph"
     prepared.attn_metadata = case.ctx.attn_metadata = first
     assert case.run() == "graph"
+
+
+@pytest.mark.parametrize("case", ["agree", "mismatch", "unsupported", "other_executor"])
+def test_tp_padding_uses_only_buckets_captured_on_every_rank(monkeypatch, case):
+    pytest.importorskip("vllm")
+    from vllm import distributed
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+
+    graphs = object.__new__(LoopCudaGraphManager)
+    graphs.full_decode_sizes = (1, 4, 8)
+    graphs.config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=2,
+            world_size=2,
+            data_parallel_size=1,
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            distributed_executor_backend="ray" if case == "other_executor" else "mp",
+            nnodes=1,
+            enable_expert_parallel=False,
+            use_ubatching=False,
+        ),
+        speculative_config=None,
+        kv_transfer_config=None,
+        lora_config=None,
+    )
+    state = SimpleNamespace(supports_tp_decode_padding=lambda *_: case != "unsupported")
+    group = object()
+    monkeypatch.setattr(distributed, "get_tp_group", lambda: SimpleNamespace(cpu_group=group))
+
+    def gather(inventories, widths, **kwargs):
+        assert case != "other_executor" and kwargs["group"] is group
+        inventories[:] = [widths, (1, 4) if case == "mismatch" else widths]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    assert graphs._enable_tp_decode_padding(SimpleNamespace(model_state=state), None) is (
+        case == "agree"
+    )
+
+
+@pytest.mark.parametrize("miss", ["dispatch", "entry", "metadata", "borrowed"])
+def test_required_tp_replay_never_launches_local_eager_work(monkeypatch, miss):
+    case = _prepared_replay(monkeypatch)
+    case.step.requires_tp_replay = True
+    case.step.num_tokens_after_padding = 2
+    case.step.prepared_batch.graph_cache = None
+    if miss == "dispatch":
+        case.graphs.sizes = frozenset()
+    elif miss == "entry":
+        case.graphs.entries.clear()
+    elif miss == "metadata":
+        monkeypatch.setattr(case.entry.metadata, "stage", lambda *_: None)
+    else:
+        monkeypatch.setattr(case.entry, "matches_borrowed_inputs", lambda *_: False)
+    with pytest.raises(SystemExit, match="Required TP graph replay failed"):
+        case.run(body=lambda *_: pytest.fail("rank launched eager collectives"))
+
+
+@pytest.mark.parametrize("case", ["qualified", "backend", "shared_kv", "layout", "width"])
+def test_inkling_tp_padding_qualifies_model_and_cache_owners(case):
+    pytest.importorskip("vllm")
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
+
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
+
+    text = SimpleNamespace(
+        model_type="inkling2_loop_text",
+        loop_config={"is_varloop": case != "layout"},
+        num_loop_passes=3,
+        num_hidden_layers=24,
+        hidden_size=2048 if case == "width" else 2304,
+        loop_share_cache=case == "shared_kv",
+        loop_core_layers=range(6, 18),
+    )
+    state = object.__new__(LoopInklingModelState)
+    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text))
+    backends = [Inkling2AttentionBackend, object if case == "backend" else InklingSconvBackend]
+    runner = SimpleNamespace(attn_groups=[[SimpleNamespace(backend=b)] for b in backends])
+    layout = LoopLayout.from_model_config(state.vllm_config.model_config)
+    assert layout.self_speculation
+    assert state.supports_tp_decode_padding(runner, layout) is (case == "qualified")
+
+
+def test_non_output_rank_propagates_required_replay_failure_through_mp_rpc(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.v1.executor.multiproc_executor import WorkerProc
+
+    case = _prepared_replay(monkeypatch)
+    case.step.requires_tp_replay = True
+    case.step.num_tokens_after_padding = 2
+    case.graphs.sizes = frozenset()
+    worker = SimpleNamespace(
+        execute_model=lambda: case.run(body=lambda *_: pytest.fail("unexpected eager launch"))
+    )
+    process = SimpleNamespace(rank=1, worker=worker, handle_output=lambda *_: pytest.fail("reply"))
+    with pytest.raises(SystemExit, match="Required TP graph replay failed"):
+        WorkerProc._execute_worker_rpc(process, ("execute_model", (), {}, 0))

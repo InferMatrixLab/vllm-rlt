@@ -58,3 +58,26 @@ messages, compare token output with eager, and measure graph coverage
 with the actual workload. Padding can change numerical rounding when
 nearby logits produce competing token IDs.
 [Profiling](profiling.md) · [Troubleshooting](troubleshooting.md#cuda-graphs-and-tracing)
+
+### Experimental Direct TP decode padding
+
+Set `--additional-config '{"rlt_tp_decode_padding":true}'` to try sparse FULL
+decode capture with ordinary Inkling2 VarLoop TP2 or TP4 and three independent
+KV passes. The default is disabled. A homogeneous, fixed-full-depth decode
+group uses the smallest complete bucket that fits. A short-budget request,
+prefill, speculative work, an exact hit, or a width above the largest bucket
+keeps its existing execution path. The runner checks capture coverage across
+the TP CPU group once at startup. Per-step selection uses the shared scheduler
+plan and retains the existing graph-entry, storage and metadata checks.
+
+Only real requests have sampler indices and persistent state ownership.
+Padding can increase collective payloads and change numerical results when
+the physical batch shape changes. Compare per-request logits and deployment
+costs with exact capture on the intended hardware before enabling it.
+
+After a padded TP bucket is selected, a worker that cannot bind its graph
+exits its worker process before launching eager collectives. Other workers
+may already be replaying that graph. The executor must tear down the group
+on worker failure. This mode is qualified for single-node multiprocessing,
+the Mini VarLoop layout, and its Inkling attention and Short Conv backends. Widths outside the captured range still use the existing
+dispatch path. No per-step agreement collective is needed.

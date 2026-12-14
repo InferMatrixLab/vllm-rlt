@@ -61,6 +61,7 @@ class LoopExecution:
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)
     num_tokens_after_padding: int | None = field(init=False, default=None)
+    requires_tp_replay: bool = field(init=False, default=False)
     cudagraph_mode_override: CUDAGraphMode | None = field(init=False, default=None)
     is_uniform_decode: bool | None = field(init=False, default=None)
     graph_stack: torch.Tensor | None = field(init=False, default=None)
