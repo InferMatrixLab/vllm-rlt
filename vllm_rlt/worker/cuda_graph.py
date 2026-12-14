@@ -210,16 +210,11 @@ def _configure_full_graph_builders(runner, config, max_tokens: int) -> None:
                                 and graphs is not None
                                 and graphs.mode_for(step) is CUDAGraphMode.FULL
                             ):
-                                tokens = (
+                                full_step = graphs._has_full_graph(
+                                    common_attn_metadata.max_query_len,
                                     step.num_tokens_after_padding
-                                    or common_attn_metadata.num_actual_tokens
+                                    or common_attn_metadata.num_actual_tokens,
                                 )
-                                full_sizes = (
-                                    graphs.full_decode_sizes
-                                    if getattr(graphs, "warmed_up", False)
-                                    else graphs.decode_sizes
-                                )
-                                full_step = tokens in full_sizes
                             else:
                                 full_step = False
                             previous = _builder.use_full_cuda_graph, _builder.max_num_splits
@@ -551,7 +546,11 @@ class LoopCudaGraphManager:
                         self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
             captured_verify_sizes: dict[int, tuple[int, ...]] = {}
             if self.verify_sizes and depth > 1:
-                verify_targets = (depth, *range(2, depth)) if layout.variable_depth else (depth,)
+                verify_targets = (
+                    (depth, *range(2, depth))
+                    if layout.variable_depth and layout.has_coda
+                    else (depth,)
+                )
                 verify_steps = graphs_per_size + len(verify_targets) - 1
                 for width, sizes in self.verify_sizes.items():
                     captured_requests = []
@@ -787,19 +786,27 @@ class LoopCudaGraphManager:
             self._capture_inputs = None
         return True
 
+    def _has_full_graph(self, query_len: int, tokens: int | None = None) -> bool:
+        if query_len == 1:
+            sizes = self.full_decode_sizes if self.warmed_up else self.decode_sizes
+            return bool(sizes) if tokens is None else tokens in sizes
+        verify = self.full_verify_sizes if self.warmed_up else self.verify_sizes
+        sizes = verify.get(query_len, ())
+        if tokens is None:
+            return bool(sizes)
+        return tokens % query_len == 0 and tokens // query_len in sizes
+
     def mode_for(self, step):
+        spans = step.ordered_spans or step.spans
         uniform_decode = step.is_uniform_decode
         if uniform_decode is None:
-            uniform_decode = all(
-                not span.prefill and span.token_count == 1 for span in step.ordered_spans
-            )
+            uniform_decode = all(not span.prefill and span.token_count == 1 for span in spans)
         if uniform_decode:
             mode = self.mode.decode_mode()
             if (
                 mode is CUDAGraphMode.FULL
-                and getattr(self, "warmed_up", False)
-                and not self.full_decode_sizes
-                and not self.full_verify_sizes
+                and self.warmed_up
+                and not self._has_full_graph(spans[0].token_count)
             ):
                 return CUDAGraphMode.NONE
             return mode
@@ -807,7 +814,7 @@ class LoopCudaGraphManager:
         # Prefill attention plans use live host sequence lengths.
         return CUDAGraphMode.NONE if mode is CUDAGraphMode.FULL else mode
 
-    def _entry_key(self, mode, variant, tokens, inputs, padding, metadata, cache):
+    def _entry_key(self, mode, variant, tokens, inputs, padding, metadata, cache, query_len=1):
         layout = None
         if mode is CUDAGraphMode.FULL:
             layout = cache.full_layout_id if cache is not None else None
@@ -829,6 +836,7 @@ class LoopCudaGraphManager:
             mode,
             variant,
             tokens,
+            query_len if mode is CUDAGraphMode.FULL else None,
             tuple(map(_graph_input_layout, inputs)),
             layout,
             _tensor_layout(padding) if padding is not None else None,
@@ -878,6 +886,14 @@ class LoopCudaGraphManager:
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return function(*inputs), False
+        spans = step.ordered_spans or step.spans
+        query_len = spans[0].token_count if spans else 1
+        if (
+            mode is CUDAGraphMode.FULL
+            and self.warmed_up
+            and not self._has_full_graph(query_len, tokens)
+        ):
+            return function(*inputs), False
 
         padding = context.is_padding
         cache = entry = None
@@ -886,11 +902,13 @@ class LoopCudaGraphManager:
             cache = prepared.graph_cache
             if cache is None or cache.source is not metadata:
                 cache = prepared.graph_cache = _PreparedGraphCache(metadata)
-            variant_key = mode, variant, tokens
+            variant_key = mode, variant, tokens, query_len
             entry = cache.match(variant_key, inputs, padding)
         cache_miss = entry is None
         if cache_miss:
-            key = self._entry_key(mode, variant, tokens, inputs, padding, metadata, cache)
+            key = self._entry_key(
+                mode, variant, tokens, inputs, padding, metadata, cache, query_len
+            )
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:

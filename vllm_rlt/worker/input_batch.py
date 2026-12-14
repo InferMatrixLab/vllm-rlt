@@ -403,31 +403,11 @@ class LoopInputBuilder:
             )
         if step is not None and step.compact_core:
             batch_req_state = self._order_core_variants(step, batch_req_state)
-        # Prelude and CORE0, and the target verification steps, can retain
-        # their packed model state across identical prepared rows.
-        block_state = step is not None and all(
-            span.verifies_block
-            or (
-                span.block_start is not None
-                and span.depth == 0
-                and step.op in (LoopOp.PRELUDE, LoopOp.CORE)
-            )
-            for span in step.spans
-        )
-        keep_model_state = not explicit_positions or block_state
-        draft_batch = (
-            step is not None
-            and not block_state
-            and any(
-                span.propose_draft or span.draft_coda or span.block_start is not None
-                for span in step.spans
-            )
-        )
-        block_draft_coda = (
-            step is not None
-            and step.op is LoopOp.CODA
-            and all(span.draft_coda and span.block_start is not None for span in step.spans)
-        )
+        spans = step.spans if step is not None else ()
+        all_block = bool(spans) and all(span.block_start is not None for span in spans)
+        # Block batches have one query width and a separate draft CODA group.
+        block_draft_coda = all_block and spans[0].draft_coda
+        keep_model_state = not explicit_positions or (all_block and not block_draft_coda)
         row_keys = self.get_input_row_keys(
             runner,
             step,
@@ -435,11 +415,6 @@ class LoopInputBuilder:
             num_active_loras,
             allow_drafts=True,
         )
-        block_rows = row_keys is not None and all(
-            span.block_start is not None and span.token_count == 1
-            for span in step.spans  # type: ignore[union-attr]
-        )
-        input_row_keys = row_keys
         if (
             row_keys is not None
             and runner._loop_cudagraph_manager is not None
@@ -447,18 +422,21 @@ class LoopInputBuilder:
         ):
             assert step is not None
             batch_desc = self._pad_graph_inputs(runner, step, batch_req_state, batch_desc, row_keys)
+        # Single-candidate drafts can use graph padding but cannot borrow a target frame.
+        if not all_block and any(
+            span.propose_draft or span.draft_coda or span.block_start is not None for span in spans
+        ):
+            row_keys = None
         prepared = self.prepared_batch
         if (
-            row_keys is not None
+            step is not None
+            and row_keys is not None
             and prepared is not None
-            and (prepared.row_keys == row_keys and prepared.descriptor == batch_desc)
-            and (
-                block_draft_coda
-                or (not draft_batch and prepared.keep_model_state == keep_model_state)
-            )
-            and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
+            and prepared.row_keys == row_keys
+            and prepared.descriptor == batch_desc
+            and (block_draft_coda or prepared.keep_model_state == keep_model_state)
+            and (not all_block or step.op is not LoopOp.PRELUDE)
         ):
-            assert step is not None
             if block_draft_coda:
                 # Publish the target continuation before reading the shallow state.
                 prepared.unpack_state()
@@ -467,20 +445,22 @@ class LoopInputBuilder:
             step.prepared_batch = prepared
             return prepared.input_batch
 
-        if draft_batch:
+        block_rows = all_block and spans[0].token_count == 1
+        input_row_keys = row_keys
+        if block_draft_coda:
             row_keys = None
         self.clear_prepared_batch()
         prepare_decode_slots = False
         built_draft_inputs = None
         if (
-            (row_keys is not None or block_rows)
+            input_row_keys is not None
             and (not explicit_positions or block_rows)
             and getattr(runner, "_early_uva_release", False)
             and runner.parallel_config.world_size == 1
             and runner.fast_prefill is None
             and runner.model_config.rswa_window is None
             and runner.model_state.num_new_sampled_tokens_per_step == 1
-            and self._can_build_single_logit_inputs(input_row_keys, batch_req_state)  # type: ignore[arg-type]
+            and self._can_build_single_logit_inputs(input_row_keys, batch_req_state)
         ):
             assert step is not None
             prepare_decode_slots = (

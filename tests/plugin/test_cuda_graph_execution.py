@@ -133,6 +133,66 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
     assert prepare(LoopOp.PRELUDE, span) is not deep
 
 
+def test_full_graph_replay_distinguishes_equal_token_widths_and_padded_verify(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    graphs, _, _, _, _ = _ordinary_tau_fixture(monkeypatch)
+    graphs.sizes = {10}
+    runner = _make_runner()
+    runner._loop_cudagraph_manager = graphs
+    hidden, positions = torch.zeros((10, 4)), torch.arange(10)
+
+    def run(requests, width):
+        spans = tuple(
+            LoopSpan(str(i), 8, width, 1, block_start=8 if width > 1 else None)
+            for i in range(requests)
+        )
+        step = LoopExecution(LoopOp.CORE, spans, {}, {}, graphs)
+        step.ordered_spans = spans
+        if graphs.warming_up:
+            step.is_uniform_decode = True
+        else:
+            live = requests * width
+            desc = runner._loop_input_builder._pad_graph_inputs(
+                runner,
+                step,
+                SimpleNamespace(num_tokens=live, has_prefill=False),
+                BatchExecutionDescriptor(CUDAGraphMode.NONE, live, requests),
+                spans,
+            )
+            if live < 10:
+                assert step.num_tokens_after_padding == desc.num_tokens == 10
+                assert desc.num_reqs == 5 and desc.max_query_len == 2
+        return graphs.run(
+            ("core", 1),
+            step,
+            lambda *_: width,
+            hidden,
+            positions,
+            mode=graphs.mode_for(step),
+            stack_input_blocks=1,
+            stack_output_blocks=0,
+            positions_index=1,
+        )
+
+    for width in (1, 2, 5):
+        assert run(10 // width, width) == (width, True)
+    assert len(graphs.entries) == 3
+    graphs.warming_up = False
+    graphs.warmed_up = True
+    graphs.full_decode_sizes = (10,)
+    graphs.full_verify_sizes = {2: (5,), 5: (2,)}
+    assert run(10, 1) == (1, True)
+    assert run(4, 2) == (2, True)
+    assert run(2, 5) == (5, True)
+    graphs.full_decode_sizes = ()
+    assert run(10, 1) == (1, False)
+
+
 def test_piecewise_graph_keeps_fixed_conv_addresses_and_live_attention():
     pytest.importorskip("vllm")
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
@@ -588,6 +648,7 @@ def _ordinary_tau_fixture(monkeypatch):
     graphs.entries = {}
     graphs._full_layout_ids = {}
     graphs.warming_up = True
+    graphs.warmed_up = False
     graphs.capture_stream = stream
     graphs._capture_stacks = {}
     metadata = SimpleNamespace(reject=False)
