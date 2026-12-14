@@ -22,6 +22,7 @@ class LoopLayout:
     full_input_admission: bool = False
     async_core_lookahead: bool = False
     unified_coda: bool = False
+    supports_prefix_caching: bool = True
 
     @property
     def first_op(self) -> LoopOp:
@@ -36,7 +37,14 @@ class LoopLayout:
 
         if is_looped_qwen_model_config(model_config):
             num_passes = resolve_looped_qwen_num_passes(model_config)
-            return cls(num_passes, True, True, num_passes > 1, unified_coda=True)
+            return cls(
+                num_passes,
+                True,
+                True,
+                num_passes > 1,
+                unified_coda=True,
+                supports_prefix_caching=False,
+            )
         text = model_config.hf_text_config
         if text.model_type == "ouro":
             return cls(

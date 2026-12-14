@@ -15,6 +15,29 @@ def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
     return max(0, min(int(idx), cap))
 
 
+def _require_tensor(
+    tensors: dict[str, torch.Tensor],
+    key: str,
+    *,
+    expected_shape: tuple[int, ...] | None = None,
+    expected_ndim: int | None = None,
+) -> torch.Tensor:
+    if key not in tensors:
+        raise ValueError(f"Missing required v3.1 adapter tensor {key!r}")
+    t = tensors[key]
+    if expected_shape is not None and tuple(t.shape) != expected_shape:
+        raise ValueError(
+            f"Unexpected shape for v3.1 adapter tensor {key!r}: "
+            f"got {tuple(t.shape)}, expected {expected_shape}"
+        )
+    if expected_ndim is not None and t.ndim != expected_ndim:
+        raise ValueError(
+            f"Unexpected rank for v3.1 adapter tensor {key!r}: "
+            f"got {t.ndim}D, expected {expected_ndim}D"
+        )
+    return t
+
+
 def rms_match_fp32(src: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Match per-token RMS norm of ``src`` to ``ref`` in FP32."""
     sf = src.float()
@@ -65,26 +88,50 @@ class PreFoldedWorkspaceEntry(nn.Module):
         dev: torch.device,
         max_slot: int | None = None,
     ) -> None:
-        gs = tensors["workspace_entry.g_state_base"].float().clone()
-        gm = tensors["workspace_entry.g_mix_base"].float().clone()
-        ns = tensors["workspace_entry.g_state_pass"].shape[0]
+        hidden = int(self.gs_eff.shape[0])
+        rank = int(self.entry_a_t.shape[1])
+        gs_base = _require_tensor(
+            tensors, "workspace_entry.g_state_base", expected_shape=(hidden,)
+        ).float()
+        gm_base = _require_tensor(
+            tensors, "workspace_entry.g_mix_base", expected_shape=(hidden,)
+        ).float()
+        gs_pass = _require_tensor(tensors, "workspace_entry.g_state_pass", expected_ndim=2)
+        gs_rem = _require_tensor(
+            tensors, "workspace_entry.g_state_rem", expected_shape=tuple(gs_pass.shape)
+        )
+        gm_pass = _require_tensor(
+            tensors, "workspace_entry.g_mix_pass", expected_shape=tuple(gs_pass.shape)
+        )
+        gm_rem = _require_tensor(
+            tensors, "workspace_entry.g_mix_rem", expected_shape=tuple(gs_pass.shape)
+        )
+        if gs_pass.shape[0] < 1 or gs_pass.shape[1] != hidden:
+            raise ValueError(
+                f"Unexpected workspace_entry.g_state_pass shape {tuple(gs_pass.shape)}; "
+                f"expected (>=1, {hidden})"
+            )
+        norm_s_w = _require_tensor(
+            tensors, "workspace_entry.norm_s.weight", expected_shape=(hidden,)
+        )
+        norm_a_w = _require_tensor(
+            tensors, "workspace_entry.norm_a.weight", expected_shape=(hidden,)
+        )
+        entry_a = _require_tensor(
+            tensors, "workspace_entry.entry_a", expected_shape=(rank, hidden * 2)
+        )
+        entry_b = _require_tensor(tensors, "workspace_entry.entry_b", expected_shape=(hidden, rank))
+
+        ns = int(gs_pass.shape[0])
         pi = _clamp_slot(p_idx, ns, max_slot)
         ri = _clamp_slot(rem_idx, ns, max_slot)
-        gs = (
-            gs
-            + tensors["workspace_entry.g_state_pass"][pi].float()
-            + tensors["workspace_entry.g_state_rem"][ri].float()
-        )
-        gm = (
-            gm
-            + tensors["workspace_entry.g_mix_pass"][pi].float()
-            + tensors["workspace_entry.g_mix_rem"][ri].float()
-        )
+        gs = gs_base.clone() + gs_pass[pi].float() + gs_rem[ri].float()
+        gm = gm_base.clone() + gm_pass[pi].float() + gm_rem[ri].float()
         self.to(dev)
-        self.norm_s.weight.copy_(tensors["workspace_entry.norm_s.weight"].float().to(dev))
-        self.norm_a.weight.copy_(tensors["workspace_entry.norm_a.weight"].float().to(dev))
-        self.entry_a_t.copy_(tensors["workspace_entry.entry_a"].float().t().contiguous().to(dev))
-        self.entry_b_t.copy_(tensors["workspace_entry.entry_b"].float().t().contiguous().to(dev))
+        self.norm_s.weight.copy_(norm_s_w.float().to(dev))
+        self.norm_a.weight.copy_(norm_a_w.float().to(dev))
+        self.entry_a_t.copy_(entry_a.float().t().contiguous().to(dev))
+        self.entry_b_t.copy_(entry_b.float().t().contiguous().to(dev))
         self.gs_eff.copy_(torch.tanh(gs).to(dev))
         self.gm_eff.copy_(gm.to(dev))
 
@@ -125,18 +172,32 @@ class PreFoldedCrossPassMixer(nn.Module):
         dev: torch.device,
         max_slot: int | None = None,
     ) -> None:
-        self.to(dev)
+        hidden = int(self.g_eff.shape[0])
+        rank = int(self.mix_a_t.shape[1])
         pfx = f"core_steps.{step_idx}.mixer."
-        g = tensors[f"{pfx}gamma"].float().clone()
-        dk = tensors[f"{pfx}delta_kappa"].float().clone()
-        ns = tensors[f"{pfx}gamma_pass"].shape[0]
+        g_base = _require_tensor(tensors, f"{pfx}gamma", expected_shape=(hidden,)).float()
+        dk_base = _require_tensor(tensors, f"{pfx}delta_kappa", expected_shape=(hidden,)).float()
+        g_pass = _require_tensor(tensors, f"{pfx}gamma_pass", expected_ndim=2)
+        g_rem = _require_tensor(tensors, f"{pfx}gamma_rem", expected_shape=tuple(g_pass.shape))
+        dk_pass = _require_tensor(tensors, f"{pfx}dkappa_pass", expected_shape=tuple(g_pass.shape))
+        dk_rem = _require_tensor(tensors, f"{pfx}dkappa_rem", expected_shape=tuple(g_pass.shape))
+        if g_pass.shape[0] < 1 or g_pass.shape[1] != hidden:
+            raise ValueError(
+                f"Unexpected {pfx}gamma_pass shape {tuple(g_pass.shape)}; expected (>=1, {hidden})"
+            )
+        norm_w = _require_tensor(tensors, f"{pfx}norm.weight", expected_shape=(hidden,))
+        mix_a = _require_tensor(tensors, f"{pfx}mix_a", expected_shape=(rank, hidden))
+        mix_b = _require_tensor(tensors, f"{pfx}mix_b", expected_shape=(hidden, rank))
+
+        ns = int(g_pass.shape[0])
         pi = _clamp_slot(p_idx, ns, max_slot)
         ri = _clamp_slot(rem_idx, ns, max_slot)
-        g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
-        dk = dk + tensors[f"{pfx}dkappa_pass"][pi].float() + tensors[f"{pfx}dkappa_rem"][ri].float()
-        self.norm.weight.copy_(tensors[f"{pfx}norm.weight"].float().to(dev))
-        self.mix_a_t.copy_(tensors[f"{pfx}mix_a"].float().t().contiguous().to(dev))
-        self.mix_b_t.copy_(tensors[f"{pfx}mix_b"].float().t().contiguous().to(dev))
+        g = g_base.clone() + g_pass[pi].float() + g_rem[ri].float()
+        dk = dk_base.clone() + dk_pass[pi].float() + dk_rem[ri].float()
+        self.to(dev)
+        self.norm.weight.copy_(norm_w.float().to(dev))
+        self.mix_a_t.copy_(mix_a.float().t().contiguous().to(dev))
+        self.mix_b_t.copy_(mix_b.float().t().contiguous().to(dev))
         self.g_eff.copy_(g.to(dev))
         self.dk_eff.copy_(dk.to(dev))
 
@@ -206,8 +267,9 @@ class SlicedLoRALinear(nn.Module):
         self._ranges: list[tuple[int, int]] = []
         r_cursor = 0
         rank_offsets: list[tuple[int, int]] = []
+        parsed: list[tuple[int, int, torch.Tensor, torch.Tensor]] = []
 
-        for idx, (start, end, a_t, b_eff_t) in enumerate(slices):
+        for start, end, a_t, b_eff_t in slices:
             s_i, e_i = int(start), int(end)
             if s_i < 0 or s_i >= e_i:
                 raise ValueError(f"Invalid slice range ({s_i}, {e_i})")
@@ -215,18 +277,18 @@ class SlicedLoRALinear(nn.Module):
             r_i = int(a_t.shape[1])
             rank_offsets.append((r_cursor, r_cursor + r_i))
             r_cursor += r_i
-            self.register_buffer(f"a_t_{idx}", a_t.contiguous())
-            self.register_buffer(f"b_t_{idx}", b_eff_t.contiguous())
+            parsed.append((s_i, e_i, a_t.contiguous(), b_eff_t.contiguous()))
 
         self._n_slices = len(self._ranges)
         self._total_rank = r_cursor
         self._has_fused = False
 
         out_dim = _infer_out_dim(base)
+        can_fuse = False
         if self._n_slices > 0 and r_cursor > 0 and out_dim is not None:
             is_single_full = self._n_slices == 1 and self._ranges[0] == (0, out_dim)
             if not is_single_full:
-                a0: torch.Tensor = getattr(self, "a_t_0")
+                a0 = parsed[0][2]
                 in0, dt0, dev0 = int(a0.shape[0]), a0.dtype, a0.device
                 active_elems = sum(
                     (e - s) * (r1 - r0)
@@ -239,14 +301,22 @@ class SlicedLoRALinear(nn.Module):
                 ):
                     fused_a = torch.empty((in0, r_cursor), dtype=dt0, device=dev0)
                     fused_b = torch.zeros((r_cursor, out_dim), dtype=dt0, device=dev0)
-                    for idx, ((s0, s1), (r0, r1)) in enumerate(
-                        zip(self._ranges, rank_offsets, strict=True)
+                    for (_, _, a_t, b_t), (s0, s1), (r0, r1) in zip(
+                        parsed, self._ranges, rank_offsets, strict=True
                     ):
-                        fused_a[:, r0:r1].copy_(getattr(self, f"a_t_{idx}"))
-                        fused_b[r0:r1, s0:s1].copy_(getattr(self, f"b_t_{idx}"))
-                    self.register_buffer("_fused_a_t", fused_a, persistent=False)
-                    self.register_buffer("_fused_b_t", fused_b, persistent=False)
+                        fused_a[:, r0:r1].copy_(a_t)
+                        fused_b[r0:r1, s0:s1].copy_(b_t)
+                    # Register only the fused buffers as persistent state to avoid
+                    # duplicating GPU memory and keep load_state_dict() consistent.
+                    self.register_buffer("_fused_a_t", fused_a, persistent=True)
+                    self.register_buffer("_fused_b_t", fused_b, persistent=True)
                     self._has_fused = True
+                    can_fuse = True
+
+        if not can_fuse:
+            for idx, (_, _, a_t, b_t) in enumerate(parsed):
+                self.register_buffer(f"a_t_{idx}", a_t)
+                self.register_buffer(f"b_t_{idx}", b_t)
 
     def __getattr__(self, name: str):
         try:
@@ -267,11 +337,11 @@ class SlicedLoRALinear(nn.Module):
         if self._n_slices == 0 or self._total_rank == 0 or out.numel() == 0:
             return (out, bias) if is_tuple else out
 
-        if self._n_slices == 1 and self._ranges[0] == (0, out.shape[-1]):
-            out = _lora_mm_addmm(out, x, getattr(self, "a_t_0"), getattr(self, "b_t_0"))
-            return (out, bias) if is_tuple else out
         if self._has_fused and out.shape[-1] == self._fused_b_t.shape[1]:
             out = _lora_mm_addmm(out, x, self._fused_a_t, self._fused_b_t)
+            return (out, bias) if is_tuple else out
+        if not self._has_fused and self._n_slices == 1 and self._ranges[0] == (0, out.shape[-1]):
+            out = _lora_mm_addmm(out, x, getattr(self, "a_t_0"), getattr(self, "b_t_0"))
             return (out, bias) if is_tuple else out
 
         out = out.clone()
@@ -295,20 +365,37 @@ def fold_lora_pair(
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
     """Load ``(lora_a, lora_b)`` and fold per-pass gates into ``(a_t, b_eff_t)``."""
     ka, kb = f"{key_prefix}.lora_a", f"{key_prefix}.lora_b"
-    if ka not in tensors or kb not in tensors:
+    has_a, has_b = ka in tensors, kb in tensors
+    if not has_a and not has_b:
         return None
+    if has_a != has_b:
+        raise ValueError(
+            f"Incomplete v3.1 LoRA pair for {key_prefix!r}: "
+            f"{ka!r} present={has_a}, {kb!r} present={has_b}"
+        )
     a = tensors[ka].float()
     b = tensors[kb].float()
-    rank = a.shape[0]
-    scale = (lora_alpha / float(rank)) if (rank > 0 and lora_alpha > 0.0) else float(rank > 0)
+    if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]:
+        raise ValueError(
+            f"Incompatible v3.1 LoRA shapes for {key_prefix!r}: "
+            f"lora_a={tuple(a.shape)}, lora_b={tuple(b.shape)}"
+        )
+    rank = int(a.shape[0])
+    scale = (lora_alpha / float(rank)) if rank > 0 else 0.0
     gate = torch.ones(rank, dtype=torch.float32)
     if p_idx is not None and rem_idx is not None:
         kp, kr = f"{key_prefix}.pass_delta", f"{key_prefix}.rem_delta"
-        if kp in tensors and kr in tensors:
-            ns = tensors[kp].shape[0]
-            pi = _clamp_slot(p_idx, ns, max_slot)
-            ri = _clamp_slot(rem_idx, ns, max_slot)
-            gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
+        pass_delta = _require_tensor(tensors, kp, expected_ndim=2)
+        rem_delta = _require_tensor(tensors, kr, expected_shape=tuple(pass_delta.shape))
+        if pass_delta.shape[0] < 1 or pass_delta.shape[1] != rank:
+            raise ValueError(
+                f"Incompatible conditioning shape for {key_prefix!r}: "
+                f"got {tuple(pass_delta.shape)}, expected (>=1, {rank})"
+            )
+        ns = int(pass_delta.shape[0])
+        pi = _clamp_slot(p_idx, ns, max_slot)
+        ri = _clamp_slot(rem_idx, ns, max_slot)
+        gate = gate + pass_delta[pi].float() + rem_delta[ri].float()
 
     b_eff = b * (gate * scale).unsqueeze(0)
     return a.t().to(dtype).contiguous(), b_eff.t().to(dtype).contiguous()

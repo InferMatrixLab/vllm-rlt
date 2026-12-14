@@ -8,11 +8,7 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
-from vllm_rlt.worker.cuda_graph import (
-    GraphMetadata,
-    LoopGraphCapture,
-    _FullGraphMetadata,
-)
+from vllm_rlt.worker.cuda_graph import LoopGraphCapture
 from vllm_rlt.worker.loop_execution import loop_execution
 
 if TYPE_CHECKING:
@@ -27,20 +23,8 @@ if TYPE_CHECKING:
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
 
-class _Qwen35GraphCapture(LoopGraphCapture):
-    """LoopGraphCapture provider for Looped Qwen3.8-27B hybrid decode CUDA Graphs."""
-
-    def piecewise_metadata(
-        self,
-        metadata: dict[str, Any],
-        max_reqs: int,
-        persistent_storage: set[int],
-    ) -> GraphMetadata:
-        return _FullGraphMetadata(metadata, persistent_storage)
-
-
 class LoopQwen3_5ModelState(MambaHybridModelState):
-    """Mamba-hybrid model state with RLT graph capture, early UVA release, and metadata reuse."""
+    """Mamba-hybrid model state with FULL decode graph hooks, UVA release, and metadata reuse."""
 
     def __init__(
         self,
@@ -49,6 +33,10 @@ class LoopQwen3_5ModelState(MambaHybridModelState):
         encoder_cache: EncoderCache | None,
         device: torch.device,
     ) -> None:
+        if getattr(vllm_config.cache_config, "use_replayssm", False) or getattr(
+            vllm_config, "use_replayssm_trackers", False
+        ):
+            raise ValueError("LoopedQwen3_5ForCausalLM does not yet support ReplaySSM in vLLM-RLT.")
         super().__init__(vllm_config, model, encoder_cache, device)
         # LoopQwen3_5ForCausalLM is text-only; 1D positions hit MRotaryEmbedding's
         # fast text RoPE path and match LoopCudaGraphManager's persistent buffer view.
@@ -58,7 +46,7 @@ class LoopQwen3_5ModelState(MambaHybridModelState):
     def create_loop_graph_capture(
         self, runner: LoopModelRunner, *, has_prefill_shapes: bool
     ) -> LoopGraphCapture:
-        return _Qwen35GraphCapture()
+        return LoopGraphCapture()
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState

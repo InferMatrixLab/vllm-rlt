@@ -60,31 +60,6 @@ if TYPE_CHECKING:
     from vllm.v1.structured_output import StructuredOutputManager
 
 logger = init_logger("vllm.rlt.loop_scheduler")
-_OUTPUT_HAS_NEW_LOGPROBS = "new_logprobs" in getattr(EngineCoreOutput, "__struct_fields__", ())
-
-
-def _pack_client_logprobs(
-    entries: list[tuple[int, LogprobsLists]],
-    num_outputs: int,
-) -> LogprobsLists:
-    import numpy as np
-
-    token_ids = [lp.logprob_token_ids for _, lp in entries]
-    logprobs = [lp.logprobs for _, lp in entries]
-    ranks = [lp.sampled_token_ranks for _, lp in entries]
-    starts: list[int] = []
-    cursor = 0
-    for output_idx, lp in entries:
-        starts.extend([cursor] * (output_idx + 1 - len(starts)))
-        cursor += len(lp.logprobs)
-    starts.extend([cursor] * (num_outputs - len(starts)))
-    return LogprobsLists(
-        np.concatenate(token_ids, axis=0),
-        np.concatenate(logprobs, axis=0),
-        np.concatenate(ranks, axis=0),
-        starts,
-    )
-
 
 _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
 
@@ -164,6 +139,14 @@ class LoopScheduler(SchedulerInterface):
             )
         if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
             raise ValueError("This model does not support RLT self-speculation.")
+        if (
+            getattr(vllm_config.cache_config, "enable_prefix_caching", False)
+            and not self.layout.supports_prefix_caching
+        ):
+            raise ValueError(
+                "This model does not yet support prefix caching in vLLM-RLT; "
+                "pass --no-enable-prefix-caching."
+            )
         if self.speculative_tokens > 1 and (
             vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
@@ -1230,7 +1213,6 @@ class LoopScheduler(SchedulerInterface):
             self._rejected_outputs_by_client,
             defaultdict(list),
         )
-        grouped_logprobs: dict[int, list[tuple[int, LogprobsLists]]] = defaultdict(list)
         token_rows = dict(zip(model_runner_output.req_ids, model_runner_output.sampled_token_ids))
         row_indices = (
             {request_id: i for i, request_id in enumerate(model_runner_output.req_ids)}
@@ -1339,7 +1321,7 @@ class LoopScheduler(SchedulerInterface):
                     else:
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
-                self._commit_tokens(request, tokens, grouped, grouped_logprobs, logprobs=logprobs)
+                self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
             if (
                 self._kv_cache_manager.enable_caching
                 and self._publish_generated_prefix
@@ -1373,20 +1355,13 @@ class LoopScheduler(SchedulerInterface):
             self._kv_cache_manager.block_pool.free_blocks(cow_retained)
 
         clients = grouped.keys() | self._finished_req_ids_by_client.keys()
-        results: dict[int, EngineCoreOutputs] = {}
-        for client in clients:
-            client_outputs = grouped.get(client, [])
-            eco = EngineCoreOutputs(
-                outputs=client_outputs,
+        results = {
+            client: EngineCoreOutputs(
+                outputs=grouped.get(client, []),
                 finished_requests=self._finished_req_ids_by_client.get(client),
             )
-            if not _OUTPUT_HAS_NEW_LOGPROBS and (lp_entries := grouped_logprobs.get(client)):
-                setattr(
-                    eco,
-                    "packed_logprobs",
-                    _pack_client_logprobs(lp_entries, len(client_outputs)),
-                )
-            results[client] = eco
+            for client in clients
+        }
         self._finished_req_ids_by_client.clear()
         if (stats := self.make_stats()) is not None:
             # Report stats through one front-end, even when no request has output.
@@ -1401,7 +1376,6 @@ class LoopScheduler(SchedulerInterface):
         request: LoopRequest,
         tokens: list[int],
         grouped: dict[int, list[EngineCoreOutput]],
-        grouped_logprobs: dict[int, list[tuple[int, LogprobsLists]]],
         *,
         logprobs: LogprobsLists | None,
     ) -> None:
@@ -1415,34 +1389,19 @@ class LoopScheduler(SchedulerInterface):
         prefill_stats = request.take_prefill_stats()
         if prefill_stats is not None and self._kv_cache_manager.enable_caching:
             prefill_stats.finalize(self._kv_cache_manager.estimate_cached_tokens(request))
-        sliced = logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
-        client_outputs = grouped[request.client_index]
-        events = request.take_events()
-        if _OUTPUT_HAS_NEW_LOGPROBS:
-            client_outputs.append(
-                EngineCoreOutput(
-                    request.request_id,
-                    accepted,
-                    new_logprobs=sliced,  # type: ignore[call-arg]
-                    finish_reason=request.get_finished_reason(),
-                    stop_reason=request.stop_reason,
-                    events=events,
-                    prefill_stats=prefill_stats,
-                )
+        grouped[request.client_index].append(
+            EngineCoreOutput(
+                request.request_id,
+                accepted,
+                new_logprobs=(
+                    logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
+                ),
+                finish_reason=request.get_finished_reason(),
+                stop_reason=request.stop_reason,
+                events=request.take_events(),
+                prefill_stats=prefill_stats,
             )
-        else:
-            if sliced is not None:
-                grouped_logprobs[request.client_index].append((len(client_outputs), sliced))
-            client_outputs.append(
-                EngineCoreOutput(
-                    request.request_id,
-                    accepted,
-                    finish_reason=request.get_finished_reason(),
-                    stop_reason=request.stop_reason,
-                    events=events,
-                    prefill_stats=prefill_stats,
-                )
-            )
+        )
 
     def _resolve_output_placeholder(self, request: LoopRequest) -> None:
         pass
