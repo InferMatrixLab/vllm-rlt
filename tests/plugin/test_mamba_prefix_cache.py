@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from vllm.utils.hashing import sha256
 from vllm.v1.core.kv_cache_utils import get_group_id, get_request_block_hasher, init_none_hash
@@ -15,9 +16,18 @@ from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.scheduler import LoopScheduler
 
 
-def make_mamba_scheduler(*, async_scheduling=False, retention=None):
+def make_mamba_scheduler(
+    *,
+    async_scheduling=False,
+    retention=None,
+    attn_block_size=64,
+    max_num_seqs=1,
+    max_num_batched_tokens=64,
+):
     config = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=64),
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=max_num_seqs, max_num_batched_tokens=max_num_batched_tokens
+        ),
         model_config=SimpleNamespace(
             hf_text_config=SimpleNamespace(
                 model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True}
@@ -36,7 +46,9 @@ def make_mamba_scheduler(*, async_scheduling=False, retention=None):
         speculative_config=None,
         additional_config={},
     )
-    attention = AttentionSpec(block_size=64, num_kv_heads=1, head_size=64, dtype=torch.float16)
+    attention = AttentionSpec(
+        block_size=attn_block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
+    )
     state = MambaSpec(block_size=64, shapes=((1,),), dtypes=(torch.float16,))
     groups = [
         KVCacheGroup.from_layers({"attention": FullAttentionManager.layer_config(attention)}),
@@ -206,3 +218,65 @@ def test_mamba_prefill_replay_keeps_prompt_boundary():
             complete(scheduler, plan)
 
     assert publication_ends(publish) == [64]
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_mamba_partial_hit_emits_cow_copies_zeroing_and_clears_step_cache(async_scheduling):
+    scheduler, mamba = make_mamba_scheduler(
+        async_scheduling=async_scheduling,
+        attn_block_size=16,
+        max_num_seqs=2,
+        max_num_batched_tokens=32,
+    )
+    cache = scheduler._kv_cache_manager
+    attn = cache.coordinator.single_type_managers[0]
+    free_before = cache.block_pool.get_num_free_blocks()
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+
+    # First chunk ends at 32 (< mamba block_size 64) on a 33-token prompt, caching a partial
+    # Mamba tail block; the subsequent decode triggers a partial-block CoW copy.
+    first = request("first", prompt=list(range(33)), block_hasher=hasher, max_tokens=3)
+    scheduler.add_request(first)
+    zeroed_ids, cow_copies = [], []
+    for _ in range(40):
+        if not scheduler.has_request(first.request_id):
+            break
+        plan = scheduler.schedule()
+        if plan.total_num_scheduled_tokens == 0:
+            break
+        if plan.new_block_ids_to_zero:
+            zeroed_ids.extend(plan.new_block_ids_to_zero)
+        if plan.kv_cache_block_copies:
+            cow_copies.extend(plan.kv_cache_block_copies)
+        complete(scheduler, plan)
+
+    assert first.is_finished()
+    assert zeroed_ids
+    assert not attn.new_block_ids
+    assert cow_copies
+    assert not mamba._pending_cow_copies
+
+    # Next request matches the 32-token cached prefix and must advance without stalling.
+    second = request(
+        "second",
+        prompt=list(range(32)) + list(range(200, 210)),
+        block_hasher=hasher,
+        max_tokens=2,
+    )
+    scheduler.add_request(second)
+    second_copies = []
+    for _ in range(40):
+        if not scheduler.has_request(second.request_id):
+            break
+        plan = scheduler.schedule()
+        assert plan.total_num_scheduled_tokens > 0
+        if plan.kv_cache_block_copies:
+            second_copies.extend(plan.kv_cache_block_copies)
+        complete(scheduler, plan)
+
+    assert second.is_finished()
+    assert second_copies
+    assert not mamba._pending_cow_copies
+    assert scheduler.reset_prefix_cache()
+    assert cache.block_pool.get_num_free_blocks() == free_before
