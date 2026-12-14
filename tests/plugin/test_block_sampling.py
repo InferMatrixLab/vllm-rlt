@@ -46,12 +46,7 @@ def test_dummy_sampler_run_profiles_block_verify_logits_peak(monkeypatch):
     runner.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_scheduled_tokens=10)
     )
-    added = []
-    applied = []
-    runner.sampler = SimpleNamespace(
-        add_request=lambda req_idx, params: added.append((req_idx, params.temperature)),
-        apply_staged_writes=lambda: applied.append(True),
-    )
+    runner.sampler = object()
     runner.input_buffers = object()
     monkeypatch.setattr(GPUModelRunner, "_dummy_sampler_run", lambda self, h: None)
     monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
@@ -70,8 +65,8 @@ def test_dummy_sampler_run_profiles_block_verify_logits_peak(monkeypatch):
 
     def fake_sample_targets(r, batch, hidden, offsets, width):
         seen.append((batch.num_reqs, tuple(hidden.shape), offsets.tolist(), width))
-        assert (r._block_draft_token_ids[:2, :3] == 0).all()
-        assert (r._block_draft_logits.values[:2, :3, 0] == 0.0).all()
+        assert (r._block_draft_token_ids[:3, :2] == 0).all()
+        assert (r._block_draft_logits.values[:3, :2, 0] == 0.0).all()
         return torch.zeros((batch.num_reqs, width), dtype=torch.int32), torch.ones(
             batch.num_reqs, dtype=torch.int32
         )
@@ -79,10 +74,7 @@ def test_dummy_sampler_run_profiles_block_verify_logits_peak(monkeypatch):
     monkeypatch.setattr(speculative, "_sample_block_targets", fake_sample_targets)
 
     runner._dummy_sampler_run(torch.zeros((4, 16), dtype=torch.bfloat16))
-    assert seen == [(2, (8, 16), [0, 4, 8], 4)]
-    assert [req_idx for req_idx, _ in added] == [0, 1]
-    assert all(temp > 0 for _, temp in added)
-    assert applied == [True]
+    assert seen == [(3, (9, 16), [0, 3, 6, 9], 3)]
     assert torch.isneginf(cache).all()
 
 

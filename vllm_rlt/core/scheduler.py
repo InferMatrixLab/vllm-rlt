@@ -1093,22 +1093,20 @@ class LoopScheduler(SchedulerInterface):
     @staticmethod
     def _can_sample_block(request: LoopRequest) -> bool:
         params = request.sampling_params
+        assert params is not None
         return (
-            params is not None
-            and not envs.VLLM_COMPUTE_NANS_IN_LOGITS
+            not envs.VLLM_COMPUTE_NANS_IN_LOGITS
             and params.presence_penalty == params.frequency_penalty == 0
             and params.repetition_penalty == 1
             and params.num_logprobs is None
-            and params.prompt_logprobs is None
-            and params.structured_outputs is None
-            and getattr(params, "thinking_token_budget", None) is None
+            and params.thinking_token_budget is None
             and request.num_output_tokens >= params.min_tokens
             and not (
                 params.watermarking
                 or params.allowed_token_ids
                 or params.bad_words
                 or params.logit_bias
-                or getattr(params, "trace_decode_token_ids", None)
+                or params.trace_decode_token_ids
             )
         )
 

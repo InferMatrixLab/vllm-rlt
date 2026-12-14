@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.sampling_params import SamplingParams
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.async_utils import AsyncOutput
@@ -25,10 +24,9 @@ if TYPE_CHECKING:
 
 
 def _has_stochastic_rows(runner: LoopModelRunner, batch: InputBatch) -> bool:
-    sampler = getattr(runner, "sampler", None)
-    if sampler is None or getattr(runner, "_block_draft_logits", None) is None:
-        return False
-    return bool((sampler.sampling_states.temperature.np[batch.idx_mapping_np] > 0).any())
+    assert runner.sampler is not None
+    temperatures = runner.sampler.sampling_states.temperature.np
+    return bool(temperatures[batch.idx_mapping_np].any())
 
 
 @torch.inference_mode()
@@ -138,15 +136,16 @@ def profile_block_verification(runner: LoopModelRunner, hidden_states: torch.Ten
         return
     scheduled = getattr(runner.vllm_config.scheduler_config, "max_num_scheduled_tokens", None)
     token_limit = min(runner.max_num_tokens, scheduled or runner.max_num_tokens)
-    width = min(runner._block_draft_token_ids.shape[1] + 1, token_limit)
-    num_reqs = min(runner.max_num_reqs, token_limit // width) if width > 1 else 0
-    if num_reqs == 0:
+    max_width = min(runner._block_draft_token_ids.shape[1] + 1, token_limit)
+    if max_width < 2 or runner.max_num_reqs < 1:
         return
+    width = max(
+        range(2, max_width + 1),
+        key=lambda w: (min(runner.max_num_reqs, token_limit // w) * w, w),
+    )
+    num_reqs = min(runner.max_num_reqs, token_limit // width)
     rows = num_reqs * width
-    warmup_params = SamplingParams.for_sampler_warmup()
-    for req_idx in range(num_reqs):
-        runner.sampler.add_request(req_idx, warmup_params)
-    runner.sampler.apply_staged_writes()
+    # Upstream _dummy_sampler_run already registered warmup sampling states across slots.
     batch = InputBatch.make_dummy(num_reqs, rows, runner.input_buffers)
     offsets = batch.query_start_loc[: num_reqs + 1]
     runner._block_draft_token_ids[:num_reqs, : width - 1].zero_()
