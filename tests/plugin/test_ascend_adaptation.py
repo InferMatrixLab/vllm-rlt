@@ -2410,10 +2410,10 @@ def test_arloop_npu_dispatches_three_distinct_core_steps(scheduler_factory):
         complete(scheduler, plan)
 
 
-def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(monkeypatch):
+@pytest.fixture
+def arloop_ascend_state(monkeypatch):
     pytest.importorskip("vllm")
     from vllm_rlt.models import arloop
-    from vllm_rlt.models.arloop import model
 
     events = []
 
@@ -2432,6 +2432,15 @@ def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(monkeypat
     state_module = "vllm_rlt.models.arloop.npu_state"
     monkeypatch.setattr(arloop, "npu_state", None, raising=False)
     monkeypatch.setitem(sys.modules, state_module, None)
+    return events, state_module, AscendState
+
+
+def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(
+    monkeypatch, arloop_ascend_state
+):
+    from vllm_rlt.models.arloop import model
+
+    events, state_module, base_cls = arloop_ascend_state
     monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="cuda"))
     select = model.LoopARLoopForCausalLM.get_model_state_cls
     assert select() is model.LoopARLoopModelState
@@ -2439,11 +2448,42 @@ def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(monkeypat
     del sys.modules[state_module]
     monkeypatch.setattr(model, "current_platform", SimpleNamespace(device_type="npu"))
     cls = select()
-    assert issubclass(cls, AscendState)
+    assert issubclass(cls, base_cls)
     assert not hasattr(cls, "create_loop_graph_capture")
     state = cls()
+    state.vllm_config = SimpleNamespace(additional_config={})
     state.model = SimpleNamespace(clear_scratch_buffers=lambda: events.append("clear"))
     state.initialize_kv_cache("config", block_tables="tables")
     assert events == [("config", "tables"), "clear"]
     batch = SimpleNamespace(seq_lens_cpu=torch.tensor([3, 1]))
     assert state.prepare_attn(batch)._seq_lens_cpu is batch.seq_lens_cpu
+
+
+def test_arloop_npu_kv_trace_counts_distinct_layers_once(monkeypatch, arloop_ascend_state):
+    _, state_module, _ = arloop_ascend_state
+    del sys.modules[state_module]
+    from vllm_rlt.models.arloop.npu_state import LoopARLoopAscendModelState, logger
+
+    messages = []
+    monkeypatch.setattr(logger, "info", lambda fmt, *args: messages.append(fmt % args))
+    state = LoopARLoopAscendModelState()
+    state.model = SimpleNamespace()
+    state.model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(physical_layers=2, loop_count=3)
+    )
+    state.vllm_config = SimpleNamespace(additional_config={})
+    groups = [
+        SimpleNamespace(layer_names=["h.0.attn.pass0", "h.0.attn.pass1", "h.0.attn.pass2"]),
+        SimpleNamespace(layer_names=["h.0.attn.pass0", "h.1.attn.pass0", "h.1.attn.pass2"]),
+    ]
+    cache = SimpleNamespace(kv_cache_groups=groups)
+    state.initialize_kv_cache(cache, None)
+    assert not messages
+    state.vllm_config.additional_config["rlt_trace_steps"] = True
+    state.initialize_kv_cache(SimpleNamespace(kv_cache_groups=[]), None)
+    assert not messages
+    state.initialize_kv_cache(kv_cache_config=cache, block_tables=None)
+    state.initialize_kv_cache(cache, None)
+    assert messages == [
+        "rlt arloop npu kv physical_layers=2 logical_layers=5 pass0=2 pass1=1 pass2=2"
+    ]
