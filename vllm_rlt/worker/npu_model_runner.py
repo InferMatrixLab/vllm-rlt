@@ -43,4 +43,8 @@ class LoopNPUModelRunner(LoopModelRunner, NPUModelRunner):
             return None
         if self.update_stream is None:
             self.update_stream = _torch_npu().Stream()
+        if vllm_config.model_config.hf_text_config.model_type == "arloop":
+            from vllm_rlt.models.arloop.npu_graph import ARLoopAscendGraphManager
+
+            return ARLoopAscendGraphManager(vllm_config, graph_mode, self.update_stream)
         return LoopAscendGraphManager(vllm_config, graph_mode, self.update_stream)
