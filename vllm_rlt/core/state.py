@@ -43,6 +43,8 @@ class _RequestState:
     next_chunk_id: int = 0
     ready_since_dispatch: int | None = None
     has_shallow_decode: bool = False
+    remote_num_tokens: int | None = None
+    remote_decode: bool = False
 
 
 @dataclass(slots=True)

@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 
 from .config import PDConfig, validate_ascend_pd_model
 from .connector import PDTransferConnector
+from .process_group import destroy_pair_process_group, init_pair_process_group
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,39 +84,12 @@ class _CacheView:
             self.layer_regions = None
 
 
-def _hidden_buffer(vllm_config: Any, kv_caches: dict[str, Any], slots: int):
-    import torch
-
-    model_config = getattr(vllm_config, "model_config", None)
-    hidden_size = None
-    for candidate in (
-        model_config,
-        getattr(model_config, "hf_text_config", None),
-        getattr(model_config, "hf_config", None),
-        getattr(getattr(model_config, "hf_config", None), "text_config", None),
-    ):
-        if candidate is not None and getattr(candidate, "hidden_size", None) is not None:
-            hidden_size = int(candidate.hidden_size)
-            break
-    if hidden_size is None:
-        raise ValueError("Ascend HCCL PD requires model hidden_size for hidden-state transfer")
-    tensor = next(iter(kv_caches.values()))
-    return torch.empty((slots, hidden_size), dtype=tensor.dtype, device=tensor.device)
-
-
 class AscendHcclConnector(KVConnectorBase_V1):
     """Native vLLM connector facade for the generation-aware HCCL transport."""
 
     prefer_cross_layer_blocks = True
 
     def __init__(self, vllm_config: Any, role: Any, kv_cache_config: Any = None) -> None:
-        # Lightweight CPU contract fixtures from older vLLM releases do not
-        # carry the field required by KVConnectorBase_V1. Real VllmConfig
-        # instances always provide it through the KV transfer configuration.
-        if not hasattr(vllm_config, "kv_transfer_config"):
-            from types import SimpleNamespace
-
-            vllm_config.kv_transfer_config = SimpleNamespace(is_kv_producer=False)
         super().__init__(vllm_config, role, kv_cache_config)
         self.vllm_config = vllm_config
         self._pd_config = PDConfig.from_additional_config(vllm_config.additional_config)
@@ -136,7 +110,11 @@ class AscendHcclConnector(KVConnectorBase_V1):
         self._queued_sources: set[str] = set()
         self._delayed_requests: set[str] = set()
         self._outgoing_requests: set[str] = set()
-        self._pending_hidden: dict[str, Any] = {}
+        self._request_operations: dict[str, dict[str, Any]] = {}
+        self._request_transfer_ids: dict[str, str] = {}
+        self._transfer_request_ids: dict[str, str] = {}
+        self._pair_process_group: Any | None = None
+        self._standalone_pair = False
 
     @classmethod
     def get_required_kvcache_layout(cls, vllm_config: Any) -> str | None:
@@ -150,19 +128,38 @@ class AscendHcclConnector(KVConnectorBase_V1):
             return
         import torch.distributed as dist
 
-        if not dist.is_initialized() or not dist.is_hccl_available():
-            raise RuntimeError("AscendHcclConnector requires an initialized HCCL process group")
         cache = _CacheView(
             self._kv_caches,
             layout=self.get_required_kvcache_layout(self.vllm_config) or "HND",
         )
-        rank = dist.get_rank()
-        world_size = dist.get_world_size()
-        hidden = _hidden_buffer(
-            self.vllm_config,
-            self._kv_caches,
-            self._pd_config.max_receiving_requests + self._pd_config.max_draining_requests + 1,
+        role_name = self._pd_config.role
+        if role_name is None:
+            raise ValueError("Ascend HCCL PD requires rlt_pd_role for independent services")
+        use_default_group = dist.is_initialized() and (
+            dist.get_world_size()
+            == len(self._pd_config.prefill_devices) + len(self._pd_config.decode_devices)
         )
+        if use_default_group:
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            pair_rank = 0 if role_name == "prefill" else 1
+            process_group = None
+            prefill_world_size = len(self._pd_config.prefill_devices)
+        else:
+            self._standalone_pair = True
+            pair_rank = 0 if role_name == "prefill" else 1
+            self._pair_process_group = init_pair_process_group(
+                self._pd_config.master_addr,
+                self._pd_config.master_port + self._pd_config.pair_index,
+                pair_rank,
+                timeout=self._pd_config.startup_timeout,
+                group_name=f"rlt-pd-{self._pd_config.pair_index}",
+            )
+            rank = pair_rank
+            world_size = 2
+            process_group = self._pair_process_group
+            prefill_world_size = 1
+        hidden = None
         from .transport import HcclTransport
 
         transport = HcclTransport(
@@ -172,22 +169,30 @@ class AscendHcclConnector(KVConnectorBase_V1):
             self._pd_config,
             rank=rank,
             world_size=world_size,
-            prefill_world_size=len(self._pd_config.prefill_devices),
+            prefill_world_size=prefill_world_size,
             dist=dist,
+            process_group=process_group,
         )
-        peer_rank = rank + len(self._pd_config.prefill_devices)
-        if rank >= len(self._pd_config.prefill_devices):
-            peer_rank = rank - len(self._pd_config.prefill_devices)
+        peer_rank = (
+            1 - pair_rank
+            if process_group is not None
+            else (
+                rank + len(self._pd_config.prefill_devices)
+                if rank < len(self._pd_config.prefill_devices)
+                else rank - len(self._pd_config.prefill_devices)
+            )
+        )
         peer_info = dict(transport.info, agent=f"rlt-{peer_rank}", rank=peer_rank)
         transport.connect(peer_info)
-        role_name = "prefill" if rank < len(self._pd_config.prefill_devices) else "decode"
         self._pd = PDTransferConnector(
             transport,
             cache,
             hidden,
             self._pd_config,
             role=role_name,
-            max_slots=hidden.shape[0],
+            max_slots=(
+                self._pd_config.max_receiving_requests + self._pd_config.max_draining_requests + 1
+            ),
             on_event=self._on_event,
         )
 
@@ -201,7 +206,6 @@ class AscendHcclConnector(KVConnectorBase_V1):
             self._applied_operations.discard(tid)
             self._source_operations.pop(tid, None)
             self._queued_sources.discard(tid)
-            self._pending_hidden.pop(tid, None)
             self._outgoing_requests.discard(tid)
 
     def bind_connector_metadata(self, connector_metadata: Any) -> None:
@@ -237,8 +241,12 @@ class AscendHcclConnector(KVConnectorBase_V1):
         if self._pd is None or self._metadata is None:
             return
         rank = self._pd.transport.rank
-        prefill_count = len(self._pd_config.prefill_devices)
-        peer = f"rlt-{rank + prefill_count if rank < prefill_count else rank - prefill_count}"
+        if self._standalone_pair:
+            peer_rank = 1 - rank
+        else:
+            prefill_count = len(self._pd_config.prefill_devices)
+            peer_rank = rank + prefill_count if rank < prefill_count else rank - prefill_count
+        peer = f"rlt-{peer_rank}"
         for operation in self._metadata.operations:
             tid = operation["tid"]
             if tid in self._applied_operations:
@@ -252,7 +260,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
                     target_slot=int(operation.get("target_slot", 0)),
                     start=0,
                     end=int(operation["end"]),
-                    final=True,
+                    final=False,
                 )
                 self._pd.transport.arm_receive(tid, peer)
             else:
@@ -291,10 +299,18 @@ class AscendHcclConnector(KVConnectorBase_V1):
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
         if self._pd is not None and self._pd.role == "decode":
             for request_id in finished_req_ids:
-                transfer = self._pd.transfers.get(request_id)
+                transfer_id = self._request_transfer_ids.get(request_id, request_id)
+                transfer = self._pd.transfers.get(transfer_id)
                 if transfer is not None and transfer.ready:
-                    self._pd.finish_destination(request_id)
-        sends, receives = self._finished_sends, self._finished_receives
+                    self._pd.finish_destination(transfer_id)
+        sends = {
+            self._transfer_request_ids.get(request_id, request_id)
+            for request_id in self._finished_sends
+        }
+        receives = {
+            self._transfer_request_ids.get(request_id, request_id)
+            for request_id in self._finished_receives
+        }
         self._finished_sends = set()
         self._finished_receives = set()
         return sends, receives
@@ -307,6 +323,9 @@ class AscendHcclConnector(KVConnectorBase_V1):
         if self._pd is not None:
             self._pd.close()
             self._pd = None
+        if self._pair_process_group is not None:
+            destroy_pair_process_group(self._pair_process_group)
+            self._pair_process_group = None
 
     def get_handshake_metadata(self) -> dict[str, Any] | None:
         return None if self._pd is None else self._pd.startup_info()
@@ -316,26 +335,51 @@ class AscendHcclConnector(KVConnectorBase_V1):
     ) -> tuple[int, bool]:
         if self._scheduler_is_prefill():
             return 0, False
+        params = getattr(request, "kv_transfer_params", None) or {}
+        if not params.get("do_remote_prefill"):
+            return 0, False
         prompt_tokens = getattr(request, "num_prompt_tokens", None)
         if prompt_tokens is None:
             prompt_tokens = len(getattr(request, "prompt_token_ids", ()) or ())
-        return max(0, int(prompt_tokens) - num_computed_tokens), True
+        remote_tokens = int(params.get("remote_num_tokens") or prompt_tokens)
+        transfer_id = str(
+            params.get("transfer_id") or params.get("remote_request_id") or request.request_id
+        )
+        self._request_transfer_ids[request.request_id] = transfer_id
+        self._transfer_request_ids[transfer_id] = request.request_id
+        return max(0, min(remote_tokens, int(prompt_tokens)) - num_computed_tokens), True
 
     def update_state_after_alloc(self, request: Any, blocks: Any, num_external_tokens: int) -> None:
-        del request, blocks, num_external_tokens
+        if num_external_tokens <= 0:
+            return
+        request_id = request.request_id
+        params = getattr(request, "kv_transfer_params", None) or {}
+        transfer_id = str(
+            params.get("transfer_id") or params.get("remote_request_id") or request_id
+        )
+        self._request_transfer_ids[request_id] = transfer_id
+        self._transfer_request_ids[transfer_id] = request_id
+        self._request_operations[request_id] = {
+            "tables": tuple(tuple(table) for table in blocks.get_block_ids()),
+            "end": int(num_external_tokens),
+        }
 
     def build_connector_meta(self, scheduler_output: Any) -> PDConnectorMetadata:
         operations = []
         for request in getattr(scheduler_output, "scheduled_new_reqs", ()):
             tokens = tuple(request.prompt_token_ids or ())
             tables = tuple(tuple(table) for table in request.block_ids)
+            saved = self._request_operations.get(request.req_id)
+            transfer_id = self._request_transfer_ids.get(request.req_id, request.req_id)
+            if saved is not None:
+                tables = saved["tables"]
             if tokens and tables:
                 operations.append(
                     {
                         "kind": "transfer",
-                        "tid": request.req_id,
+                        "tid": transfer_id,
                         "tables": tables,
-                        "end": len(tokens),
+                        "end": int(saved["end"] if saved is not None else len(tokens)),
                         "target_slot": 0,
                     }
                 )
@@ -352,11 +396,10 @@ class AscendHcclConnector(KVConnectorBase_V1):
         self, request: Any, block_ids: list[int]
     ) -> tuple[bool, dict[str, Any] | None]:
         del block_ids
-        if (
-            self.role is KVConnectorRole.SCHEDULER
-        ) and request.request_id in self._outgoing_requests:
+        transfer_id = self._request_transfer_ids.get(request.request_id, request.request_id)
+        if self.role is KVConnectorRole.SCHEDULER and request.request_id in self._outgoing_requests:
             self._delayed_requests.add(request.request_id)
-            return True, {"tid": request.request_id}
+            return True, {"tid": transfer_id}
         return False, None
 
     def update_connector_output(self, connector_output: Any) -> None:
@@ -377,21 +420,8 @@ class AscendHcclConnector(KVConnectorBase_V1):
         except ValueError:
             return False
 
-    def record_hidden_states(self, hidden_states: Any, request_ids: Any) -> None:
-        """Record final-row candidates before ``wait_for_save`` queues source data."""
-
-        if self._pd is None or self._pd.role != "prefill":
-            return
-        for row, request_id in enumerate(request_ids):
-            if request_id in self._source_operations:
-                self._pending_hidden[request_id] = hidden_states[row]
-                self._queue_source_if_ready(request_id, self._source_operations[request_id])
-
     def _queue_source_if_ready(self, tid: str, operation: dict[str, Any]) -> None:
         if self._pd is None or self._pd.role != "prefill" or tid in self._queued_sources:
-            return
-        hidden_state = self._pending_hidden.get(tid)
-        if hidden_state is None:
             return
         self._pd.queue_source(
             tid,
@@ -401,9 +431,8 @@ class AscendHcclConnector(KVConnectorBase_V1):
             target_slot=int(operation.get("target_slot", 0)),
             start=0,
             end=int(operation["end"]),
-            final=True,
+            final=False,
         )
-        self._pd.copy_hidden(tid, self._pending_hidden.pop(tid))
         self._queued_sources.add(tid)
         self._pd.progress()
 

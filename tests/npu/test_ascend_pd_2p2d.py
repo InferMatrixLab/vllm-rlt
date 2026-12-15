@@ -2,7 +2,8 @@
 
 Run with ``torchrun --nproc_per_node=4`` on an Ascend host and pass
 ``--run-ascend-pd``. Each pair performs the one-byte warmup followed by a real
-KV and hidden-state send, receive, device copy and equality check.
+KV send, receive, device copy and equality check. Ouro uses the standard PD
+handoff where Prefill samples the first token and Decode consumes KV.
 """
 
 import os
@@ -44,15 +45,12 @@ def test_hccl_2p2d_pair_transfer():
             storage_depths=1,
             fp8_scale=None,
         )
-        hidden = torch.empty((2, 8), dtype=torch.bfloat16, device="npu")
         if sender:
             cache.key_cache.fill_(rank + 1)
             cache.value_cache.fill_(rank + 11)
-            hidden[0].fill_(rank + 21)
         else:
             cache.key_cache.zero_()
             cache.value_cache.zero_()
-            hidden.zero_()
         config = PDConfig(
             prefill_devices=(0, 1),
             decode_devices=(2, 3),
@@ -62,7 +60,7 @@ def test_hccl_2p2d_pair_transfer():
         transport = HcclTransport(
             f"rank-{rank}",
             cache,
-            hidden,
+            None,
             config,
             rank=rank,
             world_size=dist.get_world_size(),
@@ -73,7 +71,7 @@ def test_hccl_2p2d_pair_transfer():
         connector = PDTransferConnector(
             transport,
             cache,
-            hidden,
+            None,
             config,
             role="prefill" if sender else "decode",
             max_slots=2,
@@ -89,7 +87,7 @@ def test_hccl_2p2d_pair_transfer():
                 target_slot=0,
                 start=0,
                 end=8,
-                final=True,
+                final=False,
             )
         else:
             connector.reserve_destination(
@@ -99,7 +97,7 @@ def test_hccl_2p2d_pair_transfer():
                 target_slot=0,
                 start=0,
                 end=8,
-                final=True,
+                final=False,
             )
             transport.arm_receive(tid, f"rank-{peer_rank}")
         for _ in range(3000):
@@ -116,7 +114,6 @@ def test_hccl_2p2d_pair_transfer():
             connector.finish_destination(tid)
             assert torch.all(cache.key_cache[0] == peer_rank + 1)
             assert torch.all(cache.value_cache[0] == peer_rank + 11)
-            assert torch.all(hidden[0] == peer_rank + 21)
         else:
             assert tid not in connector.transfers
     finally:

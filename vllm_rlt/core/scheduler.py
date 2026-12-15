@@ -185,6 +185,7 @@ class LoopScheduler(SchedulerInterface):
         self._req_ids_to_remove_from_worker: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
         self._deferred_connector_frees: dict[str, tuple[_RequestState, bool]] = {}
+        self._remote_admission_ids: set[str] = set()
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
@@ -253,6 +254,7 @@ class LoopScheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
+        self._start_remote_admissions()
         capacity = self._prefill_capacity()
         ready = self._collect_ready_work(throttle_prefills, capacity)
         selected, selected_op, admitted_ids = self._select_and_reserve_batch(
@@ -322,6 +324,18 @@ class LoopScheduler(SchedulerInterface):
             )
             spans.append(span)
             submissions.append(_Submission(state, work, span, advanced_after_schedule))
+        for request_id in self._remote_admission_ids:
+            state = self._request_states[request_id]
+            request = state.request
+            output.scheduled_new_reqs.append(
+                NewRequestData.from_request(
+                    request,
+                    self._kv_cache_manager.get_block_ids(request_id),
+                    list(request.all_token_ids),
+                )
+            )
+            state.new_block_ids = None
+        self._remote_admission_ids.clear()
         if submissions:
             self._submissions_by_output_id[id(output)] = tuple(submissions)
             self._num_dispatches += 1
@@ -809,10 +823,17 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         last = next(reversed(state.spans.values())) if state.spans else None
         start = request.num_computed_tokens if last is None else last.token_start + last.token_count
-        prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
+        prefill = (
+            start < request.num_prompt_tokens and not state.remote_decode
+        ) or request.status != RequestStatus.RUNNING
         available = request.num_tokens - start
         # Readiness has already qualified a decode with a live span as a one-token lookahead.
         if not prefill and last is not None:
+            available = 1
+        elif state.remote_decode and not prefill and request.num_output_tokens < request.max_tokens:
+            # A remote prefill supplies the complete prompt KV.  The upstream
+            # request has not produced an output token yet, so its current
+            # token count still ends at the prompt even though decode can run.
             available = 1
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
@@ -877,7 +898,7 @@ class LoopScheduler(SchedulerInterface):
                 and state.request.request_id not in failed_entries
             ):
                 waiting.append(state)
-            elif state.num_in_flight_spans:
+            elif status == RequestStatus.WAITING_FOR_REMOTE_KVS or state.num_in_flight_spans:
                 # Worker slots stay occupied until the finished request's receipts drain.
                 num_draining += 1
 
@@ -910,6 +931,55 @@ class LoopScheduler(SchedulerInterface):
             elif update_ready_since:
                 # A capacity-blocked admission is no longer ready.
                 state.ready_since_dispatch = None
+
+    def _start_remote_admissions(self) -> None:
+        """Reserve destination blocks and park asynchronous remote prefills."""
+        if self.connector is None:
+            return
+        num_running = sum(
+            state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
+        )
+        num_draining = sum(
+            state.request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            or state.num_in_flight_spans
+            for state in self._request_states.values()
+        )
+        available = max(
+            0,
+            min(
+                self.max_num_seqs - num_running - num_draining,
+                self.max_num_active_seqs - num_running,
+            ),
+        )
+        for state in self._request_states.values():
+            if available <= 0:
+                break
+            request = state.request
+            if request.status != RequestStatus.WAITING or state.spans:
+                continue
+            matched, load_async = self.connector.get_num_new_matched_tokens(
+                request, request.num_computed_tokens
+            )
+            if not load_async or matched <= 0:
+                continue
+            blocks = self._kv_cache_manager.allocate_slots(
+                request,
+                0,
+                num_new_computed_tokens=0,
+                new_computed_blocks=self._kv_cache_manager.empty_kv_cache_blocks,
+                num_external_computed_tokens=int(matched),
+                delay_cache_blocks=True,
+                full_sequence_must_fit=self._reserve_full_input,
+            )
+            if blocks is None:
+                continue
+            state.new_block_ids = blocks.get_block_ids(allow_none=True)
+            state.remote_num_tokens = int(matched)
+            state.remote_decode = True
+            request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+            self.connector.update_state_after_alloc(request, blocks, int(matched))
+            self._remote_admission_ids.add(request.request_id)
+            available -= 1
 
     def _prefill_window_open(self, state: _RequestState) -> bool:
         if len(state.spans) >= self.layout.num_loops:
@@ -1068,9 +1138,13 @@ class LoopScheduler(SchedulerInterface):
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
             count = min(count, self.prefill_chunk_size)
+        prefill = (
+            start < request.num_prompt_tokens and not state.remote_decode
+        ) or request.status != RequestStatus.RUNNING
+        if state.remote_decode and not prefill and start >= request.num_tokens:
+            count = 1
         if count < 1:
             return None
-        prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
         depth_limit, adaptive = (
             (self.layout.num_loops, False) if prefill else self._decode_limits(request)
         )
@@ -1281,6 +1355,17 @@ class LoopScheduler(SchedulerInterface):
         connector_output = getattr(model_runner_output, "kv_connector_output", None)
         if self.connector is not None and connector_output is not None:
             self.connector.update_connector_output(connector_output)
+            for request_id in connector_output.finished_recving or ():
+                state = self._request_states.get(request_id)
+                if state is None or state.request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    continue
+                request = state.request
+                if state.remote_num_tokens is None:
+                    raise RuntimeError(f"missing remote token count for {request_id}")
+                request.num_computed_tokens = state.remote_num_tokens
+                request.status = RequestStatus.RUNNING
+                state.remote_num_tokens = None
+                state.ready_since_dispatch = self._num_dispatches
             for request_id in connector_output.finished_sending or ():
                 self._finish_deferred_connector_free(request_id)
         submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
@@ -1501,8 +1586,8 @@ class LoopScheduler(SchedulerInterface):
     def _finish_deferred_connector_free(self, request_id: str) -> None:
         deferred = self._deferred_connector_frees.pop(request_id, None)
         if deferred is not None:
-            state, was_admitted = deferred
-            self._free_finished_request_state(state, was_admitted=was_admitted)
+            state, _ = deferred
+            self._free_finished_request_state(state, was_admitted=False)
 
     def _free_finished_request_state(self, state: _RequestState, *, was_admitted: bool) -> None:
         request = state.request

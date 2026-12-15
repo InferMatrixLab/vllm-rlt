@@ -42,6 +42,9 @@ class PDConfig:
     startup_timeout: float = 300.0
     request_timeout: float = 300.0
     shutdown_timeout: float = 30.0
+    master_addr: str = "127.0.0.1"
+    master_port: int = 29600
+    pair_index: int = 0
 
     def __post_init__(self) -> None:
         prefill = _parse_devices(self.prefill_devices, "prefill_devices")
@@ -81,6 +84,12 @@ class PDConfig:
             raise ValueError("Ascend PD requires the HCCL backend")
         if self.device_type == "npu" and len(prefill) != len(decode):
             raise ValueError("Ascend HCCL PD requires equal Prefill and Decode pools")
+        if not isinstance(self.master_addr, str) or not self.master_addr.strip():
+            raise ValueError("master_addr must be a nonempty host name")
+        if type(self.master_port) is not int or not 1 <= self.master_port <= 65535:
+            raise ValueError("master_port must be a valid TCP port")
+        if type(self.pair_index) is not int or not 0 <= self.pair_index < len(prefill):
+            raise ValueError("pair_index must identify a configured P/D pair")
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> PDConfig | None:
@@ -106,6 +115,9 @@ class PDConfig:
             "rlt_pd_startup_timeout": "startup_timeout",
             "rlt_pd_request_timeout": "request_timeout",
             "rlt_pd_shutdown_timeout": "shutdown_timeout",
+            "rlt_pd_master_addr": "master_addr",
+            "rlt_pd_master_port": "master_port",
+            "rlt_pd_pair_index": "pair_index",
         }
         kwargs: dict[str, object] = {}
         for key, value in values.items():

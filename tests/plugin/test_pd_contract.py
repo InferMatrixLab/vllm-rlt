@@ -74,24 +74,17 @@ def test_ascend_guards_run_before_hccl_creation():
         validate_ascend_pd_model(vllm_config, config)
 
 
-def test_hnd_cache_view_and_hidden_buffer_use_model_geometry():
+def test_hnd_cache_view_uses_model_geometry():
     pytest.importorskip("vllm")
     torch = pytest.importorskip("torch")
-    from types import SimpleNamespace
 
-    from vllm_rlt.kv_transfer.kv_connector import _CacheView, _hidden_buffer
+    from vllm_rlt.kv_transfer.kv_connector import _CacheView
 
     tensor = torch.empty((2, 3, 2, 4, 2), dtype=torch.bfloat16)
     cache = _CacheView({"layer.0": tensor})
     assert cache.num_blocks == 3
     assert cache.block_size == 4
     assert cache.layer_regions[0]["num_heads"] == 2
-    hidden = _hidden_buffer(
-        SimpleNamespace(model_config=SimpleNamespace(hidden_size=16)),
-        {"layer.0": tensor},
-        2,
-    )
-    assert hidden.shape == (2, 16)
 
 
 def test_connector_metadata_drives_worker_transfer_operations():
@@ -102,6 +95,7 @@ def test_connector_metadata_drives_worker_transfer_operations():
 
     config = SimpleNamespace(
         additional_config={"rlt_pd": True, "rlt_pd_device_type": "npu"},
+        kv_transfer_config=SimpleNamespace(is_kv_producer=False),
         model_config=SimpleNamespace(hidden_size=16, model_type="ouro"),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         scheduler_config=SimpleNamespace(wavefront_chunked_prefill=False),

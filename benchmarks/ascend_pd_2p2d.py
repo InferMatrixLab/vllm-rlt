@@ -1,14 +1,18 @@
-"""Launch-independent Ascend HCCL PD benchmark configuration checker.
-
-The script intentionally leaves process launch to the caller.  vLLM's launcher
-and distributed environment own rank assignment, while this entry point checks
-that all four ranks receive the same transfer contract.
-"""
+"""Launch and exercise a four-process Ascend 2P2D deployment."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from vllm_rlt.kv_transfer.config import PDConfig
@@ -17,46 +21,304 @@ from vllm_rlt.kv_transfer.config import PDConfig
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True)
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--prefill-devices", nargs="+", type=int, default=(0, 1))
     parser.add_argument("--decode-devices", nargs="+", type=int, default=(2, 3))
-    parser.add_argument("--num-blocks", type=int, default=128)
-    parser.add_argument("--block-size", type=int, default=16)
-    parser.add_argument("--prefill-tokens", type=int, default=128)
-    parser.add_argument("--max-tokens", type=int, default=8)
-    parser.add_argument("--transfer-chunk-bytes", type=int, default=256 * 1024**2)
-    parser.add_argument("--max-inflight-bytes", type=int, default=2 * 1024**3)
+    parser.add_argument("--master-addr", default="127.0.0.1")
+    parser.add_argument("--master-port", type=int, default=29600)
+    parser.add_argument("--prefill-ports", nargs="+", type=int, default=(8100, 8101))
+    parser.add_argument("--decode-ports", nargs="+", type=int, default=(8200, 8201))
+    parser.add_argument("--proxy-host", default="127.0.0.1")
+    parser.add_argument("--proxy-port", type=int, default=8000)
+    parser.add_argument("--served-model-name", default="ouro")
     parser.add_argument("--startup-timeout", type=float, default=300.0)
     parser.add_argument("--request-timeout", type=float, default=900.0)
-    parser.add_argument("--shutdown-timeout", type=float, default=90.0)
+    parser.add_argument("--max-num-seqs", type=int, default=16)
+    parser.add_argument("--max-model-len", type=int)
+    parser.add_argument("--log-dir", type=Path, default=Path("/tmp/rlt-ascend-pd"))
+    parser.add_argument("--no-launch", action="store_true")
     return parser.parse_args()
+
+
+def _manifest(args: argparse.Namespace, config: PDConfig) -> dict[str, object]:
+    return {
+        "model": args.model,
+        "served_model_name": args.served_model_name,
+        "prefill_devices": config.prefill_devices,
+        "decode_devices": config.decode_devices,
+        "master": {"addr": config.master_addr, "port": config.master_port},
+        "pairs": [
+            {
+                "pair_index": i,
+                "prefill_port": args.prefill_ports[i],
+                "decode_port": args.decode_ports[i],
+            }
+            for i in range(len(config.prefill_devices))
+        ],
+        "proxy": {"host": args.proxy_host, "port": args.proxy_port},
+        "request": {"greedy": True, "remote_semantics": "KV + Prefill sampled first token"},
+    }
+
+
+def _request_json(url: str, payload: dict[str, object], timeout: float) -> dict[str, object]:
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read())
+
+
+class _ProxyHandler(BaseHTTPRequestHandler):
+    server: _ProxyServer
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path == "/health":
+            self._write(200, {"status": "ok"})
+        else:
+            self._write(404, {"error": "not found"})
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/completions":
+            self._write(404, {"error": "only /v1/completions is supported"})
+            return
+        try:
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self._write(200, self.server.complete(payload))
+        except (ValueError, KeyError, urllib.error.URLError, TimeoutError) as error:
+            self._write(502, {"error": str(error)})
+
+    def _write(self, status: int, body: dict[str, object]) -> None:
+        encoded = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, format: str, *args: object) -> None:
+        print(format % args, file=sys.stderr)
+
+
+class _ProxyServer(ThreadingHTTPServer):
+    def __init__(self, address: tuple[str, int], args: argparse.Namespace) -> None:
+        super().__init__(address, _ProxyHandler)
+        self.args = args
+        self._next_pair = 0
+
+    def complete(self, payload: dict[str, object]) -> dict[str, object]:
+        if payload.get("stream"):
+            raise ValueError("streaming is not supported by the 2P2D proxy")
+        prompt = payload.get("prompt")
+        if not isinstance(prompt, (str, list)):
+            raise ValueError("prompt must be text or token IDs")
+        max_tokens = int(payload.get("max_tokens") or 16)
+        if max_tokens < 1:
+            raise ValueError("max_tokens must be positive")
+        pair = self._next_pair % len(self.args.prefill_ports)
+        self._next_pair += 1
+        request_id = f"rlt-pd-{uuid.uuid4().hex}"
+        prefill_payload = dict(payload)
+        prefill_payload.update(
+            model=self.args.served_model_name,
+            request_id=request_id,
+            max_tokens=1,
+            temperature=0,
+            return_token_ids=True,
+            stream=False,
+        )
+        prefill = _request_json(
+            f"http://{self.args.proxy_host}:{self.args.prefill_ports[pair]}/v1/completions",
+            prefill_payload,
+            self.args.request_timeout,
+        )
+        choice = prefill["choices"][0]
+        token_ids = choice.get("token_ids") or []
+        prompt_ids = choice.get("prompt_token_ids")
+        if not token_ids or not prompt_ids:
+            raise ValueError("Prefill did not return prompt_token_ids and token_ids")
+        if max_tokens == 1:
+            return prefill
+        decode_payload = dict(payload)
+        decode_payload.update(
+            model=self.args.served_model_name,
+            request_id=request_id,
+            prompt=list(prompt_ids) + [int(token_ids[0])],
+            max_tokens=max_tokens - 1,
+            temperature=0,
+            return_token_ids=True,
+            stream=False,
+            kv_transfer_params={
+                "do_remote_prefill": True,
+                "remote_num_tokens": len(prompt_ids),
+                "transfer_id": request_id,
+                "remote_request_id": request_id,
+            },
+        )
+        decoded = _request_json(
+            f"http://{self.args.proxy_host}:{self.args.decode_ports[pair]}/v1/completions",
+            decode_payload,
+            self.args.request_timeout,
+        )
+        decode_choice = decoded["choices"][0]
+        merged = dict(decoded)
+        merged["id"] = request_id
+        merged["choices"] = [
+            {
+                **decode_choice,
+                "text": str(choice.get("text", "")) + str(decode_choice.get("text", "")),
+                "token_ids": [int(token_ids[0])] + list(decode_choice.get("token_ids") or []),
+                "prompt_token_ids": prompt_ids,
+            }
+        ]
+        return merged
+
+
+def _serve_command(args: argparse.Namespace, *, role: str, pair: int, port: int) -> list[str]:
+    command = [
+        sys.executable,
+        "-m",
+        "vllm_rlt.entrypoints.cli",
+        "serve",
+        args.model,
+        "--host",
+        args.proxy_host,
+        "--port",
+        str(port),
+        "--served-model-name",
+        args.served_model_name,
+        "--tensor-parallel-size",
+        "1",
+        "--dtype",
+        "bfloat16",
+        "--trust-remote-code",
+        "--enforce-eager",
+        "--no-enable-prefix-caching",
+        "--max-num-seqs",
+        str(args.max_num_seqs),
+        "--rlt-pd",
+        "--rlt-pd-prefill-devices",
+        ",".join(map(str, args.prefill_devices)),
+        "--rlt-pd-decode-devices",
+        ",".join(map(str, args.decode_devices)),
+        "--rlt-pd-device-type",
+        "npu",
+        "--rlt-pd-backend",
+        "HCCL",
+        "--rlt-pd-role",
+        role,
+        "--rlt-pd-master-addr",
+        args.master_addr,
+        "--rlt-pd-master-port",
+        str(args.master_port),
+        "--rlt-pd-pair-index",
+        str(pair),
+        "--kv-transfer-config",
+        json.dumps(
+            {
+                "kv_connector": "HcclConnector",
+                "kv_role": "kv_both",
+                "kv_connector_module_path": "vllm_rlt.kv_transfer.hccl_connector",
+            }
+        ),
+    ]
+    if args.max_model_len is not None:
+        command.extend(["--max-model-len", str(args.max_model_len)])
+    return command
+
+
+def _is_ready(port: int) -> bool:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2):
+            return True
+    except (OSError, urllib.error.URLError):
+        return False
+
+
+def _wait_ready(ports: list[int], timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(_is_ready(port) for port in ports):
+            return
+        time.sleep(1)
+    raise TimeoutError(f"services did not become ready on ports {ports}")
 
 
 def main() -> None:
     args = parse_args()
+    if len(args.prefill_devices) != len(args.decode_devices):
+        raise SystemExit("Prefill and Decode device counts must match")
+    if len(args.prefill_ports) != len(args.prefill_devices) or len(args.decode_ports) != len(
+        args.decode_devices
+    ):
+        raise SystemExit("one prefill/decode port is required per pair")
     config = PDConfig(
         prefill_devices=tuple(args.prefill_devices),
         decode_devices=tuple(args.decode_devices),
         device_type="npu",
         backend="HCCL",
-        transfer_chunk_bytes=args.transfer_chunk_bytes,
-        max_inflight_bytes=args.max_inflight_bytes,
+        master_addr=args.master_addr,
+        master_port=args.master_port,
         startup_timeout=args.startup_timeout,
-        request_timeout=args.request_timeout,
-        shutdown_timeout=args.shutdown_timeout,
     )
-    manifest = {
-        "model": args.model,
-        "prefill_devices": config.prefill_devices,
-        "decode_devices": config.decode_devices,
-        "backend": config.backend,
-        "cache": {"num_blocks": args.num_blocks, "block_size": args.block_size},
-        "request": {"prefill_tokens": args.prefill_tokens, "max_tokens": args.max_tokens},
-        "status": "configuration-valid",
-    }
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    args.output.write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest = _manifest(args, config)
+    if args.output:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(manifest, indent=2) + "\n")
     print(json.dumps(manifest, indent=2))
+    if args.no_launch:
+        return
+    args.log_dir.mkdir(parents=True, exist_ok=True)
+    processes: list[subprocess.Popen[bytes]] = []
+    try:
+        for pair, device in enumerate(config.prefill_devices):
+            for role, selected_device, port in (
+                ("prefill", device, args.prefill_ports[pair]),
+                ("decode", config.decode_devices[pair], args.decode_ports[pair]),
+            ):
+                env = os.environ.copy()
+                env.update(
+                    VLLM_PLUGINS=(
+                        "rlt,ascend,ascend_kv_connector,ascend_model_loader,"
+                        "ascend_service_profiling,ascend_model"
+                    ),
+                    VLLM_USE_V1="1",
+                    ASCEND_RT_VISIBLE_DEVICES=str(selected_device),
+                    PYTHONPATH=os.pathsep.join(
+                        filter(
+                            None,
+                            (
+                                str(Path(__file__).resolve().parents[1]),
+                                "/data/disk/lh/vllm-ascend",
+                                env.get("PYTHONPATH", ""),
+                            ),
+                        )
+                    ),
+                )
+                log = (args.log_dir / f"{role}-{pair}.log").open("w")
+                processes.append(
+                    subprocess.Popen(
+                        _serve_command(args, role=role, pair=pair, port=port),
+                        env=env,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                    )
+                )
+        _wait_ready([*args.prefill_ports, *args.decode_ports], args.startup_timeout)
+        print(f"2P2D proxy listening on http://{args.proxy_host}:{args.proxy_port}")
+        _ProxyServer((args.proxy_host, args.proxy_port), args).serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for process in processes:
+            process.send_signal(signal.SIGTERM)
+        for process in processes:
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
 
 
 if __name__ == "__main__":

@@ -172,13 +172,14 @@ class HcclTransport:
         self,
         name: str,
         cache: Any,
-        hidden: Any,
+        hidden: Any | None,
         config: Any,
         *,
         rank: int,
         world_size: int,
         prefill_world_size: int,
         dist: Any | None = None,
+        process_group: Any | None = None,
     ) -> None:
         if config.device_type != "npu" or config.backend.upper() != "HCCL":
             raise ValueError("HcclTransport requires an Ascend HCCL PDConfig")
@@ -186,8 +187,12 @@ class HcclTransport:
             import torch.distributed as dist_module
 
             dist = dist_module
-        if not dist.is_initialized() or not dist.is_hccl_available():
+        if process_group is None and (not dist.is_initialized() or not dist.is_hccl_available()):
             raise RuntimeError("HCCL process group is not initialized")
+        if process_group is not None:
+            world_size = 2
+            prefill_world_size = 1
+            rank = int(rank)
         decode_world_size = world_size - prefill_world_size
         if prefill_world_size < 1 or decode_world_size != prefill_world_size:
             raise ValueError("Ascend HCCL PD requires equal nonempty Prefill and Decode pools")
@@ -204,12 +209,17 @@ class HcclTransport:
         self.peers: dict[str, dict[str, Any]] = {}
         self.pair_groups: dict[tuple[int, int], Any] = {}
         self.pair_local_ranks: dict[tuple[int, int], int] = {}
-        for index in range(prefill_world_size):
-            pair = (index, prefill_world_size + index)
-            group = dist.new_group(ranks=list(pair), backend="hccl")
-            if rank in pair:
-                self.pair_groups[pair] = group
-                self.pair_local_ranks[pair] = 0 if rank == pair[0] else 1
+        if process_group is not None:
+            pair = (0, 1)
+            self.pair_groups[pair] = process_group
+            self.pair_local_ranks[pair] = rank
+        else:
+            for index in range(prefill_world_size):
+                pair = (index, prefill_world_size + index)
+                group = dist.new_group(ranks=list(pair), backend="hccl")
+                if rank in pair:
+                    self.pair_groups[pair] = group
+                    self.pair_local_ranks[pair] = 0 if rank == pair[0] else 1
         self._warmup_pair_groups()
         self.sends: deque[Transfer] = deque()
         self.receive_plans: dict[tuple[str, int], dict[str, Any]] = {}
@@ -234,9 +244,9 @@ class HcclTransport:
             "transport": "HCCL",
             "key_ptr": key.data_ptr(),
             "value_ptr": cache.value_cache.data_ptr(),
-            "hidden_ptr": hidden.data_ptr(),
-            "hidden_bytes": hidden.stride(0) * hidden.element_size(),
-            "hidden_rows": hidden.shape[0],
+            "hidden_ptr": hidden.data_ptr() if hidden is not None else None,
+            "hidden_bytes": hidden.stride(0) * hidden.element_size() if hidden is not None else 0,
+            "hidden_rows": hidden.shape[0] if hidden is not None else 0,
             "device": str(key.device),
             "num_blocks": cache.num_blocks,
             "block_size": cache.block_size,
@@ -265,15 +275,11 @@ class HcclTransport:
         for pair, group in self.pair_groups.items():
             if self.rank == pair[0]:
                 buffer = torch.zeros(1, dtype=torch.uint8, device=self.cache.device)
-                operation = self.dist.P2POp(
-                    self.dist.isend, buffer, pair[1], group=group, tag=pair[1]
-                )
+                operation = self.dist.isend(buffer, dst=pair[1], group=group, tag=pair[1])
             else:
                 buffer = torch.empty(1, dtype=torch.uint8, device=self.cache.device)
-                operation = self.dist.P2POp(
-                    self.dist.irecv, buffer, pair[0], group=group, tag=pair[1]
-                )
-            self.dist.batch_isend_irecv([operation])[0].wait()
+                operation = self.dist.irecv(buffer, src=pair[0], group=group, tag=pair[1])
+            operation.wait()
 
     @property
     def pending(self) -> list[Any]:
@@ -293,7 +299,6 @@ class HcclTransport:
             "num_blocks",
             "num_layers",
             "depths",
-            "hidden_bytes",
             "kv_dtype",
         ):
             if peer.get(key) != self.info.get(key):
@@ -357,7 +362,8 @@ class HcclTransport:
                 regions.append(layer)
         if not regions:
             regions.extend((self.cache.key_cache, self.cache.value_cache))
-        regions.append(self.hidden)
+        if self.hidden is not None:
+            regions.append(self.hidden)
         for tensor in regions:
             base = tensor.data_ptr()
             capacity = tensor.numel() * tensor.element_size()
@@ -401,8 +407,8 @@ class HcclTransport:
             raise ValueError("HCCL PD does not support prefix-cached imports")
         if any(key[0] == transfer_id for key in (*self.receive_plans, *self.receives)):
             raise RuntimeError("duplicate HCCL receive generation")
-        if type(target_slot) is not int or not 0 <= target_slot < self.info["hidden_rows"]:
-            raise ValueError("HCCL hidden destination slot is outside the registered pool")
+        if type(target_slot) is not int or target_slot < 0:
+            raise ValueError("HCCL destination slot is invalid")
         if peer not in self.peers:
             raise ValueError("HCCL peer is not connected")
         target = list(kv_segments(self.info, target_tables, start, end))
@@ -415,24 +421,6 @@ class HcclTransport:
                 coalesce=False,
             )
         )
-        if final:
-            hidden_size = self.info["hidden_bytes"]
-            hidden = [
-                (
-                    self.info["hidden_ptr"] + target_slot * hidden_size,
-                    hidden_size,
-                    self.info["device"],
-                )
-            ]
-            chunks.extend(
-                partition_segments(
-                    hidden,
-                    hidden,
-                    self.config.transfer_chunk_bytes,
-                    self.config.max_transfer_descriptors,
-                    coalesce=False,
-                )
-            )
         peer_info = self.peers[peer]
         now = time.monotonic()
         for sequence, (descriptors, _, size) in enumerate(chunks):

@@ -25,6 +25,9 @@ def add_runtime_args(parser: ArgumentParser) -> None:
     group.add_argument("--rlt-pd-device-type", choices=("npu", "cuda"))
     group.add_argument("--rlt-pd-backend", help="PD transport backend. Ascend uses HCCL.")
     group.add_argument("--rlt-pd-role", choices=("prefill", "decode"))
+    group.add_argument("--rlt-pd-master-addr")
+    group.add_argument("--rlt-pd-master-port", type=int)
+    group.add_argument("--rlt-pd-pair-index", type=int)
     for option in (
         "transfer-chunk-bytes",
         "max-inflight-bytes",
@@ -47,6 +50,9 @@ def apply_runtime_args(args: Namespace) -> None:
         "device-type",
         "backend",
         "role",
+        "master-addr",
+        "master-port",
+        "pair-index",
         "transfer-chunk-bytes",
         "max-inflight-bytes",
         "max-transfer-descriptors",
