@@ -18,7 +18,11 @@ from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
 from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
 from vllm_rlt.models.inkling2.metadata import configure_metadata_builders, sconv_sequence_metadata
-from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+from vllm_rlt.worker.loop_execution import (
+    LoopExecution,
+    loop_execution,
+    prepare_cached_attn_metadata,
+)
 
 if TYPE_CHECKING:
     from vllm.models.inkling2.nvidia.loop import Inkling2LoopDecoderLayer, Inkling2LoopModel
@@ -113,58 +117,48 @@ class LoopInklingModelState(DefaultModelState):
             return self._prepare_compact_core(
                 step, input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
             )
-        prepared = step.prepared_batch if step is not None else None
-        if step is not None and step.cudagraph_mode_override is not None:
-            # MRv2 passes its original descriptor's mode. FULL metadata must
-            # use the padding chosen for this loop op, even with fresh inputs.
-            cudagraph_mode = step.cudagraph_mode_override
-        eligible = (
-            prepared is not None
-            and prepared.input_batch is input_batch
-            and prepared.descriptor.cg_mode is cudagraph_mode
-            and prepared.attn_inputs is not None
-            and prepared.attn_inputs[0] is block_tables
-            and prepared.attn_inputs[1] is slot_mappings
-            and not for_capture
-            and not ubatch_idx
-            and model_specific_attn_metadata is None
+
+        def build(mode: CUDAGraphMode) -> dict[str, Any]:
+            if getattr(self, "_bound_attn_groups", None) is not attn_groups:
+                for groups in attn_groups:
+                    for group in groups_with_metadata_builders(groups):
+                        configure_metadata_builders(group)
+                self._bound_attn_groups = attn_groups
+
+            # MRv2 already shares query geometry across KV groups. Compute the
+            # short-conv row map once, keeping each group's own KV slots and table.
+            sequence_cache = sconv_sequence_metadata.set({} if ubatch_idx == 0 else None)
+            try:
+                metadata = super(LoopInklingModelState, self).prepare_attn(
+                    input_batch,
+                    mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    kv_cache_config,
+                    for_capture,
+                    ubatch_idx,
+                    model_specific_attn_metadata,
+                )
+            finally:
+                sconv_sequence_metadata.reset(sequence_cache)
+            if step is not None and step.packed_core:
+                cache = self._packed_loop_cache
+                assert cache is not None
+                step.packed_core_metadata = cache.prepare(step.ordered_spans, metadata, input_batch)
+            return metadata
+
+        return prepare_cached_attn_metadata(
+            step,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            build=build,
         )
-        if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
-            return prepared.attn_metadata  # type: ignore[union-attr]
-        if prepared is not None:
-            prepared.attn_metadata = None
-            prepared.graph_cache = None
-
-        if getattr(self, "_bound_attn_groups", None) is not attn_groups:
-            for groups in attn_groups:
-                for group in groups_with_metadata_builders(groups):
-                    configure_metadata_builders(group)
-            self._bound_attn_groups = attn_groups
-
-        # MRv2 already shares query geometry across KV groups. Compute the
-        # short-conv row map once, keeping each group's own KV slots and table.
-        sequence_cache = sconv_sequence_metadata.set({} if ubatch_idx == 0 else None)
-        try:
-            metadata = super().prepare_attn(
-                input_batch,
-                cudagraph_mode,
-                block_tables,
-                slot_mappings,
-                attn_groups,
-                kv_cache_config,
-                for_capture,
-                ubatch_idx,
-                model_specific_attn_metadata,
-            )
-        finally:
-            sconv_sequence_metadata.reset(sequence_cache)
-        if step is not None and step.packed_core:
-            cache = self._packed_loop_cache
-            assert cache is not None
-            step.packed_core_metadata = cache.prepare(step.ordered_spans, metadata, input_batch)
-        if eligible:
-            prepared.attn_metadata = metadata  # type: ignore[union-attr]
-        return metadata
 
     def _prepare_compact_core(
         self,

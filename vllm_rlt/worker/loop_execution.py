@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -49,6 +49,47 @@ class PreparedBatch:
         if self.packed_state is not None:
             self.packed_state.unpack()
             self.packed_state = None
+
+
+def prepare_cached_attn_metadata(
+    step: LoopExecution | None,
+    input_batch: InputBatch,
+    cudagraph_mode: CUDAGraphMode,
+    block_tables: tuple[torch.Tensor, ...],
+    slot_mappings: torch.Tensor,
+    *,
+    for_capture: bool,
+    ubatch_idx: int,
+    model_specific_attn_metadata: object | None,
+    build: Callable[[CUDAGraphMode], dict[str, Any]],
+) -> dict[str, Any]:
+    """Reuse prepared attention metadata when MRv2's inputs and mode match."""
+    prepared = step.prepared_batch if step is not None else None
+    if step is not None and step.cudagraph_mode_override is not None:
+        # MRv2 passes its original descriptor's mode. FULL metadata must
+        # use the padding chosen for this loop op, even with fresh inputs.
+        cudagraph_mode = step.cudagraph_mode_override
+    eligible = (
+        prepared is not None
+        and prepared.input_batch is input_batch
+        and prepared.descriptor.cg_mode is cudagraph_mode
+        and prepared.attn_inputs is not None
+        and prepared.attn_inputs[0] is block_tables
+        and prepared.attn_inputs[1] is slot_mappings
+        and not for_capture
+        and not ubatch_idx
+        and model_specific_attn_metadata is None
+    )
+    if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
+        return prepared.attn_metadata  # type: ignore[union-attr]
+    if prepared is not None:
+        prepared.attn_metadata = None
+        prepared.graph_cache = None
+    metadata = build(cudagraph_mode)
+    if eligible:
+        assert prepared is not None
+        prepared.attn_metadata = metadata
+    return metadata
 
 
 @dataclass(slots=True)

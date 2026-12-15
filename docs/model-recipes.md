@@ -12,7 +12,11 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+<<<<<<< HEAD
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
+=======
+| Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
+>>>>>>> upstream/vllm-rlt-plugin2
 
 ## Adaptive Computation
 
@@ -23,7 +27,7 @@ configured depth.
 | Mode | How later decode depth is chosen |
 | --- | --- |
 | Fixed depth | Run the configured number of passes. Inkling Fixed Loop requires this depth. |
-| Request-level budget | Set `rlt_target_loops` once for a VarLoop or Ouro request. Its later tokens use that budget. |
+| Request-level budget | Set `rlt_target_loops` once for a VarLoop, Ouro, or Looped Qwen3.8-27B request. Its later tokens use that budget. |
 | Learned exit | Enable Ouro's gate with `rlt_exit_threshold`. The gate may exit at a different depth for each decode token within the selected bounds. |
 
 A shorter decode can change output quality. Use the same checkpoint and
@@ -151,6 +155,51 @@ recipe yet):
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
+
+## Looped Qwen3.8-27B (v3.1)
+
+Looped Qwen3.8-27B retrofits a lightweight `v3.1` `gated_workspace` adapter
+(`~240 MiB`, `62.8M` parameters) onto frozen `Qwen/Qwen3.8-27B`, splitting the
+64 hybrid layers into 24 Prelude (`L0..23`), 16 recurrent Core (`L24..39`, 12
+GDN + 4 full attention), and 24 Coda (`L40..63`) layers (`64 / 80 / 96`
+effective layers for `1 / 2 / 3` passes). Frozen pass-0 Core weights are shared
+by reference across extra passes (zero extra steady-state base-weight VRAM),
+while per-pass attention KV caches and GDN recurrent states stay isolated.
+
+```bash
+VLLM_PLUGINS=rlt vllm-rlt serve /path/to/Qwen3.8-27B \
+  --served-model-name looped-qwen38-27b --dtype bfloat16 \
+  --generation-config vllm --seed 0 --async-scheduling \
+  --enable-chunked-prefill --no-enable-prefix-caching \
+  --max-model-len 8192 --max-num-seqs 32 --max-num-batched-tokens 4096 \
+  --gpu-memory-utilization 0.93 \
+  -cc '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,24,32]}' \
+  --hf-overrides '{"architectures":["LoopedQwen3_5ForCausalLM"],"looped_qwen":{"ckpt_path":"/path/to/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors","num_passes":3}}'
+```
+
+Configure `looped_qwen.ckpt_path` (and optional fields such as `num_passes`,
+`loop_cd_omega`, or `t_max`) via `--hf-overrides` or the model's `config.json`
+(`--hf-overrides` merges per field so omitted `config.json` fields are
+preserved). Set `VLLM_PLUGINS=rlt` if `vllm_looped_qwen38` is also installed in
+the same environment (both register `LoopedQwen3_5ForCausalLM`). Send
+`vllm_xargs.rlt_target_loops` (`1..T`) to control per-request decode depth
+after the first output token; prefill and the first token always run at full
+configured depth, and reduced-depth decode reuses the server's `num_passes`-folded
+`rem_idx` gates and Coda LoRAs while gating `LoopCD-Hidden` per token.
+Mixed-depth CODA batching is enabled whenever `LoopRuntimeConfig.unified_coda`
+is `True` (default) on models with a CODA stage, allowing mixed-depth decode
+cohorts to share a single batched `CODA` forward, and the model supports
+`FULL_DECODE_ONLY` per-op CUDA Graphs. Single-GPU (`TP=1`) only;
+`--no-enable-prefix-caching` is required (`_validate_runtime_config()` rejects
+prefix caching because `MambaManager.cache_blocks_on_free()` can still publish
+shallow-decode GDN blocks that contaminate a second full-depth continuation),
+and RLT self-speculation, ReplaySSM, runtime LoRA, Eagle3, live multi-pass
+weight reload, and packed Core are not supported. Live A100 `FULL_DECODE_ONLY`
+GPU smoke parity (`128/128` serial + `64/64` post-turnover exact match) is
+verified on pinned `vllm==0.35.0rc0`; the archived 3-wave serving benchmark
+table used vLLM dev (`0.35.0rc1.dev316`).
+[Full A100 qualification recipe](recipes/looped-qwen38-27b.md) ·
+[Compatibility](compatibility.md#feature-gates)
 
 ## ARLoop (0.6B / 1.2B)
 

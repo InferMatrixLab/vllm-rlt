@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -248,6 +249,8 @@ def test_native_flashinfer_decode_stays_eager_for_full_graphs(monkeypatch):
         model_config=SimpleNamespace(max_model_len=64),
     )
     graphs = cuda_graph.LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    monkeypatch.setattr(cuda_graph, "graph_capture", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: graphs.capture_stream)
     calls = []
     monkeypatch.setattr(
         cuda_graph,
@@ -258,6 +261,7 @@ def test_native_flashinfer_decode_stays_eager_for_full_graphs(monkeypatch):
         )[1],
     )
     runner = SimpleNamespace(
+        device=torch.device("cpu"),
         model_state=SimpleNamespace(
             create_loop_graph_capture=lambda *args, **kwargs: cuda_graph.LoopGraphCapture()
         ),
