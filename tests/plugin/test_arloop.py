@@ -7,7 +7,7 @@ from torch import nn
 from tests.plugin._scheduler_helpers import complete, request
 from tests.reference.arloop import dense_arloop_reference
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.models.arloop.attnres import attnres_route, attnres_route_torch, attnres_route_triton
+from vllm_rlt.models.arloop.attnres import attnres_route, attnres_route_torch
 from vllm_rlt.models.arloop.rope_qk_norm import (
     rope_qk_norm,
     rope_qk_norm_torch,
@@ -360,36 +360,81 @@ def test_attnres_route_torch_and_dispatcher_cpu():
     q = torch.randn(32, dtype=torch.float32)
     w = torch.ones(32, dtype=torch.float32)
     ow = torch.ones(32, dtype=torch.float32) * 1.1
-    mask = torch.tensor([True, True, False, True])
 
-    out_ref = attnres_route_torch(slots, q, w, mask, 1e-5, output_norm_weight=ow)
-    out_disp = attnres_route(slots, q, w, mask, 1e-5, output_norm_weight=ow)
+    out_ref = attnres_route_torch(slots, q, w, 2, 1e-5, output_norm_weight=ow)
+    out_disp = attnres_route(slots, q, w, 2, 1e-5, output_norm_weight=ow)
     torch.testing.assert_close(out_disp, out_ref)
 
-    # Inactive slot contents must not affect output (even if NaN/huge).
+    # Inactive slot contents (slot 2 when num_blocks=2, partial=slot 3) must not affect output.
     poisoned = slots.clone()
     poisoned[:, 2, :] = float("nan")
-    out_poisoned = attnres_route_torch(poisoned, q, w, mask, 1e-5, output_norm_weight=ow)
+    out_poisoned = attnres_route_torch(poisoned, q, w, 2, 1e-5, output_norm_weight=ow)
     torch.testing.assert_close(out_poisoned, out_ref)
+
+
+def test_arloop_attention_reuses_qkv_tp_sharding(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.distributed import parallel_state
+
+    from vllm_rlt.models.arloop import model as arloop_mod
+    from vllm_rlt.models.arloop.config import ARLoopConfig
+
+    monkeypatch.setattr(arloop_mod, "Attention", _ReferenceAttention)
+    cfg = ARLoopConfig(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=48,
+        physical_layers=2,
+        loop_count=2,
+        num_attention_heads=8,
+        num_key_value_heads=2,
+        max_position_embeddings=64,
+        attnres_block_size=2,
+        sw_blocks=2,
+    )
+    vc = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),
+    )
+    vc.model_config = SimpleNamespace(hf_config=cfg, head_dtype=None, dtype=torch.float32)
+
+    # Case 1: Sharded KV heads (TP=2, total_kv=2 -> 1 KV head/rank, kv_head_start = rank).
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=2, rank_in_group=1))
+    with set_current_vllm_config(vc):
+        attn = arloop_mod.ARLoopAttention(
+            cfg, 1, cache_config=None, quant_config=None, prefix="layer.1.attn"
+        )
+    assert (attn.num_heads, attn.num_kv_heads, attn.kv_head_start) == (4, 1, 1)
+
+    # Case 2: Replicated KV heads (TP=4, total_kv=2 -> 2 replicas per KV head; rank 3 -> shard 1).
+    monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=4, rank_in_group=3))
+    with set_current_vllm_config(vc):
+        attn_rep = arloop_mod.ARLoopAttention(
+            cfg, 1, cache_config=None, quant_config=None, prefix="layer.1.attn"
+        )
+    assert (attn_rep.num_heads, attn_rep.num_kv_heads, attn_rep.kv_head_start) == (2, 1, 1)
 
 
 @pytest.mark.gpu
 @pytest.mark.parametrize("dim", [96, 1536, 2048])
+@pytest.mark.parametrize("num_blocks", [1, 2, 3])
 @pytest.mark.parametrize("has_onorm", [False, True])
-def test_attnres_triton_matches_torch_cuda(dim, has_onorm):
+def test_attnres_cuda_matches_torch(dim, num_blocks, has_onorm):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
     torch.manual_seed(42)
     device = torch.device("cuda")
     slots = torch.randn(16, 4, dim, device=device, dtype=torch.bfloat16)
+    if num_blocks < 3:
+        slots[:, num_blocks:3, :] = float("nan")
     q = torch.randn(dim, device=device, dtype=torch.bfloat16)
     w = torch.ones(dim, device=device, dtype=torch.bfloat16)
     ow = torch.randn(dim, device=device, dtype=torch.bfloat16) if has_onorm else None
-    mask = torch.tensor([True, True, False, True], device=device)
 
-    ref = attnres_route_torch(slots, q, w, mask, 1e-5, output_norm_weight=ow)
-    tri = attnres_route_triton(slots, q, w, mask, 1e-5, output_norm_weight=ow)
-    torch.testing.assert_close(tri, ref, atol=2e-2, rtol=2e-2)
+    ref = attnres_route_torch(slots, q, w, num_blocks, 1e-5, output_norm_weight=ow)
+    actual = attnres_route(slots, q, w, num_blocks, 1e-5, output_norm_weight=ow)
+    torch.testing.assert_close(actual, ref, atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.gpu

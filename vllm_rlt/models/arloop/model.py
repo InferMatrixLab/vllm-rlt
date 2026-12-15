@@ -9,10 +9,11 @@ from typing import TYPE_CHECKING, Any, cast
 import torch
 from torch import nn
 from vllm import _custom_ops as vllm_ops
+from vllm import ir
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_tensor_model_parallel_rank, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
+from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     QKVParallelLinear,
@@ -40,6 +41,7 @@ if TYPE_CHECKING:
     from vllm.sequence import IntermediateTensors
 
 _FUSED_QKNORM_ROPE_DIMS = (64, 128, 256)
+_QK_NORM_EPS = float(torch.finfo(torch.float32).eps)
 __all__ = ["ARLoopConfig", "LoopARLoopForCausalLM", "LoopARLoopModelState"]
 
 
@@ -47,39 +49,33 @@ def _build_attnres_schedule(
     num_hidden_layers: int,
     attnres_block_size: int,
     sw_blocks: int,
-) -> tuple[torch.Tensor, tuple[bool, ...], tuple[int, ...]]:
-    """Precompute active slot masks and block-close transitions for all sublayers.
+) -> tuple[tuple[int, ...], tuple[bool, ...], tuple[int, ...]]:
+    """Precompute active closed-block counts and block-close transitions for all sublayers.
 
     Slots layout is ``[b0, recent_0, ..., recent_{sw_blocks-2}, partial]`` with width
-    ``W = sw_blocks + 1``.
+    ``W = sw_blocks + 1``. Active non-partial slots always occupy the contiguous prefix
+    ``slots[:, :num_blocks]`` while ``partial`` sits at ``slots[:, -1]``.
 
     Returns:
-        ``(slot_masks, closes_block, write_slot)`` where:
-        - ``slot_masks`` has shape ``[2 * num_hidden_layers + 1, W]`` (bool),
-          indexed by sublayer ``2 * effective`` (attn), ``2 * effective + 1`` (MLP),
-          and ``2 * num_hidden_layers`` (final routing).
+        ``(num_blocks, closes_block, write_slot)`` where:
+        - ``num_blocks`` has length ``2 * num_hidden_layers + 1``, indexed by sublayer
+          ``2 * effective`` (attn), ``2 * effective + 1`` (MLP), and
+          ``2 * num_hidden_layers`` (final routing).
         - ``closes_block[effective]`` is True when the current partial closes right
           after attention routing at ``effective``.
         - ``write_slot[effective]`` is the destination closed-block slot (``>= 1``),
           ``-1`` when the recent window is full and must shift left before writing
           slot ``W - 2``, or ``0`` when no closed-block write is needed.
     """
-    num_slots = sw_blocks + 1
     recent_cap = sw_blocks - 1
     layers_per_block = attnres_block_size // 2
-    masks = torch.zeros((2 * num_hidden_layers + 1, num_slots), dtype=torch.bool)
+    num_blocks: list[int] = []
     closes: list[bool] = []
     write_slots: list[int] = []
     num_closed = 0
 
-    def _fill_mask(row: int, closed_count: int) -> None:
-        masks[row, 0] = True
-        masks[row, num_slots - 1] = True
-        for c in range(min(closed_count, recent_cap)):
-            masks[row, 1 + c] = True
-
     for effective in range(num_hidden_layers):
-        _fill_mask(2 * effective, num_closed)
+        num_blocks.append(1 + min(num_closed, recent_cap))
         should_close = effective > 0 and effective % layers_per_block == 0
         closes.append(should_close)
         if should_close:
@@ -92,25 +88,10 @@ def _build_attnres_schedule(
             num_closed += 1
         else:
             write_slots.append(0)
-        _fill_mask(2 * effective + 1, num_closed)
+        num_blocks.append(1 + min(num_closed, recent_cap))
 
-    _fill_mask(2 * num_hidden_layers, num_closed)
-    return masks, tuple(closes), tuple(write_slots)
-
-
-class ARLoopRMSNorm(nn.Module):
-    """ARLoop RMSNorm preserving FP32 statistics and post-cast weight multiply."""
-
-    def __init__(self, hidden_size: int, eps: float) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        with torch.autocast(device_type=hidden_states.device.type, enabled=False):
-            x32 = hidden_states.float()
-            normed = x32 * torch.rsqrt(x32.square().mean(dim=-1, keepdim=True) + self.eps)
-        return normed.to(hidden_states.dtype) * self.weight
+    num_blocks.append(1 + min(num_closed, recent_cap))
+    return tuple(num_blocks), tuple(closes), tuple(write_slots)
 
 
 class ARLoopAttention(nn.Module):
@@ -132,34 +113,6 @@ class ARLoopAttention(nn.Module):
         self.head_dim = config.head_dim
         self.qk_norm = config.qk_norm
 
-        tp_size = get_tensor_model_parallel_world_size()
-        tp_rank = get_tensor_model_parallel_rank()
-        if self.total_num_heads % tp_size != 0:
-            raise ValueError(
-                f"num_attention_heads ({self.total_num_heads}) must be divisible by TP ({tp_size})"
-            )
-        self.num_heads = self.total_num_heads // tp_size
-        if self.total_num_kv_heads >= tp_size:
-            if self.total_num_kv_heads % tp_size != 0:
-                raise ValueError(
-                    f"num_key_value_heads ({self.total_num_kv_heads}) must be divisible by TP "
-                    f"({tp_size})"
-                )
-            self.num_kv_heads = self.total_num_kv_heads // tp_size
-            self.kv_head_start = tp_rank * self.num_kv_heads
-        else:
-            if tp_size % self.total_num_kv_heads != 0:
-                raise ValueError(
-                    f"TP ({tp_size}) must be divisible by num_key_value_heads "
-                    f"({self.total_num_kv_heads})"
-                )
-            self.num_kv_heads = 1
-            self.kv_head_start = tp_rank // (tp_size // self.total_num_kv_heads)
-
-        self.q_size = self.num_heads * self.head_dim
-        self.kv_size = self.num_kv_heads * self.head_dim
-        self.scaling = self.head_dim**-0.5
-
         self.qkv_proj = QKVParallelLinear(
             hidden_size=self.hidden_size,
             head_size=self.head_dim,
@@ -169,6 +122,15 @@ class ARLoopAttention(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.qkv_proj",
         )
+        proj = self.qkv_proj
+        self.num_heads = proj.num_heads
+        self.num_kv_heads = proj.num_kv_heads
+        kv_shard = proj.tp_rank // proj.num_kv_head_replicas
+        self.kv_head_start = kv_shard * self.num_kv_heads
+        self.q_size = self.num_heads * self.head_dim
+        self.kv_size = self.num_kv_heads * self.head_dim
+        self.scaling = self.head_dim**-0.5
+
         self.c_proj = RowParallelLinear(
             input_size=self.total_num_heads * self.head_dim,
             output_size=self.hidden_size,
@@ -212,16 +174,7 @@ class ARLoopAttention(nn.Module):
         num_tokens = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
 
-        use_vllm_fused = (
-            self.qk_norm
-            and self.head_dim in _FUSED_QKNORM_ROPE_DIMS
-            and qkv.is_cuda
-            and cos_sin_cache is not None
-            and qk_norm_weight is not None
-            and positions_i64 is not None
-        )
-        if use_vllm_fused:
-            assert cos_sin_cache is not None
+        if cos_sin_cache is not None:
             assert qk_norm_weight is not None
             assert positions_i64 is not None
             vllm_ops.fused_qk_norm_rope(
@@ -230,9 +183,7 @@ class ARLoopAttention(nn.Module):
                 self.num_kv_heads,
                 self.num_kv_heads,
                 self.head_dim,
-                float(
-                    torch.finfo(torch.float64 if qkv.dtype == torch.float64 else torch.float32).eps
-                ),
+                _QK_NORM_EPS,
                 qk_norm_weight,
                 qk_norm_weight,
                 cos_sin_cache,
@@ -321,7 +272,7 @@ class ARLoopBlock(nn.Module):
         prefix: str,
     ) -> None:
         super().__init__()
-        self.attn_norm = ARLoopRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.attn_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.attn = ARLoopAttention(
             config,
             layer_idx,
@@ -329,7 +280,7 @@ class ARLoopBlock(nn.Module):
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
-        self.mlp_norm = ARLoopRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.mlp_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.mlp = ARLoopMLP(
             config,
             quant_config=quant_config,
@@ -344,7 +295,6 @@ class LoopARLoopForCausalLM(nn.Module):
     rlt_core_samples = True
     rlt_core_fast_path = True
 
-    slot_masks: torch.Tensor
     inv_freq: torch.Tensor
     cos_cache: torch.Tensor
     sin_cache: torch.Tensor
@@ -385,7 +335,7 @@ class LoopARLoopForCausalLM(nn.Module):
                 for i in range(config.physical_layers)
             ]
         )
-        ln_f = ARLoopRMSNorm(config.hidden_size, config.rms_norm_eps)
+        ln_f = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.transformer = nn.ModuleDict({"wte": wte, "h": blocks, "ln_f": ln_f})
         self.shared_value_embedding = VocabParallelEmbedding(
             config.vocab_size,
@@ -398,7 +348,7 @@ class LoopARLoopForCausalLM(nn.Module):
         self.attnres_queries = nn.Parameter(torch.zeros(num_sublayers, config.hidden_size))
         self.attnres_norm_weights = nn.Parameter(torch.ones(num_sublayers, config.hidden_size))
         self.final_attnres_query = nn.Parameter(torch.zeros(config.hidden_size))
-        self.final_attnres_norm = ARLoopRMSNorm(config.hidden_size, config.rms_norm_eps)
+        self.final_attnres_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         self.lm_head = ParallelLMHead(
             config.vocab_size,
@@ -410,14 +360,14 @@ class LoopARLoopForCausalLM(nn.Module):
             self.lm_head = self.lm_head.tie_weights(wte)
         self.logits_processor = LogitsProcessor(config.vocab_size, soft_cap=config.logit_softcap)
 
-        slot_masks, closes_block, write_slots = _build_attnres_schedule(
+        num_blocks, closes_block, write_slots = _build_attnres_schedule(
             config.num_hidden_layers,
             config.attnres_block_size,
             config.sw_blocks,
         )
+        self._num_blocks = num_blocks
         self._closes_block = closes_block
         self._write_slots = write_slots
-        self.register_buffer("slot_masks", slot_masks.to(torch.uint8), persistent=False)
 
         max_pos = max(
             config.max_position_embeddings,
@@ -570,7 +520,7 @@ class LoopARLoopForCausalLM(nn.Module):
         eps = self.config.rms_norm_eps
         physical_layers = self.config.physical_layers
         blocks = cast(nn.ModuleList, self.transformer["h"])
-        slot_masks = self.slot_masks
+        num_blocks_schedule = self._num_blocks
         num_slots = self.num_slots
         recent_cap = self.recent_cap
 
@@ -604,7 +554,7 @@ class LoopARLoopForCausalLM(nn.Module):
                 slots,
                 self.attnres_queries[attn_sub],
                 self.attnres_norm_weights[attn_sub],
-                slot_masks[attn_sub],
+                num_blocks_schedule[attn_sub],
                 eps,
                 output_norm_weight=block.attn_norm.weight,
             )
@@ -638,7 +588,7 @@ class LoopARLoopForCausalLM(nn.Module):
                 slots,
                 self.attnres_queries[mlp_sub],
                 self.attnres_norm_weights[mlp_sub],
-                slot_masks[mlp_sub],
+                num_blocks_schedule[mlp_sub],
                 eps,
                 output_norm_weight=block.mlp_norm.weight,
             )
@@ -647,14 +597,18 @@ class LoopARLoopForCausalLM(nn.Module):
         return slots
 
     def _finalize(self, slots: torch.Tensor) -> torch.Tensor:
+        ln_f = cast(RMSNorm, self.transformer["ln_f"])
         routed = attnres_route(
             slots,
             self.final_attnres_query,
             self.final_attnres_norm.weight,
-            self.slot_masks[-1],
+            self._num_blocks[-1],
             self.config.rms_norm_eps,
         )
-        return self.transformer["ln_f"](routed)
+        return cast(
+            torch.Tensor,
+            ir.ops.rms_norm.impls["native"].impl_fn(routed, ln_f.weight, ln_f.variance_epsilon),
+        )
 
     def forward(
         self,
