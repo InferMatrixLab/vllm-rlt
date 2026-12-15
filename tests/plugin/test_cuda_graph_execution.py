@@ -249,6 +249,10 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
             graphs.entries[mode, index, tokens] = object()
 
     monkeypatch.setattr(graphs, "_warm_shape", warm_shape)
+    from vllm_rlt.worker import cuda_graph
+
+    monkeypatch.setattr(cuda_graph, "graph_capture", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: graphs.capture_stream)
 
     class VerifyCapture(LoopGraphCapture):
         def supports_verify(self, requests, query_len):
@@ -256,7 +260,8 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
 
     capture = VerifyCapture()
     runner = SimpleNamespace(
-        model_state=SimpleNamespace(create_loop_graph_capture=lambda *args, **kwargs: capture)
+        device=torch.device("cpu"),
+        model_state=SimpleNamespace(create_loop_graph_capture=lambda *args, **kwargs: capture),
     )
     graphs.warmup(runner, LoopLayout(3, True, True, variable))
 
@@ -509,6 +514,7 @@ def test_compact_core_warmup_matches_committed_kv_storage(
     layer = SimpleNamespace(attn_norm=SimpleNamespace(weight=torch.empty(4)))
     state.model = SimpleNamespace(model=SimpleNamespace(layers=[layer], loop_core=range(1)))
     runner = SimpleNamespace(
+        device=torch.device("cpu"),
         _prefill_pipeline=True,
         _supports_input_layout=lambda spans: True,
         extensible_kv_cache=object() if extensible else None,
@@ -518,6 +524,10 @@ def test_compact_core_warmup_matches_committed_kv_storage(
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    from vllm_rlt.worker import cuda_graph
+
+    monkeypatch.setattr(cuda_graph, "graph_capture", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: graphs.capture_stream)
     packed_cache = SimpleNamespace(available=True)
     monkeypatch.setattr(model_state, "PackedInklingCache", lambda model: packed_cache)
     monkeypatch.setattr(graphs, "_warm_shape", lambda *args: None)
@@ -892,7 +902,18 @@ def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
     from vllm_rlt.worker import cuda_graph
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, LoopGraphCapture
 
-    monkeypatch.setattr(torch.cuda, "Stream", object)
+    class FakeStream:
+        def __init__(self, name):
+            self.name = name
+
+        def wait_stream(self, other):
+            assert other is not self, "stream must not wait on itself"
+            events.append(("wait", self.name, other.name))
+
+    capture_stream = FakeStream("capture")
+    caller_stream = FakeStream("caller")
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: capture_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: caller_stream)
     config = SimpleNamespace(
         compilation_config=SimpleNamespace(
             decode_cudagraph_capture_request_sizes=[1, 2],
@@ -910,14 +931,13 @@ def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
     @contextmanager
     def fake_graph_capture(device, stream):
         assert device == fake_device
-        assert stream is graphs.capture_stream
+        assert stream is capture_stream
         events.append("enter")
         try:
             yield
         finally:
             events.append("exit")
 
-    monkeypatch.setattr(cuda_graph, "model_parallel_is_initialized", lambda: True)
     monkeypatch.setattr(cuda_graph, "graph_capture", fake_graph_capture)
     monkeypatch.setattr(cuda_graph, "_configure_full_graph_builders", lambda *args: None)
     monkeypatch.setattr(
@@ -933,43 +953,65 @@ def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
     )
     graphs.warmup(runner, LoopLayout(2, True, True, False))
     assert events[0] == "enter"
-    assert events[-1] == "exit"
+    assert events[-2:] == ["exit", ("wait", "caller", "capture")]
     assert ("warm", 2, False) in events and ("warm", 8, True) in events
 
+    # Exception during capture must still exit graph_capture, sync back to
+    # caller_stream, and clear warming_up.
+    events.clear()
 
-def test_run_defers_graph_replay_until_after_warmup(monkeypatch):
-    case = _prepared_replay(monkeypatch, "FULL")
+    def fail_warm(*args):
+        events.append("fail")
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(graphs, "_warm_shape", fail_warm)
+    with pytest.raises(RuntimeError, match="capture failed"):
+        graphs.warmup(runner, LoopLayout(2, True, True, False))
+    assert events == ["enter", "fail", "exit", ("wait", "caller", "capture")]
+    assert not graphs.warming_up
+
+
+@pytest.mark.parametrize("mode_name", ("FULL", "PIECEWISE"))
+def test_run_defers_graph_replay_until_after_warmup(monkeypatch, mode_name):
+    case = _prepared_replay(monkeypatch, mode_name)
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_rlt.worker import cuda_graph
 
-    seen_modes = []
-    real_forward = case.entry.forward
+    mode = getattr(CUDAGraphMode, mode_name)
+    calls = {"eager": 0, "capture": 0, "replay": 0}
+    registered = False
 
-    def record_forward(*args):
-        seen_modes.append(case.ctx.cudagraph_runtime_mode)
-        return real_forward(*args)
+    class GuardedWrapper:
+        def __init__(self):
+            self.captured = False
 
-    monkeypatch.setattr(case.entry, "forward", record_forward)
+        def __call__(self, *args):
+            runtime_mode = case.ctx.cudagraph_runtime_mode
+            if runtime_mode is CUDAGraphMode.NONE:
+                calls["eager"] += 1
+                return "eager-run"
+            assert runtime_mode is mode
+            if not self.captured:
+                self.captured = True
+                calls["capture"] += 1
+                return "captured"
+            assert registered, "graph replayed before graph_capture() registered IPC buffers"
+            calls["replay"] += 1
+            return "replayed"
 
-    # Cached hits while warming_up=True must not replay graphs before
-    # graph_capture() exits and registers CustomAllReduce IPC buffers.
-    case.graphs.warming_up = True
-    assert case.run() == "graph"
-    assert seen_modes == [CUDAGraphMode.NONE]
+    wrapper = GuardedWrapper()
 
-    # Once warmup completes, hits replay normally in the captured graph mode.
-    case.graphs.warming_up = False
-    assert case.run() == "graph"
-    assert seen_modes == [CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+    class NoSelfWaitStream:
+        def wait_stream(self, other):
+            pytest.fail(f"unexpected stream wait while already on capture_stream: {other}")
 
-    # A brand-new capture when already on capture_stream runs warmup (NONE)
-    # and capture (FULL) once, without an extra immediate replay.
-    new_modes = []
+    capture_stream = NoSelfWaitStream()
+    case.graphs.capture_stream = capture_stream
     case.graphs.warming_up = True
     case.graphs.entries.clear()
     case.step.prepared_batch = None
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: case.graphs.capture_stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: capture_stream)
     monkeypatch.setattr(
         cuda_graph,
         "_GraphEntry",
@@ -981,8 +1023,21 @@ def test_run_defers_graph_replay_until_after_warmup(monkeypatch):
             batch_descriptor=case.entry.batch_descriptor,
             matches_borrowed_inputs=lambda *a: True,
             stage_inputs=lambda *a: None,
-            forward=lambda *a: new_modes.append(case.ctx.cudagraph_runtime_mode) or "captured",
+            forward=wrapper,
         ),
     )
+
+    # First call during warmup: eager warmup + single capture, zero replay.
     assert case.run(body=lambda *_: "captured") == "captured"
-    assert new_modes == [CUDAGraphMode.NONE, CUDAGraphMode.FULL]
+    assert calls == {"eager": 1, "capture": 1, "replay": 0}
+
+    # Cached hit while still inside warmup (before IPC registration): must run
+    # eager runnable rather than replaying the un-registered graph.
+    assert case.run() == "eager-run"
+    assert calls == {"eager": 2, "capture": 1, "replay": 0}
+
+    # Once graph_capture() exits and IPC buffers are registered, replay runs.
+    registered = True
+    case.graphs.warming_up = False
+    assert case.run() == "replayed"
+    assert calls == {"eager": 2, "capture": 1, "replay": 1}
