@@ -349,9 +349,10 @@ def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch):
     ]:
         plan = scheduler.schedule()
         assert len(plan.spans) == 2
-        assert {
-            s.request_id: (s.depth, s.token_start, s.token_count) for s in plan.spans
-        } == {"a": expected_a, "b": expected_b}
+        assert {s.request_id: (s.depth, s.token_start, s.token_count) for s in plan.spans} == {
+            "a": expected_a,
+            "b": expected_b,
+        }
         complete(scheduler, plan)
     assert list(a.output_token_ids) == [42]
     assert list(b.output_token_ids) == [42, 42]
