@@ -12,19 +12,19 @@ of the checks available for it.
 | Python | Python 3.11 through 3.14 in package metadata. CI and the published installation example use 3.12. |
 | PyTorch | Use the build compatible with the vLLM tag. Its CUDA requirements pin PyTorch 2.14.0, and CPU CI uses the 2.14.0 CPU wheel. [Pinned CUDA requirements](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/requirements/cuda.txt) |
 | CUDA | A CUDA-enabled vLLM build and a compatible driver are required for serving. Building from source also needs a CUDA toolkit and compiler. The single-GPU B300 checks used CUDA 13-compatible PyTorch. [Pinned vLLM build instructions](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/docs/getting_started/installation/gpu.cuda.inc.md) |
-| Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. Inkling checkpoint checks are scoped to NVIDIA B300; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`). |
+| Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. Inkling checkpoint checks are scoped to NVIDIA B300; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`); ARLoop (0.6B / 1.2B) is validated on NVIDIA H100 80GB on pinned `vllm==0.35.0rc0`. |
 | Parallelism | The loop worker requires DP=1 and PP=1. TP is subject to the model backend and the feature restrictions below. Single-GPU is the documented recipe. |
 
 ## Model and Feature Matrix
 
-| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen3.8-27B (v3.1) |
-| --- | --- | --- | --- | --- | --- |
-| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) |
-| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | At most the checkpoint depth |
-| Learned per-token early exit | No | No | Yes, for decode | No | No |
-| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path (same-depth Core & unified Coda enabled) |
-| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe | Not qualified (no loop capture hooks; runs eager) | Per-op `FULL_DECODE_ONLY` capture (`num_passes + 2` graphs/size; `5` at default `T=3`) |
-| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) |
+| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen3.8-27B (v3.1) | ARLoop (0.6B / 1.2B) |
+| --- | --- | --- | --- | --- | --- | --- |
+| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) | Three by default (`loop_count`) |
+| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | At most the checkpoint depth | Configured depth only |
+| Learned per-token early exit | No | No | Yes, for decode | No | No | No |
+| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path (same-depth Core & unified Coda enabled) | Outside the Inkling packed path |
+| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | Use the documented eager recipe | Not qualified (no loop capture hooks; runs eager) | Per-op `FULL_DECODE_ONLY` capture (`num_passes + 2` graphs/size; `5` at default `T=3`) | FULL-decode loop CUDA Graphs (`LoopARLoopModelState`) |
+| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | No Coda path for RLT self-speculation | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) |
 
 Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
 with the pinned vLLM build. Graph, batching, and speculation entries describe
@@ -76,6 +76,12 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   self-speculation are also rejected. Under extreme KV memory pressure, active
   reduced-depth requests (`rlt_target_loops < num_passes`) are not preemptible
   for full-depth replay.
+
+- `ARLoopForCausalLM` (`ARLoop-0.6B`, `ARLoop-1.2B`/`1.3B`) runs at fixed
+  configured depth (`loop_count`, `has_prelude=False`, `has_coda=False`,
+  `variable_depth=False`, `early_exit=False`) with per-pass attention KV caches,
+  FULL-decode loop CUDA Graphs, and async terminal-core sampling + decode
+  lookahead. No `--trust-remote-code` is required.
 
 The complete request validation rules are in [Serving](serving.md).
 [Runtime configuration](../vllm_rlt/config.py) ·

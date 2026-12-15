@@ -83,6 +83,7 @@ adapters execute the planned spans.
 | Ouro-1.4B | [CUDA](docs/model-recipes.md#ouro-14b) | Learned per-token exit with KV backfill. |
 | Nemotron-Labs-Dory1.0-4B | [CUDA](docs/model-recipes.md#nemotron-labs-dory10-4b) | Fixed configured depth (`per_loop` or `last_loop` KV); eager loop execution. |
 | Looped Qwen3.8-27B (v3.1) | [CUDA](docs/model-recipes.md#looped-qwen38-27b-v31) | Full-depth prefill and request-level decode depth (`1..T`, default `T=3`) with per-op `FULL_DECODE_ONLY` CUDA Graphs. |
+| ARLoop (0.6B / 1.2B) | [CUDA](docs/model-recipes.md#arloop-06b--12b) | Fixed configured depth (`loop_count`, 3 by default) with AttnRes routing and FULL-decode loop CUDA Graphs. |
 
 <p align="center">
   <picture>
