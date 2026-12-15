@@ -320,6 +320,71 @@ def test_arloop_eager_shares_projection_weights_but_not_kv(monkeypatch):
     assert states == {"a": {}}
 
 
+def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "current_platform", SimpleNamespace(device_type="npu"))
+    scheduler = scheduler_factory(
+        text_config=_arloop_text_config(),
+        max_num_seqs=2,
+        long_prefill_token_threshold=4,
+    )
+    assert not scheduler._mixed_prefill_core
+    a = request("a", prompt=[1, 2, 3, 4, 5, 6])
+    b = request("b", prompt=[7, 8])
+    scheduler.add_request(a)
+    initial = scheduler.schedule()
+    assert [(s.depth, s.token_start, s.token_count) for s in initial.spans] == [(0, 0, 4)]
+    complete(scheduler, initial)
+    scheduler.add_request(b)
+
+    # Each pair shares one scheduler step, not one physical attention forward.
+    for expected_a, expected_b in [
+        ((1, 0, 4), (0, 0, 2)),
+        ((2, 0, 4), (1, 0, 2)),
+        ((0, 4, 2), (2, 0, 2)),
+        ((1, 4, 2), (0, 2, 1)),
+        ((2, 4, 2), (1, 2, 1)),
+        ((0, 6, 1), (2, 2, 1)),
+    ]:
+        plan = scheduler.schedule()
+        assert len(plan.spans) == 2
+        assert {
+            s.request_id: (s.depth, s.token_start, s.token_count) for s in plan.spans
+        } == {"a": expected_a, "b": expected_b}
+        complete(scheduler, plan)
+    assert list(a.output_token_ids) == [42]
+    assert list(b.output_token_ids) == [42, 42]
+
+
+@pytest.mark.parametrize("device,async_scheduling", [("cuda", False), ("npu", True)])
+def test_arloop_grouped_dispatch_excludes_other_modes(
+    scheduler_factory, monkeypatch, device, async_scheduling
+):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "current_platform", SimpleNamespace(device_type=device))
+    scheduler = scheduler_factory(
+        text_config=_arloop_text_config(), async_scheduling=async_scheduling
+    )
+    assert not scheduler._grouped_arloop
+
+
+def test_arloop_rejects_mixed_depth_inside_a_single_forward():
+    from vllm_rlt.models.arloop.model import LoopARLoopForCausalLM
+
+    spans = (LoopSpan("a", 3, 1, 0), LoopSpan("b", 5, 1, 1))
+    model = object.__new__(LoopARLoopForCausalLM)
+    step = LoopExecution(LoopOp.CORE, spans, {}, {})
+    step.ordered_spans = spans
+    token = loop_execution.set(step)
+    try:
+        with pytest.raises(ValueError, match="separate forward"):
+            model.forward(None, torch.tensor([3, 5]))
+    finally:
+        loop_execution.reset(token)
+
+
 def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
@@ -786,6 +851,34 @@ def test_loop_model_runner_arloop_core_receipt_contract(monkeypatch):
     assert isinstance(runner._pending_loop_output, LoopModelRunnerOutput)
     assert runner._pending_loop_output.sampled_token_ids == [[]]
     assert sample_calls == []
+
+    # 3. Two depth groups: only the terminal group may sample. Its token
+    # must still map to r1, including when its forward runs before r2.
+    def fake_group(self, output, *args, **kwargs):
+        step = loop_execution.get()
+        step.ordered_spans = step.spans
+        groups.append((step.spans, output.num_scheduled_tokens, output.finished_req_ids))
+        self.execute_model_state = "live"
+
+    monkeypatch.setattr(LoopModelRunner, "_submit_forward", fake_group)
+    second = LoopSpan("r2", 0, 4, depth=0, prefill=True)
+    for order in ((terminal_span, second), (second, terminal_span)):
+        runner = _make_runner()
+        runner.device = SimpleNamespace(type="npu")
+        runner._trace_steps = True
+        runner.model.config = _arloop_text_config()
+        groups = []
+        sample_calls.clear()
+        plan = LoopSchedulerOutput.for_step(LoopOp.CORE, order)
+        plan.finished_req_ids = {"old"}
+        assert runner.execute_model(plan) is None
+        assert groups == [
+            ((span,), {span.request_id: span.token_count}, {"old"} if i == 0 else set())
+            for i, span in enumerate(order)
+        ]
+        receipt = runner.sample_tokens(None)
+        assert sample_calls == [None]
+        assert dict(zip(receipt.req_ids, receipt.sampled_token_ids)) == {"r1": [7], "r2": []}
 
 
 @pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
