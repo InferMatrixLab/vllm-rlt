@@ -216,7 +216,10 @@ class LoopBatchBuilder:
         self.prefill_capacity = prefill_capacity
         self.packed_decode = self._plan_packed_decode()
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
-            scheduler._mixed_prefill_core or scheduler.decode_pipeline or self.packed_decode.enabled
+            scheduler._mixed_prefill_core
+            or scheduler.decode_pipeline
+            or self.packed_decode.enabled
+            or scheduler._grouped_arloop
         )
         self.allow_cross_depth_best_effort = (
             self.allow_cross_depth and self.config.scheduler_enable_full_core
@@ -651,7 +654,12 @@ class LoopBatchBuilder:
                 if not 0 < count <= budget:
                     continue
                 different = item.depth != anchor.depth
-                if stage is LoopOp.CORE:
+                if stage is LoopOp.CORE and cross and s._grouped_arloop:
+                    # Depth zero can be a fresh, as-yet unreserved entry.
+                    # _reserve_batch admits it before the worker receives the plan.
+                    if owner in owners:
+                        continue
+                elif stage is LoopOp.CORE:
                     if blockwise and self._block_key(item) != block:
                         continue
                     if different:

@@ -656,6 +656,8 @@ class LoopARLoopForCausalLM(nn.Module):
 
         spans = step.ordered_spans
         depth = spans[0].depth
+        if any(span.depth != depth for span in spans[1:]):
+            raise ValueError("ARLoop requires a separate forward for each CORE depth")
         is_last = depth + 1 == self.config.loop_count
         tokens = positions.shape[0]
         prepared = step.prepared_batch

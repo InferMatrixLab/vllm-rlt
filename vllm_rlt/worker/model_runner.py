@@ -639,6 +639,19 @@ class LoopModelRunner(GPUModelRunner):
             if ordinary_decode:
                 step.decode_slot_capacity = self.max_num_reqs
             result = self._execute_loop_group(step, group_output, args, kwargs)
+            if (
+                self._trace_steps
+                and mixed_depth
+                and getattr(getattr(self.model, "config", None), "model_type", None) == "arloop"
+            ):
+                rows = step.ordered_spans
+                logger.info(
+                    "rlt arloop subgroup depth=%d request_ids=%s token_starts=%s token_counts=%s",
+                    rows[0].depth,
+                    [row.request_id for row in rows],
+                    [row.token_start for row in rows],
+                    [row.token_count for row in rows],
+                )
             if result is not None:
                 return result
             if key == "block_draft":

@@ -165,6 +165,25 @@ class LoopScheduler(SchedulerInterface):
         self.split_prefill_coda = (
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
+        # ARLoop may share a dispatch across requests, but never pipelines
+        # chunks of one request. The worker runs a separate forward per depth.
+        parallel = vllm_config.parallel_config
+        self._grouped_arloop = (
+            is_npu
+            and model_config.hf_text_config.model_type == "arloop"
+            and config.async_scheduling is False
+            and options.cross_depth_decode
+            and not (options.self_speculation or options.decode_pipeline)
+            and getattr(parallel, "world_size", 1) == 1
+            and getattr(parallel, "data_parallel_size", 1) == 1
+            and parallel.tensor_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and parallel.decode_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.lora_config is None
+            and vllm_config.speculative_config is None
+        )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda
