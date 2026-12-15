@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +17,8 @@ DEFAULT_CORE_END = 40
 DEFAULT_T_MAX = 4
 _V31_RELPATH = "v3.1/ckpt_200.safetensors"
 _ZERO_INIT_SENTINEL = "zero"
+_OVERRIDES_CACHE_ATTR = "_rlt_looped_qwen_overrides"
+_CONFIG_CACHE_ATTR = "_rlt_looped_qwen_config"
 
 
 @dataclass(slots=True)
@@ -61,11 +63,11 @@ def resolve_local_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
         return None
     candidate = Path(raw).expanduser()
     if candidate.is_file():
-        return str(candidate.resolve())
+        return str(candidate.absolute())
     if candidate.is_dir():
         nested = candidate / _V31_RELPATH
         if nested.is_file():
-            return str(nested.resolve())
+            return str(nested.absolute())
         raise FileNotFoundError(
             f"No Looped Qwen v3.1 adapter checkpoint found in directory {candidate}; "
             f"expected {_V31_RELPATH!r}"
@@ -86,74 +88,55 @@ def _normalize_loop_fields(source: Mapping[str, Any]) -> dict[str, Any]:
     return normalized
 
 
-def _read_config_json_looped_qwen_sections(
-    model_config: Any,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Read ``(text_config.looped_qwen, looped_qwen)`` from local/cached ``config.json``."""
+def _read_config_json_top_looped_qwen(model_config: Any) -> dict[str, Any]:
+    """Read top-level ``looped_qwen`` from a local file, directory, or HF cache."""
     config_source = getattr(model_config, "hf_config_path", None) or getattr(
         model_config, "model", None
     )
     if not isinstance(config_source, (str, Path)) or not str(config_source).strip():
-        return {}, {}
-    candidate = Path(str(config_source)).expanduser()
-    config_file: Path | None = None
+        return {}
+    source_str = str(config_source).strip()
+    candidate = Path(source_str).expanduser()
     if candidate.is_file():
-        config_file = candidate
-    elif candidate.is_dir():
-        maybe_file = candidate / "config.json"
-        if maybe_file.is_file():
-            config_file = maybe_file
+        config_file: Path | None = candidate
     else:
-        try:
-            from transformers.utils.hub import cached_file
+        from vllm.transformers_utils.repo_utils import try_get_local_file
 
-            revision = getattr(model_config, "_hf_config_revision", None) or getattr(
-                model_config, "revision", None
-            )
-            resolved = cached_file(
-                str(config_source),
-                "config.json",
-                revision=revision,
-                local_files_only=True,
-            )
-            if resolved is not None:
-                config_file = Path(resolved)
-        except Exception:
-            return {}, {}
+        revision = getattr(model_config, "_hf_config_revision", None) or getattr(
+            model_config, "revision", None
+        )
+        model_arg: str | Path = candidate if candidate.exists() else source_str
+        resolved = try_get_local_file(
+            model=model_arg,
+            file_name="config.json",
+            revision=revision,
+        )
+        config_file = resolved if isinstance(resolved, Path) else None
     if config_file is None:
-        return {}, {}
+        return {}
     try:
         raw_json = json.loads(config_file.read_text())
     except (OSError, json.JSONDecodeError):
-        return {}, {}
+        return {}
     if not isinstance(raw_json, Mapping):
-        return {}, {}
-    text_section = raw_json.get("text_config")
-    base_text = (
-        dict(text_section["looped_qwen"])
-        if isinstance(text_section, Mapping)
-        and isinstance(text_section.get("looped_qwen"), Mapping)
-        else {}
-    )
-    base_top = (
-        dict(raw_json["looped_qwen"]) if isinstance(raw_json.get("looped_qwen"), Mapping) else {}
-    )
-    return base_text, base_top
+        return {}
+    top = raw_json.get("looped_qwen")
+    return dict(top) if isinstance(top, Mapping) else {}
 
 
 def _read_model_overrides(model_config: Any) -> dict[str, Any]:
     """Merge ``config.json`` and ``--hf-overrides`` per field with normalized keys.
 
-    Precedence (lowest to highest):
-    1. Base ``config.json`` ``text_config.looped_qwen`` (or ``hf_text_config.looped_qwen``).
-    2. Base ``config.json`` top-level ``looped_qwen`` (or ``hf_config.looped_qwen``).
-    3. Explicit ``hf_overrides["text_config"]["looped_qwen"]``.
-    4. Explicit ``hf_overrides["looped_qwen"]``.
-
-    Callable ``hf_overrides`` receive the full ``PreTrainedConfig`` directly from vLLM,
-    so their resulting ``hf_text_config.looped_qwen`` and ``hf_config.looped_qwen`` are
-    consumed as-is.
+    vLLM recursively merges ``text_config``, so ``hf_text_config.looped_qwen``
+    already contains nested values. Only top-level ``looped_qwen`` is replaced
+    wholesale by dict overrides; we recover just that section when needed and
+    apply explicit overrides last. Merged overrides are cached on ``model_config``
+    so ``LoopLayout.from_model_config()`` and model initialization share them.
     """
+    cached = getattr(model_config, _OVERRIDES_CACHE_ATTR, None)
+    if isinstance(cached, dict):
+        return cached
+
     hf_overrides = getattr(model_config, "hf_overrides", None)
     dict_override_top = (
         hf_overrides.get("looped_qwen") if isinstance(hf_overrides, Mapping) else None
@@ -164,37 +147,30 @@ def _read_model_overrides(model_config: Any) -> dict[str, Any]:
         and isinstance(hf_overrides.get("text_config"), Mapping)
         else None
     )
-    text_cfg = getattr(model_config, "hf_text_config", None)
-    hf_cfg = getattr(model_config, "hf_config", None)
-    text_looped = getattr(text_cfg, "looped_qwen", None)
-    hf_looped = getattr(hf_cfg, "looped_qwen", None)
+    text_looped = getattr(getattr(model_config, "hf_text_config", None), "looped_qwen", None)
+    hf_looped = getattr(getattr(model_config, "hf_config", None), "looped_qwen", None)
 
     sources: list[Mapping[str, Any]] = []
+    if isinstance(text_looped, Mapping):
+        sources.append(text_looped)
     if isinstance(dict_override_top, Mapping):
-        # ModelConfig._apply_dict_overrides replaces plain dict attributes on
-        # hf_config wholesale; recover omitted base fields from config.json first,
-        # preserving text_config < top-level < explicit override precedence.
-        base_text, base_top = _read_config_json_looped_qwen_sections(model_config)
-        if base_text:
-            sources.append(base_text)
-        if isinstance(text_looped, Mapping):
-            sources.append(text_looped)
+        base_top = _read_config_json_top_looped_qwen(model_config)
         if base_top:
             sources.append(base_top)
-        if isinstance(dict_override_text, Mapping):
-            sources.append(dict_override_text)
+    elif isinstance(hf_looped, Mapping):
+        sources.append(hf_looped)
+    if isinstance(dict_override_text, Mapping):
+        sources.append(dict_override_text)
+    if isinstance(dict_override_top, Mapping):
         sources.append(dict_override_top)
-    else:
-        if isinstance(text_looped, Mapping):
-            sources.append(text_looped)
-        if isinstance(hf_looped, Mapping):
-            sources.append(hf_looped)
-        if isinstance(dict_override_text, Mapping):
-            sources.append(dict_override_text)
 
     merged: dict[str, Any] = {}
     for source in sources:
         merged.update(_normalize_loop_fields(source))
+    try:
+        setattr(model_config, _OVERRIDES_CACHE_ATTR, merged)
+    except (AttributeError, TypeError):
+        pass
     return merged
 
 
@@ -223,6 +199,10 @@ def resolve_looped_qwen_num_passes(model_config: Any) -> int:
 
 def resolve_looped_qwen_config(model_config: Any) -> LoopedQwen3_5Config:
     """Build a validated ``LoopedQwen3_5Config`` from ``ModelConfig`` and v3.1 JSON."""
+    cached_cfg = getattr(model_config, _CONFIG_CACHE_ATTR, None)
+    if isinstance(cached_cfg, LoopedQwen3_5Config):
+        return replace(cached_cfg)
+
     model_overrides = _read_model_overrides(model_config)
     raw_ckpt_val = model_overrides.get("ckpt_path")
     if raw_ckpt_val is not None and not isinstance(raw_ckpt_val, str):
@@ -284,7 +264,7 @@ def resolve_looped_qwen_config(model_config: Any) -> LoopedQwen3_5Config:
     raw_t_max = loop_config.get("t_max", DEFAULT_T_MAX)
     t_max = _parse_int_field("t_max", raw_t_max) if raw_t_max is not None else None
 
-    return LoopedQwen3_5Config(
+    resolved = LoopedQwen3_5Config(
         ckpt_path=ckpt_path,
         num_passes=num_passes,
         core_start=core_start,
@@ -297,3 +277,8 @@ def resolve_looped_qwen_config(model_config: Any) -> LoopedQwen3_5Config:
         loop_cd_omega=cd_omega,
         allow_zero_init=explicit_zero,
     )
+    try:
+        setattr(model_config, _CONFIG_CACHE_ATTR, resolved)
+    except (AttributeError, TypeError):
+        pass
+    return replace(resolved)

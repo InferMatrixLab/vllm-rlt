@@ -131,8 +131,23 @@ def test_loop_layout_recognizes_looped_qwen(tmp_path: Path):
     resolved = resolve_looped_qwen_config(cfg_partial)
     assert resolved.num_passes == 2
     assert resolved.t_max == 2
-    assert resolved.ckpt_path == str(ckpt_file.resolve())
+    assert resolved.ckpt_path == str(ckpt_file.absolute())
     assert resolved.loop_cd_omega == pytest.approx(0.12)
+
+    # Direct config.json file path and explicit text_config overrides are supported.
+    cfg_direct_file = _make_model_config(
+        looped_qwen={"ckpt_path": str(ckpt_file)},
+        text_looped_qwen={"num_passes": 3, "t_max": 5},
+        model=str(model_dir / "config.json"),
+        hf_overrides={
+            "text_config": {"looped_qwen": {"t_max": 6}},
+            "looped_qwen": {"ckpt_path": str(ckpt_file)},
+        },
+    )
+    resolved_direct = resolve_looped_qwen_config(cfg_direct_file)
+    assert resolved_direct.num_passes == 2
+    assert resolved_direct.t_max == 6
+    assert resolved_direct.loop_cd_omega == pytest.approx(0.12)
 
     # Top-level invalid num_passes=0 in config.json is not masked by text_config.num_passes=2.
     bad_dir = tmp_path / "bad_model"
@@ -201,15 +216,50 @@ def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path):
         )
     )
 
-    assert resolve_local_adapter_checkpoint(str(adapter_dir)) == str(ckpt_file.resolve())
+    assert resolve_local_adapter_checkpoint(str(adapter_dir)) == str(ckpt_file.absolute())
     cfg = resolve_looped_qwen_config(
         _make_model_config(looped_qwen={"ckpt_path": str(adapter_dir)})
     )
-    assert cfg.ckpt_path == str(ckpt_file.resolve())
+    assert cfg.ckpt_path == str(ckpt_file.absolute())
     assert cfg.num_passes == 3
     assert cfg.t_max == 4
     assert cfg.effective_max_slot() == 2
     assert cfg.loop_cd_omega == pytest.approx(0.15)
+
+    # Symlinked HF snapshot layout: keep metadata lookup in snapshot dir, not blobs/<hash>.
+    blobs_dir = tmp_path / "hf_cache" / "blobs"
+    blobs_dir.mkdir(parents=True)
+    blob_ckpt = blobs_dir / "deadbeef01"
+    blob_meta = blobs_dir / "deadbeef02"
+    st_torch.save_file({"dummy": torch.zeros(1)}, str(blob_ckpt))
+    blob_meta.write_text(
+        json.dumps(
+            {
+                "T_max": 2,
+                "loop_config": {
+                    "core_start": 24,
+                    "core_end": 40,
+                    "lora_alpha": 16.0,
+                },
+            }
+        )
+    )
+    snap_dir = tmp_path / "hf_cache" / "snapshots" / "rev123"
+    snap_v31 = snap_dir / "v3.1"
+    snap_v31.mkdir(parents=True)
+    snap_ckpt = snap_v31 / "ckpt_200.safetensors"
+    snap_meta = snap_v31 / "ckpt_200.json"
+    snap_ckpt.symlink_to(os.path.relpath(blob_ckpt, snap_v31))
+    snap_meta.symlink_to(os.path.relpath(blob_meta, snap_v31))
+
+    for ckpt_input in (str(snap_ckpt), str(snap_dir)):
+        assert resolve_local_adapter_checkpoint(ckpt_input) == str(snap_ckpt.absolute())
+        snap_cfg = resolve_looped_qwen_config(
+            _make_model_config(looped_qwen={"ckpt_path": ckpt_input})
+        )
+        assert snap_cfg.ckpt_path == str(snap_ckpt.absolute())
+        assert snap_cfg.t_max == 2
+        assert snap_cfg.lora_alpha == pytest.approx(16.0)
 
     # Lowercase model override t_max=2 beats adapter top-level T_max=4 after normalization.
     cfg_t_max_override = resolve_looped_qwen_config(
@@ -234,6 +284,64 @@ def test_resolve_local_adapter_checkpoint_and_config(tmp_path: Path):
                 looped_qwen={"ckpt_path": str(adapter_dir), "per_pass_conditioning": False}
             )
         )
+
+
+def test_config_resolution_reuses_cached_overrides_and_try_get_local_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from vllm.transformers_utils import repo_utils
+
+    cached_cfg_file = tmp_path / "cached_config.json"
+    cached_cfg_file.write_text(
+        json.dumps(
+            {
+                "architectures": [LOOPED_QWEN_ARCH],
+                "looped_qwen": {"num_passes": 2, "loop_cd_omega": 0.11},
+            }
+        )
+    )
+    ckpt_file = tmp_path / "ckpt_200.safetensors"
+    st_torch.save_file({"dummy": torch.zeros(1)}, str(ckpt_file))
+
+    calls: list[tuple[str | Path, str, str | None]] = []
+
+    def _fake_try_get_local_file(
+        model: str | Path, file_name: str, revision: str | None = "main"
+    ) -> Path | object | None:
+        calls.append((model, file_name, revision))
+        if str(model) == "org/cached-qwen":
+            return cached_cfg_file
+        return object()  # Non-Path sentinel like _CACHED_NO_EXIST
+
+    monkeypatch.setattr(repo_utils, "try_get_local_file", _fake_try_get_local_file)
+
+    mc = _make_model_config(
+        looped_qwen={"ckpt_path": str(ckpt_file)},
+        model="org/cached-qwen",
+        hf_overrides={"looped_qwen": {"ckpt_path": str(ckpt_file)}},
+    )
+    assert LoopLayout.from_model_config(mc).num_loops == 2
+    resolved_1 = resolve_looped_qwen_config(mc)
+    resolved_2 = resolve_looped_qwen_config(mc)
+    # config.json lookup ran only once across LoopLayout + model init + repeated resolve.
+    assert calls == [("org/cached-qwen", "config.json", None)]
+    assert resolved_1.num_passes == 2
+    assert resolved_1.loop_cd_omega == pytest.approx(0.11)
+    assert resolved_2 == resolved_1
+
+    # Mutating a returned copy does not corrupt the cached config on model_config.
+    resolved_1.num_passes = 99
+    assert resolve_looped_qwen_config(mc).num_passes == 2
+
+    # Non-Path sentinel (e.g. _CACHED_NO_EXIST) safely falls back to defaults.
+    mc_missing = _make_model_config(
+        looped_qwen={"ckpt_path": str(ckpt_file)},
+        model="org/not-in-cache",
+        hf_overrides={"looped_qwen": {"ckpt_path": str(ckpt_file)}},
+    )
+    assert LoopLayout.from_model_config(mc_missing).num_loops == 3
+    assert resolve_looped_qwen_config(mc_missing).num_passes == 3
+    assert len(calls) == 2
 
 
 def test_sliced_lora_linear_fused_matches_reference_and_state_dict_reload():
