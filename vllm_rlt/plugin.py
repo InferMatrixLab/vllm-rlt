@@ -13,3 +13,7 @@ def register() -> None:
     )
     ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
     ModelRegistry.register_model("DoryForCausalLM", "vllm_rlt.models.dory:LoopDoryForCausalLM")
+    ModelRegistry.register_model(
+        "LoopedQwen3_5ForCausalLM",
+        "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
+    )

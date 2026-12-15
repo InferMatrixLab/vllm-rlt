@@ -125,7 +125,7 @@ class LoopScheduler(SchedulerInterface):
         )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
-        self._unified_coda = options.unified_coda and self._mixed_prefill_core
+        self._unified_coda = options.unified_coda and self.layout.has_coda
         if self.decode_pipeline and (
             not self.self_speculation
             or self.speculative_tokens > 1
