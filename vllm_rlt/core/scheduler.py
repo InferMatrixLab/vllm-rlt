@@ -184,7 +184,7 @@ class LoopScheduler(SchedulerInterface):
         self._cow_retained_by_output_id: dict[int, list[KVCacheBlock]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
-        self._deferred_connector_frees: dict[str, _RequestState] = {}
+        self._deferred_connector_frees: dict[str, tuple[_RequestState, bool]] = {}
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
@@ -1492,18 +1492,19 @@ class LoopScheduler(SchedulerInterface):
                 request, self._kv_cache_manager.get_block_ids(request.request_id)[0]
             )
             if delay_free:
-                self._deferred_connector_frees[request.request_id] = state
-                if state.known_to_worker:
+                self._deferred_connector_frees[request.request_id] = (state, was_admitted)
+                if was_admitted:
                     self._req_ids_to_remove_from_worker.add(request.request_id)
                 return
-        self._free_finished_request_state(state)
+        self._free_finished_request_state(state, was_admitted=was_admitted)
 
     def _finish_deferred_connector_free(self, request_id: str) -> None:
-        state = self._deferred_connector_frees.pop(request_id, None)
-        if state is not None:
-            self._free_finished_request_state(state)
+        deferred = self._deferred_connector_frees.pop(request_id, None)
+        if deferred is not None:
+            state, was_admitted = deferred
+            self._free_finished_request_state(state, was_admitted=was_admitted)
 
-    def _free_finished_request_state(self, state: _RequestState) -> None:
+    def _free_finished_request_state(self, state: _RequestState, *, was_admitted: bool) -> None:
         request = state.request
         self._kv_cache_manager.free(request)
         self._request_states.pop(request.request_id)

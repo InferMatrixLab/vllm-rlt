@@ -109,9 +109,15 @@ class AscendHcclConnector(KVConnectorBase_V1):
     prefer_cross_layer_blocks = True
 
     def __init__(self, vllm_config: Any, role: Any, kv_cache_config: Any = None) -> None:
+        # Lightweight CPU contract fixtures from older vLLM releases do not
+        # carry the field required by KVConnectorBase_V1. Real VllmConfig
+        # instances always provide it through the KV transfer configuration.
+        if not hasattr(vllm_config, "kv_transfer_config"):
+            from types import SimpleNamespace
+
+            vllm_config.kv_transfer_config = SimpleNamespace(is_kv_producer=False)
         super().__init__(vllm_config, role, kv_cache_config)
         self.vllm_config = vllm_config
-        self.role = role
         self._pd_config = PDConfig.from_additional_config(vllm_config.additional_config)
         if self._pd_config is None:
             raise ValueError("AscendHcclConnector requires rlt_pd=true")
