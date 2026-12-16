@@ -29,6 +29,7 @@ from vllm_rlt.core.scheduling_policy import (
 )
 
 if TYPE_CHECKING:
+    from vllm_rlt.core.ready_queue import PackedCoreSummary
     from vllm_rlt.core.scheduler import LoopScheduler
     from vllm_rlt.core.state import _SpanProgress
 
@@ -90,14 +91,12 @@ class LoopBatchBuilder:
             core[0].priority_key if self.scheduler._priority_policy and core else None
         )
         aged_waiter = self.queues.aged_waiting_prefill
-        has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
         # Do not force-age a waiting prompt while running prefills already own the
         # prefill pipeline or while in-flight prefill spans saturate the prefill window.
         if aged_waiter is not None and (
             summary.has_running_prefill
-            or (
-                has_inflight_prefill
-                and self.prefill_capacity < self.scheduler._waiter_chunk(aged_waiter.state.request)
+            or self.scheduler._is_prefill_window_clipped(
+                aged_waiter.state.request, self.prefill_capacity
             )
         ):
             aged_waiter = None
@@ -106,20 +105,26 @@ class LoopBatchBuilder:
         packed_decode = len(summary.eligible_decode_depths) >= 2 and is_hetero
         full_target = (
             self.max_num_tokens
-            if has_inflight_prefill
+            if self.scheduler._num_active_prefill_spans > 0
             else min(self.max_num_tokens, self.prefill_capacity)
         )
-        window_clipped = (
-            has_inflight_prefill
+        can_defer = (
+            is_hetero
             and bool(summary.waiting_prefill_items)
             and not summary.has_running_prefill
             and aged_waiter is None
-            and all(
-                self.prefill_capacity < self.scheduler._waiter_chunk(item.state.request)
+        )
+        should_defer = can_defer and (
+            all(
+                self.scheduler._is_prefill_window_clipped(item.state.request, self.prefill_capacity)
                 for item in summary.waiting_prefill_items
             )
+            or (
+                (packed_decode or not summary.eligible_decode_adaptive)
+                and summary.waiting_prefill_tokens < full_target
+                and self._should_coalesce_waiters(summary)
+            )
         )
-        should_defer = window_clipped and is_hetero
 
         if not packed_decode:
             if highest_prefill_priority is None:
@@ -134,11 +139,7 @@ class LoopBatchBuilder:
         prefer_prefill = (
             summary.has_running_prefill
             or aged_waiter is not None
-            or (
-                summary.waiting_prefill_tokens > 0
-                and not should_defer
-                and summary.waiting_prefill_tokens >= full_target
-            )
+            or (summary.waiting_prefill_tokens > 0 and not should_defer)
         )
         return PackedDecodePlan(
             enabled=True,
@@ -147,6 +148,33 @@ class LoopBatchBuilder:
             max_decode_priority=highest_prefill_priority,
             min_priority=highest_core_priority,
             eligible_decode_count=summary.eligible_decode_count,
+        )
+
+    def _should_coalesce_waiters(self, summary: PackedCoreSummary) -> bool:
+        waiters = summary.waiting_prefill_items
+        oldest_ready = min(item.ready_since_dispatch for item in waiters)
+        remaining_age = max(
+            1, oldest_ready + self.config.scheduler_aging_steps - self.scheduler._num_dispatches
+        )
+        horizon = min(remaining_age, 2 * self.scheduler.layout.num_loops)
+        avg_waiter_tokens = max(1, summary.waiting_prefill_tokens // len(waiters))
+        max_waiter_prio = (
+            waiters[0].state.request.priority if self.scheduler._priority_policy else None
+        )
+        next_waiter_tokens = self.scheduler.predict_incoming_waiter_tokens(
+            avg_waiter_tokens, horizon, max_priority=max_waiter_prio
+        )
+        return (
+            next_waiter_tokens > 0
+            and estimate_dispatches_saved(
+                summary.waiting_prefill_tokens,
+                len(waiters),
+                next_waiter_tokens,
+                1,
+                self.max_num_tokens,
+                self.max_num_spans,
+            )
+            > 0
         )
 
     def is_batch_full(self, work: Sequence[ReadyWork]) -> bool:

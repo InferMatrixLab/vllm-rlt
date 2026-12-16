@@ -65,6 +65,7 @@ if TYPE_CHECKING:
 logger = init_logger("vllm.rlt.loop_scheduler")
 
 _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
+_HoldFilter = Callable[[_RequestState, _SpanProgress | None, bool, LoopRequest | None], bool]
 
 
 class LoopScheduler(SchedulerInterface):
@@ -705,7 +706,7 @@ class LoopScheduler(SchedulerInterface):
             if work is not None
         ]
 
-    def _prefill_capacity(self) -> int:
+    def _available_prefill_capacity(self) -> int:
         outstanding = 0
         if self._num_active_prefill_spans:
             outstanding = sum(
@@ -714,18 +715,18 @@ class LoopScheduler(SchedulerInterface):
                 for work in state.spans.values()
                 if work.prefill
             )
-        loops = self.layout.num_loops
-        available = (self.prefill_window - outstanding) // loops
-        refill = min(self.max_num_scheduled_tokens, self.prefill_window // loops)
+        return max((self.prefill_window - outstanding) // self.layout.num_loops, 0)
+
+    def _prefill_capacity(self) -> int:
+        available = self._available_prefill_capacity()
+        refill = min(self.max_num_scheduled_tokens, self.prefill_window // self.layout.num_loops)
         if available <= 0:
             self._prefill_window_blocked = True
         elif available >= refill:
             self._prefill_window_blocked = False
-        return max(available, 0)
+        return available
 
-    def _ready_work_hold_filter(
-        self,
-    ) -> Callable[[_RequestState, _SpanProgress | None, bool], bool] | None:
+    def _ready_work_hold_filter(self, prefill_capacity: int = 0) -> _HoldFilter | None:
         return None
 
     def _iter_ready_work(
@@ -735,17 +736,14 @@ class LoopScheduler(SchedulerInterface):
         failed_entries: Collection[str] = (),
         *,
         update_ready_since: bool = False,
-        is_held: Callable[[_RequestState, _SpanProgress | None, bool], bool] | None = None,
+        is_held: _HoldFilter | None = None,
     ) -> Iterator[ReadyWork]:
         dispatch = self._num_dispatches
-        is_held_waiting = (
-            (lambda state: is_held(state, None, True)) if is_held is not None else None
-        )
         for state in self._iter_schedulable_requests(
             throttle_prefills,
             failed_entries,
             update_ready_since=update_ready_since,
-            is_held_waiting=is_held_waiting,
+            is_held=is_held,
         ):
             if self.decode_pipeline and state.num_in_flight_spans:
                 continue
@@ -758,17 +756,18 @@ class LoopScheduler(SchedulerInterface):
                         if update_ready_since:
                             state.ready_since_dispatch = None
                         continue
+                    # Waiters already passed the hold filter before taking a slot.
                     if (
                         is_held is not None
                         and state.request.status == RequestStatus.RUNNING
-                        and is_held(state, None, entry.prefill)
+                        and is_held(state, None, entry.prefill, None)
                     ):
                         continue
                     if update_ready_since:
                         state.ready_since_dispatch = entry.ready_since_dispatch
                     yield entry
                 else:
-                    if is_held is not None and is_held(state, work, work.prefill):
+                    if is_held is not None and is_held(state, work, work.prefill, None):
                         continue
                     ready_since = (
                         dispatch if work.ready_since_dispatch is None else work.ready_since_dispatch
@@ -797,7 +796,7 @@ class LoopScheduler(SchedulerInterface):
             prefill_capacity,
             failed_entries,
             update_ready_since=True,
-            is_held=self._ready_work_hold_filter(),
+            is_held=self._ready_work_hold_filter(prefill_capacity),
         ):
             if item.progress is None:
                 entries.append(item)
@@ -868,7 +867,7 @@ class LoopScheduler(SchedulerInterface):
         failed_entries: Collection[str] = (),
         *,
         update_ready_since: bool = True,
-        is_held_waiting: Callable[[_RequestState], bool] | None = None,
+        is_held: _HoldFilter | None = None,
     ) -> Iterator[_RequestState]:
         if self._pause_state == PauseState.PAUSED_ALL:
             return
@@ -880,11 +879,10 @@ class LoopScheduler(SchedulerInterface):
             if status == RequestStatus.RUNNING:
                 num_running += 1
                 yield state
-            elif (
-                status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
-                and state.request.request_id not in failed_entries
-            ):
-                waiting.append(state)
+            elif status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                # Prediction includes blocked waiters, even on an admission retry.
+                if is_held is not None or state.request.request_id not in failed_entries:
+                    waiting.append(state)
             elif state.num_in_flight_spans:
                 # Worker slots stay occupied until the finished request's receipts drain.
                 num_draining += 1
@@ -899,18 +897,18 @@ class LoopScheduler(SchedulerInterface):
         if not available:
             if update_ready_since:
                 for state in waiting:
-                    state.ready_since_dispatch = None
+                    if state.request.request_id not in failed_entries:
+                        state.ready_since_dispatch = None
             return
+        next_waiter = None
         if len(waiting) > available:
-            waiting.sort(
-                key=lambda state: (
-                    state.request.priority if self._priority_policy else 0,
-                    state.request.arrival_time,
-                )
-            )
+            waiting.sort(key=self._waiter_sort_key)
+            next_waiter = waiting[available].request
         admitted = 0
         for state in waiting:
-            if is_held_waiting is not None and is_held_waiting(state):
+            if state.request.request_id in failed_entries:
+                continue
+            if is_held is not None and is_held(state, None, True, next_waiter):
                 continue
             if admitted < available:
                 admitted += 1
@@ -918,6 +916,63 @@ class LoopScheduler(SchedulerInterface):
             elif update_ready_since:
                 # A capacity-blocked admission is no longer ready.
                 state.ready_since_dispatch = None
+
+    def _waiter_sort_key(self, state: _RequestState) -> tuple[int, float]:
+        req = state.request
+        return req.priority if self._priority_policy else 0, req.arrival_time
+
+    def _free_within_horizon(self, state: _RequestState, horizon: int) -> bool:
+        req = state.request
+        if req.status != RequestStatus.RUNNING:
+            return bool(state.num_in_flight_spans)
+        if req.num_computed_tokens < req.num_prompt_tokens:
+            return False
+        completed_passes = 0
+        if state.spans:
+            work = next(iter(state.spans.values()))
+            if work.prefill:
+                return False
+            completed_passes = max(0, work.completed_depth + 1)
+        limit, _ = self._decode_limits(req)
+        remaining_tokens = max(
+            0, min(req.max_tokens - req.num_output_tokens, self.max_model_len - req.num_tokens)
+        )
+        return remaining_tokens * limit - completed_passes <= horizon
+
+    def predict_incoming_waiter_tokens(
+        self,
+        avg_waiter_tokens: int,
+        horizon: int,
+        *,
+        max_priority: int | None = None,
+    ) -> int:
+        """Estimate the next waiting prefill chunk expected within `horizon` dispatches."""
+        running = draining = 0
+        has_soon_free = False
+        waiting = []
+        for state in self._request_states.values():
+            status = state.request.status
+            if status == RequestStatus.RUNNING:
+                running += 1
+                if not has_soon_free and self._free_within_horizon(state, horizon):
+                    has_soon_free = True
+            elif status in (RequestStatus.WAITING, RequestStatus.PREEMPTED):
+                waiting.append(state)
+            elif state.num_in_flight_spans:
+                draining += 1
+                has_soon_free = True
+        if not has_soon_free:
+            return 0
+        available = max(
+            0, min(self.max_num_active_seqs - running, self.max_num_seqs - running - draining)
+        )
+        if len(waiting) > available:
+            waiting.sort(key=self._waiter_sort_key)
+            beyond = waiting[available:]
+            if self._priority_policy and max_priority is not None:
+                beyond = [st for st in beyond if st.request.priority <= max_priority]
+            return self._waiter_chunk(beyond[0].request) if beyond else 0
+        return avg_waiter_tokens
 
     def _prefill_window_open(self, state: _RequestState) -> bool:
         if len(state.spans) >= self.layout.num_loops:
@@ -1116,6 +1171,9 @@ class LoopScheduler(SchedulerInterface):
 
     def _waiter_chunk(self, req: LoopRequest) -> int:
         return min(max(1, req.num_tokens - req.num_computed_tokens), self.prefill_chunk_size)
+
+    def _is_prefill_window_clipped(self, req: LoopRequest, prefill_capacity: int) -> bool:
+        return self._num_active_prefill_spans > 0 and prefill_capacity < self._waiter_chunk(req)
 
     def _inflight_prefill_reserved_blocks(self) -> int:
         """Unallocated KV blocks already committed to running chunked prefills."""

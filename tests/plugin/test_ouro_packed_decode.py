@@ -680,3 +680,40 @@ def test_ouro_kv_blocked_waiter_falls_back_to_packed_decode_and_reserves_infligh
     s2.finish_requests(["p2"], aborted())
     s2.add_request(request("p3", prompt=list(range(8)), max_tokens=4))
     assert s2.schedule().num_scheduled_tokens == {"p3": 8}
+
+
+def test_ouro_predictive_waiter_coalescing_horizon_transient_sync_and_limits(
+    batch_scheduler_factory,
+):
+    def _setup(*, d1_depth=1, d0_max=2, slots=8, policy="fcfs", prio=0):
+        s = _enable_packed(batch_scheduler_factory(ouro=True, slots=slots, tokens=8, policy=policy))
+        seed(s, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=d0_max, priority=prio)
+        seed(s, "r1", CORE, 1, depth=d1_depth, decode=True, loops=4, max_tokens=50, priority=prio)
+        return s
+
+    # 1. No near-term completion -> lone small waiter admits immediately.
+    s1 = _setup(d0_max=50)
+    s1.add_request(request("w_lone", prompt=[1, 2, 3], max_tokens=4))
+    assert "w_lone" in s1.schedule().num_scheduled_tokens
+
+    # 2. Transient same-depth alignment defers mergeable waiter until aged.
+    s2 = _setup(d1_depth=0)
+    s2.add_request(request("w_part", prompt=[1, 2, 3], max_tokens=4))
+    assert set(s2.schedule().num_scheduled_tokens) == {"r0", "r1"}
+    s2_aged = _setup(d1_depth=0)
+    s2_aged._num_dispatches = s2_aged.options.scheduler_aging_steps + 1
+    s2_aged.add_request(request("w_part", prompt=[1, 2, 3], max_tokens=4))
+    s2_aged._request_states["w_part"].ready_since_dispatch = 0
+    assert "w_part" in s2_aged.schedule().num_scheduled_tokens
+
+    # 3. Non-mergeable waiter (5 + 5 > 8) admits immediately despite finishing decode.
+    s3 = _setup()
+    s3.add_request(request("w_big", prompt=[1, 2, 3, 4, 5], max_tokens=4))
+    assert "w_big" in s3.schedule().num_scheduled_tokens
+
+    # 4. Priority fairness: high-priority waiter is not deferred by lower-priority backlog.
+    s4 = _setup(slots=4, policy="priority", prio=-10)
+    s4.add_request(request("w_hi", prompt=[1, 2, 3], max_tokens=4, priority=-10))
+    for rid in ("w_low1", "w_low2"):
+        s4.add_request(request(rid, prompt=[1, 2], max_tokens=4, priority=10))
+    assert "w_hi" in s4.schedule().num_scheduled_tokens

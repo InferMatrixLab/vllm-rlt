@@ -151,13 +151,20 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     s2.add_request(b_req)
     s2.add_request(c_req)
     checked_ids: list[str] = []
-    orig_is_held = s2._is_held_adaptive
+    orig_hold_filter = s2._ready_work_hold_filter
 
-    def _trace_is_held(state, work, prefill, in_flight_prio):
-        checked_ids.append(state.request.request_id)
-        return orig_is_held(state, work, prefill, in_flight_prio)
+    def _trace_hold_filter(prefill_capacity=0):
+        fn = orig_hold_filter(prefill_capacity)
+        if fn is None:
+            return None
 
-    s2._is_held_adaptive = _trace_is_held
+        def _wrapped(state, work, prefill, next_waiter):
+            checked_ids.append(state.request.request_id)
+            return fn(state, work, prefill, next_waiter)
+
+        return _wrapped
+
+    s2._ready_work_hold_filter = _trace_hold_filter
     # Read-only probe finds C without mutating ready_since_dispatch and checks C once.
     assert s2.should_schedule() is True
     assert checked_ids.count("c_fixed") == 1
@@ -210,12 +217,41 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
         priority=2,
     )
     assert {r.request_id for r in sp.schedule().spans} == {"p5", "p2"}
-    assert sp._in_flight_adaptive_priority() == (True, 2)
+    assert sp._in_flight_adaptive_context() == (True, 2, False)
     sp.add_request(request("p3_wait", prompt=[1, 2], max_tokens=4, threshold=0.5, priority=3))
     assert sp.should_schedule() is False
     sp.add_request(request("p1_high", prompt=[1, 2], max_tokens=4, threshold=0.5, priority=1))
     assert sp.should_schedule() is True
     assert [r.request_id for r in sp.schedule().spans] == ["p1_high"]
+
+
+def test_ouro_async_scheduler_overlaps_non_mergeable_prefill_on_mixed_depth_decode(
+    batch_scheduler_factory,
+):
+    def _mixed(d0_max_tokens):
+        s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+        s._coalesce_adaptive_batches = True
+        s._packed_cross_depth_decode = True
+        seed(s, "d0", CORE, 1, depth=0, decode=True, max_tokens=d0_max_tokens, threshold=0.5)
+        seed(s, "d1", CORE, 1, depth=1, decode=True, max_tokens=20, threshold=0.5)
+        s.schedule()
+        return s
+
+    # Mixed-depth decode holds peer decode, but overlaps lone non-mergeable prefill.
+    s = _mixed(20)
+    seed(s, "d_peer", CORE, 1, depth=2, decode=True, max_tokens=20, threshold=0.5)
+    assert s.should_schedule() is False
+    s.add_request(request("w_lone", prompt=[1, 2, 3, 4], max_tokens=20, threshold=0.5))
+    assert [sp.request_id for sp in s.schedule().spans] == ["w_lone"]
+
+    # Mergeable waiter stays held while another slot finishes within horizon, until aged.
+    s_merge = _mixed(2)
+    s_merge.add_request(request("w_small", prompt=[1, 2, 3], max_tokens=20, threshold=0.5))
+    assert s_merge.should_schedule() is False
+    s_merge._request_states["w_small"].ready_since_dispatch = (
+        s_merge._num_dispatches - s_merge.options.scheduler_aging_steps
+    )
+    assert s_merge.should_schedule() is True
 
 
 def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():

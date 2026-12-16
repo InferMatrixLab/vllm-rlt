@@ -1,12 +1,11 @@
 """Asynchronous loop scheduling for operations with known successors."""
 
-from collections.abc import Callable
-
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.request import LoopRequest
-from vllm_rlt.core.scheduler import LoopScheduler
+from vllm_rlt.core.scheduler import LoopScheduler, _HoldFilter
+from vllm_rlt.core.scheduling_policy import estimate_dispatches_saved
 from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 
@@ -84,62 +83,99 @@ class LoopAsyncScheduler(LoopScheduler):
         if request.num_output_placeholders:
             request.num_output_placeholders -= 1
 
-    def _in_flight_adaptive_priority(self) -> tuple[bool, int | None]:
+    def _in_flight_adaptive_context(self) -> tuple[bool, int | None, bool]:
         if not (self._coalesce_adaptive_batches and self._submissions_by_output_id):
-            return False, None
+            return False, None, False
+        has_adaptive = False
         min_prio: int | None = None
+        decode_depths: set[int] = set()
         for subs in self._submissions_by_output_id.values():
             for sub in subs:
-                if not sub.span.check_exit:
-                    continue
-                if not self._priority_policy:
-                    return True, None
-                prio = sub.state.request.priority
-                if min_prio is None or prio < min_prio:
-                    min_prio = prio
-        if min_prio is None:
-            return False, None
-        return True, min_prio
+                if sub.span.check_exit:
+                    has_adaptive = True
+                    if self._priority_policy:
+                        prio = sub.state.request.priority
+                        if min_prio is None or prio < min_prio:
+                            min_prio = prio
+                if not sub.span.prefill:
+                    decode_depths.add(sub.span.depth)
+        if not has_adaptive:
+            return False, None, False
+        return True, min_prio, len(decode_depths) >= 2
 
-    def _is_held_adaptive(
-        self,
-        state: _RequestState,
-        work: _SpanProgress | None,
-        prefill: bool,
-        in_flight_prio: int | None,
-    ) -> bool:
-        req = state.request
-        if prefill and req.status == RequestStatus.RUNNING:
-            return False
-        if work is None or prefill:
-            _, adaptive = self._decode_limits(req)
-        else:
-            adaptive = work.adaptive
-        if not adaptive:
-            return False
-        return in_flight_prio is None or req.priority >= in_flight_prio
-
-    def _ready_work_hold_filter(
-        self,
-    ) -> Callable[[_RequestState, _SpanProgress | None, bool], bool] | None:
-        in_flight, min_prio = self._in_flight_adaptive_priority()
+    def _ready_work_hold_filter(self, prefill_capacity: int = 0) -> _HoldFilter | None:
+        in_flight, min_prio, mixed_depth_decode = self._in_flight_adaptive_context()
         if not in_flight:
             return None
-        return lambda state, work, prefill: self._is_held_adaptive(state, work, prefill, min_prio)
+        aging_cutoff = self._num_dispatches - self.options.scheduler_aging_steps
+        full_chunk = min(self.max_num_scheduled_tokens, prefill_capacity)
+        slot_free_soon = None
+
+        def is_held(
+            state: _RequestState,
+            work: _SpanProgress | None,
+            prefill: bool,
+            next_waiter: LoopRequest | None,
+        ) -> bool:
+            nonlocal slot_free_soon
+            req = state.request
+            if prefill and req.status == RequestStatus.RUNNING:
+                return False
+            if min_prio is not None and req.priority < min_prio:
+                return False
+            adaptive = self._decode_limits(req)[1] if work is None else work.adaptive
+            if not adaptive or not (prefill and mixed_depth_decode):
+                return adaptive
+
+            if prefill_capacity <= 0 or self._is_prefill_window_clipped(req, prefill_capacity):
+                return True
+            prompt_tokens = min(self._waiter_chunk(req), prefill_capacity)
+            if prompt_tokens >= full_chunk or (
+                state.ready_since_dispatch is not None
+                and state.ready_since_dispatch <= aging_cutoff
+            ):
+                return False
+            # Only one incoming prompt matters. The first overflow waiter has the
+            # best priority in the sorted backlog. Without a backlog, use this prompt's size.
+            if (
+                next_waiter is not None
+                and self._priority_policy
+                and next_waiter.priority > req.priority
+            ):
+                return False
+            if slot_free_soon is None:
+                slot_free_soon = any(
+                    self._free_within_horizon(other, self.layout.num_loops)
+                    for other in self._request_states.values()
+                )
+            return (
+                slot_free_soon
+                and estimate_dispatches_saved(
+                    prompt_tokens,
+                    1,
+                    self._waiter_chunk(next_waiter) if next_waiter is not None else prompt_tokens,
+                    1,
+                    self.max_num_scheduled_tokens,
+                    self.max_num_seqs,
+                )
+                > 0
+            )
+
+        return is_held
 
     def should_schedule(self) -> bool:
         if not self.has_requests():
             return False
-        # Hold peer adaptive work while an adaptive pass is in flight so
+        # Hold peer adaptive decode work while an adaptive pass is in flight so
         # requests stay in one full batch instead of splitting into half-batches.
-        is_held = self._ready_work_hold_filter()
-        if is_held is None:
-            return True
         prefill_cap = (
             0
             if self._prefill_window_blocked and self._num_active_prefill_spans
-            else self.prefill_chunk_size
+            else self._available_prefill_capacity()
         )
+        is_held = self._ready_work_hold_filter(prefill_cap)
+        if is_held is None:
+            return True
         return (
             next(
                 self._iter_ready_work(
