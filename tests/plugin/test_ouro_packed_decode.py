@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, complete, request, seed
+from tests.plugin._scheduler_helpers import CORE, aborted, complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -609,3 +609,74 @@ def test_packed_decode_non_contiguous_sampling():
     assert sampled.idx_mapping.tolist() == [20, 40]
     assert sampled.expanded_idx_mapping is sampled.idx_mapping
     assert sampled.input_ids[sampled.logits_indices].tolist() == [101, 103]
+
+
+def test_ouro_aged_waiter_guarded_by_running_prefill_and_inflight_window(batch_scheduler_factory):
+    # 1. Running prefill suppresses AGING_SUBMIT for an overdue waiter.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    for rid, d, loops in (("d0", 0, 2), ("d1", 1, 4)):
+        seed(s, rid, CORE, 1, depth=d, decode=True, loops=loops)
+    seed(s, "p_run", CORE, 8, depth=1, decode=False, prompt=list(range(8)), loops=4)
+    s._num_dispatches = s.options.scheduler_aging_steps + 5
+    s.add_request(request("w_aged", prompt=list(range(8)), max_tokens=4))
+    s._request_states["w_aged"].ready_since_dispatch = 0
+    out = s.schedule()
+    assert s.last_selected_op is not Op.AGING_SUBMIT
+    assert "p_run" in out.num_scheduled_tokens and "w_aged" not in out.num_scheduled_tokens
+
+    # 2. Clipped prefill_window defers waiters (cross-depth aged & single-depth) until refill.
+    def _clipped(d1_depth):
+        sc = _enable_packed(
+            batch_scheduler_factory(
+                ouro=True, slots=8, tokens=16, async_scheduling=True, prefill_window=64
+            )
+        )
+        seed(sc, "p_if", CORE, 12, depth=3, decode=False, prompt=list(range(12)), loops=4)
+        out_p = sc.schedule()
+        seed(sc, "d0", CORE, 1, depth=0, decode=True, loops=2)
+        seed(sc, "d1", CORE, 1, depth=d1_depth, decode=True, loops=4)
+        sc.add_request(request("w_big", prompt=list(range(16)), max_tokens=4))
+        return sc, out_p
+
+    s2, out_p = _clipped(1)
+    s2._num_dispatches = s2.options.scheduler_aging_steps + 5
+    s2._request_states["w_big"].ready_since_dispatch = 0
+    out2 = s2.schedule()
+    assert {"d0", "d1"} <= set(out2.num_scheduled_tokens)
+    assert all(not sp.prefill for sp in out2.spans)
+    complete(s2, out_p)
+    s2.finish_requests(["p_if"], aborted())
+    complete(s2, out2)
+    out3 = s2.schedule()
+    assert s2.last_selected_op is Op.AGING_SUBMIT and out3.num_scheduled_tokens["w_big"] == 16
+
+    s3, _ = _clipped(0)
+    out_clip = s3.schedule()
+    assert {"d0", "d1"} <= set(out_clip.num_scheduled_tokens)
+    assert all(not sp.prefill for sp in out_clip.spans)
+
+
+def test_ouro_kv_blocked_waiter_falls_back_to_packed_decode_and_reserves_inflight_blocks(
+    batch_scheduler_factory,
+):
+    # 1. KV-blocked waiter falls back to full packed cross-depth decode instead of depth-0-only.
+    s = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=32, max_model_len=256, num_kv_blocks=6)
+    )
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=20)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20)
+    s.add_request(request("w_huge", prompt=list(range(96)), max_tokens=4))
+    assert {sp.request_id: sp.depth for sp in s.schedule().spans} == {"d0": 0, "d1": 1}
+
+    # 2. In-flight chunked prefill reserves blocks: p1 (4b) blocks p2 (3b), allows p3 (2b).
+    s2 = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=32, long_prefill_token_threshold=8, num_kv_blocks=7
+        )
+    )
+    for rid, n in (("p1", 16), ("p2", 12)):
+        s2.add_request(request(rid, prompt=list(range(n)), max_tokens=4))
+    assert s2.schedule().num_scheduled_tokens == {"p1": 8}
+    s2.finish_requests(["p2"], aborted())
+    s2.add_request(request("p3", prompt=list(range(8)), max_tokens=4))
+    assert s2.schedule().num_scheduled_tokens == {"p3": 8}
