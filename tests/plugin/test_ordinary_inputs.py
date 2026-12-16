@@ -22,7 +22,7 @@ def core_sampling_runner():
     runner._pending_loop_output = None
     runner._loop_states, runner._draft_states = {}, {}
     runner._loop_cudagraph_manager = None
-    runner._prefill_pipeline = runner._trace_steps = False
+    runner._prefill_pipeline = runner._trace_steps = runner._async_scheduling = False
     return runner
 
 
@@ -95,6 +95,30 @@ def test_packed_terminal_subset_keeps_async_receipt(
     assert gate.request.num_output_placeholders == 0 and not gate.spans
     assert fixed.request.num_output_tokens == 1
     assert fixed.spans[1].next_depth == 2 and fixed.num_in_flight_spans == 0
+
+
+@pytest.mark.parametrize("packed_enabled", [True, False], ids=["enabled", "disabled"])
+def test_async_adaptive_gate_respects_packed_cross_depth_decode_flag(
+    monkeypatch, core_sampling_runner, packed_enabled
+):
+    from vllm_rlt.core.output import LoopSchedulerOutput
+
+    runner = core_sampling_runner
+    runner._async_scheduling = True
+    runner._packed_cross_depth_decode = packed_enabled
+    runner.model.can_pack_decode = lambda groups: True
+    observed = []
+
+    def execute_group(step, *args):
+        observed.append((step.packed_core, step.async_adaptive_gate))
+
+    monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
+    plan = LoopSchedulerOutput.for_step(
+        LoopOp.CORE,
+        [LoopSpan("a", 7, 1, 0, last_core=False, sample=False, exit_threshold=0.5)],
+    )
+    runner.execute_model(plan)
+    assert observed == [(packed_enabled, packed_enabled)]
 
 
 @pytest.mark.parametrize("learned_exit", [False, True], ids=["multiple-groups", "early-exit"])

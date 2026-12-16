@@ -76,6 +76,16 @@ def is_ordinary_decode(item: ReadyWork) -> bool:
     )
 
 
+def is_optimistic_adaptive_decode(item: ReadyWork) -> bool:
+    work = item.progress
+    return (
+        not item.prefill
+        and work is not None
+        and work.adaptive
+        and work.completed_depth < item.depth - 1
+    )
+
+
 @dataclass(slots=True)
 class QueueStats:
     num_ready_tokens: int = 0

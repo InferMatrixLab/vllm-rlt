@@ -17,6 +17,7 @@ from vllm_rlt.core.ready_queue import (
     ReadyWork,
     block_batch_key,
     coda_key,
+    is_optimistic_adaptive_decode,
     is_ordinary_decode,
 )
 from vllm_rlt.core.scheduling_policy import (
@@ -162,6 +163,9 @@ def select_fast_path_op(
         first_key = block_batch_key(first, merge_core=merge_core)
     tokens = first.token_count
     owners = {first.state.request.request_id}
+    check_optimistic = scheduler._optimistic_adaptive_enabled and stage is LoopOp.CORE
+    has_prefill = check_optimistic and first.prefill
+    has_optimistic_adaptive = check_optimistic and is_optimistic_adaptive_decode(first)
     for item in ready[1:]:
         work = item.progress
         if (
@@ -171,6 +175,13 @@ def select_fast_path_op(
             or item.token_count <= 0
         ):
             return None
+        if check_optimistic:
+            if item.prefill:
+                has_prefill = True
+            elif is_optimistic_adaptive_decode(item):
+                has_optimistic_adaptive = True
+            if has_prefill and has_optimistic_adaptive:
+                return None
         if stage is LoopOp.CODA:
             if coda_key(item, work.draft_coda, unified=scheduler._unified_coda) != first_key:
                 return None
@@ -893,6 +904,9 @@ class LoopBatchBuilder:
         guard_waiters = (
             self.packed_decode.guard_waiter_window and required_work is None and not cross
         )
+        isolate_optimistic = self.scheduler._optimistic_adaptive_enabled and any(
+            d.prefill for d in q.nonempty_core_queues
+        )
         for group in groups:
             if require_prefill and not q.core_by_depth[group.depth].prefill:
                 continue
@@ -927,11 +941,35 @@ class LoopBatchBuilder:
                 )
             if not batch.work:
                 continue
+            if isolate_optimistic:
+                work = self._isolate_optimistic_adaptive_decode(batch.work, required_work)
+                if work is not batch.work:
+                    if not work:
+                        continue
+                    tokens = total_tokens(work)
+                    batch = _PackedBatch(
+                        work,
+                        tokens,
+                        is_full(tokens, len(work), self.max_num_tokens, self.max_num_spans),
+                        has_multiple_depths(work),
+                    )
             if full_only and not batch.is_full:
                 continue
             if require_multiple_depths and not batch.has_multiple_depths:
                 continue
             yield batch.work
+
+    def _isolate_optimistic_adaptive_decode(
+        self, work: list[ReadyWork], required_work: ReadyWork | None
+    ) -> list[ReadyWork]:
+        """Keep unconfirmed optimistic adaptive decodes out of mixed prefill batches."""
+        if not any(item.prefill for item in work) or not any(
+            is_optimistic_adaptive_decode(item) for item in work
+        ):
+            return work
+        if required_work is not None and is_optimistic_adaptive_decode(required_work):
+            return [item for item in work if not item.prefill]
+        return [item for item in work if not is_optimistic_adaptive_decode(item)]
 
     @cached_property
     def best_core_pack(self) -> list[ReadyWork]:

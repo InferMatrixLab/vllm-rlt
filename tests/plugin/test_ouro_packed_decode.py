@@ -1,5 +1,6 @@
 """Focused CPU tests for Ouro Cross-Depth Batching (packed decode)."""
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -471,9 +472,10 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     )
 
     def execute(step, ids, positions, meta, thresholds, *args):
-        assert meta.shape == (2, 2)
+        assert meta.shape == (3, 2)
+        assert meta[2].tolist() == [int(s.last_core) for s in step.ordered_spans]
         assert thresholds.data_ptr() == packed._ring.no_exit_thresholds.data_ptr()
-        return torch.empty(2, 4), None  # No device mask can be read back.
+        return torch.empty(2, 4), None, None  # No device mask can be read back.
 
     monkeypatch.setattr(packed, "_execute", execute)
     packed.run(step, torch.tensor([1, 2]), torch.tensor([8, 5]))
@@ -495,7 +497,14 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     assert "min_gate" in early_step.states_by_request
 
 
-def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
+@dataclass
+class _FakeRoutedMeta:
+    depths: torch.Tensor
+    slot_mapping: torch.Tensor
+    seq_lens: torch.Tensor
+
+
+def _make_fake_packed_ouro(monkeypatch, *, max_num_reqs=6, slot_mapping=None, seq_lens=None):
     pytest.importorskip("vllm")
     from vllm_rlt.models import ouro, ouro_packed
 
@@ -505,6 +514,7 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
     class _FakeLayer:
         def __init__(self):
             self.calls = 0
+            self.observed: list[tuple[list[int], list[int], list[int]]] = []
             self.self_attn = SimpleNamespace(
                 attn=SimpleNamespace(layer_name="l0.d0", kv_cache=shared_kv[0:3], impl=None)
             )
@@ -518,17 +528,19 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
         def __call__(self, positions, hidden_states, residual, depth, *, packed=None):
             self.calls += 1
             if packed is not None:
-                _view, metadata = packed
-                return hidden_states + (metadata.depths + 1).unsqueeze(-1).float() * 10.0, residual
+                _view, meta = packed
+                self.observed.append(
+                    (positions.tolist(), meta.slot_mapping.tolist(), meta.seq_lens.tolist())
+                )
+                return hidden_states + (meta.depths + 1).unsqueeze(-1).float() * 10.0, residual
             return hidden_states + (depth + 1) * 10.0, residual, hidden_states, hidden_states
 
     fake_layer = _FakeLayer()
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
-    model.packed_decode = ouro_packed.OuroPackedDecode(model, max_num_reqs=6)
+    model.packed_decode = ouro_packed.OuroPackedDecode(model, max_num_reqs=max_num_reqs)
     model.model = SimpleNamespace(
-        # Quantized embeddings expose params_dtype without a dense .weight tensor.
         embed_tokens=SimpleNamespace(params_dtype=torch.float32),
         embed_input_ids=lambda ids: (ids.float() + 1.0).unsqueeze(-1).expand(-1, hidden_size),
         layers=[fake_layer],
@@ -547,8 +559,22 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
     monkeypatch.setattr(
         ouro_packed,
         "route_kv_pages",
-        lambda view, entries, depths, *args, **kwargs: SimpleNamespace(depths=depths),
+        lambda view, entries, depths, *args, **kwargs: _FakeRoutedMeta(
+            depths=depths,
+            slot_mapping=torch.zeros_like(depths)
+            if slot_mapping is None
+            else torch.tensor(slot_mapping, dtype=torch.int64),
+            seq_lens=torch.ones_like(depths)
+            if seq_lens is None
+            else torch.tensor(seq_lens, dtype=torch.int32),
+        ),
     )
+    return model, fake_layer, ouro_packed
+
+
+def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
+    hidden_size = 4
+    model, fake_layer, _ = _make_fake_packed_ouro(monkeypatch)
 
     assert model.can_pack_decode([[SimpleNamespace(layer_names=[f"l0.d{d}" for d in range(4)])]])
     assert not model.can_pack_decode(
@@ -604,6 +630,52 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
         loop_execution.reset(ctx)
     assert torch.allclose(out3, torch.full((1, hidden_size), 63.0))
     assert fake_layer.calls == 3
+
+
+def test_ouro_packed_decode_async_adaptive_gpu_masking_and_slot_reset(monkeypatch):
+    model, fake_layer, ouro_packed = _make_fake_packed_ouro(
+        monkeypatch, max_num_reqs=4, slot_mapping=[10, 20], seq_lens=[7, 8]
+    )
+    packed = model.packed_decode
+    states: dict[str, dict[int, object]] = {}
+
+    def _sp(rid, pos, d, th, **kw):
+        return LoopSpan(rid, pos, 1, d, exit_threshold=th, min_loops=1, **kw)
+
+    def _run(spans, ids, positions):
+        step = LoopExecution(LoopOp.CORE, spans, states, {})
+        step.ordered_spans, step.packed_core, step.async_adaptive_gate = spans, True, True
+        step.prepared_batch = SimpleNamespace(
+            row_keys=[(s.request_id, i) for i, s in enumerate(spans)]
+        )
+        ctx = loop_execution.set(step)
+        try:
+            model(torch.tensor(ids), torch.tensor(positions))
+        finally:
+            loop_execution.reset(ctx)
+        return step
+
+    # Pass 1 (d=0): r0 exits on GPU (0.5 >= 0.4), r1 continues (0.5 < 0.6).
+    s0 = _run((_sp("r0", 5, 0, 0.4), _sp("r1", 6, 0, 0.6)), [1, 2], [5, 6])
+    assert s0.exit_depths == {} and s0.terminal_mask_gpu.tolist() == [True, False]
+    saved = packed._slot_hidden[0].clone(), packed._slot_survival[0].clone()
+
+    # Pass 2: superseded r0 (even with last_core=True) is masked; r1 exits at d=1 (0.75 >= 0.6).
+    s1 = _run(
+        (_sp("r0", 5, 3, 0.4, last_core=True, sample=True), _sp("r1", 6, 1, 0.6)), [1, 2], [5, 6]
+    )
+    assert fake_layer.observed[-1] == ([0, 6], [-1, 20], [1, 8])
+    assert torch.equal(packed._slot_hidden[0], saved[0])
+    assert torch.equal(packed._slot_survival[0], saved[1])
+    assert s1.terminal_mask_gpu.tolist() == [False, True]
+
+    # Pass 3: d=0 next token prunes stale pos & resets exit flag; same-depth migration also resets.
+    states["r0"][4] = ouro_packed._OuroState(hidden_states=None, slot=0)
+    states["r1"][7] = ouro_packed._OuroState(torch.ones((1, 4)), torch.tensor(0.8))
+    s2 = _run((_sp("r0", 6, 0, 0.9), _sp("r1", 7, 1, 0.9)), [3, 4], [6, 7])
+    assert fake_layer.observed[-1] == ([6, 7], [10, 20], [7, 8])
+    assert 4 not in states["r0"] and s2.terminal_mask_gpu.tolist() == [False, False]
+    assert packed._slot_exited[:2].tolist() == [False, False]
 
 
 def test_packed_decode_non_contiguous_sampling():
