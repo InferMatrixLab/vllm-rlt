@@ -1,0 +1,1 @@
+"""SenseNova Loop text adapter."""

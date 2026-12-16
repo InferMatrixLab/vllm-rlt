@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from importlib.util import find_spec
-from math import gcd
+from math import gcd, lcm
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,6 +27,7 @@ def scheduler_config_factory():
         speculate=None,
         shared_kv=False,
         long_prefill_token_threshold=0,
+        long_prefill_token_threshold_adaptive=False,
         policy="fcfs",
         decode_graph_sizes=(),
         max_num_seqs=4,
@@ -39,6 +40,7 @@ def scheduler_config_factory():
         block_size=4,
         sliding_window_block_size=None,
         num_loops=3,
+        sensenova_config=None,
     ):
         if text_config is not None and ouro:
             raise ValueError("pass either text_config or ouro=True")
@@ -64,6 +66,7 @@ def scheduler_config_factory():
                 policy=policy,
                 long_prefill_token_threshold=long_prefill_token_threshold,
                 scheduler_reserve_full_isl=reserve_full_input,
+                long_prefill_token_threshold_adaptive=long_prefill_token_threshold_adaptive,
             ),
             model_config=SimpleNamespace(
                 hf_text_config=text, max_model_len=max_model_len, return_sampling_mask=False
@@ -127,6 +130,20 @@ def scheduler_config_factory():
                         ),
                     )
                 )
+        if sensenova_config is not None:
+            config.model_config.hf_config = sensenova_config
+            config.model_config.hf_text_config = sensenova_config.get_text_config()
+            state = kvi.MambaSpec(
+                block_size=max_model_len, shapes=((4, 4),), dtypes=(torch.float32,)
+            )
+            if hasattr(kvi, "KVCacheGroup"):
+                from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+
+                groups.append(
+                    kvi.KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(state)})
+                )
+            else:
+                groups.append(kvi.KVCacheGroupSpec(["gdn"], state))
         return config, KVCacheConfig(num_kv_blocks, [], groups)
 
     return make
@@ -149,6 +166,7 @@ def scheduler_factory(scheduler_config_factory):
         prefill_lookahead=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
+        long_prefill_token_threshold_adaptive=False,
         prefill_window=None,
         policy="fcfs",
         split_prefill_coda=False,
@@ -164,6 +182,7 @@ def scheduler_factory(scheduler_config_factory):
         block_size=4,
         sliding_window_block_size=None,
         num_loops=3,
+        sensenova_config=None,
         collect_stats=False,
     ):
         config, kv_cache_config = scheduler_config_factory(
@@ -174,6 +193,7 @@ def scheduler_factory(scheduler_config_factory):
             speculate=speculate,
             shared_kv=shared_kv,
             long_prefill_token_threshold=long_prefill_token_threshold,
+            long_prefill_token_threshold_adaptive=long_prefill_token_threshold_adaptive,
             policy=policy,
             decode_graph_sizes=decode_graph_sizes,
             max_num_seqs=max_num_seqs,
@@ -186,8 +206,9 @@ def scheduler_factory(scheduler_config_factory):
             block_size=block_size,
             sliding_window_block_size=sliding_window_block_size,
             num_loops=num_loops,
+            sensenova_config=sensenova_config,
         )
-        block_sizes = (
+        block_sizes = tuple(
             getattr(
                 group,
                 "block_size",
@@ -195,6 +216,7 @@ def scheduler_factory(scheduler_config_factory):
             )
             for group in kv_cache_config.kv_cache_groups
         )
+        scheduler_block_size = lcm(*block_sizes) if sensenova_config is not None else block_size
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
@@ -211,7 +233,7 @@ def scheduler_factory(scheduler_config_factory):
                 config,
                 kv_cache_config,
                 None,
-                block_size,
+                scheduler_block_size,
                 gcd(*block_sizes),
                 collect_stats=collect_stats,
             )

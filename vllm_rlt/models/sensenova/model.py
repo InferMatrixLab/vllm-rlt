@@ -1,0 +1,268 @@
+"""Fixed-depth text execution for SenseNova Loop on vLLM's Qwen3.5 layers."""
+
+from collections.abc import Iterable
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.models.interfaces import HasInnerState, IsHybrid, SupportsMRoPE
+from vllm.model_executor.models.qwen3_5 import (
+    Qwen3_5DecoderLayer,
+    Qwen3_5ForCausalLMBase,
+    Qwen3_5Model,
+    Qwen3_5RMSNorm,
+)
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
+from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.models.sensenova import mhc_kernels
+from vllm_rlt.worker.loop_execution import loop_execution
+
+
+class _MHCRouter(nn.Module):
+    # Implements the checkpoint's FP32 routing and activation-dtype stream reductions.
+    def __init__(self, hidden_size, settings):
+        super().__init__()
+        self.streams = settings["streams"]
+        self.iterations = settings["iterations"]
+        self.fixed_identity = settings["fixed_identity"]
+        self.pre_scale = settings.get("pre_scale", 1.0)
+        size = 2 * self.streams + (0 if self.fixed_identity else self.streams**2)
+        self.weight = nn.Parameter(
+            torch.empty(size, self.streams * hidden_size, dtype=torch.float32), requires_grad=False
+        )
+        self.bias = nn.Parameter(torch.empty(size, dtype=torch.float32), requires_grad=False)
+
+    def forward(self, residual):
+        if residual.is_cuda:
+            norm = mhc_kernels.mhc_rmsnorm_triton(residual)
+        else:
+            flat = residual.flatten(-2).float()
+            norm = flat * torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + 1e-6)
+        if residual.is_cuda and residual.shape[0] <= 32:
+            logits = mhc_kernels.mhc_project_triton(norm, self.weight, self.bias)
+        else:
+            logits = F.linear(norm, self.weight, self.bias)
+        streams = self.streams
+        pre = logits[..., :streams].sigmoid().to(residual.dtype)
+        post = 2 * logits[..., streams : 2 * streams].sigmoid()
+        if self.fixed_identity:
+            mix = torch.eye(streams, device=residual.device, dtype=torch.float32)
+        else:
+            mix = logits[..., 2 * streams :].unflatten(-1, (streams, streams))
+            if residual.is_cuda:
+                mix = mhc_kernels.mhc_log_sinkhorn_triton(mix, self.iterations)
+            else:
+                for _ in range(self.iterations):
+                    mix = mix - mix.logsumexp(-1, keepdim=True)
+                    mix = mix - mix.logsumexp(-2, keepdim=True)
+                mix = mix.exp()
+        if residual.is_cuda and residual.dtype == torch.bfloat16:
+            from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
+
+            branch = hc_collapse_triton(residual, pre.float())
+        else:
+            branch = (pre.unsqueeze(-2) @ residual).squeeze(-2)
+        return branch * self.pre_scale, post, mix
+
+    @staticmethod
+    def merge(residual, branch, post, mix):
+        if residual.is_cuda and residual.dtype == torch.bfloat16:
+            return mhc_kernels.mhc_merge_triton(residual, branch, post, mix)
+        mixed = mix.to(residual.dtype) @ residual
+        update = post.to(branch.dtype).unsqueeze(-1) * branch.unsqueeze(-2)
+        return mixed + update
+
+
+class _SenseNovaDecoderLayer(Qwen3_5DecoderLayer):
+    cache_name: str
+
+    def __init__(self, vllm_config, layer_type, prefix, physical_index):
+        super().__init__(vllm_config, layer_type, prefix)
+        self.cache_name = (
+            self.linear_attn.prefix
+            if layer_type == "linear_attention"
+            else self.self_attn.attn.layer_name
+        )
+        config = vllm_config.model_config.hf_config
+        mhc = config.mhc
+        self.mhc_active = mhc is not None and mhc["start"] <= physical_index < mhc["end"]
+        if self.mhc_active:
+            self.mhc_enter = physical_index == mhc["start"]
+            self.mhc_leave = physical_index == mhc["end"] - 1
+            self.mhc_attn = _MHCRouter(config.text_config.hidden_size, mhc)
+            self.mhc_ffn = _MHCRouter(config.text_config.hidden_size, mhc)
+
+    def forward(self, hidden_states, residual, positions):
+        if not self.mhc_active:
+            return super().forward(hidden_states, residual, positions)
+        if residual is not None:
+            hidden_states = hidden_states + residual
+        streams = self.mhc_attn.streams
+        if self.mhc_enter:
+            hidden_states = hidden_states.unsqueeze(-2).expand(-1, streams, -1)
+        else:
+            hidden_states = hidden_states.unflatten(-1, (streams, -1))
+
+        branch, post, mix = self.mhc_attn(hidden_states)
+        branch = self.input_layernorm(branch)
+        branch = self._attention(branch, positions)
+        hidden_states = self.mhc_attn.merge(hidden_states, branch, post, mix)
+
+        branch, post, mix = self.mhc_ffn(hidden_states)
+        branch = self.mlp(self.post_attention_layernorm(branch))
+        hidden_states = self.mhc_ffn.merge(hidden_states, branch, post, mix)
+        if self.mhc_leave:
+            return hidden_states.mean(dim=-2), None
+        return hidden_states.flatten(-2), None
+
+    def _attention(self, branch, positions):
+        if self.layer_type == "linear_attention":
+            return self.linear_attn(hidden_states=branch)
+        return self.self_attn(hidden_states=branch, positions=positions)
+
+
+class _SenseNovaDecoder(nn.Module):
+    def __init__(self, vllm_config, prefix):
+        super().__init__()
+        config = vllm_config.model_config.hf_text_config
+        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        self.first_visits: dict[int, int] = {}
+        self.layers = nn.ModuleList()
+        for index, physical in enumerate(config.sensenova_layer_visits):
+            layer = _SenseNovaDecoderLayer(
+                vllm_config, config.layer_types[index], f"{prefix}.layers.{index}", physical
+            )
+            first = self.first_visits.setdefault(physical, index)
+            if first != index:
+                # Keep unique attention modules and cache names for each execution slot.
+                # Alias the parameters before loading to store only one copy of the weights.
+                for name, parameter in self.layers[first].named_parameters():
+                    parent, _, leaf = name.rpartition(".")
+                    setattr(layer.get_submodule(parent), leaf, parameter)
+            self.layers.append(layer)
+        self.norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def run_layers(self, start, end, hidden_states, residual, positions):
+        for index in range(start, end):
+            hidden_states, residual = self.layers[index](hidden_states, residual, positions)
+        return hidden_states, residual
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        def physical_to_first_visit():
+            for name, weight in weights:
+                if name.startswith("layers."):
+                    _, physical, suffix = name.split(".", 2)
+                    name = f"layers.{self.first_visits[int(physical)]}.{suffix}"
+                yield name, weight
+
+        return AutoWeightsLoader(self).load_weights(
+            physical_to_first_visit(), mapper=Qwen3_5Model.hf_to_vllm_mapper
+        )
+
+
+class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, SupportsMRoPE):
+    rlt_loop_ops = True
+    # vLLM's Qwen3.5 contracts for recurrent state and text M-RoPE positions.
+    get_mamba_state_dtype_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_dtype_from_config
+    get_mamba_state_shape_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_shape_from_config
+    get_mamba_state_copy_func = Qwen3_5ForCausalLMBase.get_mamba_state_copy_func
+    get_mrope_input_positions = Qwen3_5ForCausalLMBase.get_mrope_input_positions
+    compute_logits = Qwen3_5ForCausalLMBase.compute_logits
+
+    @staticmethod
+    def get_model_state_cls() -> type[MambaHybridModelState]:
+        return MambaHybridModelState
+
+    def __init__(self, *, vllm_config, prefix=""):
+        super().__init__()
+        model_config = vllm_config.model_config
+        config = model_config.hf_text_config
+        loop = model_config.hf_config.loop_settings
+        self.core_start = loop["start"]
+        self.core_size = loop["end"] - self.core_start
+        self.coda_start = self.core_start + self.core_size * loop["eval_count"]
+        self.model = _SenseNovaDecoder(vllm_config, maybe_prefix(prefix, "model"))
+        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        if config.tie_word_embeddings:
+            self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+        self.logits_processor = LogitsProcessor(config.vocab_size)
+
+    def embed_input_ids(self, input_ids):
+        return self.model.embed_tokens(input_ids)
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+        step = loop_execution.get()
+        if step is None:
+            hidden = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
+            return self._run_layers(0, len(self.model.layers), hidden, None, positions)[0]
+
+        embed = step.op is LoopOp.PRELUDE and inputs_embeds is None
+        if step.op is LoopOp.PRELUDE:
+            hidden = input_ids if embed else inputs_embeds
+            residual = None
+        else:
+            states = [
+                step.states_by_request[span.request_id].pop(span.token_start)
+                for span in step.ordered_spans
+            ]
+            if len(states) == 1:
+                ((hidden, residual),) = states
+            else:
+                hidden = torch.cat([state[0] for state in states])
+                residual = (
+                    None if states[0][1] is None else torch.cat([state[1] for state in states])
+                )
+
+        if step.op is LoopOp.CODA:
+            start, end = self.coda_start, len(self.model.layers)
+        elif step.op is LoopOp.PRELUDE:
+            start, end = 0, self.core_start
+        else:
+            start = self.core_start + step.ordered_spans[0].depth * self.core_size
+            end = start + self.core_size
+        if embed:
+            hidden = self.embed_input_ids(hidden)
+        hidden, residual = self._run_layers(start, end, hidden, residual, positions)
+        if step.op is LoopOp.CODA:
+            return hidden
+
+        offset = 0
+        for span in step.ordered_spans:
+            stop = offset + span.token_count
+            step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                hidden[offset:stop],
+                None if residual is None else residual[offset:stop],
+            )
+            offset = stop
+        return hidden
+
+    def _run_layers(self, start, end, hidden, residual, positions):
+        hidden, residual = self.model.run_layers(start, end, hidden, residual, positions)
+        if end == len(self.model.layers):
+            if residual is None:
+                return self.model.norm(hidden), None
+            return self.model.norm(hidden, residual)[0], None
+        return hidden, residual
+
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                "model.language_model.": "model.",
+                "model.visual.": None,
+                "visual.": None,
+                "mtp.": None,
+            },
+        )
+        weights = (
+            (name, weight)
+            for name, weight in weights
+            if name not in ("model.language_model.loop_gate.logits", "model.loop_gate.logits")
+        )
+        return AutoWeightsLoader(self).load_weights(weights, mapper=mapper)

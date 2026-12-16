@@ -64,6 +64,8 @@ class LoopLayout:
                 text.n_output_layers > 0,
                 False,
             )
+        if getattr(text, "sensenova_layer_visits", None):
+            return cls(model_config.hf_config.loop_settings["eval_count"], True, True, False)
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(
