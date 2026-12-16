@@ -127,15 +127,20 @@ class PrefillDecodeQueue:
             stats.oldest_ready_dispatch = item.ready_since_dispatch
 
 
+def _older(current: ReadyWork | None, item: ReadyWork) -> ReadyWork:
+    if current is None or item.ready_since_dispatch < current.ready_since_dispatch:
+        return item
+    return current
+
+
 @dataclass(slots=True)
 class PackedCoreSummary:
     """Single-pass CORE summary for packed cross-depth decode planning."""
 
-    min_prefill_priority: tuple[int, int] | None = None
-    min_decode_priority: tuple[int, int] | None = None
+    highest_prefill_priority: tuple[int, int] | None = None
+    highest_decode_priority: tuple[int, int] | None = None
     has_running_prefill: bool = False
     waiting_prefill_tokens: int = 0
-    aged_waiter: ReadyWork | None = None
     has_multi_token_decode: bool = False
     all_decode_depths: set[int] = field(default_factory=set)
     all_decode_limits: set[int] = field(default_factory=set)
@@ -145,39 +150,26 @@ class PackedCoreSummary:
     eligible_decode_limits: set[int] = field(default_factory=set)
     eligible_decode_adaptive: bool = False
 
-    def add(
-        self,
-        item: ReadyWork,
-        scheduler: LoopScheduler,
-        *,
-        prio_policy: bool,
-        aging_cutoff: int,
-    ) -> None:
+    def add(self, item: ReadyWork, scheduler: LoopScheduler, *, prio_policy: bool) -> None:
         """Accumulate one CORE item (priority_key-ordered when prio_policy is True)."""
         if item.prefill:
-            if prio_policy and self.min_prefill_priority is None:
-                self.min_prefill_priority = item.priority_key
+            if prio_policy and self.highest_prefill_priority is None:
+                self.highest_prefill_priority = item.priority_key
             lower_prio = (
-                self.min_decode_priority is not None
-                and item.priority_key > self.min_decode_priority
+                self.highest_decode_priority is not None
+                and item.priority_key > self.highest_decode_priority
             )
-            if item.state.request.status == RequestStatus.RUNNING:
-                if not lower_prio:
+            if not lower_prio:
+                if item.state.request.status == RequestStatus.RUNNING:
                     self.has_running_prefill = True
-            else:
-                if not lower_prio:
+                else:
                     self.waiting_prefill_tokens += item.token_count
-                if item.ready_since_dispatch <= aging_cutoff and (
-                    self.aged_waiter is None
-                    or item.ready_since_dispatch < self.aged_waiter.ready_since_dispatch
-                ):
-                    self.aged_waiter = item
             return
         if item.token_count != 1:
             self.has_multi_token_decode = True
             return
-        if prio_policy and self.min_decode_priority is None:
-            self.min_decode_priority = item.priority_key
+        if prio_policy and self.highest_decode_priority is None:
+            self.highest_decode_priority = item.priority_key
         work = item.progress
         limit, adaptive = (
             scheduler._decode_limits(item.state.request)
@@ -187,7 +179,10 @@ class PackedCoreSummary:
         self.all_decode_depths.add(item.depth)
         self.all_decode_limits.add(limit)
         self.all_decode_adaptive |= adaptive
-        if self.min_prefill_priority is not None and item.priority_key > self.min_prefill_priority:
+        if (
+            self.highest_prefill_priority is not None
+            and item.priority_key > self.highest_prefill_priority
+        ):
             return
         self.eligible_decode_count += 1
         self.eligible_decode_depths.add(item.depth)
@@ -208,7 +203,8 @@ class ReadyQueueView:
         self.exits_by_coda = defaultdict(list)
         self.coda_by_key = defaultdict(list)
         self.coda_may_continue = False
-        self._overdue = None
+        self._overdue: ReadyWork | None = None
+        self.aged_waiting_prefill: ReadyWork | None = None
         packed_summary = (
             PackedCoreSummary()
             if scheduler._packed_cross_depth_decode
@@ -250,12 +246,7 @@ class ReadyQueueView:
                     self.nonempty_core_queues.append(queue)
                 self.ready_core_work.append(item)
                 if packed_summary is not None:
-                    packed_summary.add(
-                        item,
-                        scheduler,
-                        prio_policy=prio_policy,
-                        aging_cutoff=base_cutoff,
-                    )
+                    packed_summary.add(item, scheduler, prio_policy=prio_policy)
                 if work is not None:
                     draft = scheduler._proposes_draft(work)
                     known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
@@ -273,23 +264,35 @@ class ReadyQueueView:
                 queue = self.prelude
             queue.add(item, known_exit)
             cutoff = base_cutoff if item.prefill else block_cutoff
-            # Ouro FCFS ages only work already admitted to KV.
-            if (
-                not fcfs_entries
-                and (not scheduler._core_fcfs or item.state.request.status == RequestStatus.RUNNING)
-                and item.ready_since_dispatch <= cutoff
-                and (
-                    self._overdue is None
-                    or item.ready_since_dispatch < self._overdue.ready_since_dispatch
-                )
-            ):
-                self._overdue = item
+            if item.ready_since_dispatch <= cutoff:
+                # Ouro FCFS ages only work already admitted to KV.
+                if not fcfs_entries and (
+                    not scheduler._core_fcfs or item.state.request.status == RequestStatus.RUNNING
+                ):
+                    self._overdue = _older(self._overdue, item)
+                if (
+                    item.op is LoopOp.CORE
+                    and item.prefill
+                    and item.state.request.status != RequestStatus.RUNNING
+                ):
+                    self.aged_waiting_prefill = _older(self.aged_waiting_prefill, item)
 
         for queue in self.nonempty_core_queues:
             self.core_stats = self.core_stats.combined(queue.stats)
 
     def oldest_overdue_work(self) -> ReadyWork | None:
         return self._overdue
+
+    def aging_candidates(self, *, promote_waiter: bool = False) -> tuple[ReadyWork, ...]:
+        overdue = self._overdue
+        waiter = self.aged_waiting_prefill if promote_waiter else None
+        if waiter is None or waiter is overdue:
+            return () if overdue is None else (overdue,)
+        if overdue is None:
+            return (waiter,)
+        if waiter.ready_since_dispatch < overdue.ready_since_dispatch:
+            return (waiter, overdue)
+        return (overdue, waiter)
 
     @property
     def stats(self) -> QueueStats:

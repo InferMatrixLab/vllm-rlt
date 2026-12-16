@@ -287,6 +287,22 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     )
     assert s_opt_off._packed_cross_depth_decode is False
 
+    # ReadyQueueView.aging_candidates preserves both distinct candidates oldest-first, keeps the
+    # existing _overdue candidate first on ties, and omits aged_waiting_prefill unless promoted.
+    s_tie = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    seed(s_tie, "r0", CORE, 1, depth=0, decode=True, loops=2)
+    seed(s_tie, "r1", CORE, 1, depth=1, decode=True, loops=4)
+    s_tie._num_dispatches = s_tie.options.scheduler_aging_steps + 20
+    next(iter(s_tie._request_states["r1"].spans.values())).ready_since_dispatch = 10
+    s_tie.add_request(request("w_tie", prompt=[1, 2], max_tokens=4))
+    s_tie._request_states["w_tie"].ready_since_dispatch = 10
+    q_tie = ReadyQueueView(s_tie, s_tie._collect_ready_work(False, s_tie._prefill_capacity()))
+    assert [i.request_id for i in q_tie.aging_candidates(promote_waiter=False)] == ["r1"]
+    assert [i.request_id for i in q_tie.aging_candidates(promote_waiter=True)] == ["r1", "w_tie"]
+    s_tie._request_states["w_tie"].ready_since_dispatch = 8
+    q_older = ReadyQueueView(s_tie, s_tie._collect_ready_work(False, s_tie._prefill_capacity()))
+    assert [i.request_id for i in q_older.aging_candidates(promote_waiter=True)] == ["w_tie", "r1"]
+
 
 @pytest.mark.parametrize(
     ("mode", "packed", "expected"),

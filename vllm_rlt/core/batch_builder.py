@@ -86,25 +86,28 @@ class LoopBatchBuilder:
         summary = self.queues.packed_core_summary
         if summary is None or summary.has_multi_token_decode:
             return PackedDecodePlan()
-        min_prefill_prio = summary.min_prefill_priority
-        min_decode_prio = summary.min_decode_priority
-        if min_prefill_prio is None:
-            min_prio = min_decode_prio
-        elif min_decode_prio is None:
-            min_prio = min_prefill_prio
+        highest_prefill_priority = summary.highest_prefill_priority
+        highest_decode_priority = summary.highest_decode_priority
+        if highest_prefill_priority is None:
+            min_prio = highest_decode_priority
+        elif highest_decode_priority is None:
+            min_prio = highest_prefill_priority
         else:
-            min_prio = min(min_prefill_prio, min_decode_prio)
+            min_prio = min(highest_prefill_priority, highest_decode_priority)
         if len(summary.eligible_decode_depths) < 2 or not (
             summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
         ):
             has_mixed_decodes = len(summary.all_decode_depths) >= 2 and (
                 summary.all_decode_adaptive or len(summary.all_decode_limits) > 1
             )
-            fallback_prio = min_prio if has_mixed_decodes and min_prefill_prio is not None else None
+            fallback_prio = (
+                min_prio if has_mixed_decodes and highest_prefill_priority is not None else None
+            )
             return PackedDecodePlan(min_priority=fallback_prio)
+        aged_waiter = self.queues.aged_waiting_prefill
         prefer_prefill = (
             summary.has_running_prefill
-            or summary.aged_waiter is not None
+            or aged_waiter is not None
             or (
                 summary.waiting_prefill_tokens > 0
                 and summary.waiting_prefill_tokens
@@ -114,8 +117,8 @@ class LoopBatchBuilder:
         return PackedDecodePlan(
             enabled=True,
             prefer_prefill=prefer_prefill,
-            aged_waiter=summary.aged_waiter,
-            max_decode_priority=min_prefill_prio,
+            aged_waiter=aged_waiter,
+            max_decode_priority=highest_prefill_priority,
             min_priority=min_prio,
             eligible_decode_count=summary.eligible_decode_count,
         )
@@ -769,13 +772,7 @@ class LoopBatchBuilder:
         q = self.queues
         if op is ScheduleOp.AGING_SUBMIT:
             packed = self.packed_decode
-            overdue = [
-                item for item in (q.oldest_overdue_work(), packed.aged_waiter) if item is not None
-            ]
-            if len(overdue) == 2 and overdue[0] is overdue[1]:
-                overdue.pop()
-            overdue.sort(key=lambda item: item.ready_since_dispatch)
-            for aged in overdue:
+            for aged in q.aging_candidates(promote_waiter=packed.aged_waiter is not None):
                 if aged.op is LoopOp.CORE:
                     cross = self.allow_cross_depth_best_effort and not (
                         packed.enabled and aged.prefill
