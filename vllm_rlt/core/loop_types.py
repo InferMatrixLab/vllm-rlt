@@ -21,6 +21,8 @@ class LoopLayout:
     prefer_running_core: bool = False
     full_input_admission: bool = False
     async_core_lookahead: bool = False
+    # Each request's recurrent state starts from seeded noise.
+    seeded_latent: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -55,6 +57,8 @@ class LoopLayout:
                 text.n_output_layers > 0,
                 False,
             )
+        if text.model_type == "huginn_raven":
+            return cls(text.mean_recurrence, True, True, False, seeded_latent=True)
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(

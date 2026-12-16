@@ -13,7 +13,7 @@ from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.rotary_embedding import get_rope
 from vllm.model_executor.models.utils import maybe_prefix
 
-MAX_POSITIONS = 4096
+from vllm_rlt.models.huginn_limits import MAX_POSITIONS
 
 
 class HuginnAttention(nn.Module):
