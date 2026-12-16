@@ -113,7 +113,7 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
 
 
 def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> LoopModelRunner:
-    """Create a loop model runner with native worker-level graphs disabled."""
+    """Use native MRv2 graphs for full forward and loop graphs for staged execution."""
     parallel = worker.parallel_config
     if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
         raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
@@ -123,7 +123,14 @@ def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> 
     worker_config = copy(worker.vllm_config)
     graph_config = copy(worker_config.compilation_config)
     graph_mode = graph_config.cudagraph_mode
-    graph_config.cudagraph_mode = CUDAGraphMode.NONE
+    options = LoopRuntimeConfig.from_additional_config(
+        getattr(worker_config, "additional_config", None)
+    )
+    if options.full_forward:
+        # Keep MRv2's graph mode and disable only the staged graph manager.
+        graph_mode = None
+    else:
+        graph_config.cudagraph_mode = CUDAGraphMode.NONE
     worker_config.compilation_config = graph_config
     worker.vllm_config = worker_config
     worker.compilation_config = graph_config
@@ -141,15 +148,16 @@ class LoopModelRunner(GPUModelRunner):
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
-        layout = LoopLayout.from_model_config(vllm_config.model_config)
-        self._first_op = layout.first_op
-        stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
-        self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
-        with _loop_uva_defaults(self._uva_capacity):
-            super().__init__(vllm_config, device)
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
+        layout = LoopLayout.from_model_config(
+            vllm_config.model_config, full_forward=options.full_forward
+        )
+        self._first_op = layout.first_op
+        self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * layout.dispatch_count
+        with _loop_uva_defaults(self._uva_capacity):
+            super().__init__(vllm_config, device)
         self._loop_cudagraph_manager = self._make_loop_graph_manager(vllm_config, graph_mode)
         self._loop_states: LoopStateStore = {}
         self._draft_states: LoopStateStore = {}

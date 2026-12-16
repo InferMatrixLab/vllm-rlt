@@ -43,8 +43,8 @@ def policy_order(
     config: LoopRuntimeConfig, layout: LoopLayout | None = None
 ) -> tuple[ScheduleOp, ...]:
     op = ScheduleOp
-    has_prelude = True if layout is None else layout.has_prelude
-    has_coda = True if layout is None else layout.has_coda
+    has_prelude = True if layout is None else layout.separate_prelude
+    has_coda = True if layout is None else layout.separate_coda
     same = (op.SAME_DEPTH_CORE_FULL,) if config.scheduler_enable_full_core else ()
     cross = (op.CROSS_DEPTH_CORE_FULL,) if same and config.scheduler_enable_cross_depth else ()
     refill: tuple[ScheduleOp, ...] = ()

@@ -5,6 +5,7 @@ from math import isfinite
 from transformers import Qwen3_5Config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.config import Qwen3_5ForConditionalGenerationConfig
+from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
 from vllm_rlt.config import LoopRuntimeConfig
 
@@ -93,7 +94,10 @@ class SenseNovaLoopRuntimeConfig(Qwen3_5ForConditionalGenerationConfig):
         options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
         mode = vllm_config.compilation_config.cudagraph_mode
         if mode not in (None, CUDAGraphMode.NONE) and not model.enforce_eager:
-            raise ValueError("SenseNova currently requires eager execution")
+            if mode is not CUDAGraphMode.FULL_DECODE_ONLY:
+                raise ValueError("SenseNova CUDA Graphs require FULL_DECODE_ONLY mode")
+            if vllm_config.attention_config.backend is not AttentionBackendEnum.TRITON_ATTN:
+                raise ValueError("SenseNova CUDA Graphs require --attention-backend TRITON_ATTN")
         if cache.enable_prefix_caching or scheduler.disable_hybrid_kv_cache_manager:
             raise ValueError(
                 "SenseNova Loop requires hybrid KV cache and --no-enable-prefix-caching"
