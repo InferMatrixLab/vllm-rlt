@@ -348,7 +348,7 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
 
     model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=4),
-        model=SimpleNamespace(embed_tokens=SimpleNamespace(params_dtype=torch.float32)),
+        model=SimpleNamespace(embed_tokens=SimpleNamespace(params_dtype=torch.float32), layers=()),
     )
     packed = OuroPackedDecode(model, max_num_reqs=2)
     spans = (

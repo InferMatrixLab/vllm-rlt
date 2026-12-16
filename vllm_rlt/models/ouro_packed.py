@@ -166,12 +166,10 @@ class OuroPackedDecode:
         return bool(layers) and _has_single_shared_attn_group(layers, attn_groups)
 
     def _get_layers(self):
-        layers = getattr(self._owner.model, "layers", None)
+        layers = self._owner.model.layers
         if not layers:
             return (), None
-        first_cache = getattr(
-            getattr(getattr(layers[0], "self_attn", None), "attn", None), "kv_cache", None
-        )
+        first_cache = getattr(layers[0].self_attn.attn, "kv_cache", None)
         if not isinstance(first_cache, torch.Tensor) or not first_cache.numel():
             return (), None
         ptr = first_cache.untyped_storage().data_ptr()

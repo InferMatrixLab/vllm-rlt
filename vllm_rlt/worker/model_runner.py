@@ -334,7 +334,7 @@ class LoopModelRunner(GPUModelRunner):
         )
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
-        packed_ouro = (
+        packed_decode = (
             core_samples
             and mixed_depth
             and not contains_prefill
@@ -405,7 +405,7 @@ class LoopModelRunner(GPUModelRunner):
         groups = self._build_execution_groups(
             scheduler_output.spans,
             op,
-            compact_core=compact_core or packed_ouro,
+            compact_core=compact_core or packed_decode,
             core_samples=core_samples,
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
@@ -437,7 +437,7 @@ class LoopModelRunner(GPUModelRunner):
             step.max_model_len = getattr(self, "max_model_len", None)
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
             step.compact_core = compact_core
-            step.packed_core = packed_ouro
+            step.packed_core = packed_decode
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
@@ -459,7 +459,7 @@ class LoopModelRunner(GPUModelRunner):
             if manual_coda or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
-                if packed_ouro:
+                if packed_decode:
                     state = self.execute_model_state
                     assert state is not None
                     sample_rows = [

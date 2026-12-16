@@ -79,21 +79,14 @@ class LoopBatchBuilder:
         )
 
     def _plan_packed_decode(self) -> PackedDecodePlan:
-        if not (
-            self.scheduler._packed_cross_depth_decode and self.config.scheduler_enable_cross_depth
-        ):
-            return PackedDecodePlan()
         summary = self.queues.packed_core_summary
         if summary is None or summary.has_multi_token_decode:
             return PackedDecodePlan()
         highest_prefill_priority = summary.highest_prefill_priority
-        highest_decode_priority = summary.highest_decode_priority
-        if highest_prefill_priority is None:
-            min_prio = highest_decode_priority
-        elif highest_decode_priority is None:
-            min_prio = highest_prefill_priority
-        else:
-            min_prio = min(highest_prefill_priority, highest_decode_priority)
+        core = self.queues.ready_core_work
+        highest_core_priority = (
+            core[0].priority_key if self.scheduler._priority_policy and core else None
+        )
         if len(summary.eligible_decode_depths) < 2 or not (
             summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
         ):
@@ -102,7 +95,9 @@ class LoopBatchBuilder:
             has_mixed_decodes = len(summary.all_decode_depths) >= 2 and (
                 summary.all_decode_adaptive or len(summary.all_decode_limits) > 1
             )
-            return PackedDecodePlan(min_priority=min_prio if has_mixed_decodes else None)
+            return PackedDecodePlan(
+                min_priority=highest_core_priority if has_mixed_decodes else None
+            )
         aged_waiter = self.queues.aged_waiting_prefill
         prefer_prefill = (
             summary.has_running_prefill
@@ -118,7 +113,7 @@ class LoopBatchBuilder:
             prefer_prefill=prefer_prefill,
             aged_waiter=aged_waiter,
             max_decode_priority=highest_prefill_priority,
-            min_priority=min_prio,
+            min_priority=highest_core_priority,
             eligible_decode_count=summary.eligible_decode_count,
         )
 
