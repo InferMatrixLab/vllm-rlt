@@ -21,7 +21,7 @@ def core_sampling_runner():
     runner._pending_loop_output = None
     runner._loop_states, runner._draft_states = {}, {}
     runner._loop_cudagraph_manager = None
-    runner._prefill_pipeline = runner._trace_steps = False
+    runner._prefill_pipeline = runner._trace_steps = runner._async_scheduling = False
     return runner
 
 

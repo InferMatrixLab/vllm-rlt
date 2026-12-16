@@ -158,10 +158,9 @@ class LoopModelRunner(GPUModelRunner):
             self._block_draft_token_ids = torch.empty(
                 (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
             )
+        self._async_scheduling = bool(vllm_config.scheduler_config.async_scheduling)
         prefill_lookahead = (
-            layout.has_coda
-            and options.async_prefill_lookahead
-            and bool(vllm_config.scheduler_config.async_scheduling)
+            layout.has_coda and options.async_prefill_lookahead and self._async_scheduling
         )
         if (
             self._prefill_pipeline
@@ -334,9 +333,8 @@ class LoopModelRunner(GPUModelRunner):
         )
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
-        packed_decode = (
+        can_pack = (
             core_samples
-            and mixed_depth
             and not contains_prefill
             and (
                 scheduler_output.total_num_scheduled_tokens
@@ -346,6 +344,13 @@ class LoopModelRunner(GPUModelRunner):
             and (can_pack_decode := getattr(self.model, "can_pack_decode", None)) is not None
             and can_pack_decode(getattr(self, "attn_groups", None))
         )
+        async_adaptive_gate = (
+            can_pack
+            and self._async_scheduling
+            and not self._trace_steps
+            and any(span.check_exit for span in scheduler_output.spans)
+        )
+        packed_decode = async_adaptive_gate or (can_pack and mixed_depth)
         mixed_prefill = (
             op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth
         )
@@ -441,6 +446,7 @@ class LoopModelRunner(GPUModelRunner):
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
             step.compact_core = compact_core
             step.packed_core = packed_decode
+            step.async_adaptive_gate = async_adaptive_gate and len(groups) == 1
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
@@ -460,9 +466,14 @@ class LoopModelRunner(GPUModelRunner):
                 store_block_drafts(self, step.ordered_spans)
                 continue
             if manual_coda or (
-                core_samples and (step.exit_depths or any(span.last_core for span in spans))
+                core_samples
+                and (
+                    step.terminal_mask_gpu is not None
+                    or step.exit_depths
+                    or any(span.last_core for span in spans)
+                )
             ):
-                if packed_decode:
+                if packed_decode and step.terminal_mask_gpu is None:
                     state = self.execute_model_state
                     assert state is not None
                     sample_rows = [
@@ -493,7 +504,8 @@ class LoopModelRunner(GPUModelRunner):
                     core_samples
                     and len(groups) == 1
                     and (
-                        not step.exit_depths
+                        step.terminal_mask_gpu is not None
+                        or not step.exit_depths
                         or (
                             not self._trace_steps
                             and all(
@@ -692,7 +704,9 @@ class LoopModelRunner(GPUModelRunner):
             hidden_states, input_batch, grammar_output
         )
         step = loop_execution.get()
-        if (
+        if step is not None and step.terminal_mask_gpu is not None:
+            num_sampled = torch.where(step.terminal_mask_gpu, num_sampled, 0)
+        elif (
             step is not None
             and step.op is LoopOp.CORE
             and not step.packed_core
@@ -724,7 +738,9 @@ class LoopModelRunner(GPUModelRunner):
     ) -> None:
         self._loop_input_builder.clear_prepared_batch()
         step = loop_execution.get()
-        if step is not None and step.uncommitted_row_ids is not None:
+        if step is not None and step.terminal_mask_gpu is not None:
+            idx_mapping = torch.where(step.terminal_mask_gpu, idx_mapping, -1)
+        elif step is not None and step.uncommitted_row_ids is not None:
             idx_mapping = idx_mapping.clone()
             idx_mapping.index_fill_(0, step.uncommitted_row_ids, -1)
         return super().postprocess_sampled(

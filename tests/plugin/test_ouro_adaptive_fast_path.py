@@ -99,6 +99,8 @@ def test_ouro_async_scheduler_holds_peer_adaptive_but_runs_independent_work(
 
     s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
     s._coalesce_adaptive_batches = True
+    # Hold filter applies when optimistic adaptive advance is disabled (e.g. trace_steps=True).
+    s.trace_steps = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     seed(s, "a1", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert s.should_schedule() is True
@@ -130,6 +132,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     # 1. Continuing a running adaptive request's prefill chunk (work is not None) is not held.
     s = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
     s._coalesce_adaptive_batches = True
+    s.trace_steps = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     out = s.schedule()
     assert [sp.request_id for sp in out.spans] == ["a0"]
@@ -142,6 +145,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     #    WAITING/PREEMPTED requests are not checked a second time after _iter_schedulable_requests.
     s2 = batch_scheduler_factory(ouro=True, slots=2, tokens=16, async_scheduling=True)
     s2._coalesce_adaptive_batches = True
+    s2.trace_steps = True
     seed(s2, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert [sp.request_id for sp in s2.schedule().spans] == ["a0"]
     b_req = request("b_held", prompt=[1, 2], max_tokens=4, threshold=0.5)
@@ -178,6 +182,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     # Running adaptive request starting a fresh decode entry (work is None) is still filtered.
     s_run = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
     s_run._coalesce_adaptive_batches = True
+    s_run.trace_steps = True
     seed(s_run, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert [sp.request_id for sp in s_run.schedule().spans] == ["a0"]
     run_dec = request("a_run_dec", prompt=[1, 2], max_tokens=4, threshold=0.5)
@@ -192,6 +197,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
         ouro=True, slots=4, tokens=16, async_scheduling=True, policy="priority"
     )
     sp._coalesce_adaptive_batches = True
+    sp.trace_steps = True
     seed(
         sp,
         "p5",
@@ -234,6 +240,7 @@ def test_ouro_async_scheduler_overlaps_non_mergeable_prefill_on_mixed_depth_deco
     s_same = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
     s_same._coalesce_adaptive_batches = True
     s_same._packed_cross_depth_decode = True
+    s_same.trace_steps = True
     seed(s_same, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.8)
     seed(s_same, "a1", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.8)
     out_same = s_same.schedule()
@@ -247,6 +254,7 @@ def test_ouro_async_scheduler_overlaps_non_mergeable_prefill_on_mixed_depth_deco
     s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
     s._coalesce_adaptive_batches = True
     s._packed_cross_depth_decode = True
+    s.trace_steps = True
     seed(s, "d0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
     seed(s, "d1", CORE, 1, depth=1, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
     out_mix = s.schedule()
@@ -299,6 +307,7 @@ def test_ouro_async_scheduler_overlaps_non_mergeable_prefill_on_mixed_depth_deco
     s_merge = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
     s_merge._coalesce_adaptive_batches = True
     s_merge._packed_cross_depth_decode = True
+    s_merge.trace_steps = True
     seed(s_merge, "d0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=2, threshold=0.5)
     seed(s_merge, "d1", CORE, 1, depth=1, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
     s_merge.schedule()
@@ -321,6 +330,7 @@ def test_mixed_depth_hold_scans_backlog_once(
     s = batch_scheduler_factory(ouro=True, slots=3, tokens=16, async_scheduling=True, policy=policy)
     s._coalesce_adaptive_batches = True
     s._packed_cross_depth_decode = True
+    s.trace_steps = True
     seed(s, "soon", CORE, depth=0, decode=True, max_tokens=2, threshold=0.5)
     seed(s, "long", CORE, depth=1, decode=True, max_tokens=20, threshold=0.5)
     s.schedule()
@@ -577,3 +587,350 @@ def test_backfill_kv_pages_supports_scalar_and_tensor_depths(monkeypatch):
     assert packed.try_same_depth_backfill(2, [True, False], [1, 1]) is True
     assert seen_depths == [(2, [True, False, False])]
     assert isinstance(seen_depths[0][0], int)
+
+
+def test_ouro_async_optimistic_adaptive_advance_supersede_and_lookahead(batch_scheduler_factory):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s._packed_cross_depth_decode = True
+    total_blocks = s._kv_cache_manager.block_pool.num_gpu_blocks - 1
+
+    # 1. Pure 1-token adaptive decode advances optimistically (d=0 -> d=1) while d=0 is in flight.
+    seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=2, threshold=0.5)
+    out0 = s.schedule()
+    assert [(sp.request_id, sp.depth) for sp in out0.spans] == [("a0", 0)]
+    assert s.should_schedule() is True
+    out1 = s.schedule()
+    assert [(sp.request_id, sp.depth) for sp in out1.spans] == [("a0", 1)]
+    assert s._request_states["a0"].num_in_flight_spans == 2
+
+    # Native sampled_token_ids signals early exit at d=0, superseding in-flight d=1.
+    # Because max_tokens=2 (1 output already seeded), a0 finishes on d=0 commit, yet KV/state
+    # release must wait until superseded d=1 drains.
+    res0 = s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[99]]))
+    assert res0[0].outputs[0].new_token_ids == [99]
+    assert "a0" in s._request_states
+    assert s._request_states["a0"].num_in_flight_spans == 1
+    assert s._submissions_by_output_id[id(out1)][0].superseded is True
+
+    s.update_from_output(out1, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
+    assert "a0" not in s._request_states
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
+
+    # 2. Early exit at d=2 while d=3 (last_core=True, sample=True) is in flight resolves
+    #    num_output_placeholders cleanly (1 -> 0) and skips superseded d=3 without error.
+    seed(s, "b0", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    b_d2 = s.schedule()
+    b_d3 = s.schedule()
+    assert [(sp.request_id, sp.depth, sp.last_core) for sp in b_d3.spans] == [("b0", 3, True)]
+    assert s._request_states["b0"].request.num_output_placeholders == 1
+    # Unconfirmed d=2 + d=3 in flight (num_in_flight_spans == 2) must not look ahead to next token.
+    assert s._get_pending_span_for_lookahead(s._request_states["b0"]) is None
+
+    s.update_from_output(b_d2, ModelRunnerOutput(req_ids=["b0"], sampled_token_ids=[[77]]))
+    assert s._request_states["b0"].request.num_output_placeholders == 0
+    assert s._submissions_by_output_id[id(b_d3)][0].superseded is True
+    s.update_from_output(b_d3, ModelRunnerOutput(req_ids=["b0"], sampled_token_ids=[[]]))
+    assert s._request_states["b0"].request.num_output_placeholders == 0
+    assert s._request_states["b0"].num_in_flight_spans == 0
+    s.finish_requests(["b0"], aborted())
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
+
+    # 3. Confirmed non-exit at d=2 unlocks cross-token lookahead while d=3 is in flight.
+    seed(s, "c0", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    c_d2 = s.schedule()
+    c_d3 = s.schedule()
+    s.update_from_output(c_d2, ModelRunnerOutput(req_ids=["c0"], sampled_token_ids=[[]]))
+    assert s._request_states["c0"].num_in_flight_spans == 1
+    c_next = s.schedule()
+    assert [(sp.request_id, sp.token_start, sp.depth) for sp in c_next.spans] == [("c0", 3, 0)]
+    s.finish_requests(["c0"], aborted())
+    s.update_from_output(c_d3, ModelRunnerOutput(req_ids=["c0"], sampled_token_ids=[[55]]))
+    s.update_from_output(c_next, ModelRunnerOutput(req_ids=["c0"], sampled_token_ids=[[]]))
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
+
+
+def test_ouro_optimistic_adaptive_decode_isolated_from_prefill(batch_scheduler_factory):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s._packed_cross_depth_decode = True
+    seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    out0 = s.schedule()
+    # a0 is now optimistically queued at d=1 with completed_depth=-1.
+    seed(s, "pf", CORE, 2, depth=1, decode=False, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
+    out1 = s.schedule()
+    # Prefill at d=1 must NOT mix with unconfirmed optimistic adaptive decode at d=1.
+    assert [(sp.request_id, sp.depth, sp.prefill) for sp in out1.spans] == [("pf", 1, True)]
+
+    # Once d=0 completes without exit, a0 at d=1 is confirmed and can share same-depth d=1 again.
+    s.finish_requests(["pf"], aborted())
+    s.update_from_output(out1, ModelRunnerOutput(req_ids=["pf"], sampled_token_ids=[[]]))
+    s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
+    seed(s, "pf2", CORE, 2, depth=1, decode=False, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
+    out2 = s.schedule()
+    assert {(sp.request_id, sp.depth, sp.prefill) for sp in out2.spans} == {
+        ("a0", 1, False),
+        ("pf2", 1, True),
+    }
+
+    # AGING_SUBMIT with cross=True on an aged unconfirmed optimistic adaptive decode (d=1)
+    # alongside a same-depth prefill (d=1) and another-depth decode (d=2) must still strip
+    # the prefill while preserving the aged decode required_work.
+    from vllm_rlt.core.scheduling_policy import ScheduleOp
+
+    s_age = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s_age._packed_cross_depth_decode = True
+    seed(s_age, "a_aged", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    s_age.schedule()  # a_aged advances optimistically to d=1 (completed_depth=-1)
+    s_age._num_dispatches = s_age.options.scheduler_aging_steps + 20
+    next(iter(s_age._request_states["a_aged"].spans.values())).ready_since_dispatch = 1
+    seed(
+        s_age,
+        "pf_d1",
+        CORE,
+        2,
+        depth=1,
+        decode=False,
+        prompt=[1, 2, 3, 4],
+        max_tokens=5,
+        threshold=0.5,
+    )
+    seed(
+        s_age, "d_other", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5
+    )
+    out_age = s_age.schedule()
+    assert s_age.last_selected_op is ScheduleOp.AGING_SUBMIT
+    assert all(not sp.prefill for sp in out_age.spans)
+    assert "a_aged" in {sp.request_id for sp in out_age.spans}
+    assert "pf_d1" not in {sp.request_id for sp in out_age.spans}
+
+
+def test_ouro_packed_decode_async_adaptive_gpu_masking_and_slot_reset(monkeypatch):
+    pytest.importorskip("vllm")
+    import numpy as np
+
+    from vllm_rlt.models import ouro, ouro_packed
+
+    hidden_size = 4
+    shared_kv = torch.zeros((4 * 3, 1, 2, 4), dtype=torch.float32)
+
+    @dataclass
+    class _FakeMeta:
+        slot_mapping: torch.Tensor
+        seq_lens: torch.Tensor
+        depths: torch.Tensor
+
+    observed_calls: list[tuple[list[int], list[int], list[int]]] = []
+
+    class _FakeLayer:
+        def __init__(self):
+            self.self_attn = SimpleNamespace(
+                attn=SimpleNamespace(layer_name="l0.d0", kv_cache=shared_kv[0:3], impl=None)
+            )
+            self.pass_caches = [
+                SimpleNamespace(
+                    layer_name=f"l0.d{d}", kv_cache=shared_kv[d * 3 : (d + 1) * 3], impl=None
+                )
+                for d in range(1, 4)
+            ]
+
+        def __call__(self, positions, hidden_states, residual, depth, *, packed=None):
+            _view, meta = packed
+            observed_calls.append(
+                (positions.tolist(), meta.slot_mapping.tolist(), meta.seq_lens.tolist())
+            )
+            return hidden_states + (meta.depths + 1).unsqueeze(-1).float() * 10.0, residual
+
+    model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
+    model.packed_decode = ouro_packed.OuroPackedDecode(model, max_num_reqs=4)
+    model.model = SimpleNamespace(
+        embed_tokens=SimpleNamespace(params_dtype=torch.float32),
+        embed_input_ids=lambda ids: (ids.float() + 1.0).unsqueeze(-1).expand(-1, hidden_size),
+        layers=[_FakeLayer()],
+        norm=lambda h, r: (h, r),
+        # sigmoid(0) = 0.5 -> exits for threshold <= 0.5, continues for threshold > 0.5.
+        early_exit_gate=lambda h: torch.zeros((h.shape[0], 1), dtype=h.dtype),
+    )
+    monkeypatch.setattr(
+        ouro_packed,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            attn_metadata={
+                f"l0.d{d}": SimpleNamespace(query_start_loc=torch.arange(3)) for d in range(4)
+            }
+        ),
+    )
+    monkeypatch.setattr(
+        ouro_packed,
+        "route_kv_pages",
+        lambda view, entries, depths, *args, **kwargs: _FakeMeta(
+            slot_mapping=torch.tensor([10, 20], dtype=torch.int64),
+            seq_lens=torch.tensor([7, 8], dtype=torch.int32),
+            depths=depths,
+        ),
+    )
+
+    states: dict[str, dict[int, object]] = {}
+
+    def run_step(spans, ids, positions, slots):
+        step = LoopExecution(LoopOp.CORE, spans, states, {})
+        step.ordered_spans = spans
+        step.packed_core = True
+        step.async_adaptive_gate = True
+        step.row_slots = np.array(slots, dtype=np.intp)
+        ctx = loop_execution.set(step)
+        try:
+            out = model(torch.tensor(ids), torch.tensor(positions))
+        finally:
+            loop_execution.reset(ctx)
+        return step, out
+
+    # Pass 1 (d=0): r0 (thresh=0.4) exits; r1 (thresh=0.6) continues.
+    s0, _ = run_step(
+        (
+            LoopSpan("r0", 5, 1, 0, exit_threshold=0.4, min_loops=1),
+            LoopSpan("r1", 6, 1, 0, exit_threshold=0.6, min_loops=1),
+        ),
+        [1, 2],
+        [5, 6],
+        [0, 1],
+    )
+    assert s0.exit_depths == {}
+    assert s0.terminal_mask_gpu is not None and s0.terminal_mask_gpu.tolist() == [True, False]
+    assert model.packed_decode._slot_exited[:2].tolist() == [True, False]
+    saved_r0_hidden = model.packed_decode._slot_hidden[0].clone()
+    saved_r0_surv = model.packed_decode._slot_survival[0].clone()
+
+    # Pass 2 (superseded d=3 last_core=True for r0, real d=1 for r1):
+    # r0 must be fully masked (pos=0, slot_mapping=-1, seq_lens=1), keep saved state,
+    # and produce terminal=False even with planned_last=True.
+    s1, _ = run_step(
+        (
+            LoopSpan("r0", 5, 1, 3, last_core=True, sample=True, exit_threshold=0.4, min_loops=1),
+            LoopSpan("r1", 6, 1, 1, exit_threshold=0.6, min_loops=1),
+        ),
+        [1, 2],
+        [5, 6],
+        [0, 1],
+    )
+    assert observed_calls[-1] == ([0, 6], [-1, 20], [1, 8])
+    assert torch.equal(model.packed_decode._slot_hidden[0], saved_r0_hidden)
+    assert torch.equal(model.packed_decode._slot_survival[0], saved_r0_surv)
+    assert s1.terminal_mask_gpu is not None and s1.terminal_mask_gpu.tolist() == [False, True]
+
+    # Pass 3: Next token for r0 at d=0 resets _slot_exited[0] and prunes stale pos=5 state.
+    # Also verify migration from same-depth ouro.py (hidden_states is not None) resets _slot_exited.
+    states["r1"][7] = ouro_packed._OuroState(
+        hidden_states=torch.ones((1, hidden_size)), survival_probability=torch.tensor(0.8)
+    )
+    s2, _ = run_step(
+        (
+            LoopSpan("r0", 6, 1, 0, exit_threshold=0.9, min_loops=1),
+            LoopSpan("r1", 7, 1, 1, exit_threshold=0.9, min_loops=1),
+        ),
+        [3, 4],
+        [6, 7],
+        [0, 1],
+    )
+    assert observed_calls[-1] == ([6, 7], [10, 20], [7, 8])
+    assert 5 not in states["r0"]
+    assert s2.terminal_mask_gpu is not None and s2.terminal_mask_gpu.tolist() == [False, False]
+    assert model.packed_decode._slot_exited[:2].tolist() == [False, False]
+
+
+def test_ouro_async_gate_terminal_mask_and_batch_one_graph_capture(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from tests.plugin._runner_helpers import _make_runner
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+
+    # 1. LoopModelRunner.sample / postprocess_sampled mask non-terminal rows on GPU.
+    runner = _make_runner()
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "sample",
+        lambda self, h, batch, g: (
+            SimpleNamespace(sampled_token_ids=torch.tensor([[11], [22]])),
+            torch.tensor([1, 1], dtype=torch.int32),
+            torch.tensor([0, 0], dtype=torch.int32),
+        ),
+    )
+    seen_post = []
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "postprocess_sampled",
+        lambda self, idx_mapping, *args: seen_post.append(idx_mapping.tolist()),
+    )
+    step = LoopExecution(LoopOp.CORE, (LoopSpan("a", 2, 1, 0), LoopSpan("b", 2, 1, 0)), {}, {})
+    step.terminal_mask_gpu = torch.tensor([True, False])
+    ctx = loop_execution.set(step)
+    try:
+        _, num_sampled, _ = runner.sample(torch.zeros((2, 4)), SimpleNamespace(), None)
+        runner.postprocess_sampled(
+            torch.tensor([3, 7], dtype=torch.int32),
+            torch.tensor([[11], [22]]),
+            num_sampled,
+            torch.tensor([0, 0], dtype=torch.int32),
+        )
+    finally:
+        loop_execution.reset(ctx)
+    assert num_sampled.tolist() == [1, 0]
+    assert seen_post == [[3, -1]]
+
+    # 2. LoopCudaGraphManager._warm_shape invokes full_packed_decode for batch=1 (C=1 async gate).
+    from contextlib import nullcontext
+
+    from vllm_rlt.core.loop_types import LoopLayout
+    from vllm_rlt.worker import cuda_graph
+
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    config = SimpleNamespace(
+        additional_config={},
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            prefill_cudagraph_capture_token_sizes=[8],
+            max_cudagraph_capture_size=8,
+            max_decode_cudagraph_capture_tokens=None,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=8),
+        model_config=SimpleNamespace(max_model_len=64),
+    )
+    graphs = LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    warmed_sizes: list[int] = []
+    capture = SimpleNamespace(
+        full_packed_decode=lambda step, ids, pos: warmed_sizes.append(pos.numel()),
+        persistent_metadata_storage=lambda: set(),
+    )
+    monkeypatch.setattr(
+        cuda_graph,
+        "prepare_inputs_to_capture",
+        lambda *args, **kwargs: SimpleNamespace(attn_metadata=None, slot_mappings=None),
+    )
+    monkeypatch.setattr(cuda_graph, "set_forward_context", lambda *args, **kwargs: nullcontext())
+    fake_runner = SimpleNamespace(
+        get_model=lambda: lambda input_ids, positions: None,
+        model_state=None,
+        input_buffers=SimpleNamespace(
+            input_ids=torch.zeros(4, dtype=torch.int32),
+            positions=torch.zeros(4, dtype=torch.int64),
+            is_padding=torch.zeros(4, dtype=torch.bool),
+        ),
+        block_tables=None,
+        attn_groups=None,
+        kv_cache_config=None,
+        pcp_manager=None,
+        dcp_size=1,
+        ubatch_runner=None,
+        vllm_config=config,
+    )
+    layout = LoopLayout(
+        num_loops=4, has_prelude=False, has_coda=False, variable_depth=True, early_exit=True
+    )
+    assert graphs._warm_shape(fake_runner, capture, layout, 1, 1, False, (4,)) is True
+    assert warmed_sizes == [1]

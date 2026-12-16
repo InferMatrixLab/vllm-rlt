@@ -418,7 +418,7 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
 
     def execute(step, ids, positions, meta, thresholds, *args):
         assert thresholds.data_ptr() == packed._ring.no_exit_thresholds.data_ptr()
-        return torch.empty(2, 4), None  # No device mask can be read back.
+        return torch.empty(2, 4), None, None  # No device mask can be read back.
 
     monkeypatch.setattr(packed, "_execute", execute)
     packed.run(step, torch.tensor([1, 2]), torch.tensor([8, 5]))
@@ -475,10 +475,22 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
             }
         ),
     )
+    from dataclasses import dataclass
+
+    @dataclass
+    class _FakeRoutedMeta:
+        depths: torch.Tensor
+        slot_mapping: torch.Tensor
+        seq_lens: torch.Tensor
+
     monkeypatch.setattr(
         ouro_packed,
         "route_kv_pages",
-        lambda view, entries, depths, *args, **kwargs: SimpleNamespace(depths=depths),
+        lambda view, entries, depths, *args, **kwargs: _FakeRoutedMeta(
+            depths=depths,
+            slot_mapping=torch.zeros_like(depths),
+            seq_lens=torch.ones_like(depths),
+        ),
     )
 
     assert model.can_pack_decode([[SimpleNamespace(layer_names=[f"l0.d{d}" for d in range(4)])]])

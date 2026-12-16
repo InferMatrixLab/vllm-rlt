@@ -609,11 +609,16 @@ class LoopBatchBuilder:
                     required_work=required_work,
                 )
                 full = full_only and self.is_batch_full(work)
-            if work and not cross:
-                trimmed = self._trim_piecewise_bucket_spill(work, required_work)
-                if trimmed is not work:
-                    work = trimmed
+            if work:
+                isolated = self._isolate_optimistic_adaptive_decode(work, required_work)
+                if isolated is not work:
+                    work = isolated
                     full = full_only and self.is_batch_full(work)
+                if not cross:
+                    trimmed = self._trim_piecewise_bucket_spill(work, required_work)
+                    if trimmed is not work:
+                        work = trimmed
+                        full = full_only and self.is_batch_full(work)
             if work and (not full_only or full):
                 yield work
 
@@ -627,6 +632,27 @@ class LoopBatchBuilder:
     # Empirical small-batch guard: avoid trimming tiny mixed batches that stay at or below 128
     # padded tokens, where piggybacked decodes rarely outweigh an extra decode dispatch.
     _MIN_SPILL_TRIM_BUCKET = 128
+
+    @staticmethod
+    def _is_optimistic_adaptive_decode(item: ReadyWork) -> bool:
+        return (
+            not item.prefill
+            and item.progress is not None
+            and item.progress.adaptive
+            and item.progress.completed_depth < item.depth - 1
+        )
+
+    def _isolate_optimistic_adaptive_decode(
+        self, work: list[ReadyWork], required_work: ReadyWork | None
+    ) -> list[ReadyWork]:
+        """Keep unconfirmed optimistic adaptive decodes out of mixed prefill batches."""
+        if not any(item.prefill for item in work) or not any(
+            self._is_optimistic_adaptive_decode(item) for item in work
+        ):
+            return work
+        if required_work is not None and self._is_optimistic_adaptive_decode(required_work):
+            return [item for item in work if not item.prefill]
+        return [item for item in work if not self._is_optimistic_adaptive_decode(item)]
 
     def _trim_piecewise_bucket_spill(
         self, work: list[ReadyWork], required_work: ReadyWork | None

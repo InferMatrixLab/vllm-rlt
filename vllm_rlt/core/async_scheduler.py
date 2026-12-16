@@ -30,7 +30,15 @@ class LoopAsyncScheduler(LoopScheduler):
             if can_lookahead_prefill:
                 return work
             _, adaptive = self._decode_limits(request)
-            if not adaptive and self._can_lookahead_decode(request, work):
+            if self._can_lookahead_decode(request, work) and (
+                not adaptive
+                or (
+                    self._packed_cross_depth_decode
+                    and not self.trace_steps
+                    and state.num_in_flight_spans == 1
+                    and work.completed_depth == work.depth_limit - 2
+                )
+            ):
                 return work
             return None
         if (
@@ -55,7 +63,13 @@ class LoopAsyncScheduler(LoopScheduler):
         )
 
     def _update_span_after_schedule(
-        self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
+        self,
+        state: _RequestState,
+        work: _SpanProgress,
+        op: LoopOp,
+        span: LoopSpan,
+        *,
+        allow_optimistic_adaptive: bool = False,
     ) -> bool:
         if span.sample:
             state.request.num_output_placeholders += 1
@@ -66,9 +80,18 @@ class LoopAsyncScheduler(LoopScheduler):
                 return super()._update_span_after_schedule(state, work, op, span)
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
+        can_optimistic_adaptive = (
+            allow_optimistic_adaptive
+            and self._packed_cross_depth_decode
+            and not self.trace_steps
+            and span.check_exit
+            and not span.prefill
+            and span.token_count == 1
+            and not span.last_core
+        )
         if op is LoopOp.PRELUDE or (
             op is LoopOp.CORE
-            and not span.check_exit
+            and (not span.check_exit or can_optimistic_adaptive)
             and not span.last_core
             and not span.propose_draft
         ):
@@ -91,13 +114,18 @@ class LoopAsyncScheduler(LoopScheduler):
         decode_depths: set[int] = set()
         for subs in self._submissions_by_output_id.values():
             for sub in subs:
-                if sub.span.check_exit:
+                if (
+                    sub.span.check_exit
+                    and not sub.span.last_core
+                    and not sub.advanced_after_schedule
+                    and not sub.superseded
+                ):
                     has_adaptive = True
                     if self._priority_policy:
                         prio = sub.state.request.priority
                         if min_prio is None or prio < min_prio:
                             min_prio = prio
-                if not sub.span.prefill:
+                if not sub.span.prefill and not sub.superseded:
                     decode_depths.add(sub.span.depth)
         if not has_adaptive:
             return False, None, False
