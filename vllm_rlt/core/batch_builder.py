@@ -120,6 +120,52 @@ class LoopBatchBuilder:
             )
         )
         should_defer = window_clipped and is_hetero and bool(summary.eligible_decode_depths)
+        if (
+            not should_defer
+            and is_hetero
+            and (
+                packed_decode
+                or (
+                    len(summary.eligible_decode_depths) == 1
+                    and len(summary.eligible_decode_limits) > 1
+                    and not summary.eligible_decode_adaptive
+                )
+            )
+            and summary.waiting_prefill_items
+            and not summary.has_running_prefill
+            and aged_waiter is None
+            and summary.waiting_prefill_tokens < full_target
+        ):
+            oldest_ready = min(item.ready_since_dispatch for item in summary.waiting_prefill_items)
+            remaining_age = max(
+                1,
+                oldest_ready + self.config.scheduler_aging_steps - self.scheduler._num_dispatches,
+            )
+            horizon = min(remaining_age, 2 * self.scheduler.layout.num_loops)
+            avg_waiter_tokens = max(
+                1, summary.waiting_prefill_tokens // len(summary.waiting_prefill_items)
+            )
+            max_waiter_prio = (
+                summary.waiting_prefill_items[0].state.request.priority
+                if self.scheduler._priority_policy
+                else None
+            )
+            inc_slots, next_waiter_tokens = self.scheduler.predict_incoming_waiter_work(
+                avg_waiter_tokens, horizon, max_priority=max_waiter_prio
+            )
+            if (
+                inc_slots > 0
+                and estimate_dispatches_saved(
+                    summary.waiting_prefill_tokens,
+                    len(summary.waiting_prefill_items),
+                    next_waiter_tokens,
+                    1,
+                    self.max_num_tokens,
+                    self.max_num_spans,
+                )
+                > 0
+            ):
+                should_defer = True
 
         if not packed_decode:
             if highest_prefill_priority is None:
@@ -134,11 +180,7 @@ class LoopBatchBuilder:
         prefer_prefill = (
             summary.has_running_prefill
             or aged_waiter is not None
-            or (
-                summary.waiting_prefill_tokens > 0
-                and not should_defer
-                and summary.waiting_prefill_tokens >= full_target
-            )
+            or (summary.waiting_prefill_tokens > 0 and not should_defer)
         )
         return PackedDecodePlan(
             enabled=True,

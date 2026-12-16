@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, request, seed
+from tests.plugin._scheduler_helpers import CORE, aborted, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -151,13 +151,20 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     s2.add_request(b_req)
     s2.add_request(c_req)
     checked_ids: list[str] = []
-    orig_is_held = s2._is_held_adaptive
+    orig_hold_filter = s2._ready_work_hold_filter
 
-    def _trace_is_held(state, work, prefill, in_flight_prio):
-        checked_ids.append(state.request.request_id)
-        return orig_is_held(state, work, prefill, in_flight_prio)
+    def _trace_hold_filter(prefill_capacity=0):
+        fn = orig_hold_filter(prefill_capacity)
+        if fn is None:
+            return None
 
-    s2._is_held_adaptive = _trace_is_held
+        def _wrapped(state, work, prefill, next_waiter):
+            checked_ids.append(state.request.request_id)
+            return fn(state, work, prefill, next_waiter)
+
+        return _wrapped
+
+    s2._ready_work_hold_filter = _trace_hold_filter
     # Read-only probe finds C without mutating ready_since_dispatch and checks C once.
     assert s2.should_schedule() is True
     assert checked_ids.count("c_fixed") == 1
@@ -210,12 +217,133 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
         priority=2,
     )
     assert {r.request_id for r in sp.schedule().spans} == {"p5", "p2"}
-    assert sp._in_flight_adaptive_priority() == (True, 2)
+    assert sp._in_flight_adaptive_context() == (True, 2, False)
     sp.add_request(request("p3_wait", prompt=[1, 2], max_tokens=4, threshold=0.5, priority=3))
     assert sp.should_schedule() is False
     sp.add_request(request("p1_high", prompt=[1, 2], max_tokens=4, threshold=0.5, priority=1))
     assert sp.should_schedule() is True
     assert [r.request_id for r in sp.schedule().spans] == ["p1_high"]
+
+
+def test_ouro_async_scheduler_overlaps_non_mergeable_prefill_on_mixed_depth_decode(
+    batch_scheduler_factory,
+):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    # 1. Same-depth in-flight adaptive decode preserves lockstep: peer adaptive prefill stays held.
+    s_same = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s_same._coalesce_adaptive_batches = True
+    s_same._packed_cross_depth_decode = True
+    seed(s_same, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.8)
+    seed(s_same, "a1", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.8)
+    out_same = s_same.schedule()
+    assert {sp.request_id for sp in out_same.spans} == {"a0", "a1"}
+    s_same.add_request(request("w_lock", prompt=[1, 2, 3, 4], max_tokens=20, threshold=0.8))
+    assert s_same.should_schedule() is False
+
+    # 2. Mixed-depth in-flight adaptive decode releases non-mergeable prefill work (both running
+    #    prefill continuation and lone waiting prefill) into async slot 2, while still holding
+    #    peer adaptive decode work.
+    s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s._coalesce_adaptive_batches = True
+    s._packed_cross_depth_decode = True
+    seed(s, "d0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
+    out_mix = s.schedule()
+    assert {sp.request_id: sp.depth for sp in out_mix.spans} == {"d0": 0, "d1": 1}
+
+    # Peer adaptive decode stays held to avoid splitting decode into half-batches.
+    seed(s, "d_peer", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
+    assert s.should_schedule() is False
+
+    # Running adaptive prefill continuation overlaps immediately into async slot 2.
+    seed(
+        s,
+        "p_run",
+        CORE,
+        4,
+        depth=1,
+        decode=False,
+        prompt=[1, 2, 3, 4],
+        max_tokens=20,
+        threshold=0.5,
+    )
+    assert s.should_schedule() is True
+    out_run_pref = s.schedule()
+    assert [sp.request_id for sp in out_run_pref.spans] == ["p_run"]
+    s.update_from_output(
+        out_run_pref, LoopModelRunnerOutput(req_ids=["p_run"], sampled_token_ids=[[]])
+    )
+    s.finish_requests(["p_run"], aborted())
+
+    # Lone waiting adaptive prefill (no slot finishing within horizon) overlaps immediately.
+    s.add_request(request("w_lone", prompt=[1, 2, 3, 4], max_tokens=20, threshold=0.5))
+    assert s.should_schedule() is True
+    out_pref = s.schedule()
+    assert [sp.request_id for sp in out_pref.spans] == ["w_lone"]
+    assert all(sp.prefill for sp in out_pref.spans)
+
+    # Cancel in-flight requests and drain outputs cleanly with zero KV leak.
+    total_blocks = s._kv_cache_manager.block_pool.num_gpu_blocks - 1
+    s.finish_requests(["d0", "d1", "d_peer", "w_lone"], aborted())
+    s.update_from_output(
+        out_mix, LoopModelRunnerOutput(req_ids=["d0", "d1"], sampled_token_ids=[[], []])
+    )
+    s.update_from_output(
+        out_pref, LoopModelRunnerOutput(req_ids=["w_lone"], sampled_token_ids=[[]])
+    )
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
+
+    # 3. Mergeable waiting prefill stays held during mixed-depth decode when another slot is about
+    #    to finish within num_loops, unless it reaches aging or full chunk size.
+    s_merge = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s_merge._coalesce_adaptive_batches = True
+    s_merge._packed_cross_depth_decode = True
+    seed(s_merge, "d0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=2, threshold=0.5)
+    seed(s_merge, "d1", CORE, 1, depth=1, decode=True, prompt=[1, 2], max_tokens=20, threshold=0.5)
+    s_merge.schedule()
+    s_merge.add_request(request("w_small", prompt=[1, 2, 3], max_tokens=20, threshold=0.5))
+    # d0 has remaining_tokens=1, limit=4 -> 4 <= num_loops=4 -> mergeable -> stays held.
+    assert s_merge.should_schedule() is False
+    # Aging overrides hold so no waiter can starve.
+    s_merge._request_states["w_small"].ready_since_dispatch = (
+        s_merge._num_dispatches - s_merge.options.scheduler_aging_steps
+    )
+    assert s_merge.should_schedule() is True
+
+
+@pytest.mark.parametrize(("policy", "released"), [("fcfs", "w31"), ("priority", "w0")])
+def test_mixed_depth_hold_scans_backlog_once(
+    batch_scheduler_factory, monkeypatch, policy, released
+):
+    from unittest.mock import Mock
+
+    s = batch_scheduler_factory(ouro=True, slots=3, tokens=16, async_scheduling=True, policy=policy)
+    s._coalesce_adaptive_batches = True
+    s._packed_cross_depth_decode = True
+    seed(s, "soon", CORE, depth=0, decode=True, max_tokens=2, threshold=0.5)
+    seed(s, "long", CORE, depth=1, decode=True, max_tokens=20, threshold=0.5)
+    s.schedule()
+    # One open slot, one finishing decode. The first overflow prompt is four tokens.
+    # FCFS can merge every small prompt. Under priority only w0 outranks the backlog.
+    for i in range(32):
+        req = request(
+            f"w{i}", prompt=[1] * (14 if i == 31 else 4), threshold=0.5, priority=int(i > 0)
+        )
+        req.arrival_time = float(i)
+        s.add_request(req)
+
+    states = Mock(wraps=s._request_states)
+    sort_key = Mock(wraps=s._waiter_sort_key)
+    limits = Mock(wraps=s._decode_limits)
+    monkeypatch.setattr(s, "_request_states", states)
+    monkeypatch.setattr(s, "_waiter_sort_key", sort_key)
+    monkeypatch.setattr(s, "_decode_limits", limits)
+    ready = s._collect_ready_work(False, 16)
+    assert [item.request_id for item in ready] == [released]
+    assert sort_key.call_count == 32
+    assert states.values.call_count <= 2  # Readiness plus at most one horizon scan.
+    assert sum(call.args[0].request_id == released for call in limits.call_args_list) == 1
 
 
 def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
