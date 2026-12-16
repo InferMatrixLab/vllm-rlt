@@ -116,6 +116,7 @@ def _backfill_kv_pages(
     content: tl.constexpr,
     col_tile: tl.constexpr,
     elem_bytes: tl.constexpr,
+    scalar_depth: tl.constexpr,
 ):
     row = tl.program_id(0)
     if tl.load(Exited + row) == 0:
@@ -123,7 +124,7 @@ def _backfill_kv_pages(
     slot = tl.load(BaseSlots + row).to(tl.int64)
     if slot < 0:
         return
-    depth = tl.load(Depths + row)
+    depth = Depths if scalar_depth else tl.load(Depths + row)
     layer_idx = tl.program_id(1)
     head = tl.program_id(2).to(tl.int64)
 
@@ -160,10 +161,11 @@ def backfill_kv_pages(layer_ptrs, view, base_slots, depths, exited):
     """Copy already-written early-exiting KV entries into all skipped higher-depth caches."""
     cache = view.cache
     content = cache.shape[3]
-    _backfill_kv_pages[(depths.numel(), layer_ptrs.numel(), cache.shape[1])](
+    scalar_depth = not isinstance(depths, torch.Tensor)
+    _backfill_kv_pages[(exited.numel(), layer_ptrs.numel(), cache.shape[1])](
         layer_ptrs,
         base_slots,
-        depths,
+        int(depths) if scalar_depth else depths,
         exited,
         view.first_pages,
         cache.shape[2],
@@ -173,4 +175,5 @@ def backfill_kv_pages(layer_ptrs, view, base_slots, depths, exited):
         content,
         triton.next_power_of_2(content),
         cache.element_size(),
+        scalar_depth,
     )

@@ -227,8 +227,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         exited = async_tensor_h2d(
             rows + [False] * (total_tokens - len(rows)), dtype=torch.bool, device=device
         )
-        depths = torch.full((total_tokens,), depth, dtype=torch.long, device=device)
-        backfill_kv_pages(layer_ptrs, layers[0][0], base_slots, depths, exited)
+        backfill_kv_pages(layer_ptrs, layers[0][0], base_slots, depth, exited)
         return True
 
     @staticmethod
@@ -269,10 +268,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             needs_kv_for_backfill=adaptive_kv,
         )
         if all(span.last_core for span in spans) and not adaptive_kv:
-            if needs_exit_check:
-                for span in spans:
-                    if span.check_exit:
-                        step.exit_depths[span.request_id] = depth
             return hidden_states
 
         counts = [span.token_count for span in spans]

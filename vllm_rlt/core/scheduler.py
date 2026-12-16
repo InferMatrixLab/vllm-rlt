@@ -716,7 +716,11 @@ class LoopScheduler(SchedulerInterface):
                         if update_ready_since:
                             state.ready_since_dispatch = None
                         continue
-                    if is_held is not None and is_held(state, None, entry.prefill):
+                    if (
+                        is_held is not None
+                        and state.request.status == RequestStatus.RUNNING
+                        and is_held(state, None, entry.prefill)
+                    ):
                         continue
                     if update_ready_since:
                         state.ready_since_dispatch = entry.ready_since_dispatch
