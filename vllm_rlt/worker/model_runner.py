@@ -49,6 +49,7 @@ from vllm_rlt.worker.speculative import (
     mask_draft_samples,
     profile_block_verification,
     store_block_drafts,
+    store_mixed_block_drafts,
     verify_speculative_block,
 )
 
@@ -132,6 +133,8 @@ def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> 
 class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
 
+    _piggyback_draft_coda: bool = False
+
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
@@ -162,6 +165,7 @@ class LoopModelRunner(GPUModelRunner):
         )
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
+        self._piggyback_draft_coda = options.piggyback_draft_coda
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
         self._block_draft_slots = 0
         self._block_draft_logits: DraftLogitsCache | None = None
@@ -213,7 +217,7 @@ class LoopModelRunner(GPUModelRunner):
             and vllm_config.kv_transfer_config is None
             and vllm_config.speculative_config is None
             and vllm_config.lora_config is None
-            and (not options.self_speculation or options.speculative_tokens > 1)
+            and (not options.self_speculation or options.block_speculation)
         )
 
     def _make_device_event(self) -> Any:
@@ -372,8 +376,14 @@ class LoopModelRunner(GPUModelRunner):
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         return self._loop_input_builder.prepare_attn(self, input_batch)
 
-    def _supports_input_layout(self, spans: tuple[LoopSpan, ...]) -> bool:
-        return self._loop_input_builder.supports_layout(self, spans)
+    def _supports_input_layout(
+        self, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
+    ) -> bool:
+        return self._loop_input_builder.supports_layout(self, spans, allow_drafts=allow_drafts)
+
+    def _can_pack_core(self) -> bool:
+        can_pack = getattr(getattr(self, "model_state", None), "can_pack_core", None)
+        return can_pack is not None and can_pack()
 
     def _record_uva_completion(self) -> None:
         if not self._uva_current_event_recorded:
@@ -472,18 +482,47 @@ class LoopModelRunner(GPUModelRunner):
             and self.fast_prefill is None
             and not scheduler_output.scheduled_spec_decode_tokens
             and not any(span.block_start is not None for span in scheduler_output.spans)
-            and self._supports_input_layout(scheduler_output.spans)
+            and (
+                self._supports_input_layout(scheduler_output.spans)
+                or (
+                    self._piggyback_draft_coda
+                    and self._can_pack_core()
+                    and self._supports_input_layout(scheduler_output.spans, allow_drafts=True)
+                )
+            )
         )
-        ordinary_decode = (
+        decode_pipeline_eligible = (
             self._prefill_pipeline
             and partition_core
             and not contains_prefill
             and not scheduler_output.scheduled_spec_decode_tokens
+        )
+        ordinary_decode = (
+            decode_pipeline_eligible
             and all(
                 span.token_count == 1 and not span.check_exit and span.block_start is None
                 for span in scheduler_output.spans
             )
             and self._supports_input_layout(scheduler_output.spans)
+        )
+        first_span = scheduler_output.spans[0]
+        piggyback_merge_core = (
+            self._piggyback_draft_coda
+            and decode_pipeline_eligible
+            and op is LoopOp.CORE
+            and not mixed_depth
+            and all(not span.check_exit for span in scheduler_output.spans)
+            and (
+                (
+                    first_span.depth == 0
+                    and all(span.token_count == 1 for span in scheduler_output.spans)
+                )
+                or all(
+                    span.verifies_block and span.token_count == first_span.token_count
+                    for span in scheduler_output.spans
+                )
+            )
+            and self._supports_input_layout(scheduler_output.spans, allow_drafts=True)
         )
         if op is not LoopOp.CORE:
             merge_core = False
@@ -494,7 +533,7 @@ class LoopModelRunner(GPUModelRunner):
                 scheduler_output.spans
             )
         else:
-            merge_core = ordinary_decode and not mixed_depth
+            merge_core = (ordinary_decode and not mixed_depth) or piggyback_merge_core
         if merge_core and mixed_prefill:
             # The same request can appear at several depths with different
             # chunks. Each depth still needs one unique MRv2 row per request.
@@ -506,13 +545,27 @@ class LoopModelRunner(GPUModelRunner):
                 for span in scheduler_output.spans
                 if span.depth == 0
                 and not span.last_core
-                and span.block_start is not None
+                and (span.block_start is not None or self._piggyback_draft_coda)
                 and span.token_count == 1
             }
             if op is LoopOp.CORE and not contains_prefill and not core_samples
             else set()
         )
         merge_block_l1 = len({span.propose_draft for span in block_l1}) == 2
+        mixed_block_coda = (
+            op is LoopOp.CODA
+            and any(
+                span.draft_coda and span.block_start is not None for span in scheduler_output.spans
+            )
+            and any(
+                not span.draft_coda and not span.verifies_block for span in scheduler_output.spans
+            )
+        )
+        merge_core_same_depth = (
+            merge_core
+            and not mixed_depth
+            and any(span.last_core != first_span.last_core for span in scheduler_output.spans[1:])
+        )
         groups = self._build_execution_groups(
             scheduler_output.spans,
             op,
@@ -521,6 +574,8 @@ class LoopModelRunner(GPUModelRunner):
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
             merge_core=merge_core,
+            merge_core_same_depth=merge_core_same_depth,
+            mixed_block_coda=mixed_block_coda,
         )
         # Worker request/block deltas apply once even when several groups execute.
         exits: dict[str, int] = {}
@@ -593,7 +648,7 @@ class LoopModelRunner(GPUModelRunner):
                     loop_execution.reset(context)
                 if (
                     len(groups) == 1
-                    and (core_samples or key == "block_verify")
+                    and (core_samples or key == "block_verify" or mixed_block_coda)
                     and (
                         not step.exit_depths
                         or all(
@@ -658,6 +713,8 @@ class LoopModelRunner(GPUModelRunner):
         block_l1: set[LoopSpan],
         merge_block_l1: bool,
         merge_core: bool,
+        merge_core_same_depth: bool = False,
+        mixed_block_coda: bool = False,
     ) -> Mapping[ExecutionGroupKey, Sequence[LoopSpan]]:
         if single_group:
             return {0: spans}
@@ -675,11 +732,18 @@ class LoopModelRunner(GPUModelRunner):
                 key = "block_verify"
             elif core_samples:
                 key = span.depth, separate_prefill and span.prefill, False
+            elif merge_core_same_depth:
+                key = span.depth, False, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
                 key = span.depth, span.last_core and not merge_core, span.propose_draft
-            elif op is LoopOp.CODA and span.draft_coda and span.block_start is not None:
+            elif (
+                op is LoopOp.CODA
+                and span.draft_coda
+                and span.block_start is not None
+                and not mixed_block_coda
+            ):
                 key = "block_draft"
             elif op is LoopOp.CODA and span.verifies_block:
                 key = "block_verify"
@@ -807,6 +871,7 @@ class LoopModelRunner(GPUModelRunner):
                 step.uncommitted_row_ids = rows
                 num_sampled = num_sampled.clone()
                 num_sampled.index_fill_(0, rows, 0)
+        store_mixed_block_drafts(self, step, input_batch, output.sampled_token_ids)
         return output, mask_draft_samples(step, num_sampled), num_rejected
 
     def postprocess_sampled(

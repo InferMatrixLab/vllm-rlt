@@ -7,6 +7,7 @@ from vllm_rlt.config import LoopRuntimeConfig
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
     "self-speculation": "Enable self-speculation (Ouro requires Block mode).",
+    "piggyback-draft-coda": "Piggyback Inkling draft CODA onto ready target CODA batches.",
 }
 
 

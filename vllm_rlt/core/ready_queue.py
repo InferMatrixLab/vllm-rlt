@@ -39,10 +39,15 @@ class ReadyWork:
 CodaKey = tuple[int | None, int | None, bool]
 
 
-def block_batch_key(item: ReadyWork) -> tuple[int, bool] | None:
+def block_batch_key(item: ReadyWork, *, merge_core: bool = False) -> tuple[int, bool] | None:
     work = item.progress
     if work is None or work.speculative_block is None:
         return None
+    if merge_core and item.op is LoopOp.CORE:
+        # Merge depth-0 draft rows with ordinary decode, and terminal/continuing verify CORE.
+        if item.depth == 0 and item.token_count == 1:
+            return None
+        return item.token_count, False
     # Draft and verification Coda use different samplers. Verification
     # graphs require uniform query widths and CORE terminal variants.
     if item.op is LoopOp.CODA:
@@ -240,8 +245,14 @@ class ReadyQueueView:
                 if packed_summary is not None:
                     packed_summary.add(item, scheduler, prio_policy=prio_policy)
                 if build_coda_exits and work is not None:
-                    draft = self_speculation and scheduler._proposes_draft(item.state.request, work)
-                    if draft or (item.depth + 1 == work.depth_limit and not work.adaptive):
+                    draft = self_speculation and scheduler._proposes_standalone_draft(
+                        item.state.request, work
+                    )
+                    if draft or (
+                        item.depth + 1 == work.depth_limit
+                        and not work.adaptive
+                        and not work.draft_eligible
+                    ):
                         key = coda_key(item, draft, unified=scheduler._unified_coda)
                         self.exits_by_coda.setdefault(key, []).append(item)
             elif item.op is LoopOp.CODA:

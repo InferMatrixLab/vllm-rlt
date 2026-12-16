@@ -34,7 +34,14 @@ class LoopAsyncScheduler(LoopScheduler):
             return None
         depth_limit, adaptive = self._decode_limits(request)
         if adaptive or (
-            self.self_speculation and (self.speculative_tokens == 1 or depth_limit > 1)
+            self.self_speculation
+            and (
+                work.speculative_block is not None
+                or (
+                    not self.piggyback_draft_coda
+                    and (self.speculative_tokens == 1 or depth_limit > 1)
+                )
+            )
         ):
             return None
         return work
@@ -50,6 +57,7 @@ class LoopAsyncScheduler(LoopScheduler):
     def _update_span_after_schedule(
         self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
     ) -> bool:
+        work.draft_eligible = False
         if span.sample:
             state.request.num_output_placeholders += 1
         if self.decode_pipeline:
@@ -63,7 +71,7 @@ class LoopAsyncScheduler(LoopScheduler):
             op is LoopOp.CORE
             and not span.check_exit
             and not span.last_core
-            and not span.propose_draft
+            and (not span.propose_draft or self.piggyback_draft_coda)
         ):
             self._advance_span_progress(state, work, op, span, exited=False)
             return True

@@ -31,6 +31,29 @@ def _has_stochastic_rows(runner: LoopModelRunner, batch: InputBatch) -> bool:
 
 
 @torch.inference_mode()
+def store_mixed_block_drafts(
+    runner: LoopModelRunner,
+    step: LoopExecution | None,
+    input_batch: InputBatch,
+    sampled_token_ids: torch.Tensor,
+) -> None:
+    if step is None or step.op is not LoopOp.CODA:
+        return
+    rows = [
+        row
+        for row, span in enumerate(step.ordered_spans)
+        if span.draft_coda and span.block_start is not None
+    ]
+    if not rows:
+        return
+    row_ids = async_tensor_h2d(rows, dtype=torch.long, device=sampled_token_ids.device)
+    step.uncommitted_row_ids = row_ids
+    slots = input_batch.idx_mapping.index_select(0, row_ids).long()
+    tokens = sampled_token_ids.index_select(0, row_ids)[:, 0]
+    runner._block_draft_token_ids[slots, 0] = tokens.to(runner._block_draft_token_ids.dtype)
+
+
+@torch.inference_mode()
 def store_block_drafts(runner: LoopModelRunner, spans: tuple[LoopSpan, ...]) -> None:
     execution, runner.execute_model_state = runner.execute_model_state, None
     assert execution is not None and execution.hidden_states is not None
@@ -249,9 +272,11 @@ def mask_draft_samples(step: LoopExecution | None, num_sampled: torch.Tensor) ->
         and step.op is LoopOp.CODA
         and any(span.draft_coda for span in step.ordered_spans)
     ):
-        rows = [i for i, span in enumerate(step.ordered_spans) if span.draft_coda]
-        row_ids = torch.as_tensor(rows, device=num_sampled.device)
-        step.uncommitted_row_ids = row_ids
+        row_ids = step.uncommitted_row_ids
+        if row_ids is None:
+            rows = [i for i, span in enumerate(step.ordered_spans) if span.draft_coda]
+            row_ids = async_tensor_h2d(rows, dtype=torch.long, device=num_sampled.device)
+            step.uncommitted_row_ids = row_ids
         num_sampled = num_sampled.clone()
         num_sampled.index_fill_(0, row_ids, 0)
     return num_sampled
