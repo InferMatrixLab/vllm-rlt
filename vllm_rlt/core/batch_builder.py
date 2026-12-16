@@ -40,6 +40,7 @@ class BatchCandidate:
     merge_target: list[ReadyWork] = field(default_factory=list)
     required_work: ReadyWork | None = None
     coda_step_limit: int = 1
+    require_prefill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +49,7 @@ class PackedDecodePlan:
 
     enabled: bool = False
     prefer_prefill: bool = False
+    guard_waiter_window: bool = False
     aged_waiter: ReadyWork | None = None
     max_decode_priority: tuple[int, int] | None = None
     min_priority: tuple[int, int] | None = None
@@ -87,25 +89,41 @@ class LoopBatchBuilder:
         highest_core_priority = (
             core[0].priority_key if self.scheduler._priority_policy and core else None
         )
-        if len(summary.eligible_decode_depths) < 2 or not (
-            summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
-        ):
+        has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
+        is_hetero = summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
+        packed_decode = len(summary.eligible_decode_depths) >= 2 and is_hetero
+        aged_waiter = self.queues.aged_waiting_prefill if is_hetero else None
+        full_target = (
+            self.max_num_tokens
+            if has_inflight_prefill
+            else min(self.max_num_tokens, self.prefill_capacity)
+        )
+
+        if not packed_decode:
             if highest_prefill_priority is None:
-                return PackedDecodePlan()
+                return PackedDecodePlan(
+                    guard_waiter_window=(
+                        self.scheduler._core_fcfs
+                        and has_inflight_prefill
+                        and is_hetero
+                        and not summary.has_running_prefill
+                        and summary.waiting_prefill_tokens > 0
+                    ),
+                    aged_waiter=aged_waiter,
+                )
             has_mixed_decodes = len(summary.all_decode_depths) >= 2 and (
                 summary.all_decode_adaptive or len(summary.all_decode_limits) > 1
             )
             return PackedDecodePlan(
-                min_priority=highest_core_priority if has_mixed_decodes else None
+                aged_waiter=aged_waiter,
+                min_priority=highest_core_priority if has_mixed_decodes else None,
             )
-        aged_waiter = self.queues.aged_waiting_prefill
         prefer_prefill = (
             summary.has_running_prefill
             or aged_waiter is not None
             or (
                 summary.waiting_prefill_tokens > 0
-                and summary.waiting_prefill_tokens
-                >= min(self.max_num_tokens, self.prefill_capacity)
+                and min(summary.waiting_prefill_tokens, self.prefill_capacity) >= full_target
             )
         )
         return PackedDecodePlan(
@@ -153,7 +171,9 @@ class LoopBatchBuilder:
             return work
         return self.pack(queue.ordered_work, reserve=True)
 
-    def _pack_in_order(self, candidates: Iterable[ReadyWork]) -> tuple[list[ReadyWork], bool]:
+    def _pack_in_order(
+        self, candidates: Iterable[ReadyWork], *, guard_waiter_window: bool = False
+    ) -> tuple[list[ReadyWork], bool]:
         chosen: list[ReadyWork] = []
         prefill_capacity = self.prefill_capacity
         budget = self.max_num_tokens
@@ -164,6 +184,14 @@ class LoopBatchBuilder:
             key = item.state.request.request_id, item.depth
             if key in keys:
                 continue
+            if (
+                guard_waiter_window
+                and item.progress is None
+                and item.prefill
+                and item.state.request.status != RequestStatus.RUNNING
+                and prefill_capacity < self.scheduler._waiter_chunk(item.state.request)
+            ):
+                break
             num_tokens = item.token_count
             if item.progress is None:
                 num_tokens = (
@@ -480,6 +508,9 @@ class LoopBatchBuilder:
                 ),
             )
         needs_filter = packed and self.packed_decode.eligible_decode_count < len(q.ready_core_work)
+        guard_waiters = (
+            self.packed_decode.guard_waiter_window and required_work is None and not cross
+        )
         for group in groups:
             if require_prefill and not q.core_by_depth[group[0].depth].prefill:
                 continue
@@ -516,7 +547,7 @@ class LoopBatchBuilder:
                 work = ordered[:limit]
                 full = len(work) == limit
             elif required_work is None and ordered is group:
-                work, full = self._pack_in_order(ordered)
+                work, full = self._pack_in_order(ordered, guard_waiter_window=guard_waiters)
             else:
                 work = self.pack(
                     ordered,
@@ -664,6 +695,8 @@ class LoopBatchBuilder:
         self, op: ScheduleOp, candidate: BatchCandidate, work: list[ReadyWork]
     ) -> bool:
         if not work:
+            return False
+        if candidate.require_prefill and not any(i.prefill for i in work):
             return False
         if op is ScheduleOp.AGING_SUBMIT:
             required_work = candidate.required_work
@@ -836,7 +869,15 @@ class LoopBatchBuilder:
                         )
                         for item in work
                     ):
-                        yield BatchCandidate(work, required_work=packed.aged_waiter)
+                        has_running_prefill = any(
+                            item.prefill and item.state.request.status == RequestStatus.RUNNING
+                            for item in work
+                        )
+                        yield BatchCandidate(
+                            work,
+                            required_work=packed.aged_waiter,
+                            require_prefill=not has_running_prefill,
+                        )
                         break
             if self.best_core_pack:
                 yield BatchCandidate(self.best_core_pack)

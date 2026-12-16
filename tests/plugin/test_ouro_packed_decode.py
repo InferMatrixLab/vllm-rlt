@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, complete, request, seed
+from tests.plugin._scheduler_helpers import CORE, aborted, complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -613,3 +613,133 @@ def test_packed_decode_non_contiguous_sampling():
     assert sampled.idx_mapping.tolist() == [20, 40]
     assert sampled.expanded_idx_mapping is sampled.idx_mapping
     assert sampled.input_ids[sampled.logits_indices].tolist() == [101, 103]
+
+
+def test_ouro_prefill_window_guard_and_aging_precedence(batch_scheduler_factory):
+    # Narrow in-flight prefill window (24 < chunk 32): ordinary waiters defer cleanly, while
+    # AGING_SUBMIT takes precedence once a waiter reaches scheduler_aging_steps.
+    def _window_24(decodes, waiters, *, policy="fcfs"):
+        sw = _enable_packed(
+            batch_scheduler_factory(
+                ouro=True,
+                slots=8,
+                tokens=32,
+                async_scheduling=True,
+                prefill_window=128,
+                policy=policy,
+            )
+        )
+        seed(
+            sw,
+            "p_if",
+            CORE,
+            32,
+            depth=3,
+            decode=False,
+            prompt=list(range(32)),
+            max_tokens=1,
+            loops=4,
+        )
+        out_if = sw.schedule()
+        assert sw._prefill_capacity() == 24
+        for rid, depth, loops in decodes:
+            seed(sw, rid, CORE, 1, depth=depth, decode=True, loops=loops)
+        for rid, n in waiters:
+            sw.add_request(request(rid, prompt=list(range(n)), max_tokens=4))
+        return sw, out_if
+
+    # 1. Cross-depth: aggregate waiting demand is capped by shared prefill_capacity (24 < 32),
+    #    both orders keep all 5 decodes together, and refill to 32 admits prefill.
+    five_decodes = (("d0a", 0, 2), ("d0b", 0, 4), ("d1a", 1, 2), ("d1b", 1, 4), ("d2", 2, 4))
+    for waiters in ((("P", 128), ("Q", 8)), (("Q", 8), ("P", 128))):
+        s_agg, out_if = _window_24(five_decodes, waiters)
+        out_agg = s_agg.schedule()
+        assert set(out_agg.num_scheduled_tokens) == {"d0a", "d0b", "d1a", "d1b", "d2"}
+        complete(s_agg, out_if)
+        s_agg.finish_requests(["p_if"], aborted())
+        complete(s_agg, out_agg)
+        assert any(sp.prefill for sp in s_agg.schedule().spans)
+
+    # 2. Aging precedence: at age 15 P stays deferred; at age 16 both FCFS and priority admit P(24)
+    #    via AGING_SUBMIT (and same-depth FCFS also admits aged P(24)).
+    for policy in ("fcfs", "priority"):
+        s_wait, _ = _window_24(five_decodes, (("P", 128),), policy=policy)
+        age = s_wait.options.scheduler_aging_steps
+        s_wait._num_dispatches = age - 1
+        s_wait._request_states["P"].ready_since_dispatch = 0
+        assert set(s_wait.schedule().num_scheduled_tokens) == {"d0a", "d0b", "d1a", "d1b", "d2"}
+
+        s_aged, _ = _window_24(five_decodes, (("P", 128),), policy=policy)
+        s_aged._num_dispatches = age
+        s_aged._request_states["P"].ready_since_dispatch = 0
+        out_aged = s_aged.schedule()
+        assert s_aged.last_selected_op is Op.AGING_SUBMIT
+        assert out_aged.num_scheduled_tokens["P"] == 24
+
+    # 3. Same-depth FCFS enforces the window in arrival order without slicing a following waiter,
+    #    while an aged waiter still overrides the window guard via AGING_SUBMIT.
+    two_d0 = (("d0", 0, 2), ("d1", 0, 4))
+    for waiters, expected in (
+        ((("P", 128), ("Q", 8)), {"d0": 1, "d1": 1}),
+        ((("Q", 8), ("P", 128)), {"d0": 1, "d1": 1, "Q": 8}),
+        ((("Q1", 8), ("Q2", 16)), {"d0": 1, "d1": 1, "Q1": 8, "Q2": 16}),
+    ):
+        s_fcfs, _ = _window_24(two_d0, waiters)
+        assert s_fcfs.schedule().num_scheduled_tokens == expected
+
+    s_d0_aged, _ = _window_24(two_d0, (("P", 128),))
+    s_d0_aged._num_dispatches = s_d0_aged.options.scheduler_aging_steps
+    s_d0_aged._request_states["P"].ready_since_dispatch = 0
+    out_d0_aged = s_d0_aged.schedule()
+    assert s_d0_aged.last_selected_op is Op.AGING_SUBMIT
+    assert out_d0_aged.num_scheduled_tokens["P"] == 24
+
+    # Same-depth depth-1 hetero decodes still admit aged P via AGING_SUBMIT both when narrow (24)
+    # and once the window has fully recovered (32, guard_waiter_window off).
+    two_d1 = (("A", 1, 2), ("B", 1, 4))
+    s_d1_narrow, _ = _window_24(two_d1, (("P", 128),))
+    s_d1_narrow._num_dispatches = s_d1_narrow.options.scheduler_aging_steps
+    s_d1_narrow._request_states["P"].ready_since_dispatch = 0
+    out_d1_narrow = s_d1_narrow.schedule()
+    assert s_d1_narrow.last_selected_op is Op.AGING_SUBMIT
+    assert out_d1_narrow.num_scheduled_tokens["P"] == 24
+
+    s_d1_full = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=32, async_scheduling=True, prefill_window=128
+        )
+    )
+    for rid, depth, loops in two_d1:
+        seed(s_d1_full, rid, CORE, 1, depth=depth, decode=True, loops=loops)
+    s_d1_full.add_request(request("P", prompt=list(range(128)), max_tokens=4))
+    s_d1_full._num_dispatches = s_d1_full.options.scheduler_aging_steps
+    s_d1_full._request_states["P"].ready_since_dispatch = 0
+    out_d1_full = s_d1_full.schedule()
+    assert s_d1_full.last_selected_op is Op.AGING_SUBMIT
+    assert out_d1_full.num_scheduled_tokens["P"] == 32
+
+
+def test_ouro_kv_blocked_waiter_falls_back_to_packed_decode_and_reserves_inflight_blocks(
+    batch_scheduler_factory,
+):
+    # 1. KV-blocked waiter falls back to full packed cross-depth decode instead of depth-0-only.
+    s = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=32, max_model_len=256, num_kv_blocks=6)
+    )
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=20)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20)
+    s.add_request(request("w_huge", prompt=list(range(96)), max_tokens=4))
+    assert {sp.request_id: sp.depth for sp in s.schedule().spans} == {"d0": 0, "d1": 1}
+
+    # 2. In-flight chunked prefill reserves blocks: p1 (4b) blocks p2 (3b), allows p3 (2b).
+    s2 = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=32, long_prefill_token_threshold=8, num_kv_blocks=7
+        )
+    )
+    for rid, n in (("p1", 16), ("p2", 12)):
+        s2.add_request(request(rid, prompt=list(range(n)), max_tokens=4))
+    assert s2.schedule().num_scheduled_tokens == {"p1": 8}
+    s2.finish_requests(["p2"], aborted())
+    s2.add_request(request("p3", prompt=list(range(8)), max_tokens=4))
+    assert s2.schedule().num_scheduled_tokens == {"p3": 8}
