@@ -28,8 +28,8 @@ def report(tmp_path, capsys):
         }
         (tmp_path / f"case-{arm}-{number}.json").write_text(json.dumps(row))
 
-    def render():
-        harness["summarize"](frozen, tmp_path)
+    def render(candidate="rlt-full"):
+        harness["summarize"](frozen, tmp_path, candidate)
         return capsys.readouterr().out.splitlines()[-1]
 
     for arm in ("native", "rlt-full"):
@@ -67,3 +67,13 @@ def test_summary_rejects_invalid_sharegpt_samples(report, invalid):
     write, render = report
     write("rlt-full", 2, **invalid)
     assert "Invalid run" in render()
+
+
+def test_summary_keeps_cdb_separate_from_full_forward(report):
+    write, render = report
+    assert "Pending" in render("rlt-cdb")
+    for i in range(1, 4):
+        write("rlt-cdb", i, output_throughput=9)
+    assert "90.0%" in (result := render("rlt-cdb"))
+    assert "Fail" in result
+    assert "Pass" in render()

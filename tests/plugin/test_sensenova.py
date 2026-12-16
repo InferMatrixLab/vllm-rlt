@@ -136,6 +136,7 @@ def test_hybrid_metadata_reused_only_for_matching_prepared_inputs(monkeypatch):
 
     monkeypatch.setattr(MambaHybridModelState, "prepare_attn", build)
     state = object.__new__(SenseNovaModelState)
+    state._packed_cache_checked = True
     mode = CUDAGraphMode.NONE
     batch, tables, slots, new_tables = object(), object(), object(), object()
     step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
@@ -477,3 +478,171 @@ def test_sensenova_capture_uses_mrope_positions():
     )
     assert SenseNovaGraphCapture([]).capture_positions(runner, 4, 4) is positions
     torch.testing.assert_close(LoopGraphCapture().capture_positions(runner, 4, 4), torch.arange(4))
+
+
+def test_cdb_requires_sensenova_and_staged_execution(scheduler_factory):
+    from vllm_rlt.config import LoopRuntimeConfig
+
+    options = {"rlt_sensenova_cdb": True}
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        LoopRuntimeConfig.from_additional_config({**options, "rlt_sensenova_full_forward": True})
+    with pytest.raises(ValueError, match="requires SenseNova"):
+        scheduler_factory(ouro=True, additional_config=options)
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_sensenova_cdb_overlaps_chunks_and_preserves_visits(
+    checkpoint_config, scheduler_factory, async_scheduling
+):
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        async_scheduling,
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        max_num_batched_tokens=8,
+        long_prefill_token_threshold=4,
+        additional_config={"rlt_sensenova_cdb": True},
+    )
+    scheduler.add_request(request("r", prompt=[1] * 17, max_tokens=2))
+    visits = {}
+    mixed = False
+    for _ in range(40):
+        if not scheduler.get_num_unfinished_requests():
+            break
+        plan = scheduler.schedule()
+        if plan.op is LoopOp.CORE:
+            mixed |= len({s.depth for s in plan.spans}) > 1
+        for span in plan.spans:
+            visits.setdefault(span.token_start, []).append((plan.op, span.depth))
+            assert span.sample == (plan.op is LoopOp.CODA and span.token_start >= 16)
+        complete(scheduler, plan)
+    assert not scheduler.get_num_unfinished_requests()
+    assert mixed
+    phases = [(LoopOp.PRELUDE, 0), (LoopOp.CORE, 0), (LoopOp.CORE, 1), (LoopOp.CODA, 1)]
+    assert visits == {i: phases for i in (0, 4, 8, 12, 16, 17)}
+    assert not any(scheduler._kv_cache_manager.get_block_ids("r"))
+
+
+def test_sensenova_cdb_slices_rows_and_tokens_by_visit():
+    from vllm_rlt.models.sensenova.model_state import core_batch_slices
+
+    spans = (LoopSpan("r", 4, 3, 0), LoopSpan("s", 0, 5, 0), LoopSpan("r", 0, 4, 1))
+    assert list(core_batch_slices(spans)) == [
+        (0, slice(0, 2), slice(0, 8), spans[:2]),
+        (1, slice(2, 3), slice(8, 12), spans[2:]),
+    ]
+    with pytest.raises(ValueError, match="ordered by depth"):
+        list(core_batch_slices(spans[::-1]))
+
+
+def test_mixed_core_combines_prelude_and_completed_visit_residuals(monkeypatch):
+    from vllm_rlt.models.sensenova import model as sensenova
+
+    spans = (LoopSpan("r", 4, 2, 0), LoopSpan("r", 0, 4, 1))
+    prelude = torch.ones(2, 3)
+    previous = torch.full((4, 3), 5.0)
+    states = {"r": {4: (prelude, 2 * prelude), 0: (previous, None)}}
+    step = LoopExecution(LoopOp.CORE, spans, states, {})
+    step.ordered_spans = spans
+    step.compact_core = True
+    positions = torch.arange(18).reshape(3, 6)
+    slots = {"a": torch.arange(6), "b": torch.arange(6) + 7}
+    context = SimpleNamespace(slot_mapping=slots)
+    monkeypatch.setattr(sensenova, "get_forward_context", lambda: context)
+
+    def first_layer(hidden, residual, pos, groups):
+        assert residual is None
+        assert pos is positions
+        assert groups == ((first_layer, slice(0, 2)), (second_layer, slice(2, 6)))
+        torch.testing.assert_close(context.slot_mapping["a"], slots["a"][:2])
+        torch.testing.assert_close(context.slot_mapping["b"], slots["b"][2:])
+        return hidden, None
+
+    second_layer = object()
+    model = object.__new__(sensenova.LoopSenseNovaForConditionalGeneration)
+    nn.Module.__init__(model)
+    model.full_forward = False
+    model.core_start = 0
+    model.core_size = 1
+    model.core_cache_names = [{"a"}, {"b"}]
+    model.model = SimpleNamespace(layers=[first_layer, second_layer])
+    token = loop_execution.set(step)
+    try:
+        actual = model(None, positions)
+    finally:
+        loop_execution.reset(token)
+    assert context.slot_mapping is slots
+    torch.testing.assert_close(actual, torch.cat((3 * prelude, previous)))
+    torch.testing.assert_close(states["r"][4][0], 3 * prelude)
+    torch.testing.assert_close(states["r"][0][0], previous)
+
+
+@pytest.mark.gpu
+def test_packed_core_routes_attention_and_gdn_to_their_own_pass_pages():
+    from dataclasses import dataclass
+
+    from vllm_rlt.models.sensenova.cache import SenseNovaPackedCache
+
+    @dataclass
+    class Group:
+        layer_names: list[str]
+        kernel_block_size: int | None = None
+
+    attn = torch.zeros((8, 2, 4), device="cuda")
+    conv = torch.zeros((8, 3, 2), device="cuda")
+    ssm = torch.zeros((8, 2, 2, 2), device="cuda")
+    owners = [
+        [(f"a{d}", SimpleNamespace(kv_cache=attn[d * 4 : d * 4 + 4])) for d in range(2)],
+        [
+            (f"g{d}", SimpleNamespace(kv_cache=(conv[d * 4 : d * 4 + 4], ssm[d * 4 : d * 4 + 4])))
+            for d in range(2)
+        ],
+    ]
+    cache_groups = [
+        SimpleNamespace(layer_names=["a0", "a1"], block_size=4, uses_slot_mapping=True),
+        SimpleNamespace(layer_names=["g0", "g1"], block_size=4, uses_slot_mapping=False),
+    ]
+    cache = SenseNovaPackedCache(
+        owners,
+        [[Group(group.layer_names)] for group in cache_groups],
+        SimpleNamespace(kv_cache_groups=cache_groups),
+    )
+    # One request may appear twice, but each row has its own position and cache pass.
+    spans = (LoopSpan("r", 2, 1, 1), LoopSpan("r", 6, 2, 0))
+    batch = SimpleNamespace(
+        num_reqs=2, num_tokens=3, query_start_loc=torch.tensor([0, 1, 3], device="cuda")
+    )
+    table = torch.tensor([[2, 0], [1, 3]], device="cuda", dtype=torch.int32)
+    slots = torch.tensor([[10, 13, -1], [-1, -1, -1]], device="cuda")
+    tables, mapped = cache.route(spans, batch, (table, table), slots)
+    assert tables[0].tolist() == tables[1].tolist() == [[6, 0], [1, 3]]
+    assert mapped[0].tolist() == [26, 13, -1]
+    assert torch.equal(mapped[1], slots[1])
+    for routed, original in zip(cache.layers["g0"], (conv, ssm), strict=True):
+        routed[6].fill_(2)
+        assert torch.all(original[6] == 2)
+        assert torch.all(original[2] == 0)
+
+
+@pytest.mark.parametrize("shape", [(5, 3), (5, 2, 3), (5, 2, 2, 3, 2)])
+def test_hybrid_view_keeps_nonstandard_page_shapes_local(shape):
+    from vllm_rlt.models.sensenova.cache import _hybrid_view
+    from vllm_rlt.worker.kv_cache_view import _PagedView
+
+    storage = torch.zeros((2, *shape))
+    planes = (storage[1], storage[0])
+    assert _PagedView.from_passes(planes) is None
+    view = _hybrid_view(planes)
+    assert view.first_pages == (5, 0)
+    assert view.cache.shape == (10, *shape[1:])
+    view.cache[6].fill_(1)
+    assert torch.all(storage[1, 1] == 1)
+    assert not torch.any(storage[0])
+    assert _hybrid_view((storage[1], storage[0].clone())) is None
+
+
+def test_sensenova_packed_core_requires_cdb():
+    from vllm_rlt.config import LoopRuntimeConfig
+
+    with pytest.raises(ValueError, match="requires SenseNova CDB"):
+        LoopRuntimeConfig.from_additional_config({"rlt_sensenova_packed_core": True})

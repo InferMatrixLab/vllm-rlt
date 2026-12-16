@@ -9,6 +9,8 @@ _BOOL_OPTIONS = {
     "self-speculation": "Enable self-speculation (Ouro requires Block mode).",
     "piggyback-draft-coda": "Piggyback Inkling draft CODA onto ready target CODA batches.",
     "sensenova-full-forward": "Submit all SenseNova stages together at fixed depth.",
+    "sensenova-cdb": "Batch compatible SenseNova Core spans across depths.",
+    "sensenova-packed-core": "Route mixed SenseNova CDB rows through shared KV views.",
 }
 
 

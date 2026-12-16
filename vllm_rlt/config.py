@@ -19,6 +19,8 @@ class LoopRuntimeConfig:
     speculative_tokens: int = 1
     piggyback_draft_coda: bool = False
     full_forward: bool = False
+    sensenova_cdb: bool = False
+    sensenova_packed_core: bool = False
 
     # Internal execution choices. The public parser accepts only the settings above.
     # Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
@@ -45,7 +47,8 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        trace_steps = self_speculation = piggyback_draft_coda = full_forward = False
+        trace_steps = self_speculation = piggyback_draft_coda = False
+        full_forward = sensenova_cdb = packed = False
         speculative_tokens = 1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
@@ -59,11 +62,17 @@ class LoopRuntimeConfig:
                 "rlt_self_speculation",
                 "rlt_piggyback_draft_coda",
                 "rlt_sensenova_full_forward",
+                "rlt_sensenova_cdb",
+                "rlt_sensenova_packed_core",
             ):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
                 if key == "rlt_sensenova_full_forward":
                     full_forward = value
+                elif key == "rlt_sensenova_cdb":
+                    sensenova_cdb = value
+                elif key == "rlt_sensenova_packed_core":
+                    packed = value
                 elif key == "rlt_trace_steps":
                     trace_steps = value
                 elif key == "rlt_self_speculation":
@@ -72,6 +81,10 @@ class LoopRuntimeConfig:
                     piggyback_draft_coda = value
             else:
                 raise ValueError(f"Unknown RLT runtime option {key!r}")
+        if packed and not sensenova_cdb:
+            raise ValueError("SenseNova packed Core requires SenseNova CDB")
+        if full_forward and sensenova_cdb:
+            raise ValueError("SenseNova full forward and CDB are mutually exclusive")
         if speculative_tokens > 1 and not self_speculation:
             raise ValueError("rlt_speculative_tokens > 1 requires self-speculation in block mode")
         if piggyback_draft_coda and not self_speculation:
@@ -81,6 +94,8 @@ class LoopRuntimeConfig:
         return cls(
             trace_steps=trace_steps,
             full_forward=full_forward,
+            sensenova_cdb=sensenova_cdb,
+            sensenova_packed_core=packed,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
             piggyback_draft_coda=piggyback_draft_coda,
@@ -117,8 +132,10 @@ def supports_prefill_pipeline(config, options):
     model = config.model_config
     text = model.hf_text_config
     parallel = config.parallel_config
+    if options.sensenova_cdb and not getattr(text, "sensenova_layer_visits", None):
+        raise ValueError("CDB requires SenseNova Loop")
     return (
-        hasattr(text, "num_loop_passes")
+        (hasattr(text, "num_loop_passes") or options.sensenova_cdb)
         and not getattr(text, "loop_share_cache", False)
         and not options.decode_pipeline
         and (not options.self_speculation or options.block_speculation)

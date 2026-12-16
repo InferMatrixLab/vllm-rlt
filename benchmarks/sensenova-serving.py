@@ -141,12 +141,12 @@ async def run(args, tokenizer):
         raise SystemExit(f"Failed workload checks: {', '.join(failed)}")
 
 
-def summarize(frozen, output):
+def summarize(frozen, output, candidate="rlt-full"):
     frozen_bytes = frozen.read_bytes()
     digest = hashlib.sha256(frozen_bytes).hexdigest()
     tokens = json.loads(frozen_bytes)
     print(
-        "| Case | Runs/arm | Native tok/s | RLT tok/s | Throughput | "
+        f"| Case | Runs/arm | Native tok/s | {candidate} tok/s | Throughput | "
         "TTFT P50/P95 | TPOT P50/P95 | Gate |"
     )
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
@@ -154,7 +154,7 @@ def summarize(frozen, output):
         groups = []
         # Include every measured repetition, including follow-ups. Gaps and
         # unequal arm sizes cannot silently become a passing three-run result.
-        for arm in ("native", "rlt-full"):
+        for arm in ("native", candidate):
             paths = list(output.glob(f"{name}-{arm}-[0-9]*.json"))
             groups.append(paths)
         runs, other = map(len, groups)
@@ -200,16 +200,17 @@ def main():
     create = commands.add_parser("freeze")
     create.add_argument("--sharegpt", type=Path)
     replay = commands.add_parser("run")
-    replay.add_argument("arm", choices=("native", "rlt-full"))
+    replay.add_argument("arm", choices=("native", "rlt-full", "rlt-cdb"))
     replay.add_argument("url")
     replay.add_argument("output", type=Path)
     replay.add_argument("--workload", default="all", help="Comma-separated workload names or all")
     replay.add_argument("--repetitions", default=3, type=int)
     summary = commands.add_parser("summarize")
     summary.add_argument("output", type=Path)
+    summary.add_argument("--candidate", choices=("rlt-full", "rlt-cdb"), default="rlt-full")
     args = parser.parse_args()
     if args.command == "summarize":
-        summarize(args.frozen, args.output)
+        summarize(args.frozen, args.output, args.candidate)
         return
 
     from transformers import AutoTokenizer
