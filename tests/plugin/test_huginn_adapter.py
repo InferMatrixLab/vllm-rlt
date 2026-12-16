@@ -233,7 +233,8 @@ from vllm import EngineArgs
 from vllm_rlt.plugin import register
 
 register()
-engine = EngineArgs(model=sys.argv[1]).create_engine_config()
+# Huginn refuses vLLM's default prefix caching.
+engine = EngineArgs(model=sys.argv[1], enable_prefix_caching=False).create_engine_config()
 model = engine.model_config
 text = model.hf_text_config
 assert type(text).__name__ == "HuginnRavenConfig"
@@ -243,7 +244,9 @@ assert model.max_model_len == 4096
 assert model.trust_remote_code is False
 assert model.runner_type == "generate"
 try:
-    EngineArgs(model=sys.argv[1], max_model_len=4097).create_engine_config()
+    EngineArgs(
+        model=sys.argv[1], max_model_len=4097, enable_prefix_caching=False
+    ).create_engine_config()
 except ValueError as error:
     assert "4097" in str(error), error
 else:

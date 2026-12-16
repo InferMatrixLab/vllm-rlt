@@ -114,3 +114,43 @@ def prepare_for_forward(model):
         method = getattr(module, "quant_method", None)
         if isinstance(method, QuantizeMethodBase):
             method.process_weights_after_loading(module)
+
+
+def huginn_scheduler_config(
+    scheduler_config_factory, *, depth=32, additional_config=None, **kwargs
+):
+    """Fixture config and KV layout for a Huginn setup the runtime check accepts."""
+    from vllm.config.compilation import CUDAGraphMode
+
+    options = {"huginn_allow_test_depth": True} if depth != 32 else {}
+    config, kv_cache_config = scheduler_config_factory(
+        text_config=SimpleNamespace(model_type="huginn_raven", mean_recurrence=depth),
+        additional_config={**options, **(additional_config or {})},
+        **kwargs,
+    )
+    config.model_config.dtype = torch.bfloat16
+    config.cache_config.cache_dtype = "auto"
+    config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    return config, kv_cache_config
+
+
+def make_huginn_scheduler(scheduler_config_factory, **kwargs):
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    config, kv_cache_config = huginn_scheduler_config(scheduler_config_factory, **kwargs)
+    return LoopScheduler(config, kv_cache_config, None, 4, 4)
+
+
+def huginn_request(request_id, *, prompt=(1, 2, 3), seed=None, max_tokens=3, extra_args=None):
+    from vllm import SamplingParams
+
+    from vllm_rlt.core.request import LoopRequest
+
+    return LoopRequest(
+        request_id=request_id,
+        prompt_token_ids=list(prompt),
+        sampling_params=SamplingParams(
+            temperature=0, max_tokens=max_tokens, seed=seed, extra_args=extra_args
+        ),
+        pooling_params=None,
+    )

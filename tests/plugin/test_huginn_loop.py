@@ -1,23 +1,32 @@
 """Huginn loop forward and recurrent state routing against the dense oracle, on CPU.
 
 Attention is a dense reference with one KV history per physical block and pass, so
-these tests say nothing about paged KV or FlashAttention. The starting latent is
-supplied by the tests; the serving generator is not part of the model yet.
+these tests say nothing about paged KV or FlashAttention. Most tests supply their own
+starting latents; ``seeded=True`` keeps the model's generator.
 """
 
+from collections import defaultdict
 from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from tests.plugin._huginn_helpers import HistoryAttention, cpu_vllm, prepare_for_forward
+from tests.plugin._huginn_helpers import (
+    HistoryAttention,
+    cpu_vllm,
+    huginn_request,
+    make_huginn_scheduler,
+    prepare_for_forward,
+)
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin._scheduler_helpers import complete, request
 from tests.reference.huginn_depths import dense_huginn_depths
 from tests.reference.raven_literal import precompute_freqs_cis
 from tests.test_huginn_depths import TINY, VOCAB, _randomized_literal
+from vllm_rlt.core.latent_seed import latent_seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.models.huginn_latent import initial_latent
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 ATOL = 1e-5  # FP32 tolerance against the dense oracle
@@ -31,10 +40,11 @@ def weights():
 
 
 @contextmanager
-def _huginn(monkeypatch, weights, passes=4, **options):
+def _huginn(monkeypatch, weights, passes=4, *, seeded=False, **options):
     """A tiny adapter with the oracle's weights and test-supplied starting latents.
 
     ``model.latents[request][position]`` is the latent; ``None`` keys the dense path.
+    With ``seeded`` the model keeps its own generator and ``model.latents`` is unused.
     """
     pytest.importorskip("vllm")
     from vllm_rlt.models.huginn_config import HuginnRavenConfig
@@ -64,7 +74,7 @@ def _huginn(monkeypatch, weights, passes=4, **options):
         prepare_for_forward(model)
         model.latents = {}
 
-        def initial_latent(spans, positions):
+        def supplied_latent(spans, positions):
             if not spans:
                 return model.latents[None][positions]
             rows, offset = [], 0
@@ -77,7 +87,8 @@ def _huginn(monkeypatch, weights, passes=4, **options):
                 offset = end
             return torch.cat(rows)
 
-        monkeypatch.setattr(model, "_initial_latent", initial_latent)
+        if not seeded:
+            monkeypatch.setattr(model, "_initial_latent", supplied_latent)
         yield model
 
 
@@ -227,15 +238,31 @@ def test_dense_forward_matches_oracle(monkeypatch, weights):
     _close(logits, _oracle(weights, tokens, _latent_bank(7), 32, (32,))[32][1])
 
 
-@torch.inference_mode()
-def test_prelude_fails_without_a_starting_latent(monkeypatch, weights):
-    states = {}
-    with _huginn(monkeypatch, weights) as model:
-        monkeypatch.delattr(model, "_initial_latent")  # back to the model's own hook
-        with pytest.raises(NotImplementedError, match="starting latent"):
-            _run(model, LoopOp.PRELUDE, [LoopSpan("a", 0, 2, 0)], states, {"a": [1, 2]})
+def _seeded(seed, positions):
+    positions = torch.as_tensor(positions, dtype=torch.int64)
+    return initial_latent(torch.full_like(positions, seed), positions, WIDTH, dtype=torch.float32)
 
-    assert states == {}
+
+@torch.inference_mode()
+def test_prelude_saves_the_latent_of_each_span_seed_and_position(monkeypatch, weights):
+    states = {}
+    spans = [LoopSpan("a", 0, 2, 0, latent_seed=5), LoopSpan("b", 0, 3, 0, latent_seed=-7)]
+    with _huginn(monkeypatch, weights, seeded=True) as model:
+        _run(model, LoopOp.PRELUDE, spans, states, {"a": [1, 2], "b": [1, 2, 3]})
+
+    assert torch.equal(states["a"][0].latent, _seeded(5, [0, 1]))
+    assert torch.equal(states["b"][0].latent, _seeded(-7, [0, 1, 2]))
+    assert not torch.equal(states["a"][0].latent, states["a"][0].injection)
+
+
+@torch.inference_mode()
+def test_dense_forward_uses_seed_zero(monkeypatch, weights):
+    tokens = [3, 14, 15, 9, 2]
+    with _huginn(monkeypatch, weights, passes=32, seeded=True) as model:
+        HistoryAttention.rows = [("dense", 0, 5)]
+        logits = model.compute_logits(model(torch.tensor(tokens), torch.arange(5)))
+
+    _close(logits, _oracle(weights, tokens, _seeded(0, range(5)), 32, (32,))[32][1])
 
 
 CHUNKS = [("a", 0, 2), ("b", 0, 3), ("c", 0, 4)]
@@ -386,11 +413,12 @@ def test_state_reuse_is_bitwise_identical_and_skips_copies(monkeypatch, weights)
         assert injection is not copied_inputs[later - 1][1]
 
 
-def _engine(monkeypatch, scheduler, model):
+def _engine(monkeypatch, scheduler, model, *, greedy=False):
     """The real scheduler and runner grouping and cleanup around the CPU model.
 
     The runner's forward submission is replaced: each group runs the model with its
-    rows in reverse scheduling order.
+    rows in reverse scheduling order. With ``greedy`` the sampled token is the argmax
+    of the model's own logits, otherwise a fixed token.
     """
     runner = _make_runner()
     runner.model = model
@@ -430,15 +458,35 @@ def _engine(monkeypatch, scheduler, model):
         runner.execute_model(plan)
         runner._pending_loop_output = None
 
+    def add_seeded(name, prompt, seed, max_tokens):
+        requests[name] = huginn_request(name, prompt=prompt, seed=seed, max_tokens=max_tokens)
+        scheduler.add_request(requests[name])
+
+    def acknowledge(current):
+        if not greedy:
+            complete(scheduler, current)
+            return
+        from vllm.v1.outputs import ModelRunnerOutput
+
+        sampled = []
+        for span in current.spans:
+            row = outputs[span.request_id, span.token_end - 1] if span.sample else None
+            sampled.append([] if row is None else [int(model.compute_logits(row[None]).argmax())])
+        req_ids = [span.request_id for span in current.spans]
+        scheduler.update_from_output(
+            current, ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled)
+        )
+
     def step():
         current = plan()
         execute(current)
-        complete(scheduler, current)
+        acknowledge(current)
         return current
 
     return SimpleNamespace(
         runner=runner,
         add=add,
+        add_seeded=add_seeded,
         plan=plan,
         execute=execute,
         step=step,
@@ -462,10 +510,8 @@ def _assert_request_matches_oracle(engine, model, weights, name, seed):
 
 
 @pytest.fixture
-def huginn_scheduler(scheduler_factory):
-    return scheduler_factory(
-        text_config=SimpleNamespace(model_type="huginn_raven", mean_recurrence=4)
-    )
+def huginn_scheduler(scheduler_config_factory):
+    return make_huginn_scheduler(scheduler_config_factory, depth=4)
 
 
 def _drain(engine, scheduler):
@@ -564,6 +610,147 @@ def test_runner_preemption_drops_state_before_replay(monkeypatch, weights, hugin
 
         assert engine.runner._loop_states == {}
         _assert_request_matches_oracle(engine, model, weights, "a", 1)
+
+
+PROMPTS = {"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]}
+SEEDS = {"a": 11, "b": None}  # a client seed, and one derived from the request ID
+MAX_TOKENS = 7
+
+
+def _keys(spans):
+    return [(s.request_id, p) for s in spans for p in range(s.token_start, s.token_end)]
+
+
+def _record(monkeypatch, model):
+    """Every starting latent and every state the model computes, per position."""
+    latents, states = defaultdict(list), defaultdict(list)
+    initial, core_pass = model._initial_latent, model._core_pass
+
+    def initial_latent_of(spans, positions):
+        out = initial(spans, positions)
+        for key, row in zip(_keys(spans), out, strict=True):
+            latents[key].append(row.clone())
+        return out
+
+    def core_pass_of(positions, latent, injection, depth):
+        out = core_pass(positions, latent, injection, depth)
+        for key, row in zip(_keys(loop_execution.get().ordered_spans), out, strict=True):
+            states[(*key, depth)].append(row.clone())
+        return out
+
+    monkeypatch.setattr(model, "_initial_latent", initial_latent_of)
+    monkeypatch.setattr(model, "_core_pass", core_pass_of)
+    return latents, states
+
+
+def _serve(monkeypatch, weights, scheduler, *, reset_after=None, seeds=SEEDS, **options):
+    """Serve two requests greedily to completion with the model's own latents.
+
+    ``reset_after`` calls ``reset_prefix_cache`` once, when every request has that
+    many output tokens.
+    """
+    with _huginn(monkeypatch, weights, seeded=True, **options) as model:
+        latents, states = _record(monkeypatch, model)
+        engine = _engine(monkeypatch, scheduler, model, greedy=True)
+        for name, prompt in PROMPTS.items():
+            engine.add_seeded(name, prompt, seeds[name], MAX_TOKENS)
+        resets = 0
+        for _ in range(600):
+            if not (scheduler.get_num_unfinished_requests() or scheduler.has_finished_requests()):
+                break
+            engine.step()
+            if (
+                reset_after is not None
+                and not resets
+                and all(r.num_output_tokens >= reset_after for r in engine.requests.values())
+            ):
+                assert not any(r.is_finished() for r in engine.requests.values())
+                assert scheduler.reset_prefix_cache(reset_running_requests=True)
+                resets += 1
+        else:
+            pytest.fail("the scheduler did not drain")
+        assert engine.runner._loop_states == {}
+        assert resets == (reset_after is not None)
+        logits = {
+            name: model.compute_logits(
+                torch.stack([engine.outputs[name, p] for p in range(len(r.all_token_ids) - 1)])
+            )
+            for name, r in engine.requests.items()
+        }
+    return SimpleNamespace(
+        tokens={name: list(r.output_token_ids) for name, r in engine.requests.items()},
+        all_tokens={name: list(r.all_token_ids) for name, r in engine.requests.items()},
+        preemptions={name: r.num_preemptions for name, r in engine.requests.items()},
+        latent_seeds={name: r.latent_seed for name, r in engine.requests.items()},
+        latents=latents,
+        states=states,
+        logits=logits,
+    )
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("interrupt", ["kv_pressure", "reset_prefix_cache"])
+@torch.inference_mode()
+def test_replay_gives_the_same_latents_states_and_tokens(
+    monkeypatch, weights, scheduler_config_factory, interrupt, reuse
+):
+    def scheduler(blocks):
+        return make_huginn_scheduler(scheduler_config_factory, depth=4, num_kv_blocks=blocks)
+
+    options = {"huginn_state_reuse": reuse}
+    base = _serve(monkeypatch, weights, scheduler(64), **options)
+    if interrupt == "kv_pressure":
+        replayed = _serve(monkeypatch, weights, scheduler(5), **options)
+    else:
+        replayed = _serve(monkeypatch, weights, scheduler(64), reset_after=3, **options)
+
+    assert base.preemptions == {"a": 0, "b": 0}
+    assert sum(replayed.preemptions.values()) >= 1
+    if interrupt == "reset_prefix_cache":
+        assert replayed.preemptions == {"a": 1, "b": 1}
+    # Generated positions, not only prompt positions, were computed a second time.
+    again = {key for key, rows in replayed.latents.items() if len(rows) > 1}
+    assert any(position >= len(PROMPTS[name]) for name, position in again)
+
+    assert [len(tokens) for tokens in base.tokens.values()] == [MAX_TOKENS] * 2
+    assert replayed.tokens == base.tokens
+    assert replayed.latents.keys() == base.latents.keys()
+    for key, rows in replayed.latents.items():
+        for row in rows:
+            assert torch.equal(row, base.latents[key][0]), key
+    assert replayed.states.keys() == base.states.keys()
+    worst = 0.0
+    for key, rows in replayed.states.items():
+        for row in rows:
+            worst = max(worst, (row - base.states[key][0]).abs().max().item())
+    print(
+        f"REPLAY {interrupt} reuse={reuse} preemptions={replayed.preemptions} "
+        f"positions_recomputed={len(again)} states={len(replayed.states)} "
+        f"state_maxdiff={worst:.3e} tokens={replayed.tokens}"
+    )
+    assert worst <= ATOL
+
+
+@torch.inference_mode()
+def test_served_requests_match_the_oracle_with_their_seeds(
+    monkeypatch, weights, scheduler_config_factory
+):
+    """The seed travels from the request through the span to every position."""
+
+    def serve(seeds):
+        scheduler = make_huginn_scheduler(scheduler_config_factory, depth=4)
+        return _serve(monkeypatch, weights, scheduler, seeds=seeds)
+
+    served, other = serve(SEEDS), serve({"a": 12, "b": None})
+
+    assert served.latent_seeds == {"a": latent_seed("a", 11), "b": latent_seed("b", None)}
+    for name, seed in served.latent_seeds.items():
+        tokens = served.all_tokens[name][:-1]  # the last sampled token is never an input
+        latents = _seeded(seed, range(len(tokens)))
+        _close(served.logits[name], _oracle(weights, tokens, latents, 4, (4,))[4][1])
+    # The client seed changes request a and leaves the unseeded request b alone.
+    assert (other.states["a", 0, 3][0] - served.states["a", 0, 3][0]).abs().max() > 100 * ATOL
+    _close(other.states["b", 0, 3][0], served.states["b", 0, 3][0])
 
 
 @pytest.mark.parametrize("field", ["finished_req_ids", "preempted_req_ids"])

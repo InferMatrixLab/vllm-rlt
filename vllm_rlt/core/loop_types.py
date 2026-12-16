@@ -91,6 +91,7 @@ class LoopSpan:
     chunk_id: int = 0
     explicit_position: bool = False
     block_start: int | None = None
+    latent_seed: int = 0  # the request's seed, for a layout with a seeded latent
 
     def __post_init__(self) -> None:
         if self.token_start < 0 or self.token_count < 1 or self.depth < 0:

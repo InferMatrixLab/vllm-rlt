@@ -7,7 +7,8 @@ Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent:
   against the KV history of pass ``k``, and saves the new latent.
 * CODA applies ``ln_f``, the Coda blocks and ``ln_f`` again to the last latent.
 
-The starting latent is not implemented yet, so the model cannot serve requests.
+The starting latent is a function of the request's seed and the token's absolute
+position (``huginn_latent``), so chunking, batching and replay do not change it.
 """
 
 import math
@@ -29,6 +30,7 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.models.huginn_latent import initial_latent
 from vllm_rlt.models.huginn_layers import HuginnBlock
 from vllm_rlt.models.huginn_limits import MAX_POSITIONS
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -145,10 +147,18 @@ class HuginnForCausalLM(nn.Module):
     def _initial_latent(self, spans: tuple[LoopSpan, ...], positions: torch.Tensor) -> torch.Tensor:
         """Return the ``[rows, hidden]`` starting latent, never the injection.
 
-        Rows follow ``spans`` and ``positions`` are absolute, so the value need not
-        depend on the batch layout. ``spans`` is empty for a dense forward.
+        Rows follow ``spans`` and ``positions`` are absolute, so a row does not
+        depend on the batch layout. A dense forward passes no spans and uses seed 0.
         """
-        raise NotImplementedError("the Huginn starting latent is not implemented yet")
+        if spans:
+            seeds = torch.repeat_interleave(
+                torch.tensor([span.latent_seed for span in spans], dtype=torch.int64, device="cpu"),
+                torch.tensor([span.token_count for span in spans], device="cpu"),
+            ).to(positions.device)
+        else:
+            seeds = torch.zeros_like(positions, dtype=torch.int64)
+        dtype = cast(torch.Tensor, self.model.embed_tokens.weight).dtype
+        return initial_latent(seeds, positions, self.config.hidden_size, dtype=dtype)
 
     def _prelude(self, positions, hidden_states):
         for block in self._blocks()[: self.config.n_layers_in_prelude]:
