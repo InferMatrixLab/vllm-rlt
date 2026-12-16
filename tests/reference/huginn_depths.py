@@ -42,9 +42,10 @@ def adjacent_rope(
         raise ValueError("value must have shape [N, heads, even_head_dim]")
     positions = positions.to(device=value.device)
     head_dim = value.shape[-1]
-    inverse = rope_base ** (
-        -torch.arange(0, head_dim, 2, device=value.device, dtype=torch.float32) / head_dim
-    )
+    # Exactly Raven precompute_freqs_cis: FP32, computed on CPU, then moved. The
+    # equivalent ``rope_base ** (-i / d)`` differs by one ulp in several entries.
+    exponent = torch.arange(0, head_dim, 2, dtype=torch.float32, device="cpu") / head_dim
+    inverse = (1.0 / (rope_base**exponent)).to(value.device)
     angles = positions.to(torch.float32)[:, None] * inverse[None, :]
     pairs = value.float().reshape(value.shape[0], value.shape[1], -1, 2)
     real = pairs[..., 0] * angles.cos()[:, None, :] - pairs[..., 1] * angles.sin()[:, None, :]
@@ -70,8 +71,9 @@ def _block(
     k = k.reshape(length, n_heads, head_dim)
     v = v.reshape(length, n_heads, head_dim)
     qk_bias = weights[f"{name}.attn.qk_bias"]
-    q, k = adjacent_rope(q + qk_bias[0], positions, rope_base=rope_base), adjacent_rope(
-        k + qk_bias[1], positions, rope_base=rope_base
+    q, k = (
+        adjacent_rope(q + qk_bias[0], positions, rope_base=rope_base),
+        adjacent_rope(k + qk_bias[1], positions, rope_base=rope_base),
     )
     scores = torch.einsum("nhd,mhd->hnm", q, k) / math.sqrt(head_dim)
     future = torch.ones(length, length, device=hidden.device, dtype=torch.bool).triu(1)
