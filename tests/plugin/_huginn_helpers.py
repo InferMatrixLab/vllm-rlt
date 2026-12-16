@@ -28,8 +28,53 @@ class ReferenceAttention(nn.Module):
         return attended.transpose(0, 1).reshape(rows, self.num_heads * self.head_size)
 
 
+class HistoryAttention(ReferenceAttention):
+    """Causal attention with its own KV history per instance and request.
+
+    ``rows`` lists ``(request, first position, count)`` for the next forward in row
+    order. A request needs every earlier position in this instance's history.
+    """
+
+    rows: list[tuple[str, int, int]] = []
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.history: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def forward(self, query, key, value):
+        total = query.shape[0]
+        query, key, value = (
+            tensor.view(total, -1, self.head_size).transpose(0, 1) for tensor in (query, key, value)
+        )
+        outputs, row = [], 0
+        for request, start, count in HistoryAttention.rows:
+            end = row + count
+            keys, values = key[:, row:end], value[:, row:end]
+            if start:
+                old_keys, old_values = self.history[request]
+                assert old_keys.shape[1] >= start, (self.layer_name, request, start)
+                keys = torch.cat((old_keys[:, :start], keys), dim=1)
+                values = torch.cat((old_values[:, :start], values), dim=1)
+            self.history[request] = (keys, values)
+            visible = torch.arange(start + count) <= torch.arange(start, start + count)[:, None]
+            attended = torch.nn.functional.scaled_dot_product_attention(
+                query[:, row:end], keys, values, attn_mask=visible, scale=self.scale
+            )
+            outputs.append(attended.transpose(0, 1).reshape(count, -1))
+            row = end
+        assert row == total, (row, total)
+        return torch.cat(outputs)
+
+
 @contextmanager
-def cpu_vllm(monkeypatch, *, dtype=torch.float32, model_config=None, additional_config=None):
+def cpu_vllm(
+    monkeypatch,
+    *,
+    dtype=torch.float32,
+    model_config=None,
+    additional_config=None,
+    attention=ReferenceAttention,
+):
     """Build and run vLLM layers on CPU, with attention replaced by a dense reference."""
     pytest.importorskip("vllm")
     from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
@@ -39,7 +84,7 @@ def cpu_vllm(monkeypatch, *, dtype=torch.float32, model_config=None, additional_
     from vllm_rlt.models import huginn_layers
 
     monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
-    monkeypatch.setattr(huginn_layers, "Attention", ReferenceAttention)
+    monkeypatch.setattr(huginn_layers, "Attention", attention)
     vllm_config = VllmConfig(
         device_config=DeviceConfig(device="cpu"),
         compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),

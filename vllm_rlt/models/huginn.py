@@ -1,10 +1,17 @@
 """Huginn-0125 (``RavenForCausalLM``): 2 Prelude, 4 recurrent Core and 2 Coda blocks.
 
-This module builds the model and loads its checkpoint. The loop forward is not
-implemented yet.
+Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent:
+
+* PRELUDE saves ``(latent, injection)``, two separate ``[rows, hidden]`` tensors.
+* CORE pass ``k`` runs ``adapter(cat([latent, injection]))`` and the Core blocks
+  against the KV history of pass ``k``, and saves the new latent.
+* CODA applies ``ln_f``, the Coda blocks and ``ln_f`` again to the last latent.
+
+The starting latent is not implemented yet, so the model cannot serve requests.
 """
 
 import math
+from dataclasses import dataclass
 from typing import cast
 
 import torch
@@ -21,8 +28,28 @@ from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.huginn_layers import HuginnBlock
 from vllm_rlt.models.huginn_limits import MAX_POSITIONS
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+
+@dataclass(slots=True)
+class _Batch:
+    """The tensors of one forward, shared by the states cut from it."""
+
+    latent: torch.Tensor
+    injection: torch.Tensor
+
+
+@dataclass(slots=True)
+class _HuginnState:
+    """One span's recurrent state. ``injection`` is dropped after the last pass."""
+
+    latent: torch.Tensor
+    injection: torch.Tensor | None
+    batch: _Batch | None = None
+    offset: int = 0  # first row of this span in ``batch``
 
 
 class _HuginnBackbone(nn.Module):
@@ -64,10 +91,8 @@ class HuginnForCausalLM(nn.Module):
         config.check_supported()
         if vllm_config.model_config.max_model_len > MAX_POSITIONS:
             raise ValueError(f"Huginn supports max_model_len <= {MAX_POSITIONS}")
-        options = vllm_config.additional_config
-        fused_norm = options.get("huginn_fused_norm", False) if isinstance(options, dict) else False
-        if type(fused_norm) is not bool:
-            raise ValueError("huginn_fused_norm must be a boolean")
+        fused_norm = self._switch(vllm_config, "huginn_fused_norm")
+        self.state_reuse = self._switch(vllm_config, "huginn_state_reuse")
         self.config = config
         self.model = _HuginnBackbone(
             config, vllm_config.cache_config, maybe_prefix(prefix, "model"), fused_norm
@@ -86,12 +111,128 @@ class HuginnForCausalLM(nn.Module):
             if backend != "FLASH_ATTN":
                 raise ValueError(f"Huginn requires --attention-backend FLASH_ATTN, got {backend}")
 
+    @staticmethod
+    def _switch(vllm_config: VllmConfig, name: str) -> bool:
+        options = vllm_config.additional_config
+        value = options.get(name, False) if isinstance(options, dict) else False
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+        return value
+
     def _blocks(self) -> list[HuginnBlock]:
         return cast(list[HuginnBlock], list(self.model.layers))
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
-        # vLLM inspects this signature while it resolves the model's runner type.
-        raise NotImplementedError("the Huginn loop forward is not implemented yet")
+        step = loop_execution.get()
+        if step is not None and step.op is LoopOp.CORE:
+            return self._core_step(step, positions)
+        if step is not None and step.op is LoopOp.CODA:
+            return self._coda(positions, self._pop_coda_latents(step))
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_input_ids(input_ids)
+        injection = self._prelude(positions, inputs_embeds)
+        if step is None:
+            # vLLM profiling and warmup: one dense forward over every pass.
+            latent = self._initial_latent((), positions)
+            for depth in range(self.config.mean_recurrence):
+                latent = self._core_pass(positions, latent, injection, depth)
+            return self._coda(positions, latent)
+        latent = self._initial_latent(step.ordered_spans, positions)
+        self._save_states(step, latent, injection)
+        return injection
+
+    def _initial_latent(self, spans: tuple[LoopSpan, ...], positions: torch.Tensor) -> torch.Tensor:
+        """Return the ``[rows, hidden]`` starting latent, never the injection.
+
+        Rows follow ``spans`` and ``positions`` are absolute, so the value need not
+        depend on the batch layout. ``spans`` is empty for a dense forward.
+        """
+        raise NotImplementedError("the Huginn starting latent is not implemented yet")
+
+    def _prelude(self, positions, hidden_states):
+        for block in self._blocks()[: self.config.n_layers_in_prelude]:
+            hidden_states = block(positions, hidden_states)
+        return hidden_states
+
+    def _core_pass(self, positions, latent, injection, depth: int):
+        # Raven's order: the recurrent state first, then the injection.
+        hidden_states = self.model.adapter(torch.cat((latent, injection), dim=-1))
+        first = self.config.n_layers_in_prelude
+        for block in self._blocks()[first : first + self.config.n_layers_in_recurrent_block]:
+            hidden_states = block(positions, hidden_states, depth)
+        return hidden_states
+
+    def _coda(self, positions, latent):
+        hidden_states = self.model.norm(latent)
+        for block in self._blocks()[-self.config.n_layers_in_coda :]:
+            hidden_states = block(positions, hidden_states)
+        return self.model.norm(hidden_states)
+
+    def _core_step(self, step: LoopExecution, positions: torch.Tensor) -> torch.Tensor:
+        # Each pass has its own KV history, so one forward can serve only one depth.
+        depths = {span.depth for span in step.ordered_spans}
+        if len(depths) != 1:
+            raise RuntimeError(f"Huginn CORE batch mixes depths {sorted(depths)}")
+        latent, injection = self._pop_core_states(step)
+        latent = self._core_pass(positions, latent, injection, depths.pop())
+        self._save_states(step, latent, injection)
+        return latent
+
+    def _save_states(
+        self, step: LoopExecution, latent: torch.Tensor, injection: torch.Tensor
+    ) -> None:
+        """Split a forward's ``[rows, hidden]`` tensors into per-span states.
+
+        With ``huginn_state_reuse`` the states are views that remember their batch;
+        otherwise each owns a copy. A finished span always owns its latent alone,
+        so that nothing keeps the batch or its injection alive until CODA.
+        """
+        spans = step.ordered_spans
+        finished = [step.op is LoopOp.CORE and span.last_core for span in spans]
+        batch = _Batch(latent, injection) if self.state_reuse and not any(finished) else None
+        offset = 0
+        for span, last in zip(spans, finished, strict=True):
+            end = offset + span.token_count
+            part = latent[offset:end]
+            kept = None if last else injection[offset:end]
+            if batch is None:
+                part = part.clone()
+                kept = None if kept is None else kept.clone()
+            step.states_by_request.setdefault(span.request_id, {})[span.token_start] = _HuginnState(
+                part, kept, batch, offset
+            )
+            offset = end
+
+    @staticmethod
+    def _pop_states(step: LoopExecution) -> list[_HuginnState]:
+        return [
+            cast(_HuginnState, step.states_by_request[span.request_id].pop(span.token_start))
+            for span in step.ordered_spans
+        ]
+
+    def _pop_core_states(self, step: LoopExecution) -> tuple[torch.Tensor, torch.Tensor]:
+        states = self._pop_states(step)
+        batch = states[0].batch
+        if batch is not None:
+            # The same rows in the same order need no concatenation.
+            offset = 0
+            for state in states:
+                if state.batch is not batch or state.offset != offset:
+                    break
+                offset += state.latent.shape[0]
+            else:
+                if offset == batch.latent.shape[0]:
+                    return batch.latent, batch.injection
+        latents = [state.latent for state in states]
+        injections = [cast(torch.Tensor, state.injection) for state in states]
+        if len(states) == 1:
+            return latents[0], injections[0]
+        return torch.cat(latents), torch.cat(injections)
+
+    def _pop_coda_latents(self, step: LoopExecution) -> torch.Tensor:
+        latents = [state.latent for state in self._pop_states(step)]
+        return latents[0] if len(latents) == 1 else torch.cat(latents)
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids) * math.sqrt(self.config.hidden_size)
