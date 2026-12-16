@@ -1,8 +1,9 @@
 """Checkpoint layout and vLLM configuration for SenseNova Loop."""
 
 from math import isfinite
+from typing import cast
 
-from transformers import Qwen3_5Config
+from transformers import Qwen3_5Config, Qwen3_5TextConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.config import Qwen3_5ForConditionalGenerationConfig
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -21,16 +22,17 @@ class SenseNovaLoopConfig(Qwen3_5Config):
         self.loop_settings = loop_settings
         self.mhc = mhc
         # Keep the physical layout across repeated get_text_config calls and serialization.
+        text = cast(Qwen3_5TextConfig, self.text_config)
         self.physical_layer_types = list(
-            self.text_config.layer_types if physical_layer_types is None else physical_layer_types
+            (text.layer_types or []) if physical_layer_types is None else physical_layer_types
         )
         if physical_layer_types is None and len(self.physical_layer_types) != (
-            self.text_config.num_hidden_layers
+            text.num_hidden_layers
         ):
             raise ValueError("SenseNova layer_types must describe the physical layers")
 
-    def get_text_config(self, **kwargs):
-        text = super().get_text_config(**kwargs)
+    def get_text_config(self, decoder=None, encoder=None):
+        text = super().get_text_config(decoder=decoder, encoder=encoder)
         if not hasattr(self, "physical_layer_types") or self.loop_settings is None:
             return text
         if not isinstance(self.loop_settings, dict):
@@ -38,7 +40,9 @@ class SenseNovaLoopConfig(Qwen3_5Config):
         start, end, count = (self.loop_settings.get(k) for k in ("start", "end", "eval_count"))
         layer_types = self.physical_layer_types
         if (
-            any(type(value) is not int for value in (start, end, count))
+            type(start) is not int
+            or type(end) is not int
+            or type(count) is not int
             or not 0 < start < end < len(layer_types)
             or count < 1
             or self.loop_settings.get("counts") != [count]
@@ -66,7 +70,10 @@ class SenseNovaLoopConfig(Qwen3_5Config):
         scale = mhc.get("pre_scale", 1.0)
         phases = ((0, start), (start, end), (end, num_layers))
         if (
-            any(type(value) is not int for value in (first, last, streams, iterations))
+            type(first) is not int
+            or type(last) is not int
+            or type(streams) is not int
+            or type(iterations) is not int
             or streams not in (2, 4)
             or iterations < 1
             or type(mhc.get("fixed_identity")) is not bool
@@ -93,6 +100,11 @@ class SenseNovaLoopRuntimeConfig(Qwen3_5ForConditionalGenerationConfig):
         scheduler = vllm_config.scheduler_config
         options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
         mode = vllm_config.compilation_config.cudagraph_mode
+        if options.sensenova_cdb:
+            loop = model.hf_config.loop_settings
+            mhc = model.hf_config.mhc
+            if mhc is None or any(mhc[key] != loop[key] for key in ("start", "end")):
+                raise ValueError("SenseNova CDB requires mHC across its full Core interval")
         if mode not in (None, CUDAGraphMode.NONE) and not model.enforce_eager:
             if mode is not CUDAGraphMode.FULL_DECODE_ONLY:
                 raise ValueError("SenseNova CUDA Graphs require FULL_DECODE_ONLY mode")

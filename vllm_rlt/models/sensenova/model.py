@@ -2,11 +2,13 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import cast
 
 import torch
 from torch import nn
 from torch.nn import functional as F
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -24,7 +26,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, m
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.sensenova import mhc_kernels
-from vllm_rlt.models.sensenova.model_state import SenseNovaModelState
+from vllm_rlt.models.sensenova.model_state import SenseNovaModelState, core_batch_slices
 from vllm_rlt.worker.loop_execution import LoopStateStore, loop_execution
 
 
@@ -92,8 +94,15 @@ class _MHCRouter(nn.Module):
 
 
 class _SenseNovaDecoderLayer(Qwen3_5DecoderLayer):
+    cache_name: str
+
     def __init__(self, vllm_config, layer_type, prefix, physical_index):
         super().__init__(vllm_config, layer_type, prefix)
+        self.cache_name = (
+            self.linear_attn.prefix
+            if layer_type == "linear_attention"
+            else self.self_attn.attn.layer_name
+        )
         config = vllm_config.model_config.hf_config
         mhc = config.mhc
         self.mhc_active = mhc is not None and mhc["start"] <= physical_index < mhc["end"]
@@ -103,9 +112,9 @@ class _SenseNovaDecoderLayer(Qwen3_5DecoderLayer):
             self.mhc_attn = _MHCRouter(config.text_config.hidden_size, mhc)
             self.mhc_ffn = _MHCRouter(config.text_config.hidden_size, mhc)
 
-    def forward(self, hidden_states, residual, positions):
+    def forward(self, hidden_states, residual, positions, attention_groups=(), **kwargs):
         if not self.mhc_active:
-            return super().forward(hidden_states, residual, positions)
+            return super().forward(hidden_states, residual, positions, **kwargs)
         if residual is not None:
             hidden_states = hidden_states + residual
         streams = self.mhc_attn.streams
@@ -116,7 +125,15 @@ class _SenseNovaDecoderLayer(Qwen3_5DecoderLayer):
 
         branch, post, mix = self.mhc_attn(hidden_states)
         branch = self.input_layernorm(branch)
-        branch = self._attention(branch, positions)
+        if attention_groups:
+            branch = torch.cat(
+                [
+                    layer._attention(branch[rows], positions[..., rows])
+                    for layer, rows in attention_groups
+                ]
+            )
+        else:
+            branch = self._attention(branch, positions)
         hidden_states = self.mhc_attn.merge(hidden_states, branch, post, mix)
 
         branch, post, mix = self.mhc_ffn(hidden_states)
@@ -207,9 +224,12 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
-        self.full_forward = LoopRuntimeConfig.from_additional_config(
+        options = LoopRuntimeConfig.from_additional_config(
             getattr(vllm_config, "additional_config", None)
-        ).full_forward
+        )
+        self.full_forward = options.full_forward
+        self.packed_core = options.sensenova_packed_core
+        self.rlt_partition_core_variants = options.sensenova_cdb
         model_config = vllm_config.model_config
         config = model_config.hf_text_config
         loop = model_config.hf_config.loop_settings
@@ -217,6 +237,13 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
         self.core_size = loop["end"] - self.core_start
         self.coda_start = self.core_start + self.core_size * loop["eval_count"]
         self.model = _SenseNovaDecoder(vllm_config, maybe_prefix(prefix, "model"))
+        self.core_cache_names: list[set[str]] = [
+            {
+                cast(_SenseNovaDecoderLayer, layer).cache_name
+                for layer in self.model.layers[start : start + self.core_size]
+            }
+            for start in range(self.core_start, self.coda_start, self.core_size)
+        ]
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
         if config.tie_word_embeddings:
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
@@ -251,25 +278,40 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
             hidden, residual = pending.hidden, pending.residual
         else:
             states = [
-                step.states_by_request[span.request_id].pop(span.token_start)
+                cast(
+                    tuple[torch.Tensor, torch.Tensor | None],
+                    step.states_by_request[span.request_id].pop(span.token_start),
+                )
                 for span in step.ordered_spans
             ]
             if len(states) == 1:
                 ((hidden, residual),) = states
+            elif step.compact_core:
+                # Prelude retains a residual. Completed mHC visits already merged it.
+                hidden = torch.cat([h if r is None else h + r for h, r in states])
+                residual = None
             else:
                 hidden = torch.cat([state[0] for state in states])
                 residual = (
-                    None if states[0][1] is None else torch.cat([state[1] for state in states])
+                    None
+                    if states[0][1] is None
+                    else torch.cat([cast(torch.Tensor, state[1]) for state in states])
                 )
 
-        if step.op is LoopOp.CODA:
-            start, end = self.coda_start, len(self.model.layers)
-        elif step.op is LoopOp.PRELUDE:
-            start, end = 0, self.core_start
+        if step.packed_core:
+            (caches,) = step.packed_core_metadata
+            hidden, residual = self._run_packed_core(caches, hidden, residual, positions)
+        elif step.compact_core:
+            hidden, residual = self._mixed_core(step, hidden, residual, positions)
         else:
-            start = self.core_start + step.ordered_spans[0].depth * self.core_size
-            end = start + self.core_size
-        hidden, residual = self._run_step(step, start, end, embed, hidden, residual, positions)
+            if step.op is LoopOp.CODA:
+                start, end = self.coda_start, len(self.model.layers)
+            elif step.op is LoopOp.PRELUDE:
+                start, end = 0, self.core_start
+            else:
+                start = self.core_start + step.ordered_spans[0].depth * self.core_size
+                end = start + self.core_size
+            hidden, residual = self._run_step(step, start, end, embed, hidden, residual, positions)
         if step.op is LoopOp.CODA:
             return hidden
 
@@ -324,6 +366,53 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
         if embed:
             hidden = self.embed_input_ids(hidden)
         return self._run_layers(start, end, hidden, residual, positions)
+
+    def _run_packed_core(self, caches, hidden, residual, positions):
+        context = get_forward_context()
+        modules = context.no_compile_layers
+        old_slots = context.slot_mapping
+        if not isinstance(context.attn_metadata, dict):
+            raise ValueError("Packed Core requires layer metadata")
+        original = {name: modules[name].kv_cache for name in caches}
+        context.slot_mapping = {
+            name: getattr(metadata, "slot_mapping")
+            for name, metadata in context.attn_metadata.items()
+            if isinstance(caches[name], torch.Tensor)
+        }
+        try:
+            for name, cache in caches.items():
+                modules[name].kv_cache = cache
+            return self._run_layers(
+                self.core_start, self.core_start + self.core_size, hidden, residual, positions
+            )
+        finally:
+            for name, cache in original.items():
+                modules[name].kv_cache = cache
+            context.slot_mapping = old_slots
+
+    def _mixed_core(self, step, hidden, residual, positions):
+        context = get_forward_context()
+        original_slots = context.slot_mapping
+        if not isinstance(original_slots, dict):
+            raise ValueError("SenseNova CDB requires one slot mapping per layer")
+        groups = []
+        slots = {}
+        for depth, _, rows, _ in core_batch_slices(step.ordered_spans):
+            groups.append((self.core_start + depth * self.core_size, rows))
+            slots.update(
+                {name: original_slots[name][rows] for name in self.core_cache_names[depth]}
+            )
+        context.slot_mapping = slots
+        try:
+            for index in range(self.core_size):
+                layer = self.model.layers[self.core_start + index]
+                attention_groups = tuple(
+                    (self.model.layers[start + index], rows) for start, rows in groups
+                )
+                hidden, residual = layer(hidden, residual, positions, attention_groups)
+            return hidden, residual
+        finally:
+            context.slot_mapping = original_slots
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = WeightsMapper(
