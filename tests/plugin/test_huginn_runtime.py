@@ -223,6 +223,47 @@ def test_other_models_plan_spans_without_a_seed(scheduler_factory):
     assert [span.latent_seed for span in scheduler.schedule().spans] == [0]
 
 
+SCHEDULER = "vllm_rlt.core.scheduler.LoopScheduler"
+ASYNC_SCHEDULER = "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
+WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
+
+
+def _hook(scheduler_config_factory, scheduler_cls, worker_cls):
+    from vllm_rlt.core.huginn_runtime import HuginnConfigHook
+
+    config, _ = huginn_scheduler_config(scheduler_config_factory)
+    config.scheduler_config.scheduler_cls = scheduler_cls
+    config.parallel_config.worker_cls = worker_cls
+    HuginnConfigHook.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize("scheduler_cls", [SCHEDULER, ASYNC_SCHEDULER, "class"])
+def test_config_hook_accepts_the_rlt_classes(scheduler_config_factory, scheduler_cls):
+    if scheduler_cls == "class":
+        from vllm_rlt.core.scheduler import LoopScheduler
+
+        scheduler_cls = LoopScheduler
+
+    _hook(scheduler_config_factory, scheduler_cls, WORKER)
+
+
+@pytest.mark.parametrize(
+    "scheduler_cls, worker_cls, message",
+    [
+        (None, WORKER, "pass --scheduler-cls"),
+        ("vllm.v1.core.sched.scheduler.Scheduler", WORKER, "pass --scheduler-cls"),
+        (object, WORKER, "pass --scheduler-cls"),
+        (SCHEDULER, "auto", "pass --worker-cls"),
+        (SCHEDULER, "vllm.v1.worker.gpu_worker.Worker", "pass --worker-cls"),
+    ],
+)
+def test_config_hook_refuses_other_classes(
+    scheduler_config_factory, scheduler_cls, worker_cls, message
+):
+    with pytest.raises(ValueError, match=f"^Huginn: {message}"):
+        _hook(scheduler_config_factory, scheduler_cls, worker_cls)
+
+
 # Real vLLM engine configs, in a subprocess because registration patches vLLM.
 ENGINE_CONFIGS = """
 import sys
@@ -249,6 +290,8 @@ ALLOWED = dict(
     async_scheduling=False,
     enforce_eager=True,
     max_model_len=4096,
+    scheduler_cls="vllm_rlt.core.scheduler.LoopScheduler",
+    worker_cls="vllm_rlt.worker.gpu_worker.LoopWorker",
 )
 config = EngineArgs(**ALLOWED).create_engine_config()
 LoopScheduler(config, kv, None, 16, 16)
@@ -272,6 +315,12 @@ CASES = [
         "--rlt-self-speculation is unsupported",
     ),
     ({"additional_config": {"huginn_capture": True}}, "unknown options huginn_capture"),
+    # What plain `vllm serve` passes when the RLT classes are left out.
+    ({"scheduler_cls": None}, "pass --scheduler-cls"),
+    ({"worker_cls": "auto"}, "pass --worker-cls"),
+    ({"scheduler_cls": None, "worker_cls": "auto"}, "pass --scheduler-cls"),
+    ({"scheduler_cls": "vllm.v1.core.sched.scheduler.Scheduler"}, "pass --scheduler-cls"),
+    ({"worker_cls": "vllm.v1.worker.gpu_worker.Worker"}, "pass --worker-cls"),
 ]
 failures = []
 for override, message in CASES:

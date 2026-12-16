@@ -4,6 +4,9 @@ The check runs twice. The architecture's config hook refuses what is already kno
 while vLLM builds the engine config, before any weight is loaded. The scheduler then
 checks the resolved config, which is the only place that still sees a requested CUDA
 graph mode: the worker hands the model a copy with graphs turned off.
+
+Only the config hook runs under another scheduler or worker, so it also requires
+RLT's: without them nothing checks the graph mode or seeds the latent.
 """
 
 from vllm.config.compilation import CUDAGraphMode
@@ -13,6 +16,11 @@ from vllm_rlt.models.huginn_limits import MAX_POSITIONS
 
 _DEPTH = 32
 _TEST_DEPTHS = (1, 4)  # reachable only with huginn_allow_test_depth
+_SCHEDULERS = (
+    "vllm_rlt.core.scheduler.LoopScheduler",
+    "vllm_rlt.core.async_scheduler.LoopAsyncScheduler",
+)
+_WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
 _OPTIONS = ("huginn_allow_test_depth", "huginn_fused_norm", "huginn_state_reuse")
 _PARALLEL_SIZES = {
     "tensor_parallel_size": "--tensor-parallel-size",
@@ -23,11 +31,17 @@ _PARALLEL_SIZES = {
 }
 
 
+def _class_path(value):
+    """``scheduler_cls`` may be the class itself instead of its dotted name."""
+    return f"{value.__module__}.{value.__qualname__}" if isinstance(value, type) else value
+
+
 def validate_huginn_runtime(vllm_config, *, resolved: bool = True) -> None:
     """Raise ``ValueError`` naming every unsupported option in ``vllm_config``.
 
     ``resolved=False`` is for the config hook, which runs before vLLM settles the
-    CUDA graph mode and an unset async scheduling flag.
+    CUDA graph mode and an unset async scheduling flag. It also checks the scheduler
+    and worker classes, which the scheduler's own call has no need to repeat.
     """
     model, parallel = vllm_config.model_config, vllm_config.parallel_config
     cache, scheduler = vllm_config.cache_config, vllm_config.scheduler_config
@@ -60,6 +74,11 @@ def validate_huginn_runtime(vllm_config, *, resolved: bool = True) -> None:
         graphs = getattr(vllm_config.compilation_config, "cudagraph_mode", None)
         if graphs not in (None, CUDAGraphMode.NONE):
             problems.append("CUDA graphs are unsupported; pass --enforce-eager")
+    else:
+        if _class_path(scheduler.scheduler_cls) not in _SCHEDULERS:
+            problems.append(f"pass --scheduler-cls {_SCHEDULERS[0]}, or use vllm-rlt serve")
+        if _class_path(parallel.worker_cls) != _WORKER:
+            problems.append(f"pass --worker-cls {_WORKER}, or use vllm-rlt serve")
 
     for name, flag in _PARALLEL_SIZES.items():
         if getattr(parallel, name, 1) != 1:
