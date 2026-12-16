@@ -58,6 +58,9 @@ class _LiveGraphMetadata:
 class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
 
+    def capture_positions(self, runner, requests, tokens):
+        return runner.input_buffers.positions[:tokens]
+
     def persistent_metadata_storage(self) -> set[int]:
         return set()
 
@@ -712,6 +715,7 @@ class LoopCudaGraphManager:
         finally:
             _capturing_full_graph.reset(token)
         inputs = runner.input_buffers
+        positions = capture.capture_positions(runner, requests, tokens)
         # Match MRv2 InputBatch.make_dummy's distribution, including the remainder.
         rows = [
             LoopSpan(str(index), 0, query_len + (index >= requests - extra), 0, prefill=prefill)
@@ -771,7 +775,7 @@ class LoopCudaGraphManager:
                         try:
                             model(
                                 input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
+                                positions=positions,
                             )
                         finally:
                             loop_execution.reset(context)

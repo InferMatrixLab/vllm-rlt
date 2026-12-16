@@ -110,9 +110,13 @@ class LoopModelRunner(GPUModelRunner):
     def __init__(
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
-        layout = LoopLayout.from_model_config(vllm_config.model_config)
-        stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
-        self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
+        options = LoopRuntimeConfig.from_additional_config(
+            cast(Mapping[str, object], vllm_config.additional_config)
+        )
+        layout = LoopLayout.from_model_config(
+            vllm_config.model_config, full_forward=options.full_forward
+        )
+        self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * layout.dispatch_count
         with _loop_uva_defaults(self._uva_capacity):
             super().__init__(vllm_config, device)
         self._loop_cudagraph_manager = (
@@ -127,9 +131,6 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_pending_events: deque[torch.cuda.Event] = deque()
         self._uva_current_event: torch.cuda.Event | None = None
         self._uva_current_event_recorded = False
-        options = LoopRuntimeConfig.from_additional_config(
-            cast(Mapping[str, object], vllm_config.additional_config)
-        )
         self._early_uva_release = (
             self.parallel_config.world_size == 1
             and vllm_config.kv_transfer_config is None
@@ -159,7 +160,7 @@ class LoopModelRunner(GPUModelRunner):
                 (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
             )
         prefill_lookahead = (
-            layout.has_coda
+            (layout.async_core_lookahead or layout.separate_coda)
             and options.async_prefill_lookahead
             and bool(vllm_config.scheduler_config.async_scheduling)
         )

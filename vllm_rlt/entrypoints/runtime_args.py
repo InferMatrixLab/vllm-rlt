@@ -6,6 +6,7 @@ from vllm_rlt.config import LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
+    "sensenova-full-forward": "Submit all SenseNova stages together at fixed depth.",
     "self-speculation": "Enable Inkling greedy self-speculation.",
 }
 

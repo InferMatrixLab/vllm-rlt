@@ -16,6 +16,7 @@ class LoopRuntimeConfig:
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
+    full_forward: bool = False
 
     # Internal execution choices. The public parser accepts only the settings above.
     prefill_window: int | None = None
@@ -34,7 +35,7 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        trace_steps = self_speculation = False
+        trace_steps = self_speculation = full_forward = False
         speculative_tokens = 1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
@@ -43,10 +44,12 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
-            elif key in ("rlt_trace_steps", "rlt_self_speculation"):
+            elif key in ("rlt_trace_steps", "rlt_self_speculation", "rlt_sensenova_full_forward"):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
-                if key == "rlt_trace_steps":
+                if key == "rlt_sensenova_full_forward":
+                    full_forward = value
+                elif key == "rlt_trace_steps":
                     trace_steps = value
                 else:
                     self_speculation = value
@@ -56,6 +59,7 @@ class LoopRuntimeConfig:
             raise ValueError("rlt_speculative_tokens > 1 requires self-speculation in block mode")
         return cls(
             trace_steps=trace_steps,
+            full_forward=full_forward,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
             async_prefill_lookahead=not self_speculation,

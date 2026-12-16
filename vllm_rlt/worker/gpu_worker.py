@@ -6,6 +6,8 @@ from vllm.config import set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.worker.gpu_worker import Worker
 
+from vllm_rlt.config import LoopRuntimeConfig
+
 
 class LoopWorker(Worker):
     def _make_model_runner(self):
@@ -20,7 +22,14 @@ class LoopWorker(Worker):
         worker_config = copy(self.vllm_config)
         graph_config = copy(worker_config.compilation_config)
         graph_mode = graph_config.cudagraph_mode
-        graph_config.cudagraph_mode = CUDAGraphMode.NONE
+        options = LoopRuntimeConfig.from_additional_config(
+            getattr(worker_config, "additional_config", None)
+        )
+        if options.full_forward:
+            # MRv2 owns the full-model graph and its input buffers.
+            graph_mode = None
+        else:
+            graph_config.cudagraph_mode = CUDAGraphMode.NONE
         worker_config.compilation_config = graph_config
         self.vllm_config = worker_config
         self.compilation_config = graph_config

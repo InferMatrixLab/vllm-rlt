@@ -1,10 +1,12 @@
 """Fixed-depth text execution for SenseNova Loop on vLLM's Qwen3.5 layers."""
 
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -18,11 +20,12 @@ from vllm.model_executor.models.qwen3_5 import (
     Qwen3_5RMSNorm,
 )
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
-from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
 
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.sensenova import mhc_kernels
-from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.models.sensenova.model_state import SenseNovaModelState
+from vllm_rlt.worker.loop_execution import LoopStateStore, loop_execution
 
 
 class _MHCRouter(nn.Module):
@@ -50,26 +53,34 @@ class _MHCRouter(nn.Module):
         else:
             logits = F.linear(norm, self.weight, self.bias)
         streams = self.streams
-        pre = logits[..., :streams].sigmoid().to(residual.dtype)
-        post = 2 * logits[..., streams : 2 * streams].sigmoid()
-        if self.fixed_identity:
-            mix = torch.eye(streams, device=residual.device, dtype=torch.float32)
+        cuda_bf16 = residual.is_cuda and residual.dtype == torch.bfloat16
+        if cuda_bf16 and not self.fixed_identity:
+            pre, post, mix = mhc_kernels.mhc_gates_triton(logits, streams, self.iterations)
         else:
-            mix = logits[..., 2 * streams :].unflatten(-1, (streams, streams))
-            if residual.is_cuda:
-                mix = mhc_kernels.mhc_log_sinkhorn_triton(mix, self.iterations)
-            else:
-                for _ in range(self.iterations):
-                    mix = mix - mix.logsumexp(-1, keepdim=True)
-                    mix = mix - mix.logsumexp(-2, keepdim=True)
-                mix = mix.exp()
-        if residual.is_cuda and residual.dtype == torch.bfloat16:
+            pre = logits[..., :streams].sigmoid().to(residual.dtype)
+            post = 2 * logits[..., streams : 2 * streams].sigmoid()
+            mix = self._mix(logits)
+        if cuda_bf16:
             from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 
             branch = hc_collapse_triton(residual, pre.float())
         else:
             branch = (pre.unsqueeze(-2) @ residual).squeeze(-2)
-        return branch * self.pre_scale, post, mix
+        if self.pre_scale != 1.0:
+            branch = branch * self.pre_scale
+        return branch, post, mix
+
+    def _mix(self, logits):
+        streams = self.streams
+        if self.fixed_identity:
+            return torch.eye(streams, device=logits.device, dtype=torch.float32)
+        mix = logits[..., 2 * streams :].unflatten(-1, (streams, streams))
+        if logits.is_cuda:
+            return mhc_kernels.mhc_log_sinkhorn_triton(mix, self.iterations)
+        for _ in range(self.iterations):
+            mix = mix - mix.logsumexp(-1, keepdim=True)
+            mix = mix - mix.logsumexp(-2, keepdim=True)
+        return mix.exp()
 
     @staticmethod
     def merge(residual, branch, post, mix):
@@ -81,15 +92,8 @@ class _MHCRouter(nn.Module):
 
 
 class _SenseNovaDecoderLayer(Qwen3_5DecoderLayer):
-    cache_name: str
-
     def __init__(self, vllm_config, layer_type, prefix, physical_index):
         super().__init__(vllm_config, layer_type, prefix)
-        self.cache_name = (
-            self.linear_attn.prefix
-            if layer_type == "linear_attention"
-            else self.self_attn.attn.layer_name
-        )
         config = vllm_config.model_config.hf_config
         mhc = config.mhc
         self.mhc_active = mhc is not None and mhc["start"] <= physical_index < mhc["end"]
@@ -167,8 +171,29 @@ class _SenseNovaDecoder(nn.Module):
         )
 
 
+@dataclass(slots=True)
+class _SenseNovaBatchState:
+    """Keep contiguous activations until MRv2 changes the prepared row layout."""
+
+    hidden: torch.Tensor
+    residual: torch.Tensor | None
+    spans: tuple[LoopSpan, ...]
+    states: LoopStateStore
+
+    def unpack(self) -> None:
+        offset = 0
+        for span in self.spans:
+            stop = offset + span.token_count
+            self.states.setdefault(span.request_id, {})[span.token_start] = (
+                self.hidden[offset:stop],
+                None if self.residual is None else self.residual[offset:stop],
+            )
+            offset = stop
+
+
 class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, SupportsMRoPE):
     rlt_loop_ops = True
+    rlt_pad_decode_graphs = False
     # vLLM's Qwen3.5 contracts for recurrent state and text M-RoPE positions.
     get_mamba_state_dtype_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_dtype_from_config
     get_mamba_state_shape_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_shape_from_config
@@ -177,11 +202,14 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
     compute_logits = Qwen3_5ForCausalLMBase.compute_logits
 
     @staticmethod
-    def get_model_state_cls() -> type[MambaHybridModelState]:
-        return MambaHybridModelState
+    def get_model_state_cls() -> type[SenseNovaModelState]:
+        return SenseNovaModelState
 
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__()
+        self.full_forward = LoopRuntimeConfig.from_additional_config(
+            getattr(vllm_config, "additional_config", None)
+        ).full_forward
         model_config = vllm_config.model_config
         config = model_config.hf_text_config
         loop = model_config.hf_config.loop_settings
@@ -194,19 +222,33 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)
 
+    @property
+    def rlt_core_samples(self) -> bool:
+        return self.full_forward
+
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids)
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
-        if step is None:
+        if step is None or self.full_forward:
             hidden = self.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
             return self._run_layers(0, len(self.model.layers), hidden, None, positions)[0]
 
+        prepared = step.prepared_batch
+        if prepared is not None and not prepared.keep_model_state:
+            prepared = None
+        pending = prepared.packed_state if prepared is not None else None
         embed = step.op is LoopOp.PRELUDE and inputs_embeds is None
         if step.op is LoopOp.PRELUDE:
             hidden = input_ids if embed else inputs_embeds
             residual = None
+        elif isinstance(pending, _SenseNovaBatchState):
+            # The runner checks request identity, order, token range and slots
+            # before lending the same prepared batch to another operation.
+            assert prepared is not None
+            prepared.packed_state = None
+            hidden, residual = pending.hidden, pending.residual
         else:
             states = [
                 step.states_by_request[span.request_id].pop(span.token_start)
@@ -227,20 +269,15 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
         else:
             start = self.core_start + step.ordered_spans[0].depth * self.core_size
             end = start + self.core_size
-        if embed:
-            hidden = self.embed_input_ids(hidden)
-        hidden, residual = self._run_layers(start, end, hidden, residual, positions)
+        hidden, residual = self._run_step(step, start, end, embed, hidden, residual, positions)
         if step.op is LoopOp.CODA:
             return hidden
 
-        offset = 0
-        for span in step.ordered_spans:
-            stop = offset + span.token_count
-            step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
-                hidden[offset:stop],
-                None if residual is None else residual[offset:stop],
-            )
-            offset = stop
+        state = _SenseNovaBatchState(hidden, residual, step.ordered_spans, step.states_by_request)
+        if prepared is None:
+            state.unpack()
+        else:
+            prepared.packed_state = state
         return hidden
 
     def _run_layers(self, start, end, hidden, residual, positions):
@@ -250,6 +287,43 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
                 return self.model.norm(hidden), None
             return self.model.norm(hidden, residual)[0], None
         return hidden, residual
+
+    def _run_step(self, step, start, end, embed, hidden, residual, positions):
+        graphs = step.cudagraph_manager
+        if graphs is not None and (
+            (graphs.warming_up and graphs.mode_for(step) is CUDAGraphMode.FULL)
+            or (step.is_uniform_decode and hidden.shape[0] in graphs.full_decode_sizes)
+        ):
+
+            def compute(stack, residual, _bank, positions):
+                hidden = stack[0]
+                if embed:
+                    hidden = self.embed_input_ids(hidden)
+                hidden, residual = self._run_layers(start, end, hidden, residual, positions)
+                return (hidden,) if residual is None else (hidden, residual)
+
+            outputs, replayed = graphs.run(
+                (step.op, start, end, embed),
+                step,
+                compute,
+                hidden.unsqueeze(0),
+                residual,
+                None,
+                positions,
+                mode=CUDAGraphMode.FULL,
+                stack_input_blocks=1,
+                stack_output_blocks=0,
+                positions_index=3,
+            )
+            if replayed and step.op is not LoopOp.CODA:
+                # A later replay of this stage can overwrite its output before
+                # the scheduler advances these requests to the next stage.
+                outputs = tuple(output.clone() for output in outputs)
+            return outputs[0], outputs[1] if len(outputs) > 1 else None
+
+        if embed:
+            hidden = self.embed_input_ids(hidden)
+        return self._run_layers(start, end, hidden, residual, positions)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = WeightsMapper(

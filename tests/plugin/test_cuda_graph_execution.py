@@ -180,7 +180,8 @@ def test_piecewise_graph_borrows_mrv2_table_rows_with_stable_addresses():
     assert bindings.stage({"conv": replace(live, slot_mapping=slots.clone())}) is None
 
 
-def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
+@pytest.mark.parametrize("full_forward", [False, True])
+def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch, full_forward):
     pytest.importorskip("vllm")
     from vllm.config import get_current_vllm_config
     from vllm.config.compilation import CUDAGraphMode
@@ -188,8 +189,11 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
     from vllm_rlt.worker import model_runner as loop_model_runner
     from vllm_rlt.worker.gpu_worker import LoopWorker
 
-    selected_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    selected_mode = (
+        CUDAGraphMode.FULL_DECODE_ONLY if full_forward else CUDAGraphMode.FULL_AND_PIECEWISE
+    )
     config = SimpleNamespace(
+        additional_config={"rlt_sensenova_full_forward": full_forward},
         compilation_config=SimpleNamespace(cudagraph_mode=selected_mode),
         parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1),
         cache_config=object(),
@@ -197,9 +201,11 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
 
     def runner(worker_config, device, mode):
         assert get_current_vllm_config() is worker_config
-        assert worker_config.compilation_config.cudagraph_mode is CUDAGraphMode.NONE
+        assert worker_config.compilation_config.cudagraph_mode is (
+            selected_mode if full_forward else CUDAGraphMode.NONE
+        )
         assert worker_config.cache_config is config.cache_config
-        assert mode is selected_mode
+        assert mode is (None if full_forward else selected_mode)
         return worker_config
 
     monkeypatch.setattr(loop_model_runner, "LoopModelRunner", runner)
@@ -362,7 +368,13 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch, has_outer_ops)
     calls = []
 
     graphs._warm_shape(
-        runner, None, LoopLayout(2, has_outer_ops, has_outer_ops, True), 2, 11, True, (2,)
+        runner,
+        loop_graph.LoopGraphCapture(),
+        LoopLayout(2, has_outer_ops, has_outer_ops, True),
+        2,
+        11,
+        True,
+        (2,),
     )
 
     expected = [LoopOp.CORE, LoopOp.CORE]

@@ -604,6 +604,9 @@ class LoopInputBuilder:
         uniform_decode = real_tokens == len(rows) and not any(span.prefill for span in step.spans)
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
+        if not getattr(runner.model, "rlt_pad_decode_graphs", True):
+            step.is_uniform_decode = uniform_decode and not batch_req_state.has_prefill
+            return batch_desc
         verify_requests = None
         if all(
             span.verifies_block and span.token_count == graphs.verify_query_len

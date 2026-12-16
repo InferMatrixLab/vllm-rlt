@@ -21,18 +21,33 @@ class LoopLayout:
     prefer_running_core: bool = False
     full_input_admission: bool = False
     async_core_lookahead: bool = False
+    full_forward: bool = False
+
+    @property
+    def separate_coda(self) -> bool:
+        return self.has_coda and not self.full_forward
+
+    @property
+    def dispatch_count(self) -> int:
+        if self.full_forward:
+            return 1
+        return int(self.has_prelude) + self.num_loops + int(self.has_coda)
 
     @property
     def first_op(self) -> LoopOp:
-        return LoopOp.PRELUDE if self.has_prelude else LoopOp.CORE
+        return LoopOp.PRELUDE if self.has_prelude and not self.full_forward else LoopOp.CORE
 
     @classmethod
-    def from_model_config(cls, model_config) -> "LoopLayout":
+    def from_model_config(cls, model_config, *, full_forward: bool = False) -> "LoopLayout":
         from vllm_rlt.models.looped_qwen35.config import (
             is_looped_qwen_model_config,
             resolve_looped_qwen_num_passes,
         )
 
+        if full_forward and not getattr(
+            model_config.hf_text_config, "sensenova_layer_visits", None
+        ):
+            raise ValueError("Full forward requires SenseNova Loop")
         if is_looped_qwen_model_config(model_config):
             num_passes = resolve_looped_qwen_num_passes(model_config)
             return cls(num_passes, True, True, num_passes > 1)
@@ -56,7 +71,16 @@ class LoopLayout:
                 False,
             )
         if getattr(text, "sensenova_layer_visits", None):
-            return cls(model_config.hf_config.loop_settings["eval_count"], True, True, False)
+            return cls(
+                model_config.hf_config.loop_settings["eval_count"],
+                has_prelude=True,
+                has_coda=True,
+                variable_depth=False,
+                prefer_running_core=full_forward,
+                full_input_admission=full_forward,
+                async_core_lookahead=full_forward,
+                full_forward=full_forward,
+            )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(

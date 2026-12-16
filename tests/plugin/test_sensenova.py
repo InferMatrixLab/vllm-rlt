@@ -119,6 +119,158 @@ def test_cuda_mhc_matches_torch_reference(tokens):
         )
 
 
+def test_hybrid_metadata_reused_only_for_matching_prepared_inputs(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
+
+    from vllm_rlt.models.sensenova.model_state import SenseNovaModelState
+    from vllm_rlt.worker.loop_execution import PreparedBatch
+
+    calls = []
+
+    def build(_state, batch, mode, tables, slots, groups, config, *, for_capture, **kwargs):
+        result = {"tables": tables, "for_capture": for_capture}
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(MambaHybridModelState, "prepare_attn", build)
+    state = object.__new__(SenseNovaModelState)
+    mode = CUDAGraphMode.NONE
+    batch, tables, slots, new_tables = object(), object(), object(), object()
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
+    step.prepared_batch = PreparedBatch((), SimpleNamespace(cg_mode=mode), batch, (tables, slots))
+    token = loop_execution.set(step)
+    try:
+        first = state.prepare_attn(batch, mode, tables, slots, (), None)
+        assert state.prepare_attn(batch, mode, tables, slots, (), None) is first
+        step.prepared_batch.graph_cache = object()
+        assert state.prepare_attn(batch, mode, new_tables, slots, (), None) is not first
+        assert step.prepared_batch.attn_metadata is None
+        assert step.prepared_batch.graph_cache is None
+        assert state.prepare_attn(batch, mode, tables, slots, (), None) is not first
+        capture = state.prepare_attn(batch, mode, tables, slots, (), None, for_capture=True)
+        assert capture["for_capture"] is True
+        assert step.prepared_batch.attn_metadata is None
+        assert len(calls) == 4
+    finally:
+        loop_execution.reset(token)
+
+
+def test_graph_reuses_only_triton_builder_scratch():
+    pytest.importorskip("vllm")
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadataBuilder
+
+    from vllm_rlt.models.sensenova.graph import SenseNovaGraphCapture
+
+    def builder_with_scratch(builder):
+        builder.softmax_segm_output = torch.empty(4)
+        builder.softmax_segm_max = torch.empty(4)
+        builder.softmax_segm_expsum = torch.empty(4)
+        return builder
+
+    triton_builder = builder_with_scratch(object.__new__(TritonAttentionMetadataBuilder))
+    other_builder = builder_with_scratch(SimpleNamespace())
+    groups = [
+        [SimpleNamespace(get_metadata_builder=lambda: triton_builder)],
+        [SimpleNamespace(get_metadata_builder=lambda: other_builder)],
+    ]
+    assert SenseNovaGraphCapture(groups).persistent_metadata_storage() == {
+        tensor.untyped_storage().data_ptr() for tensor in vars(triton_builder).values()
+    }
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_full_forward_respects_fixed_depth_and_chunk_boundaries(
+    checkpoint_config, scheduler_factory, async_scheduling
+):
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        async_scheduling,
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        long_prefill_token_threshold=4,
+        additional_config={"rlt_sensenova_full_forward": True},
+    )
+    assert scheduler.layout.num_loops == 2
+    assert scheduler.layout.has_prelude and scheduler.layout.has_coda
+    assert scheduler.layout.dispatch_count == 1
+    assert scheduler.layout.first_op is LoopOp.CORE
+    for depth in (1, 3):
+        scheduler.add_request(request(f"unsupported-{depth}", loops=depth))
+    rejected = scheduler._rejected_outputs_by_client[0]
+    assert [out.request_id for out in rejected] == ["unsupported-1", "unsupported-3"]
+    assert all(out.error.code == "validation_error" for out in rejected)
+    scheduler.add_request(request("explicit", loops=2, prompt=[1] * 9, max_tokens=2))
+    scheduler.add_request(request("default", prompt=[2] * 9, max_tokens=2))
+    recurrent = scheduler._kv_cache_manager.coordinator.single_type_managers[1]
+    blocks = {}
+    for start, count, sample in ((0, 4, False), (4, 4, False), (8, 1, True), (9, 1, True)):
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.CORE
+        assert {span.request_id for span in plan.spans} == {"explicit", "default"}
+        for span in plan.spans:
+            assert span.last_core and span.depth == 1
+            assert (span.token_start, span.token_count, span.sample) == (start, count, sample)
+            (block,) = recurrent.req_to_blocks[span.request_id]
+            assert block == blocks.setdefault(span.request_id, block)
+        assert blocks["explicit"] != blocks["default"]
+        complete(scheduler, plan)
+    assert not recurrent.req_to_blocks
+    assert scheduler.get_num_unfinished_requests() == 0
+
+
+@pytest.mark.parametrize("abort", (False, True))
+def test_full_forward_overlapping_chunks_keep_hybrid_cache_until_completion(
+    checkpoint_config, scheduler_factory, abort
+):
+    from vllm.v1.request import RequestStatus
+
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        True,
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        prefill_lookahead=True,
+        max_num_batched_tokens=8,
+        additional_config={"rlt_sensenova_full_forward": True},
+    )
+    req = request("r", prompt=[1] * 17, max_tokens=2)
+    scheduler.add_request(req)
+    kv = scheduler._kv_cache_manager
+    first = scheduler.schedule()
+    second = scheduler.schedule()
+    assert first.spans[0].token_start == 0
+    assert second.spans[0].token_start == 8
+    assert second.scheduled_cached_reqs.num_computed_tokens == [8]
+    assert not second.spans[0].explicit_position
+    assert not first.spans[0].sample and not second.spans[0].sample
+    assert req.num_computed_tokens == 0
+    reserved = kv.get_block_ids("r")
+    assert all(reserved)
+    if abort:
+        scheduler.finish_requests("r", RequestStatus.FINISHED_ABORTED)
+    assert not complete(scheduler, first)
+    assert kv.get_block_ids("r") == reserved
+    if abort:
+        assert not complete(scheduler, second)
+    else:
+        last = scheduler.schedule()
+        assert last.spans[0].token_start == 16 and last.spans[0].sample
+        assert not complete(scheduler, second)
+        decode = scheduler.schedule()
+        assert decode.spans[0].token_start == 17 and decode.spans[0].sample
+        assert complete(scheduler, last, 7)[0].outputs[0].new_token_ids == [7]
+        assert complete(scheduler, decode, 8)[0].outputs[0].new_token_ids == [8]
+    assert not scheduler.has_request("r")
+    assert not any(kv.get_block_ids("r"))
+
+
+def test_full_forward_rejects_other_models(scheduler_factory):
+    with pytest.raises(ValueError, match="requires SenseNova"):
+        scheduler_factory(ouro=True, additional_config={"rlt_sensenova_full_forward": True})
+
+
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_chunked_prefill_and_decode_keep_one_recurrent_state_per_request(
     checkpoint_config, scheduler_factory, async_scheduling
@@ -211,9 +363,11 @@ def test_split_forward_reorders_request_state_and_loads_shared_weights(
     b = LoopSpan("b", 7, 2, 0, prefill=True)
     states = {}
 
-    def run(op, spans, order):
-        step = LoopExecution(op, spans, states, {})
+    def run(op, spans, order, *, graphs=None, prepared=None):
+        step = LoopExecution(op, spans, states, {}, graphs)
         step.ordered_spans = spans
+        step.prepared_batch = prepared
+        step.is_uniform_decode = graphs is not None
         token = loop_execution.set(step)
         try:
             return model(tokens[order], positions[order])
@@ -222,9 +376,84 @@ def test_split_forward_reorders_request_state_and_loads_shared_weights(
 
     with torch.inference_mode():
         expected = model(tokens, positions)
+        full = sensenova.LoopSenseNovaForConditionalGeneration(
+            vllm_config=SimpleNamespace(
+                model_config=SimpleNamespace(
+                    hf_config=config, hf_text_config=config.get_text_config()
+                ),
+                additional_config={"rlt_sensenova_full_forward": True},
+            )
+        )
+        full.load_state_dict(model.state_dict())
+        assert full.rlt_core_samples and not model.rlt_core_samples
+        step = LoopExecution(LoopOp.CORE, (a, b), {}, {})
+        context = loop_execution.set(step)
+        try:
+            torch.testing.assert_close(full(tokens, positions), expected)
+            assert not step.states_by_request
+        finally:
+            loop_execution.reset(context)
         run(LoopOp.PRELUDE, (a, b), [0, 1, 2])
         run(LoopOp.CORE, (b, a), [1, 2, 0])
         run(LoopOp.CORE, (LoopSpan("a", 0, 1, 1), LoopSpan("b", 7, 2, 1)), [0, 1, 2])
         actual = run(LoopOp.CODA, (a, b), [0, 1, 2])
         torch.testing.assert_close(actual, expected)
         assert states == {"a": {}, "b": {}}
+
+        # A stable batch should hand off the entire tensor. On turnover,
+        # unpack by absolute token position before the next request ordering.
+        from vllm_rlt.worker.loop_execution import PreparedBatch
+
+        prepared = PreparedBatch((), SimpleNamespace(), SimpleNamespace())
+        states.clear()
+        run(LoopOp.PRELUDE, (a, b), [0, 1, 2], prepared=prepared)
+        run(LoopOp.CORE, (a, b), [0, 1, 2], prepared=prepared)
+        assert not states
+        prepared.unpack_state()
+        assert set(states["b"]) == {7}
+        run(LoopOp.CORE, (LoopSpan("b", 7, 2, 1), LoopSpan("a", 0, 1, 1)), [1, 2, 0])
+        actual = run(LoopOp.CODA, (a, b), [0, 1, 2])
+        torch.testing.assert_close(actual, expected)
+
+        class DecodeGraphs:
+            full_decode_sizes = (1,)
+            warming_up = False
+
+            def __init__(self):
+                self.outputs = {}
+
+            def run(self, variant, step, compute, *inputs, **kwargs):
+                assert inputs[kwargs["positions_index"]].ndim == 1
+                outputs = compute(*inputs)
+                buffers = self.outputs.setdefault(variant, tuple(t.clone() for t in outputs))
+                for target, source in zip(buffers, outputs, strict=True):
+                    target.copy_(source)
+                return buffers, True
+
+        graphs = DecodeGraphs()
+        states.clear()
+        # Two requests can reuse a phase's graph output before either one
+        # consumes its saved state. They must retain independent activations.
+        phases = ((LoopOp.PRELUDE, 0), (LoopOp.CORE, 0), (LoopOp.CORE, 1), (LoopOp.CODA, 1))
+        for op, depth in phases:
+            for index, name in enumerate(("a", "b")):
+                span = LoopSpan(name, int(positions[index]), 1, depth)
+                actual = run(op, (span,), [index], graphs=graphs)
+                if op is LoopOp.CODA:
+                    torch.testing.assert_close(actual, expected[index : index + 1])
+        assert len(graphs.outputs) == 4
+        assert states == {"a": {}, "b": {}}
+
+
+def test_sensenova_capture_uses_mrope_positions():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.sensenova.graph import SenseNovaGraphCapture
+    from vllm_rlt.worker.cuda_graph import LoopGraphCapture
+
+    positions = torch.zeros(3, 4)
+    runner = SimpleNamespace(
+        input_buffers=SimpleNamespace(positions=torch.arange(8)),
+        model_state=SimpleNamespace(prepare_dummy_inputs=lambda n, t: {"positions": positions}),
+    )
+    assert SenseNovaGraphCapture([]).capture_positions(runner, 4, 4) is positions
+    torch.testing.assert_close(LoopGraphCapture().capture_positions(runner, 4, 4), torch.arange(4))

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SenseNova mHC kernels from vllm-project/vllm#64832 (202d66c68932)."""
+"""SenseNova mHC kernels adapted from vllm-project/vllm#64832 (202d66c68932)."""
 
 import torch
 from torch import Tensor
@@ -207,8 +207,22 @@ def mhc_merge_triton(residual: Tensor, branch: Tensor, post: Tensor, mix: Tensor
 
 
 @triton.jit
-def _mhc_log_sinkhorn_kernel(
+def _log_sinkhorn(mix, iterations: tl.constexpr):
+    for _ in range(iterations):
+        maximum = tl.max(mix, 1)
+        normalizer = maximum + tldevice.log(tl.sum(tldevice.exp(mix - maximum[:, None]), 1))
+        mix = mix - normalizer[:, None]
+        maximum = tl.max(mix, 0)
+        normalizer = maximum + tldevice.log(tl.sum(tldevice.exp(mix - maximum[None, :]), 0))
+        mix = mix - normalizer[None, :]
+    return tldevice.exp(mix)
+
+
+@triton.jit
+def _mhc_gates_kernel(
     logits,
+    pre,
+    post,
     output,
     stride_t: tl.constexpr,
     streams: tl.constexpr,
@@ -218,15 +232,41 @@ def _mhc_log_sinkhorn_kernel(
     row = tl.arange(0, streams)
     col = tl.arange(0, streams)
     offsets = row[:, None] * streams + col[None, :]
-    mix = tl.load(logits + token * stride_t + offsets)
-    for _ in range(iterations):
-        maximum = tl.max(mix, 1)
-        normalizer = maximum + tldevice.log(tl.sum(tldevice.exp(mix - maximum[:, None]), 1))
-        mix = mix - normalizer[:, None]
-        maximum = tl.max(mix, 0)
-        normalizer = maximum + tldevice.log(tl.sum(tldevice.exp(mix - maximum[None, :]), 0))
-        mix = mix - normalizer[None, :]
-    tl.store(output + token * streams * streams + offsets, tldevice.exp(mix))
+    base = logits + token * stride_t
+    if pre is not None:
+        # Preserve the BF16 pre-gate rounding before vLLM's FP32 collapse.
+        gate = 1.0 / (1.0 + tldevice.exp(-tl.load(base + row)))
+        tl.store(pre + token * streams + row, gate.to(tl.bfloat16))
+        gate = 1.0 / (1.0 + tldevice.exp(-tl.load(base + streams + row)))
+        tl.store(post + token * streams + row, 2.0 * gate)
+        base += 2 * streams
+    mix = tl.load(base + offsets)
+    tl.store(output + token * streams * streams + offsets, _log_sinkhorn(mix, iterations))
+
+
+def mhc_gates_triton(
+    logits: Tensor, streams: int, iterations: int
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Compute FP32 sigmoid gates and log-space mixing in one launch."""
+    tokens = logits.shape[0]
+    assert logits.shape == (tokens, 2 * streams + streams**2)
+    assert logits.dtype == torch.float32 and logits.stride(-1) == 1
+    pre = logits.new_empty((tokens, streams))
+    post = torch.empty_like(pre)
+    mix = logits.new_empty((tokens, streams, streams))
+    if tokens:
+        _mhc_gates_kernel[(tokens,)](
+            logits,
+            pre,
+            post,
+            mix,
+            logits.stride(0),
+            streams,
+            iterations,
+            num_warps=1,
+            enable_fp_fusion=False,
+        )
+    return pre, post, mix
 
 
 def mhc_log_sinkhorn_triton(logits: Tensor, iterations: int) -> Tensor:
@@ -238,8 +278,10 @@ def mhc_log_sinkhorn_triton(logits: Tensor, iterations: int) -> Tensor:
     assert iterations > 0
     output = torch.empty(logits.shape, device=logits.device, dtype=logits.dtype)
     if tokens:
-        _mhc_log_sinkhorn_kernel[(tokens,)](
+        _mhc_gates_kernel[(tokens,)](
             logits,
+            None,
+            None,
             output,
             logits.stride(0),
             streams,
