@@ -124,7 +124,7 @@ def _ouro_attention_kinds(config, group=None) -> set[str]:
 
 
 def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
-    """Return whether Ouro supports packed decode and async adaptive coalescing."""
+    """Return whether async scheduling should hold ready adaptive work for batching."""
     text = config.model_config.hf_text_config
     if getattr(text, "model_type", None) != "ouro" or getattr(text, "total_ut_steps", 1) <= 1:
         return False
@@ -152,3 +152,8 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
         and config.lora_config is None
         and config.speculative_config is None
     )
+
+
+def supports_packed_cross_depth_decode(config, kv_cache_config=None) -> bool:
+    """Return whether the model and KV cache support packed cross-depth decode."""
+    return coalesce_adaptive_batches(config, kv_cache_config)

@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, request, seed
+from tests.plugin._scheduler_helpers import CORE, complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -179,11 +179,113 @@ def test_ouro_packed_decode_waiter_coalescing_aging_and_prefill_priority(batch_s
     for rid, d, loops in (("r0", 0, 2), ("r1", 1, 3), ("r2", 2, 4), ("r3", 3, 4)):
         seed(s4, rid, CORE, 1, depth=d, decode=True, loops=loops)
     b4 = LoopBatchBuilder(s4, ReadyQueueView(s4, s4._collect_ready_work(False, 0)), 0)
-    assert b4.ouro_packed_decode is True
-    assert b4.ouro_prefer_prefill is False
+    assert b4.packed_decode.enabled is True
+    assert b4.packed_decode.prefer_prefill is False
+    assert b4.packed_decode.eligible_decode_count == 4
     cross_candidates = list(b4.candidates(Op.CROSS_DEPTH_CORE_FULL))
     assert cross_candidates
     assert {i.request_id for i in cross_candidates[0].batch_work} == {"r0", "r1", "r2", "r3"}
+
+
+def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summary(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    # 1. FCFS repro: A (loops=2) and B (loops=3) advance two passes so A starts its next token
+    #    at depth 0 and B is on pass 3 (depth 2) while two 2-token prompts wait. q.core_stats has
+    #    4 spans (full), but only 2 eligible decodes, so CROSS_DEPTH_CORE_FULL is skipped and
+    #    [B, A] is dispatched with one _pack_in_order() attempt.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16))
+    seed(s, "A", CORE, 1, depth=0, decode=True, loops=2, max_tokens=4)
+    seed(s, "B", CORE, 1, depth=0, decode=True, loops=3, max_tokens=4)
+    for _ in range(2):
+        complete(s, s.schedule())
+    s.add_request(request("w1", prompt=[1, 2], max_tokens=4))
+    s.add_request(request("w2", prompt=[1, 2], max_tokens=4))
+
+    pack_calls: list[list[str]] = []
+    orig_pack_in_order = LoopBatchBuilder._pack_in_order
+
+    def _trace_pack(self, candidates):
+        items = list(candidates)
+        pack_calls.append([item.request_id for item in items])
+        return orig_pack_in_order(self, items)
+
+    monkeypatch.setattr(LoopBatchBuilder, "_pack_in_order", _trace_pack)
+    out = s.schedule()
+    assert s.last_selected_op is Op.CORE_BEST_EFFORT
+    assert [(sp.request_id, sp.depth) for sp in out.spans] == [("B", 2), ("A", 0)]
+    assert pack_calls == [["B", "A"]]
+
+    # 2. Priority scheduling: 5 total CORE spans (== 5 slots), but only 2 decodes pass priority
+    #    filtering; CROSS_DEPTH_CORE_FULL is skipped and [A, B] is packed once in best-effort.
+    sp = _enable_packed(batch_scheduler_factory(ouro=True, slots=5, tokens=16, policy="priority"))
+    seed(sp, "A", CORE, 1, depth=0, decode=True, loops=2, priority=0)
+    seed(sp, "B", CORE, 1, depth=1, decode=True, loops=3, priority=0)
+    sp.add_request(request("w", prompt=[1, 2], max_tokens=4, priority=0))
+    seed(sp, "C", CORE, 1, depth=0, decode=True, loops=2, priority=10)
+    seed(sp, "D", CORE, 1, depth=1, decode=True, loops=3, priority=10)
+    pack_calls.clear()
+    out_p = sp.schedule()
+    assert sp.last_selected_op is Op.CORE_BEST_EFFORT
+    assert [(spn.request_id, spn.depth) for spn in out_p.spans] == [("A", 0), ("B", 1)]
+    assert pack_calls == [["A", "B"]]
+
+    # 3. ReadyQueueView collects packed_core_summary in one pass, LoopBatchBuilder reuses it
+    #    without scanning ready_core_work, and non-packed layouts skip summary collection.
+    for policy in ("fcfs", "priority"):
+        sq = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16, policy=policy))
+        seed(sq, "d0", CORE, 1, depth=0, decode=True, loops=2, priority=0)
+        seed(sq, "d1", CORE, 1, depth=1, decode=True, loops=3, priority=0)
+        sq.add_request(request("w", prompt=[1, 2], max_tokens=4, priority=0))
+        q = ReadyQueueView(sq, sq._collect_ready_work(False, sq._prefill_capacity()))
+        assert q.packed_core_summary is not None
+        assert q.packed_core_summary.eligible_decode_count == 2
+
+        class _NoScanList(list):
+            def __iter__(self):
+                raise AssertionError("LoopBatchBuilder should not scan ready_core_work")
+
+        q.ready_core_work = _NoScanList(q.ready_core_work)
+        builder = LoopBatchBuilder(sq, q, sq._prefill_capacity())
+        assert builder.packed_decode.enabled is True
+        assert builder.packed_decode.eligible_decode_count == 2
+        assert list(builder.candidates(Op.CROSS_DEPTH_CORE_FULL)) == []
+
+    # Non-packed layouts and disabled cross-depth skip ReadyQueueView packed summary work.
+    s_non_packed = batch_scheduler_factory(ouro=False, slots=4, tokens=16)
+    seed(s_non_packed, "i0", CORE, 1, depth=0, decode=True, loops=2)
+    q_non_packed = ReadyQueueView(
+        s_non_packed, s_non_packed._collect_ready_work(False, s_non_packed._prefill_capacity())
+    )
+    assert q_non_packed.packed_core_summary is None
+
+    s_disabled = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=4, tokens=16, runtime_overrides={"scheduler_enable_cross_depth": False}
+        )
+    )
+    seed(s_disabled, "x0", CORE, 1, depth=0, decode=True, loops=2)
+    q_disabled = ReadyQueueView(
+        s_disabled, s_disabled._collect_ready_work(False, s_disabled._prefill_capacity())
+    )
+    assert q_disabled.packed_core_summary is None
+
+    # Config-layer capability gates packed cross-depth decode and respects cross_depth_decode=False.
+    from tests.plugin.test_ouro_adaptive_fast_path import _make_config
+    from vllm_rlt.config import supports_packed_cross_depth_decode
+
+    assert supports_packed_cross_depth_decode(_make_config())
+    assert not supports_packed_cross_depth_decode(_make_config(backend="FLASH_ATTN"))
+    non_ouro_cfg = _make_config()
+    non_ouro_cfg.model_config.hf_text_config.model_type = "llama"
+    assert not supports_packed_cross_depth_decode(non_ouro_cfg)
+    s_opt_off = batch_scheduler_factory(
+        ouro=True, slots=4, tokens=16, runtime_overrides={"cross_depth_decode": False}
+    )
+    assert s_opt_off._packed_cross_depth_decode is False
 
 
 @pytest.mark.parametrize(

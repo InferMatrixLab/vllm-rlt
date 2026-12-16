@@ -98,7 +98,7 @@ def test_ouro_async_scheduler_holds_peer_adaptive_but_runs_independent_work(
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
     s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
-    s._packed_cross_depth_decode = True
+    s._coalesce_adaptive_batches = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     seed(s, "a1", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert s.should_schedule() is True
@@ -129,7 +129,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
 
     # 1. Continuing a running adaptive request's prefill chunk (work is not None) is not held.
     s = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
-    s._packed_cross_depth_decode = True
+    s._coalesce_adaptive_batches = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     out = s.schedule()
     assert [sp.request_id for sp in out.spans] == ["a0"]
@@ -141,7 +141,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     # 2. With 1 free slot, held adaptive head B does not hide fixed-depth C behind it, and
     #    WAITING/PREEMPTED requests are not checked a second time after _iter_schedulable_requests.
     s2 = batch_scheduler_factory(ouro=True, slots=2, tokens=16, async_scheduling=True)
-    s2._packed_cross_depth_decode = True
+    s2._coalesce_adaptive_batches = True
     seed(s2, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert [sp.request_id for sp in s2.schedule().spans] == ["a0"]
     b_req = request("b_held", prompt=[1, 2], max_tokens=4, threshold=0.5)
@@ -170,7 +170,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
 
     # Running adaptive request starting a fresh decode entry (work is None) is still filtered.
     s_run = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
-    s_run._packed_cross_depth_decode = True
+    s_run._coalesce_adaptive_batches = True
     seed(s_run, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert [sp.request_id for sp in s_run.schedule().spans] == ["a0"]
     run_dec = request("a_run_dec", prompt=[1, 2], max_tokens=4, threshold=0.5)
@@ -184,7 +184,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     sp = batch_scheduler_factory(
         ouro=True, slots=4, tokens=16, async_scheduling=True, policy="priority"
     )
-    sp._packed_cross_depth_decode = True
+    sp._coalesce_adaptive_batches = True
     seed(
         sp,
         "p5",

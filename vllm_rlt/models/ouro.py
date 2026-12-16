@@ -11,7 +11,7 @@ from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from vllm_rlt.config import coalesce_adaptive_batches
+from vllm_rlt.config import supports_packed_cross_depth_decode
 from vllm_rlt.models.ouro_packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
 from vllm_rlt.worker.loop_execution import loop_execution
 
@@ -104,7 +104,9 @@ class _OuroModelState(DefaultModelState):
         return _OuroGraphCapture(
             runner,
             runner.get_model(),
-            coalesce_adaptive_batches(self.vllm_config, getattr(runner, "kv_cache_config", None)),
+            supports_packed_cross_depth_decode(
+                self.vllm_config, getattr(runner, "kv_cache_config", None)
+            ),
         )
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):

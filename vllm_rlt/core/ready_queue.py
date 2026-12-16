@@ -127,6 +127,74 @@ class PrefillDecodeQueue:
             stats.oldest_ready_dispatch = item.ready_since_dispatch
 
 
+@dataclass(slots=True)
+class PackedCoreSummary:
+    """Single-pass CORE summary for packed cross-depth decode planning."""
+
+    min_prefill_priority: tuple[int, int] | None = None
+    min_decode_priority: tuple[int, int] | None = None
+    has_running_prefill: bool = False
+    waiting_prefill_tokens: int = 0
+    aged_waiter: ReadyWork | None = None
+    has_multi_token_decode: bool = False
+    all_decode_depths: set[int] = field(default_factory=set)
+    all_decode_limits: set[int] = field(default_factory=set)
+    all_decode_adaptive: bool = False
+    eligible_decode_count: int = 0
+    eligible_decode_depths: set[int] = field(default_factory=set)
+    eligible_decode_limits: set[int] = field(default_factory=set)
+    eligible_decode_adaptive: bool = False
+
+    def add(
+        self,
+        item: ReadyWork,
+        scheduler: LoopScheduler,
+        *,
+        prio_policy: bool,
+        aging_cutoff: int,
+    ) -> None:
+        """Accumulate one CORE item (priority_key-ordered when prio_policy is True)."""
+        if item.prefill:
+            if prio_policy and self.min_prefill_priority is None:
+                self.min_prefill_priority = item.priority_key
+            lower_prio = (
+                self.min_decode_priority is not None
+                and item.priority_key > self.min_decode_priority
+            )
+            if item.state.request.status == RequestStatus.RUNNING:
+                if not lower_prio:
+                    self.has_running_prefill = True
+            else:
+                if not lower_prio:
+                    self.waiting_prefill_tokens += item.token_count
+                if item.ready_since_dispatch <= aging_cutoff and (
+                    self.aged_waiter is None
+                    or item.ready_since_dispatch < self.aged_waiter.ready_since_dispatch
+                ):
+                    self.aged_waiter = item
+            return
+        if item.token_count != 1:
+            self.has_multi_token_decode = True
+            return
+        if prio_policy and self.min_decode_priority is None:
+            self.min_decode_priority = item.priority_key
+        work = item.progress
+        limit, adaptive = (
+            scheduler._decode_limits(item.state.request)
+            if work is None
+            else (work.depth_limit, work.adaptive)
+        )
+        self.all_decode_depths.add(item.depth)
+        self.all_decode_limits.add(limit)
+        self.all_decode_adaptive |= adaptive
+        if self.min_prefill_priority is not None and item.priority_key > self.min_prefill_priority:
+            return
+        self.eligible_decode_count += 1
+        self.eligible_decode_depths.add(item.depth)
+        self.eligible_decode_limits.add(limit)
+        self.eligible_decode_adaptive |= adaptive
+
+
 class ReadyQueueView:
     """Ordered dispatch-local views for stage packing and aging."""
 
@@ -141,6 +209,14 @@ class ReadyQueueView:
         self.coda_by_key = defaultdict(list)
         self.coda_may_continue = False
         self._overdue = None
+        packed_summary = (
+            PackedCoreSummary()
+            if scheduler._packed_cross_depth_decode
+            and scheduler.options.scheduler_enable_cross_depth
+            else None
+        )
+        self.packed_core_summary: PackedCoreSummary | None = packed_summary
+        prio_policy = scheduler._priority_policy
         base_age = scheduler.options.scheduler_aging_steps
         base_cutoff = scheduler._num_dispatches - base_age
         block_cutoff = base_cutoff
@@ -173,6 +249,13 @@ class ReadyQueueView:
                 if not queue.ordered_work:
                     self.nonempty_core_queues.append(queue)
                 self.ready_core_work.append(item)
+                if packed_summary is not None:
+                    packed_summary.add(
+                        item,
+                        scheduler,
+                        prio_policy=prio_policy,
+                        aging_cutoff=base_cutoff,
+                    )
                 if work is not None:
                     draft = scheduler._proposes_draft(work)
                     known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
