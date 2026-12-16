@@ -8,11 +8,6 @@ from tests.plugin._scheduler_helpers import complete, request
 from tests.reference.arloop import dense_arloop_reference
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.arloop.attnres import attnres_route, attnres_route_torch
-from vllm_rlt.models.arloop.rope_qk_norm import (
-    rope_qk_norm,
-    rope_qk_norm_torch,
-    rope_qk_norm_triton_,
-)
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 
@@ -441,50 +436,177 @@ def test_attnres_cuda_matches_torch(dim, num_blocks, has_onorm):
 @pytest.mark.parametrize("head_dim", [96, 128])
 @pytest.mark.parametrize("qk_norm", [False, True])
 @pytest.mark.parametrize("scale", [1.0, 0.05])
-def test_rope_qk_norm_triton_matches_torch_cuda(head_dim, qk_norm, scale):
+def test_arloop_vllm_rope_qk_norm_matches_separate_cuda(head_dim, qk_norm, scale):
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
+    pytest.importorskip("vllm")
+    from vllm import _custom_ops as vllm_ops
+    from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.layernorm import RMSNorm
+    from vllm.model_executor.layers.rotary_embedding import get_rope
+
     torch.manual_seed(7)
     device = torch.device("cuda")
     num_tokens, num_q, num_kv = 17, 16, 4
     q_size, kv_size = num_q * head_dim, num_kv * head_dim
-    # Exercise strided views from a fused QKV tensor (the real ARLoopAttention layout),
-    # including small activation magnitudes that expose bf16 vs fp32 RMSNorm eps.
-    qkv = torch.randn(num_tokens, q_size + 2 * kv_size, device=device, dtype=torch.bfloat16) * scale
-    qkv_orig = qkv.clone()
-    q_ref, k_ref, v_before = qkv_orig.clone().split([q_size, kv_size, kv_size], dim=-1)
-    q_tri, k_tri, v_tri = qkv.split([q_size, kv_size, kv_size], dim=-1)
-    cos = torch.randn(num_tokens, head_dim // 2, device=device, dtype=torch.float32)
-    sin = torch.randn(num_tokens, head_dim // 2, device=device, dtype=torch.float32)
+    qk_size = q_size + kv_size
+    eps = float(torch.finfo(torch.float32).eps)
 
-    q_expected, k_expected = rope_qk_norm_torch(
-        q_ref.view(num_tokens, num_q, head_dim),
-        k_ref.view(num_tokens, num_kv, head_dim),
-        cos,
-        sin,
-        qk_norm=qk_norm,
+    vc = VllmConfig(
+        device_config=DeviceConfig(device="cuda"),
+        compilation_config=CompilationConfig(mode=0, custom_ops=["none"]),
     )
-    q_actual, k_actual = rope_qk_norm_triton_(
-        q_tri.view(num_tokens, num_q, head_dim),
-        k_tri.view(num_tokens, num_kv, head_dim),
-        cos,
-        sin,
-        qk_norm=qk_norm,
+    with set_current_vllm_config(vc):
+        rope = get_rope(
+            head_size=head_dim,
+            max_position=64,
+            is_neox_style=False,
+            rope_parameters={"rope_theta": 10000.0},
+            dtype=torch.float32,
+        )
+        norm = RMSNorm(head_dim, eps=eps, has_weight=False).to(device) if qk_norm else None
+
+    cos_sin_cache = rope.cos_sin_cache.to(device=device, dtype=torch.float32).contiguous()
+    positions = torch.arange(num_tokens, device=device, dtype=torch.int64)
+    qkv = torch.randn(num_tokens, q_size + 2 * kv_size, device=device, dtype=torch.bfloat16) * scale
+    q_ref, k_ref, v_before = qkv.clone().split([q_size, kv_size, kv_size], dim=-1)
+
+    # Combined QK path used by ARLoopAttention.forward()
+    qk_2d, v_actual = qkv.split([qk_size, kv_size], dim=-1)
+    qk = qk_2d.view(num_tokens, num_q + num_kv, head_dim)
+    vllm_ops.rotary_embedding(positions, qk, None, head_dim, cos_sin_cache, False)
+    if norm is not None:
+        qk = norm(qk)
+    q_actual, k_actual = qk.reshape(num_tokens, qk_size).split([q_size, kv_size], dim=-1)
+
+    # Separate Q and K path
+    q_sep = q_ref.view(num_tokens, num_q, head_dim)
+    k_sep = k_ref.view(num_tokens, num_kv, head_dim)
+    vllm_ops.rotary_embedding(positions, q_sep, k_sep, head_dim, cos_sin_cache, False)
+    if norm is not None:
+        q_sep = norm(q_sep)
+        k_sep = norm(k_sep)
+
+    torch.testing.assert_close(q_actual, q_sep.reshape(num_tokens, q_size), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(k_actual, k_sep.reshape(num_tokens, kv_size), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(v_actual, v_before, atol=0.0, rtol=0.0)
+
+
+@torch.inference_mode()
+def test_loop_arloop_rope_condense_ratio_matches_dense_oracle(monkeypatch):
+    model, hf_weights = _arloop_model(
+        monkeypatch, rope_condense_ratio=2, max_position_embeddings=32
     )
-    torch.testing.assert_close(q_actual, q_expected, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(k_actual, k_expected, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(v_tri, v_before)
-    # Dispatcher must route to Triton on CUDA.
-    q2, k2, _ = qkv_orig.clone().split([q_size, kv_size, kv_size], dim=-1)
-    q_disp, k_disp = rope_qk_norm(
-        q2.view(num_tokens, num_q, head_dim),
-        k2.view(num_tokens, num_kv, head_dim),
-        cos,
-        sin,
-        qk_norm=qk_norm,
+    tokens = torch.tensor([1, 7, 13, 19, 25])
+    expected_hidden, _ = dense_arloop_reference(model.config, hf_weights, tokens)
+    _set_active_slices(model, [(0, 0, tokens.numel())])
+    actual_hidden = model(tokens, torch.arange(tokens.numel()))
+    torch.testing.assert_close(actual_hidden, expected_hidden, atol=2e-5, rtol=2e-4)
+
+
+def test_arloop_pop_core_states_single_unpadded_and_padded():
+    from vllm_rlt.models.arloop.model import LoopARLoopForCausalLM
+    from vllm_rlt.models.arloop.model_state import _ARLoopState
+
+    s0 = torch.randn(2, 4, 8)
+    v0 = torch.randn(2, 6)
+    span0 = LoopSpan("a", 0, 2, 1)
+    step_exact = LoopExecution(LoopOp.CORE, (span0,), {"a": {0: _ARLoopState(s0, v0)}}, {})
+    step_exact.ordered_spans = (span0,)
+    out_s, out_v = LoopARLoopForCausalLM._pop_core_states(step_exact, 2)
+    assert out_s is s0 and out_v is v0
+
+    step_pad1 = LoopExecution(LoopOp.CORE, (span0,), {"a": {0: _ARLoopState(s0, v0)}}, {})
+    step_pad1.ordered_spans = (span0,)
+    pad_s, pad_v = LoopARLoopForCausalLM._pop_core_states(step_pad1, 4)
+    assert pad_s.shape == (4, 4, 8) and pad_v.shape == (4, 6)
+    torch.testing.assert_close(pad_s[:2], s0)
+    torch.testing.assert_close(pad_v[:2], v0)
+    assert pad_s[2:].abs().sum().item() == 0.0 and pad_v[2:].abs().sum().item() == 0.0
+
+    s1 = torch.randn(1, 4, 8)
+    v1 = torch.randn(1, 6)
+    span1 = LoopSpan("b", 3, 1, 1)
+    step_multi = LoopExecution(
+        LoopOp.CORE,
+        (span0, span1),
+        {"a": {0: _ARLoopState(s0, v0)}, "b": {3: _ARLoopState(s1, v1)}},
+        {},
     )
-    torch.testing.assert_close(q_disp, q_expected, atol=2e-2, rtol=2e-2)
-    torch.testing.assert_close(k_disp, k_expected, atol=2e-2, rtol=2e-2)
+    step_multi.ordered_spans = (span0, span1)
+    multi_s, multi_v = LoopARLoopForCausalLM._pop_core_states(step_multi, 5)
+    assert multi_s.shape == (5, 4, 8) and multi_v.shape == (5, 6)
+    torch.testing.assert_close(multi_s[:2], s0)
+    torch.testing.assert_close(multi_s[2:3], s1)
+    torch.testing.assert_close(multi_v[:2], v0)
+    torch.testing.assert_close(multi_v[2:3], v1)
+    assert multi_s[3:].abs().sum().item() == 0.0 and multi_v[3:].abs().sum().item() == 0.0
+
+
+def test_arloop_supports_piecewise_false_resolves_effective_graph_mode(monkeypatch):
+    pytest.importorskip("vllm")
+    from contextlib import nullcontext
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.models.arloop.model_state import _ARLoopGraphCapture
+    from vllm_rlt.worker import cuda_graph as cg_mod
+
+    monkeypatch.setattr(cg_mod.torch.cuda, "Stream", lambda: None)
+    monkeypatch.setattr(cg_mod.torch.cuda, "current_stream", lambda: None)
+    monkeypatch.setattr(cg_mod, "graph_capture", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(cg_mod, "_configure_full_graph_builders", lambda *args, **kwargs: None)
+
+    config = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            prefill_cudagraph_capture_token_sizes=[4, 8],
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            max_decode_cudagraph_capture_tokens=8,
+            max_cudagraph_capture_size=8,
+        ),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=16, max_num_seqs=4),
+        model_config=SimpleNamespace(max_model_len=64),
+        additional_config={},
+    )
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_state=SimpleNamespace(
+            create_loop_graph_capture=lambda *args, **kwargs: _ARLoopGraphCapture()
+        ),
+    )
+    layout = LoopLayout(3, False, False, False)
+
+    # 1. Pure PIECEWISE -> NONE: neither decode nor prefill warmup runs.
+    warmed: list[tuple[int, bool]] = []
+    mgr_pw = cg_mod.LoopCudaGraphManager(config, CUDAGraphMode.PIECEWISE)
+    monkeypatch.setattr(
+        mgr_pw,
+        "_warm_shape",
+        lambda _r, _c, _l, _req, tok, prefill, _t: warmed.append((tok, prefill)) or True,
+    )
+    mgr_pw.warmup(runner, layout)
+    assert mgr_pw.mode is CUDAGraphMode.NONE
+    assert mgr_pw.decode_sizes == () and mgr_pw.prefill_sizes == ()
+    assert warmed == []
+    decode_step = LoopExecution(LoopOp.CORE, (LoopSpan("a", 1, 1, 0),), {}, {})
+    decode_step.ordered_spans = decode_step.spans
+    assert mgr_pw.mode_for(decode_step) is CUDAGraphMode.NONE
+
+    # 2. FULL_AND_PIECEWISE -> FULL_DECODE_ONLY: decode shapes warm up, prefill is empty.
+    warmed.clear()
+    mgr_fp = cg_mod.LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
+    monkeypatch.setattr(
+        mgr_fp,
+        "_warm_shape",
+        lambda _r, _c, _l, _req, tok, prefill, _t: warmed.append((tok, prefill)) or True,
+    )
+    mgr_fp.warmup(runner, layout)
+    assert mgr_fp.mode is CUDAGraphMode.FULL_DECODE_ONLY
+    assert mgr_fp.decode_sizes == (1, 2) and mgr_fp.prefill_sizes == ()
+    assert warmed == [(2, False), (1, False)]
+    prefill_step = LoopExecution(LoopOp.CORE, (LoopSpan("a", 0, 4, 0, prefill=True),), {}, {})
+    prefill_step.ordered_spans = prefill_step.spans
+    assert mgr_fp.mode_for(prefill_step) is CUDAGraphMode.NONE
 
 
 def test_arloop_batch_state_unpack_splits_live_spans_ignoring_padding():
@@ -518,6 +640,20 @@ def test_arloop_batch_state_unpack_splits_live_spans_ignoring_padding():
     padded_ve.zero_()
     assert store["req-b"][5].slots.sum().item() > 0
     assert store["req-b"][5].ve.sum().item() > 0
+
+    # Single exact-size span: from_graph=True clones, from_graph=False avoids copy.
+    owned_slots = torch.ones(2, 3, 8)
+    owned_ve = torch.ones(2, 6)
+    one_span = (LoopSpan(request_id="req-c", token_start=0, token_count=2, depth=0),)
+    store_owned: dict[str, dict[int, object]] = {}
+    _ARLoopBatchState(owned_slots, owned_ve, one_span, store_owned, from_graph=False).unpack()
+    assert store_owned["req-c"][0].slots is owned_slots
+    assert store_owned["req-c"][0].ve is owned_ve
+
+    store_graph: dict[str, dict[int, object]] = {}
+    _ARLoopBatchState(owned_slots, owned_ve, one_span, store_graph, from_graph=True).unpack()
+    assert store_graph["req-c"][0].slots is not owned_slots
+    assert store_graph["req-c"][0].ve is not owned_ve
 
 
 def test_plugin_register_does_not_eagerly_import_arloop_model():

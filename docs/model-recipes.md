@@ -12,11 +12,8 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
-<<<<<<< HEAD
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
-=======
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
->>>>>>> upstream/vllm-rlt-plugin2
 
 ## Adaptive Computation
 
@@ -219,12 +216,14 @@ vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 
   `early_exit=False`, `has_prelude=False`, `has_coda=False`).
 - **Execution & kernels:** Reuses vLLM's `kimi_k3` `attn_res` op on CUDA
   (`vllm_rlt/models/arloop/attnres.py`, with PyTorch FP32 fallback on CPU),
-  fused RoPE + QK-RMSNorm (`vllm_rlt/models/arloop/rope_qk_norm.py` with
-  `vllm._custom_ops.fused_qk_norm_rope` fast path for `head_dim=128`),
+  vLLM's `get_rope` + `rotary_embedding` followed by weightless `RMSNorm` for
+  post-RoPE QK norm (both `head_dim=96` and `128`), `LlamaMLP`, `RMSNorm`,
   asynchronous terminal-core sampling + decode lookahead, and FULL-decode loop
-  CUDA Graphs (`LoopARLoopModelState`) when `--no-enforce-eager` (or
-  `--compilation-config '{"cudagraph_mode":"FULL"}'`) is passed. Omit
-  `--no-enforce-eager` (or pass `--enforce-eager`) for eager reference runs.
+  CUDA Graphs (`LoopARLoopModelState`; `PIECEWISE` capture is disabled because
+  the loop model does not use `torch.compile` graph splitting) when
+  `--no-enforce-eager` (or `--compilation-config '{"cudagraph_mode":"FULL"}'`)
+  is passed. Omit `--no-enforce-eager` (or pass `--enforce-eager`) for eager
+  reference runs.
 - **Context length:** Released checkpoints set `max_position_embeddings=4096`.
 - **Parallelism:** Single-GPU (`DP=1`, `PP=1` enforced by `LoopWorker`;
   validated at `TP=1` on H100).

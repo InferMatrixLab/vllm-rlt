@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -11,20 +12,23 @@ from torch import nn
 from vllm import _custom_ops as vllm_ops
 from vllm import ir
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.layers.linear import (
-    MergedColumnParallelLinear,
-    QKVParallelLinear,
-    RowParallelLinear,
-)
+from vllm.model_executor.layers.linear import QKVParallelLinear, RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.rotary_embedding import get_rope
+from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbedding
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.llama import LlamaMLP
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    maybe_prefix,
+)
 
 from vllm_rlt.models.arloop.attnres import attnres_route
 from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
@@ -32,15 +36,14 @@ from vllm_rlt.models.arloop.model_state import (
     LoopARLoopModelState,
     _ARLoopBatchState,
     _ARLoopState,
+    store_arloop_states,
 )
-from vllm_rlt.models.arloop.rope_qk_norm import rope_qk_norm
-from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.sequence import IntermediateTensors
 
-_FUSED_QKNORM_ROPE_DIMS = (64, 128, 256)
 _QK_NORM_EPS = float(torch.finfo(torch.float32).eps)
 __all__ = ["ARLoopConfig", "LoopARLoopForCausalLM", "LoopARLoopModelState"]
 
@@ -111,7 +114,6 @@ class ARLoopAttention(nn.Module):
         self.total_num_heads = config.num_attention_heads
         self.total_num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
-        self.qk_norm = config.qk_norm
 
         self.qkv_proj = QKVParallelLinear(
             hidden_size=self.hidden_size,
@@ -120,7 +122,7 @@ class ARLoopAttention(nn.Module):
             total_num_kv_heads=self.total_num_kv_heads,
             bias=False,
             quant_config=quant_config,
-            prefix=f"{prefix}.qkv_proj",
+            prefix=maybe_prefix(prefix, "qkv_proj"),
         )
         proj = self.qkv_proj
         self.num_heads = proj.num_heads
@@ -131,12 +133,16 @@ class ARLoopAttention(nn.Module):
         self.kv_size = self.num_kv_heads * self.head_dim
         self.scaling = self.head_dim**-0.5
 
+        self.qk_norm: RMSNorm | None = (
+            RMSNorm(self.head_dim, eps=_QK_NORM_EPS, has_weight=False) if config.qk_norm else None
+        )
+
         self.c_proj = RowParallelLinear(
             input_size=self.total_num_heads * self.head_dim,
             output_size=self.hidden_size,
             bias=False,
             quant_config=quant_config,
-            prefix=f"{prefix}.c_proj",
+            prefix=maybe_prefix(prefix, "c_proj"),
         )
 
         has_ve = layer_idx % 2 == (config.physical_layers - 1) % 2
@@ -153,7 +159,7 @@ class ARLoopAttention(nn.Module):
                     num_kv_heads=self.num_kv_heads,
                     cache_config=cache_config,
                     quant_config=quant_config,
-                    prefix=f"{prefix}.pass{depth}",
+                    prefix=maybe_prefix(prefix, f"pass{depth}"),
                 )
                 for depth in range(config.loop_count)
             ]
@@ -162,100 +168,51 @@ class ARLoopAttention(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        cos: torch.Tensor | None,
-        sin: torch.Tensor | None,
+        positions_i64: torch.Tensor,
+        cos_sin_cache: torch.Tensor,
         value_embedding: torch.Tensor,
         depth: int,
-        *,
-        cos_sin_cache: torch.Tensor | None = None,
-        qk_norm_weight: torch.Tensor | None = None,
-        positions_i64: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
+        qk_size = self.q_size + self.kv_size
+        qk_2d, v_2d = qkv.split([qk_size, self.kv_size], dim=-1)
 
-        if cos_sin_cache is not None:
-            assert qk_norm_weight is not None
-            assert positions_i64 is not None
-            vllm_ops.fused_qk_norm_rope(
-                qkv,
-                self.num_heads,
-                self.num_kv_heads,
-                self.num_kv_heads,
+        qk = qk_2d.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
+        if qk.is_cuda:
+            vllm_ops.rotary_embedding(
+                positions_i64,
+                qk,
+                None,
                 self.head_dim,
-                _QK_NORM_EPS,
-                qk_norm_weight,
-                qk_norm_weight,
                 cos_sin_cache,
                 False,
-                positions_i64,
             )
-            q_2d, k_2d, v_2d = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            if self.ve_gate is not None:
-                v_3d = v_2d.view(num_tokens, self.num_kv_heads, self.head_dim)
-                ve = value_embedding.view(num_tokens, self.total_num_kv_heads, self.head_dim)
-                if self.num_kv_heads != self.total_num_kv_heads:
-                    ve = ve[:, self.kv_head_start : self.kv_head_start + self.num_kv_heads]
-                gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
-                v_2d = (v_3d + gate.unsqueeze(-1) * ve.to(v_3d.dtype)).reshape(
-                    num_tokens, self.kv_size
-                )
-            attn_output = self.pass_attns[depth](q_2d, k_2d, v_2d)
         else:
-            assert cos is not None and sin is not None
-            q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-            q = q.view(num_tokens, self.num_heads, self.head_dim)
-            k = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-            v = v.view(num_tokens, self.num_kv_heads, self.head_dim)
-
-            if self.ve_gate is not None:
-                ve = value_embedding.view(num_tokens, self.total_num_kv_heads, self.head_dim)
-                if self.num_kv_heads != self.total_num_kv_heads:
-                    ve = ve[:, self.kv_head_start : self.kv_head_start + self.num_kv_heads]
-                gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
-                v = v + gate.unsqueeze(-1) * ve.to(v.dtype)
-
-            q, k = rope_qk_norm(q, k, cos, sin, qk_norm=self.qk_norm)
-            attn_output = self.pass_attns[depth](
-                q.reshape(num_tokens, self.q_size),
-                k.reshape(num_tokens, self.kv_size),
-                v.reshape(num_tokens, self.kv_size),
+            qk, _ = RotaryEmbedding.forward_static(
+                positions_i64,
+                qk,
+                None,
+                self.head_dim,
+                self.head_dim,
+                cos_sin_cache,
+                False,
             )
+            qk = qk.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
+        if self.qk_norm is not None:
+            qk = self.qk_norm(qk)
+        q_2d, k_2d = qk.reshape(num_tokens, qk_size).split([self.q_size, self.kv_size], dim=-1)
+
+        if self.ve_gate is not None:
+            v_3d = v_2d.view(num_tokens, self.num_kv_heads, self.head_dim)
+            ve = value_embedding.view(num_tokens, self.total_num_kv_heads, self.head_dim)
+            if self.num_kv_heads != self.total_num_kv_heads:
+                ve = ve[:, self.kv_head_start : self.kv_head_start + self.num_kv_heads]
+            gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
+            v_2d = (v_3d + gate.unsqueeze(-1) * ve.to(v_3d.dtype)).reshape(num_tokens, self.kv_size)
+
+        attn_output = self.pass_attns[depth](q_2d, k_2d, v_2d)
         output, _ = self.c_proj(attn_output)
-        return output
-
-
-class ARLoopMLP(nn.Module):
-    """SwiGLU MLP matching ARLoop's fused [gate, up] fc projection."""
-
-    def __init__(
-        self,
-        config: ARLoopConfig,
-        *,
-        quant_config: QuantizationConfig | None,
-        prefix: str,
-    ) -> None:
-        super().__init__()
-        self.fc = MergedColumnParallelLinear(
-            input_size=config.hidden_size,
-            output_sizes=[config.intermediate_size, config.intermediate_size],
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.fc",
-        )
-        self.act_fn = SiluAndMul()
-        self.proj = RowParallelLinear(
-            input_size=config.intermediate_size,
-            output_size=config.hidden_size,
-            bias=False,
-            quant_config=quant_config,
-            prefix=f"{prefix}.proj",
-        )
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        gate_up, _ = self.fc(hidden_states)
-        activated = self.act_fn(gate_up)
-        output, _ = self.proj(activated)
         return output
 
 
@@ -278,13 +235,16 @@ class ARLoopBlock(nn.Module):
             layer_idx,
             cache_config=cache_config,
             quant_config=quant_config,
-            prefix=f"{prefix}.attn",
+            prefix=maybe_prefix(prefix, "attn"),
         )
         self.mlp_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.mlp = ARLoopMLP(
-            config,
+        self.mlp = LlamaMLP(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            hidden_act="silu",
             quant_config=quant_config,
-            prefix=f"{prefix}.mlp",
+            bias=False,
+            prefix=maybe_prefix(prefix, "mlp"),
         )
 
 
@@ -295,11 +255,19 @@ class LoopARLoopForCausalLM(nn.Module):
     rlt_core_samples = True
     rlt_core_fast_path = True
 
-    inv_freq: torch.Tensor
-    cos_cache: torch.Tensor
-    sin_cache: torch.Tensor
+    hf_to_vllm_mapper = WeightsMapper(
+        orig_to_new_substr={
+            ".mlp.fc.": ".mlp.gate_up_proj.",
+            ".mlp.proj.": ".mlp.down_proj.",
+        },
+        orig_to_new_stacked={
+            ".attn.c_q.": (".attn.qkv_proj.", "q"),
+            ".attn.c_k.": (".attn.qkv_proj.", "k"),
+            ".attn.c_v.": (".attn.qkv_proj.", "v"),
+        },
+    )
+
     cos_sin_cache: torch.Tensor
-    qk_norm_weight: torch.Tensor
 
     @staticmethod
     def get_model_state_cls() -> type[LoopARLoopModelState]:
@@ -321,7 +289,7 @@ class LoopARLoopForCausalLM(nn.Module):
             config.vocab_size,
             config.hidden_size,
             quant_config=quant_config,
-            prefix=f"{prefix}.transformer.wte" if prefix else "transformer.wte",
+            prefix=maybe_prefix(prefix, "transformer.wte"),
         )
         blocks = nn.ModuleList(
             [
@@ -330,7 +298,7 @@ class LoopARLoopForCausalLM(nn.Module):
                     i,
                     cache_config=cache_config,
                     quant_config=quant_config,
-                    prefix=f"{prefix}.transformer.h.{i}" if prefix else f"transformer.h.{i}",
+                    prefix=maybe_prefix(prefix, f"transformer.h.{i}"),
                 )
                 for i in range(config.physical_layers)
             ]
@@ -341,7 +309,7 @@ class LoopARLoopForCausalLM(nn.Module):
             config.vocab_size,
             kv_dim,
             quant_config=quant_config,
-            prefix=f"{prefix}.shared_value_embedding" if prefix else "shared_value_embedding",
+            prefix=maybe_prefix(prefix, "shared_value_embedding"),
         )
 
         num_sublayers = 2 * config.num_hidden_layers
@@ -354,7 +322,7 @@ class LoopARLoopForCausalLM(nn.Module):
             config.vocab_size,
             config.hidden_size,
             quant_config=quant_config,
-            prefix=f"{prefix}.lm_head" if prefix else "lm_head",
+            prefix=maybe_prefix(prefix, "lm_head"),
         )
         if config.tie_word_embeddings:
             self.lm_head = self.lm_head.tie_weights(wte)
@@ -373,32 +341,34 @@ class LoopARLoopForCausalLM(nn.Module):
             config.max_position_embeddings,
             int(getattr(vllm_config.model_config, "max_model_len", 0) or 0),
         )
-        inv_freq = 1.0 / (
-            config.rope_theta
-            ** (torch.arange(0, config.head_dim, 2, dtype=torch.float32) / config.head_dim)
-        )
-        positions = torch.arange(max_pos, dtype=torch.float32) / config.rope_condense_ratio
-        freqs = torch.outer(positions, inv_freq)
-        cos_c = freqs.cos()
-        sin_c = freqs.sin()
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
-        self.register_buffer("cos_cache", cos_c, persistent=False)
-        self.register_buffer("sin_cache", sin_c, persistent=False)
+        if config.rope_condense_ratio != 1:
+            factor = float(config.rope_condense_ratio)
+            rope = get_rope(
+                head_size=config.head_dim,
+                max_position=math.ceil(max_pos / factor),
+                is_neox_style=False,
+                rope_parameters={
+                    "rope_type": "linear",
+                    "factor": factor,
+                    "rope_theta": config.rope_theta,
+                },
+                dtype=torch.float32,
+            )
+        else:
+            rope = get_rope(
+                head_size=config.head_dim,
+                max_position=max_pos,
+                is_neox_style=False,
+                rope_parameters={"rope_theta": config.rope_theta},
+                dtype=torch.float32,
+            )
+        # Keep the RoPE table in FP32 and clone off vLLM's global cache so device moves stay local.
         self.register_buffer(
             "cos_sin_cache",
-            torch.cat([cos_c, sin_c], dim=-1).contiguous(),
+            rope.cos_sin_cache.to(torch.float32).contiguous().clone(),
             persistent=False,
         )
-        model_dtype = (
-            vllm_config.model_config.dtype
-            if isinstance(vllm_config.model_config.dtype, torch.dtype)
-            else None
-        )
-        self.register_buffer(
-            "qk_norm_weight",
-            torch.ones(config.head_dim, dtype=model_dtype),
-            persistent=False,
-        )
+
         self._scratch_slots: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
         self._scratch_ve: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
         self._core_graph_fns: tuple[Callable[..., torch.Tensor], ...] = tuple(
@@ -441,6 +411,32 @@ class LoopARLoopForCausalLM(nn.Module):
             self._scratch_ve[key] = buf
         return buf
 
+    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        embedded: torch.Tensor = self.transformer["wte"](input_ids)
+        if self.config.embedding_scale != 1.0:
+            embedded = embedded * self.config.embedding_scale
+        return embedded
+
+    def _init_entry_state(
+        self,
+        input_ids: torch.Tensor,
+        *,
+        slots: torch.Tensor | None = None,
+        ve_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        embedded = self.embed_input_ids(input_ids)
+        ve: torch.Tensor = self.shared_value_embedding(input_ids)
+        if ve_out is not None:
+            ve_out.copy_(ve)
+            ve = ve_out
+        if slots is None:
+            slots = embedded.new_zeros((embedded.shape[0], self.num_slots, embedded.shape[-1]))
+        else:
+            slots.zero_()
+        slots[:, 0] = embedded
+        slots[:, -1] = embedded
+        return slots, ve
+
     def _graph_core_single(
         self,
         slots: torch.Tensor,
@@ -448,11 +444,7 @@ class LoopARLoopForCausalLM(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        embedded = self.embed_input_ids(input_ids)
-        ve: torch.Tensor = self.shared_value_embedding(input_ids)
-        slots.zero_()
-        slots[:, 0] = embedded
-        slots[:, -1] = embedded
+        slots, ve = self._init_entry_state(input_ids, slots=slots)
         self._run_pass(0, slots, ve, positions)
         return self._finalize(slots)
 
@@ -463,12 +455,8 @@ class LoopARLoopForCausalLM(nn.Module):
         input_ids: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        embedded = self.embed_input_ids(input_ids)
-        ve = self._get_scratch_ve(input_ids.shape[0], input_ids)
-        ve.copy_(self.shared_value_embedding(input_ids))
-        slots.zero_()
-        slots[:, 0] = embedded
-        slots[:, -1] = embedded
+        ve_buf = self._get_scratch_ve(input_ids.shape[0], input_ids)
+        slots, ve = self._init_entry_state(input_ids, slots=slots, ve_out=ve_buf)
         self._run_pass(0, slots, ve, positions)
         return ve
 
@@ -496,20 +484,6 @@ class LoopARLoopForCausalLM(nn.Module):
         self._run_pass(depth, slots, ve, positions)
         return self._finalize(slots)
 
-    def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
-        embedded: torch.Tensor = self.transformer["wte"](input_ids)
-        if self.config.embedding_scale != 1.0:
-            embedded = embedded * self.config.embedding_scale
-        return embedded
-
-    def _init_entry_state(self, input_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        embedded = self.embed_input_ids(input_ids)
-        ve: torch.Tensor = self.shared_value_embedding(input_ids)
-        slots = embedded.new_zeros((embedded.shape[0], self.num_slots, embedded.shape[-1]))
-        slots[:, 0] = embedded
-        slots[:, -1] = embedded
-        return slots, ve
-
     def _run_pass(
         self,
         depth: int,
@@ -523,26 +497,8 @@ class LoopARLoopForCausalLM(nn.Module):
         num_blocks_schedule = self._num_blocks
         num_slots = self.num_slots
         recent_cap = self.recent_cap
-
-        use_vllm_fused = (
-            self.config.qk_norm
-            and self.config.head_dim in _FUSED_QKNORM_ROPE_DIMS
-            and slots.is_cuda
-        )
-        if use_vllm_fused:
-            cos: torch.Tensor | None = None
-            sin: torch.Tensor | None = None
-            pos_i64: torch.Tensor | None = (
-                positions if positions.dtype == torch.int64 else positions.to(torch.int64)
-            )
-            cos_sin_cache: torch.Tensor | None = self.cos_sin_cache
-            qk_norm_weight: torch.Tensor | None = self.qk_norm_weight
-        else:
-            cos = self.cos_cache[positions]
-            sin = self.sin_cache[positions]
-            pos_i64 = None
-            cos_sin_cache = None
-            qk_norm_weight = None
+        positions_i64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
+        cos_sin_cache = self.cos_sin_cache
 
         for layer_idx, raw_block in enumerate(blocks):
             block = cast(ARLoopBlock, raw_block)
@@ -569,20 +525,11 @@ class LoopARLoopForCausalLM(nn.Module):
                         slots[:, 1 : num_slots - 2] = slots[:, 2 : num_slots - 1].clone()
                     slots[:, num_slots - 2] = slots[:, -1]
 
-            attn_out = block.attn(
-                h,
-                cos,
-                sin,
-                ve,
-                depth,
-                cos_sin_cache=cos_sin_cache,
-                qk_norm_weight=qk_norm_weight,
-                positions_i64=pos_i64,
-            )
+            attn_out = block.attn(h, positions_i64, cos_sin_cache, ve, depth)
             if closes:
                 slots[:, -1] = attn_out
             else:
-                slots[:, -1] = slots[:, -1] + attn_out
+                slots[:, -1].add_(attn_out)
 
             h = attnres_route(
                 slots,
@@ -592,7 +539,7 @@ class LoopARLoopForCausalLM(nn.Module):
                 eps,
                 output_norm_weight=block.mlp_norm.weight,
             )
-            slots[:, -1] = slots[:, -1] + block.mlp(h)
+            slots[:, -1].add_(block.mlp(h))
 
         return slots
 
@@ -609,6 +556,32 @@ class LoopARLoopForCausalLM(nn.Module):
             torch.Tensor,
             ir.ops.rms_norm.impls["native"].impl_fn(routed, ln_f.weight, ln_f.variance_epsilon),
         )
+
+    @staticmethod
+    def _stash_nonterminal_state(
+        step: LoopExecution,
+        prepared: PreparedBatch | None,
+        slots: torch.Tensor,
+        ve: torch.Tensor,
+        *,
+        from_graph: bool,
+    ) -> None:
+        if prepared is not None:
+            prepared.packed_state = _ARLoopBatchState(
+                slots,
+                ve,
+                step.ordered_spans,
+                step.states_by_request,
+                from_graph=from_graph,
+            )
+        else:
+            store_arloop_states(
+                step.states_by_request,
+                step.ordered_spans,
+                slots,
+                ve,
+                clone=from_graph,
+            )
 
     def forward(
         self,
@@ -675,22 +648,14 @@ class LoopARLoopForCausalLM(nn.Module):
                 ve = out
                 if step.graph_stack is not None:
                     slots = step.graph_stack
-                if prepared is not None:
-                    prepared.packed_state = _ARLoopBatchState(
-                        slots, ve, spans, step.states_by_request
-                    )
-                else:
-                    self._save_core_states(step, slots, ve)
+                self._stash_nonterminal_state(step, prepared, slots, ve, from_graph=True)
                 return slots[:, -1, :]
 
             slots, ve = self._init_entry_state(input_ids)
             slots = self._run_pass(0, slots, ve, positions)
             if is_last:
                 return self._finalize(slots)
-            if prepared is not None:
-                prepared.packed_state = _ARLoopBatchState(slots, ve, spans, step.states_by_request)
-            else:
-                self._save_core_states(step, slots, ve)
+            self._stash_nonterminal_state(step, prepared, slots, ve, from_graph=False)
             return slots[:, -1, :]
 
         pending = prepared.packed_state if prepared is not None else None
@@ -700,13 +665,7 @@ class LoopARLoopForCausalLM(nn.Module):
             prepared.packed_state = None
             slots, ve = pending.slots, pending.ve
         else:
-            slots, ve = self._pop_core_states(step)
-            if slots.shape[0] < tokens:
-                pad_slots = slots.new_zeros((tokens, self.num_slots, slots.shape[-1]))
-                pad_slots[: slots.shape[0]] = slots
-                pad_ve = ve.new_zeros((tokens, ve.shape[-1]))
-                pad_ve[: ve.shape[0]] = ve
-                slots, ve = pad_slots, pad_ve
+            slots, ve = self._pop_core_states(step, tokens)
 
         if use_full_graph:
             assert graphs is not None
@@ -727,53 +686,43 @@ class LoopARLoopForCausalLM(nn.Module):
                 return out
             if step.graph_stack is not None:
                 slots = step.graph_stack
-            if prepared is not None:
-                prepared.packed_state = _ARLoopBatchState(slots, ve, spans, step.states_by_request)
-            else:
-                self._save_core_states(step, slots, ve)
+            self._stash_nonterminal_state(step, prepared, slots, ve, from_graph=True)
             return out
 
         slots = self._run_pass(depth, slots, ve, positions)
         if is_last:
             return self._finalize(slots)
 
-        if prepared is not None:
-            prepared.packed_state = _ARLoopBatchState(slots, ve, spans, step.states_by_request)
-        else:
-            self._save_core_states(step, slots, ve)
+        self._stash_nonterminal_state(step, prepared, slots, ve, from_graph=False)
         return slots[:, -1, :]
 
     @staticmethod
-    def _pop_core_states(step: LoopExecution) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pop_core_states(
+        step: LoopExecution,
+        total_rows: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         states: list[_ARLoopState] = []
         for span in step.ordered_spans:
             saved = step.states_by_request[span.request_id].pop(span.token_start)
             assert isinstance(saved, _ARLoopState)
             states.append(saved)
+        first = states[0]
+        if len(states) == 1 and first.slots.shape[0] == total_rows:
+            return first.slots, first.ve
+        slots = first.slots.new_empty((total_rows, *first.slots.shape[1:]))
+        ve = first.ve.new_empty((total_rows, *first.ve.shape[1:]))
         if len(states) == 1:
-            return states[0].slots, states[0].ve
-        return (
-            torch.cat([s.slots for s in states], dim=0),
-            torch.cat([s.ve for s in states], dim=0),
-        )
-
-    @staticmethod
-    def _save_core_states(
-        step: LoopExecution,
-        slots: torch.Tensor,
-        ve: torch.Tensor,
-    ) -> None:
-        spans = step.ordered_spans
-        single = len(spans) == 1 and slots.shape[0] == spans[0].token_count
-        offset = 0
-        for span in spans:
-            end = offset + span.token_count
-            part_slots = slots if single else slots[offset:end].clone()
-            part_ve = ve if single else ve[offset:end].clone()
-            step.states_by_request.setdefault(span.request_id, {})[span.token_start] = _ARLoopState(
-                part_slots, part_ve
-            )
-            offset = end
+            live_rows = first.slots.shape[0]
+            slots[:live_rows].copy_(first.slots)
+            ve[:live_rows].copy_(first.ve)
+        else:
+            live_rows = sum(s.slots.shape[0] for s in states)
+            torch.cat([s.slots for s in states], dim=0, out=slots[:live_rows])
+            torch.cat([s.ve for s in states], dim=0, out=ve[:live_rows])
+        if live_rows < total_rows:
+            slots[live_rows:].zero_()
+            ve[live_rows:].zero_()
+        return slots, ve
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return self.logits_processor(self.lm_head, hidden_states)
@@ -782,64 +731,40 @@ class LoopARLoopForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: set[str] = set()
         loaded_attnres_norms: set[int] = set()
-        qkv_map = {"c_q": "q", "c_k": "k", "c_v": "v"}
         expected_norms = 2 * self.config.num_hidden_layers
 
-        for name, loaded_weight in weights:
-            if name == "lm_head.weight" and self.config.tie_word_embeddings:
-                continue
+        def _standard_weights() -> Iterable[tuple[str, torch.Tensor]]:
+            for name, loaded_weight in weights:
+                if name == "lm_head.weight" and self.config.tie_word_embeddings:
+                    continue
 
-            if name.startswith("attnres_norms.") and name.endswith(".weight"):
-                idx = int(name.split(".")[1])
-                if not 0 <= idx < expected_norms:
-                    raise ValueError(f"Out-of-range attnres_norms index in weight {name!r}")
-                self.attnres_norm_weights.data[idx].copy_(loaded_weight)
-                loaded_attnres_norms.add(idx)
-                continue
+                if name.startswith("attnres_norms.") and name.endswith(".weight"):
+                    idx = int(name.split(".")[1])
+                    if not 0 <= idx < expected_norms:
+                        raise ValueError(f"Out-of-range attnres_norms index in weight {name!r}")
+                    self.attnres_norm_weights.data[idx].copy_(loaded_weight)
+                    loaded_attnres_norms.add(idx)
+                    continue
 
-            qkv_loaded = False
-            for src_proj, shard_id in qkv_map.items():
-                marker = f".attn.{src_proj}."
-                if marker in name:
-                    param_name = name.replace(marker, ".attn.qkv_proj.")
-                    param = params_dict[param_name]
-                    shard_loader: Any = getattr(param, "weight_loader", default_weight_loader)
-                    shard_loader(param, loaded_weight, shard_id)
-                    loaded_params.add(param_name)
-                    qkv_loaded = True
-                    break
-            if qkv_loaded:
-                continue
+                if name.endswith(".attn.ve_gate.weight"):
+                    param = params_dict[name]
+                    layer_idx = int(name.split(".")[2])
+                    blocks = cast(nn.ModuleList, self.transformer["h"])
+                    attn = cast(ARLoopBlock, blocks[layer_idx]).attn
+                    if attn.num_kv_heads != attn.total_num_kv_heads:
+                        loaded_weight = loaded_weight[
+                            attn.kv_head_start : attn.kv_head_start + attn.num_kv_heads
+                        ]
+                    default_weight_loader(param, loaded_weight)
+                    loaded_params.add(name)
+                    continue
 
-            if name.endswith(".mlp.fc.weight"):
-                param = params_dict[name]
-                fc_loader: Any = getattr(param, "weight_loader", default_weight_loader)
-                gate_w, up_w = loaded_weight.chunk(2, dim=0)
-                fc_loader(param, gate_w, 0)
-                fc_loader(param, up_w, 1)
-                loaded_params.add(name)
-                continue
+                yield name, loaded_weight
 
-            if name.endswith(".attn.ve_gate.weight"):
-                param = params_dict[name]
-                layer_idx = int(name.split(".")[2])
-                blocks = cast(nn.ModuleList, self.transformer["h"])
-                attn = cast(ARLoopBlock, blocks[layer_idx]).attn
-                if attn.num_kv_heads != attn.total_num_kv_heads:
-                    loaded_weight = loaded_weight[
-                        attn.kv_head_start : attn.kv_head_start + attn.num_kv_heads
-                    ]
-                default_weight_loader(param, loaded_weight)
-                loaded_params.add(name)
-                continue
-
-            if name not in params_dict:
-                raise ValueError(f"Unexpected ARLoop checkpoint weight {name!r}")
-
-            param = params_dict[name]
-            weight_loader = getattr(param, "weight_loader", default_weight_loader)
-            weight_loader(param, loaded_weight)
-            loaded_params.add(name)
+        loader = AutoWeightsLoader(self)
+        loaded_params.update(
+            loader.load_weights(_standard_weights(), mapper=self.hf_to_vllm_mapper)
+        )
 
         if len(loaded_attnres_norms) == expected_norms:
             loaded_params.add("attnres_norm_weights")
