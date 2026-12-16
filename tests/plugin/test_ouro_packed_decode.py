@@ -243,6 +243,12 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
         q = ReadyQueueView(sq, sq._collect_ready_work(False, sq._prefill_capacity()))
         assert q.packed_core_summary is not None
         assert q.packed_core_summary.eligible_decode_count == 2
+        if policy == "fcfs":
+            assert not q.packed_core_summary.all_decode_depths
+            assert not q.packed_core_summary.all_decode_limits
+        else:
+            assert q.packed_core_summary.all_decode_depths == {0, 1}
+            assert q.packed_core_summary.all_decode_limits == {2, 3}
 
         class _NoScanList(list):
             def __iter__(self):

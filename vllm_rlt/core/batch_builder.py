@@ -97,13 +97,12 @@ class LoopBatchBuilder:
         if len(summary.eligible_decode_depths) < 2 or not (
             summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
         ):
+            if highest_prefill_priority is None:
+                return PackedDecodePlan()
             has_mixed_decodes = len(summary.all_decode_depths) >= 2 and (
                 summary.all_decode_adaptive or len(summary.all_decode_limits) > 1
             )
-            fallback_prio = (
-                min_prio if has_mixed_decodes and highest_prefill_priority is not None else None
-            )
-            return PackedDecodePlan(min_priority=fallback_prio)
+            return PackedDecodePlan(min_priority=min_prio if has_mixed_decodes else None)
         aged_waiter = self.queues.aged_waiting_prefill
         prefer_prefill = (
             summary.has_running_prefill

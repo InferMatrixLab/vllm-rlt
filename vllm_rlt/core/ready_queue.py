@@ -153,37 +153,39 @@ class PackedCoreSummary:
     def add(self, item: ReadyWork, scheduler: LoopScheduler, *, prio_policy: bool) -> None:
         """Accumulate one CORE item (priority_key-ordered when prio_policy is True)."""
         if item.prefill:
-            if prio_policy and self.highest_prefill_priority is None:
-                self.highest_prefill_priority = item.priority_key
-            lower_prio = (
-                self.highest_decode_priority is not None
-                and item.priority_key > self.highest_decode_priority
-            )
-            if not lower_prio:
-                if item.state.request.status == RequestStatus.RUNNING:
-                    self.has_running_prefill = True
-                else:
-                    self.waiting_prefill_tokens += item.token_count
+            if prio_policy:
+                if self.highest_prefill_priority is None:
+                    self.highest_prefill_priority = item.priority_key
+                if (
+                    self.highest_decode_priority is not None
+                    and item.priority_key > self.highest_decode_priority
+                ):
+                    return
+            if item.state.request.status == RequestStatus.RUNNING:
+                self.has_running_prefill = True
+            else:
+                self.waiting_prefill_tokens += item.token_count
             return
         if item.token_count != 1:
             self.has_multi_token_decode = True
             return
-        if prio_policy and self.highest_decode_priority is None:
-            self.highest_decode_priority = item.priority_key
         work = item.progress
         limit, adaptive = (
             scheduler._decode_limits(item.state.request)
             if work is None
             else (work.depth_limit, work.adaptive)
         )
-        self.all_decode_depths.add(item.depth)
-        self.all_decode_limits.add(limit)
-        self.all_decode_adaptive |= adaptive
-        if (
-            self.highest_prefill_priority is not None
-            and item.priority_key > self.highest_prefill_priority
-        ):
-            return
+        if prio_policy:
+            if self.highest_decode_priority is None:
+                self.highest_decode_priority = item.priority_key
+            self.all_decode_depths.add(item.depth)
+            self.all_decode_limits.add(limit)
+            self.all_decode_adaptive |= adaptive
+            if (
+                self.highest_prefill_priority is not None
+                and item.priority_key > self.highest_prefill_priority
+            ):
+                return
         self.eligible_decode_count += 1
         self.eligible_decode_depths.add(item.depth)
         self.eligible_decode_limits.add(limit)
