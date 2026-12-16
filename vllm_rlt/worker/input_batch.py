@@ -335,9 +335,7 @@ class LoopInputBuilder:
         if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
             return GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
 
-        model_state = getattr(runner, "model_state", None)
-        can_pack = getattr(model_state, "can_pack_core", None)
-        step.packed_core = can_pack is not None and can_pack()
+        step.packed_core = runner._can_pack_core()
         if step.packed_core and len(step.spans) == len(scheduler_output.num_scheduled_tokens):
             # update_requests has already published each request's query start.
             step.core_row_positions = None
@@ -409,14 +407,21 @@ class LoopInputBuilder:
         # A shallow Coda reads draft state. Between Prelude and L1, and
         # across target verification steps, the same prepared row geometry
         # can safely retain the model state for that execution path.
-        block_state = step is not None and all(
-            span.verifies_block
-            or (
-                span.block_start is not None
-                and span.depth == 0
-                and step.op in (LoopOp.PRELUDE, LoopOp.CORE)
+        entry_stage = step is not None and step.op in (LoopOp.PRELUDE, LoopOp.CORE)
+        block_state = step is not None and (
+            all(
+                span.verifies_block
+                or (entry_stage and span.block_start is not None and span.depth == 0)
+                for span in step.spans
             )
-            for span in step.spans
+            or (
+                runner._piggyback_draft_coda
+                and entry_stage
+                and all(
+                    not span.prefill and span.token_count == 1 and span.depth == 0
+                    for span in step.spans
+                )
+            )
         )
         keep_model_state = not explicit_positions or block_state
         draft_batch = (
@@ -434,9 +439,13 @@ class LoopInputBuilder:
             num_active_loras,
             allow_drafts=True,
         )
-        block_rows = row_keys is not None and all(
-            span.block_start is not None and span.token_count == 1
-            for span in step.spans  # type: ignore[union-attr]
+        block_rows = (
+            row_keys is not None
+            and any(span.block_start is not None for span in step.spans)  # type: ignore[union-attr]
+            and all(
+                not span.prefill and span.token_count == 1
+                for span in step.spans  # type: ignore[union-attr]
+            )
         )
         input_row_keys = row_keys
         if (
@@ -486,10 +495,11 @@ class LoopInputBuilder:
             )
             if block_rows and step.op is LoopOp.PRELUDE:
                 drafted = {
-                    span.request_id: span.token_start - span.block_start - 1  # type: ignore[operator]
+                    span.request_id: span.token_start - span.block_start - 1
                     for span in step.spans
+                    if span.block_start is not None
                 }
-                columns = [drafted[req] for req in batch_req_state.req_ids]
+                columns = [drafted.get(req, -1) for req in batch_req_state.req_ids]
                 if any(column >= 0 for column in columns):
                     built_draft_inputs = (runner._block_draft_token_ids, columns)
             batch = self._get_single_logit_builder(runner).prepare(
