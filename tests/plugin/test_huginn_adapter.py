@@ -68,6 +68,9 @@ def test_layout_is_fixed_depth_with_a_seeded_latent():
 
     assert layout == LoopLayout(32, True, True, False, seeded_latent=True)
     assert not layout.early_exit and not layout.self_speculation
+    from vllm_rlt.models.huginn_runtime import validate_huginn_runtime
+
+    assert layout.runtime_check is validate_huginn_runtime
 
 
 @pytest.mark.parametrize("passes, count", [(1, 8), (4, 20), (32, 132)])

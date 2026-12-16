@@ -31,7 +31,6 @@ from vllm_rlt.config import (
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
-from vllm_rlt.core.huginn_runtime import validate_huginn_runtime
 from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
     LoopKVCacheManager,
@@ -87,8 +86,8 @@ class LoopScheduler(SchedulerInterface):
         model_config = vllm_config.model_config
         assert model_config is not None
         self.layout = LoopLayout.from_model_config(model_config)
-        if getattr(model_config.hf_text_config, "model_type", None) == "huginn_raven":
-            validate_huginn_runtime(vllm_config)
+        if self.layout.runtime_check is not None:
+            self.layout.runtime_check(vllm_config)
         self.max_model_len = model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs

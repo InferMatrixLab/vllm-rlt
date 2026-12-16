@@ -68,6 +68,14 @@ PARALLEL_SIZES = (
     "decode_context_parallel_size",
 )
 REFUSED = {
+    "pooling runner": (
+        _set("model_config", "runner_type", "pooling"),
+        "--runner must be generate, got pooling",
+    ),
+    "draft runner": (
+        _set("model_config", "runner_type", "draft"),
+        "--runner must be generate, got draft",
+    ),
     "depth 31": (_depth(31), "mean_recurrence must be 32, got 31"),
     "depth 4": (_depth(4), "mean_recurrence must be 32, got 4"),
     "test depth 8": (_depth(8, allow=True), "mean_recurrence must be 32, got 8"),
@@ -122,7 +130,7 @@ def test_worker_copy_hides_the_graph_mode_from_the_model_only(
     """Why the scheduler, not the model, refuses CUDA graphs."""
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_rlt.core.huginn_runtime import validate_huginn_runtime
+    from vllm_rlt.models.huginn_runtime import validate_huginn_runtime
     from vllm_rlt.worker import model_runner
     from vllm_rlt.worker.gpu_worker import LoopWorker
 
@@ -221,6 +229,7 @@ def test_other_models_plan_spans_without_a_seed(scheduler_factory):
     scheduler.add_request(huginn_request("a", seed=9))
 
     assert [span.latent_seed for span in scheduler.schedule().spans] == [0]
+    assert scheduler.layout.runtime_check is None
 
 
 SCHEDULER = "vllm_rlt.core.scheduler.LoopScheduler"
@@ -229,7 +238,7 @@ WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
 
 
 def _hook(scheduler_config_factory, scheduler_cls, worker_cls):
-    from vllm_rlt.core.huginn_runtime import HuginnConfigHook
+    from vllm_rlt.models.huginn_runtime import HuginnConfigHook
 
     config, _ = huginn_scheduler_config(scheduler_config_factory)
     config.scheduler_config.scheduler_cls = scheduler_cls
@@ -298,6 +307,8 @@ LoopScheduler(config, kv, None, 16, 16)
 print("ALLOWED constructs")
 
 CASES = [
+    ({"runner": "pooling"}, "--runner must be generate, got pooling"),
+    ({"convert": "embed"}, "--runner must be generate, got pooling"),
     ({"enable_prefix_caching": True}, "pass --no-enable-prefix-caching"),
     ({"async_scheduling": True}, "pass --no-async-scheduling"),
     ({"dtype": "float16"}, "use --dtype bfloat16"),

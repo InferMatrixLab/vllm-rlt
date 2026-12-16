@@ -2,8 +2,9 @@
 
 The check runs twice. The architecture's config hook refuses what is already known
 while vLLM builds the engine config, before any weight is loaded. The scheduler then
-checks the resolved config, which is the only place that still sees a requested CUDA
-graph mode: the worker hands the model a copy with graphs turned off.
+checks the resolved config through the loop layout's ``runtime_check``. It is the only
+place that still sees a requested CUDA graph mode: the worker hands the model a copy
+with graphs turned off.
 
 Only the config hook runs under another scheduler or worker, so it also requires
 RLT's: without them nothing checks the graph mode or seeds the latent.
@@ -48,6 +49,9 @@ def validate_huginn_runtime(vllm_config, *, resolved: bool = True) -> None:
     options = vllm_config.additional_config or {}
     problems = []
 
+    # --runner pooling, and --convert embed or classify, which resolve to it.
+    if model.runner_type != "generate":
+        problems.append(f"--runner must be generate, got {model.runner_type}")
     unknown = sorted(k for k in options if k.startswith("huginn_") and k not in _OPTIONS)
     if unknown:
         problems.append(f"unknown options {', '.join(unknown)}")

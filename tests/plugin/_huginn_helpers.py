@@ -129,6 +129,7 @@ def huginn_scheduler_config(
         **kwargs,
     )
     config.model_config.dtype = torch.bfloat16
+    config.model_config.runner_type = "generate"
     config.cache_config.cache_dtype = "auto"
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
     return config, kv_cache_config

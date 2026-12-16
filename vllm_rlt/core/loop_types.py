@@ -1,7 +1,9 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 
 class LoopOp(StrEnum):
@@ -23,6 +25,9 @@ class LoopLayout:
     async_core_lookahead: bool = False
     # Each request's recurrent state starts from seeded noise.
     seeded_latent: bool = False
+    # Refuses engine settings the model does not support. The scheduler calls it with
+    # the resolved ``VllmConfig``. It is not part of the loop shape, so not compared.
+    runtime_check: Callable[[Any], None] | None = field(default=None, compare=False)
 
     @property
     def first_op(self) -> LoopOp:
@@ -58,7 +63,16 @@ class LoopLayout:
                 False,
             )
         if text.model_type == "huginn_raven":
-            return cls(text.mean_recurrence, True, True, False, seeded_latent=True)
+            from vllm_rlt.models.huginn_runtime import validate_huginn_runtime
+
+            return cls(
+                text.mean_recurrence,
+                True,
+                True,
+                False,
+                seeded_latent=True,
+                runtime_check=validate_huginn_runtime,
+            )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(
