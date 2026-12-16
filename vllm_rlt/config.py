@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
@@ -157,3 +158,18 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
 def supports_packed_cross_depth_decode(config, kv_cache_config=None) -> bool:
     """Return whether the model and KV cache support packed cross-depth decode."""
     return coalesce_adaptive_batches(config, kv_cache_config)
+
+
+def piecewise_prefill_graph_sizes(config, *, mode: CUDAGraphMode | None = None) -> tuple[int, ...]:
+    """Return sorted configured piecewise CUDA graph token buckets for `config`."""
+    compilation = config.compilation_config
+    resolved_mode = compilation.cudagraph_mode if mode is None else mode
+    if resolved_mode is None or resolved_mode.mixed_mode() is not CUDAGraphMode.PIECEWISE:
+        return ()
+    scheduler = config.scheduler_config
+    limit = min(
+        scheduler.max_num_batched_tokens,
+        scheduler.max_num_seqs * config.model_config.max_model_len,
+    )
+    sizes = compilation.prefill_cudagraph_capture_token_sizes or ()
+    return tuple(sorted({size for size in sizes if 0 < size <= limit}))

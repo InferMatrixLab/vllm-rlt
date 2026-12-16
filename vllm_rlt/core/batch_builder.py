@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -541,6 +542,12 @@ class LoopBatchBuilder:
             )
         needs_filter = packed and self.packed_decode.eligible_decode_count < len(q.ready_core_work)
         defer_prefill = self.packed_decode.defer_waiters and required_work is None and not cross
+        trim_spill = (
+            not cross
+            and self.packed_decode.enabled
+            and bool(self.scheduler._piecewise_graph_sizes)
+            and (required_work is None or required_work.prefill)
+        )
         for group in groups:
             if require_prefill and not q.core_by_depth[group[0].depth].prefill:
                 continue
@@ -587,8 +594,81 @@ class LoopBatchBuilder:
                     required_work=required_work,
                 )
                 full = full_only and self.is_batch_full(work)
+            if work and trim_spill and q.core_by_depth[group[0].depth].prefill:
+                trimmed = self._trim_piecewise_bucket_spill(work)
+                if trimmed is not work:
+                    work = trimmed
+                    full = full_only and self.is_batch_full(work)
             if work and (not full_only or full):
                 yield work
+
+    def _piecewise_bucket(self, tokens: int) -> int | None:
+        sizes = self.scheduler._piecewise_graph_sizes
+        index = bisect_left(sizes, tokens)
+        return sizes[index] if index < len(sizes) else None
+
+    # Empirical small-batch guard: avoid trimming tiny mixed batches that stay at or below 128
+    # padded tokens, where piggybacked decodes rarely outweigh an extra decode dispatch.
+    _MIN_SPILL_TRIM_BUCKET = 128
+
+    def _trim_piecewise_bucket_spill(self, work: list[ReadyWork]) -> list[ReadyWork]:
+        """Drop piggybacked decodes when they spill prefill into a larger piecewise bucket."""
+        summary = self.queues.packed_core_summary
+        assert summary is not None
+        may_have_adaptive = summary.eligible_decode_adaptive or summary.all_decode_adaptive
+        prio_policy = self.scheduler._priority_policy
+        max_prefill_prio = (
+            max((item.priority_key for item in work if item.prefill), default=None)
+            if prio_policy
+            else None
+        )
+        if prio_policy and max_prefill_prio is None:
+            return work
+        prefix_caching = self.scheduler._kv_cache_manager.enable_caching
+        has_prefill = False
+        base_tokens = 0
+        droppable_tokens = 0
+        for item in work:
+            if item.prefill:
+                has_prefill = True
+                # Preserve running chunked-prefill continuation tails and unadmitted prompts
+                # whose post-prefix-hit length is not yet known before KV reservation.
+                is_continuation = (
+                    item.progress.token_start > 0
+                    if item.progress is not None
+                    else item.state.request.num_computed_tokens > 0 or bool(item.state.spans)
+                )
+                if is_continuation or (prefix_caching and item.progress is None):
+                    return work
+            else:
+                # Learned-gate decodes already run separately from prefill.
+                if may_have_adaptive and (
+                    item.progress.adaptive
+                    if item.progress is not None
+                    else self.scheduler._decode_limits(item.state.request)[1]
+                ):
+                    return work
+                if max_prefill_prio is None or item.priority_key >= max_prefill_prio:
+                    droppable_tokens += item.token_count
+                    continue
+            base_tokens += item.token_count
+        if not (has_prefill and droppable_tokens):
+            return work
+        base_bucket = self._piecewise_bucket(base_tokens)
+        if base_bucket is None:
+            return work
+        tot_bucket = self._piecewise_bucket(base_tokens + droppable_tokens)
+        if tot_bucket is not None and (
+            tot_bucket <= base_bucket or tot_bucket <= self._MIN_SPILL_TRIM_BUCKET
+        ):
+            return work
+        if not self.scheduler._has_kv_headroom_for_bucket_trim(work):
+            return work
+        # Drop piggybacked decodes atomically rather than partially filling slack so a
+        # synchronized decode cohort is never split across depths.
+        if max_prefill_prio is None:
+            return [item for item in work if item.prefill]
+        return [item for item in work if item.prefill or item.priority_key < max_prefill_prio]
 
     @cached_property
     def best_core_pack(self) -> list[ReadyWork]:

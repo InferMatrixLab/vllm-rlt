@@ -28,6 +28,7 @@ from vllm.v1.request import Request, RequestStatus
 from vllm_rlt.config import (
     LoopRuntimeConfig,
     coalesce_adaptive_batches,
+    piecewise_prefill_graph_sizes,
     supports_packed_cross_depth_decode,
     supports_prefill_pipeline,
 )
@@ -107,6 +108,9 @@ class LoopScheduler(SchedulerInterface):
         self._packed_cross_depth_decode = (
             options.cross_depth_decode
             and supports_packed_cross_depth_decode(vllm_config, kv_cache_config)
+        )
+        self._piecewise_graph_sizes = (
+            piecewise_prefill_graph_sizes(vllm_config) if self._packed_cross_depth_decode else ()
         )
         self._schedule_ops = policy_order(options)
         self._num_dispatches = 0
@@ -1189,6 +1193,18 @@ class LoopScheduler(SchedulerInterface):
             last = next(reversed(state.spans.values()))
             allocated = max(allocated, last.token_start + last.token_count)
         return blocks_for_full_request(self._kv_cache_manager, state.request, allocated)
+
+    def _has_kv_headroom_for_bucket_trim(self, work: Sequence[ReadyWork]) -> bool:
+        """Allow bucket-spill trimming only while the KV pool has ample (>=50%) free headroom."""
+        kv = self._kv_cache_manager
+        total = kv.block_pool.num_gpu_blocks - 1
+        free = kv.block_pool.get_num_free_blocks()
+        prefill_blocks = sum(
+            blocks_for_full_request(kv, item.state.request, item.state.request.num_computed_tokens)
+            for item in work
+            if item.prefill and item.state.request.status != RequestStatus.RUNNING
+        )
+        return (free - prefill_blocks - kv.watermark_blocks) * 2 >= total
 
     def _reserve_span(
         self,

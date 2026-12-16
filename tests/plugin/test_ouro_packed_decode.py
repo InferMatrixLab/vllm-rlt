@@ -717,3 +717,88 @@ def test_ouro_predictive_waiter_coalescing_horizon_transient_sync_and_limits(
     for rid in ("w_low1", "w_low2"):
         s4.add_request(request(rid, prompt=[1, 2], max_tokens=4, priority=10))
     assert "w_hi" in s4.schedule().num_scheduled_tokens
+
+
+def test_ouro_piecewise_bucket_spill_trim_schedule_guards_and_invariance(batch_scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    buckets = (1, 64, 128, 256, 512, 1024)
+
+    def _sched(*, tokens=1024, slots=20, sizes=buckets, policy="fcfs", prefix=False):
+        s = _enable_packed(
+            batch_scheduler_factory(
+                ouro=True,
+                slots=slots,
+                tokens=tokens,
+                policy=policy,
+                prefix=prefix,
+                max_model_len=2048,
+                block_size=16,
+                num_kv_blocks=256,
+            )
+        )
+        s._piecewise_graph_sizes = sizes
+        return s
+
+    # 1. Spill drops piggybacked decode (SAME_DEPTH_CORE_FULL -> CORE_BEST_EFFORT); slack keeps it.
+    for sizes, op, expected in (
+        ((), Op.SAME_DEPTH_CORE_FULL, {"d0", "p0"}),
+        (buckets[:3], Op.CORE_BEST_EFFORT, {"p0"}),
+    ):
+        s = _sched(tokens=129, sizes=sizes, policy="priority")
+        seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=50)
+        seed(s, "d1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50)
+        s.add_request(request("p0", prompt=list(range(128)), max_tokens=4))
+        out = s.schedule()
+        assert s.last_selected_op is op and set(out.num_scheduled_tokens) == expected
+
+    s_free = _sched()
+    seed(s_free, "d0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=50)
+    seed(s_free, "d1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50)
+    s_free.add_request(request("p_big", prompt=list(range(1014)), max_tokens=4))
+    assert set(s_free.schedule().num_scheduled_tokens) == {"p_big", "d0"}
+
+    # 2. Small-batch <=128 guard and continuation tail (token_start > 0) keep decodes intact.
+    s_small = _sched()
+    for idx in range(14):
+        seed(s_small, f"d{idx}", CORE, 1, depth=2, decode=True, loops=4, max_tokens=50)
+    seed(s_small, "d_o", CORE, 1, depth=0, decode=True, loops=2, max_tokens=50)
+    seed(s_small, "p_s", CORE, 55, depth=2, prompt=list(range(55)), loops=4, max_tokens=4)
+    assert len(s_small.schedule().spans) == 15
+
+    s_cont = _sched()
+    seed(s_cont, "d0", CORE, 1, depth=2, decode=True, loops=4, max_tokens=50)
+    seed(s_cont, "d1", CORE, 1, depth=0, decode=True, loops=2, max_tokens=50)
+    req = request("r31", prompt=list(range(1024)), loops=4, max_tokens=4)
+    s_cont.add_request(req)
+    req.status, req.num_computed_tokens = RequestStatus.RUNNING, 896
+    w = s_cont._reserve_span(s_cont._request_states["r31"], 128, [], allow_preemption=False)
+    w.next_op, w.next_depth, w.completed_depth = CORE, 2, 1
+    assert set(s_cont.schedule().num_scheduled_tokens) == {"r31", "d0"}
+
+    # 3. Non-trim guards: adaptive decode, prefix-cached waiter, higher-priority decode.
+    for kw, d0_kw, d1_kw, prompts in (
+        ({}, {"threshold": 0.5}, {"threshold": 0.5}, [("p0", 128, 0)]),
+        ({"prefix": True}, {"loops": 2}, {"loops": 4}, [("p0", 128, 0)]),
+        ({"policy": "priority"}, {"loops": 2}, {"loops": 4}, [("p0", 64, 0), ("p10", 64, 10)]),
+    ):
+        sg = _sched(**kw)
+        seed(sg, "d0", CORE, 1, depth=0, decode=True, max_tokens=50, **d0_kw)
+        seed(sg, "d1", CORE, 1, depth=1, decode=True, max_tokens=50, **d1_kw)
+        for rid, n, prio in prompts:
+            sg.add_request(request(rid, prompt=list(range(n)), max_tokens=4, priority=prio))
+        assert set(sg.schedule().num_scheduled_tokens) == {"d0", *(r for r, _, _ in prompts)}
+
+
+@pytest.mark.parametrize("blocks, expected", [(15, ["A", "P"]), (25, ["P"])])
+def test_ouro_piecewise_kv_headroom_threshold(batch_scheduler_factory, blocks, expected):
+    s = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=1024, max_model_len=1024, block_size=64, num_kv_blocks=blocks
+        )
+    )
+    s._piecewise_graph_sizes = (1, 64, 128, 256, 512, 1024)
+    seed(s, "A", CORE, 1, depth=0, decode=True, prompt=list(range(449)), loops=2, max_tokens=64)
+    seed(s, "d_other", CORE, 1, depth=1, decode=True, prompt=[1], loops=4, max_tokens=50)
+    s.add_request(request("P", loops=2, prompt=list(range(128)), max_tokens=128))
+    assert sorted(span.request_id for span in s.schedule().spans) == expected
