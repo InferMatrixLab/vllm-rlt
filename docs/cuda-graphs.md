@@ -53,7 +53,10 @@ from KV writes and output commit.
 Use the [serving command](serving.md#cuda-graph-startup) to start with a
 small bucket set. Missing entries, mismatched metadata, and unsupported
 layouts can run eagerly. Larger buckets reserve more storage and may
-perform extra padded work. When comparing modes, inspect startup capture
+perform extra padded work. For consecutive prefill capture sizes with a
+ratio of at most 1.25, rounding up adds at most 25% padding within the
+covered range; smaller shapes, sparse grid heads, and capture overhead
+depend on the configured grid and hardware. When comparing modes, inspect startup capture
 messages, compare token output with eager, and measure graph coverage
 with the actual workload. Padding can change numerical rounding when
 nearby logits produce competing token IDs.
