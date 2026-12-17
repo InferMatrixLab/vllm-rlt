@@ -282,9 +282,6 @@ class ReadyQueueView:
         for queue in self.nonempty_core_queues:
             self.core_stats = self.core_stats.combined(queue.stats)
 
-    def oldest_overdue_work(self) -> ReadyWork | None:
-        return self._overdue
-
     def aging_candidates(self, *, promote_waiter: bool = False) -> tuple[ReadyWork, ...]:
         overdue = self._overdue
         waiter = self.aged_waiting_prefill if promote_waiter else None
