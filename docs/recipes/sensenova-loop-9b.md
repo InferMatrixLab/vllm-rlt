@@ -33,6 +33,12 @@ The full-forward option submits one operation for both visits and the outer
 layers. MRv2 captures one complete decode graph per configured batch size.
 For the native baseline run `vllm serve "${common[@]}"` using the same plugin.
 
+With the settings above, one unfinished request can use 512 prompt tokens.
+With two or more requests the chunk limit is 256. Full-forward execution
+also lets a sole request use 512 tokens when adaptive prefill is disabled.
+Staged execution and CDB retain the 256-token limit in that case.
+See [prefill admission](../scheduling-policy.md#prefill-admission-and-progress).
+
 Omitting the full-forward flag on `vllm-rlt serve` gives separate Prelude,
 Core 0, Core 1 and Coda operations. Add `--rlt-sensenova-cdb` to batch
 compatible Core rows across visits. The two switches are mutually exclusive.
@@ -107,8 +113,9 @@ median. All 6,672 requests across 90 runs completed.
 With identical offline batches, both engines produced the same 4,064 token
 IDs and sampled logprobs across 127 requests. In an additional HTTP test
 with the adaptive threshold disabled, 11 of 16 long completions matched.
-Online outputs can vary with batching. Turning off the adaptive threshold
-also reduced the number of passing full-forward cases to 9 of 14.
+Online outputs can vary with batching. At the measured revision, disabling
+the adaptive threshold left 9 of 14 full-forward cases passing. That revision
+still capped a lone request when adaptive prefill was off.
 
 In a separate screen without the adaptive threshold, CDB achieved 94.6%,
 85.8% and 89.4% of native throughput on W2-C32-N64, W3-C16-N32 and

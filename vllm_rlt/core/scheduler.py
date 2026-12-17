@@ -89,9 +89,6 @@ class LoopScheduler(SchedulerInterface):
             cast(Mapping[str, object], vllm_config.additional_config)
         )
         self.layout = LoopLayout.from_model_config(model_config, full_forward=options.full_forward)
-        self._adaptive_prefill_threshold = bool(
-            getattr(model_config.hf_text_config, "sensenova_layer_visits", None)
-        ) and getattr(config, "long_prefill_token_threshold_adaptive", False)
         self.max_model_len = model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
@@ -107,9 +104,17 @@ class LoopScheduler(SchedulerInterface):
         self._schedule_ops = policy_order(options)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
-        self.prefill_chunk_size = min(
-            self.max_num_scheduled_tokens,
-            getattr(config, "long_prefill_token_threshold", 0) or self.max_num_scheduled_tokens,
+        threshold = getattr(config, "long_prefill_token_threshold", 0)
+        if self.layout.supports_adaptive_prefill and not getattr(
+            config, "enable_chunked_prefill", True
+        ):
+            threshold = 0
+        self._prefill_threshold = min(
+            self.max_num_scheduled_tokens, threshold or self.max_num_scheduled_tokens
+        )
+        self.prefill_chunk_size = self._prefill_threshold
+        self._adaptive_prefill = self.layout.supports_adaptive_prefill and getattr(
+            config, "long_prefill_token_threshold_adaptive", False
         )
         self.prefill_window = options.prefill_window or (
             2 * self.max_num_scheduled_tokens * self.layout.num_loops
@@ -242,6 +247,9 @@ class LoopScheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
+        # Freeze the limit for selection, reservation retries and pipelined chunks.
+        if self._adaptive_prefill or self.layout.full_forward:
+            self.prefill_chunk_size = self._prefill_limit()
         capacity = self._prefill_capacity()
         ready = self._collect_ready_work(throttle_prefills, capacity)
         selected, selected_op, admitted_ids = self._select_and_reserve_batch(
@@ -791,12 +799,18 @@ class LoopScheduler(SchedulerInterface):
         return ready
 
     def _prefill_limit(self) -> int:
-        if not self._adaptive_prefill_threshold:
-            return self.prefill_chunk_size
-        # Match vLLM's adaptive threshold while respecting the Core visit budget.
-        share = self.max_num_scheduled_tokens // max(1, len(self._request_states))
+        # Finished requests retain their slots until pending receipts drain, but
+        # no longer compete for prompt tokens. Preempted requests still compete.
+        if self._prefill_threshold == self.max_num_scheduled_tokens:
+            return self._prefill_threshold
+        live = self.get_num_unfinished_requests()
+        if live > 1 and not self._adaptive_prefill:
+            return self._prefill_threshold
+        share = self.max_num_batched_tokens // max(1, live)
         return min(
-            max(self.prefill_chunk_size, share), self.prefill_window // self.layout.num_loops
+            max(self._prefill_threshold, share),
+            self.max_num_scheduled_tokens,
+            self.prefill_window // self.layout.num_loops,
         )
 
     def _get_ready_entry_work(
@@ -812,7 +826,7 @@ class LoopScheduler(SchedulerInterface):
             available = 1
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
-            num_tokens = min(num_tokens, self._prefill_limit(), prefill_capacity)
+            num_tokens = min(num_tokens, self.prefill_chunk_size, prefill_capacity)
         if num_tokens <= 0:
             return None
         ready_since_dispatch = (
@@ -1065,7 +1079,7 @@ class LoopScheduler(SchedulerInterface):
         produces_token = input_token is not None or (pending is not None and pending.produces_token)
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
-            count = min(count, self._prefill_limit())
+            count = min(count, self.prefill_chunk_size)
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
