@@ -53,7 +53,7 @@ def test_checkpoint_registration_and_layer_visits(checkpoint_config, tmp_path, m
     assert text.layer_types.count("linear_attention") == 42
     assert text.layer_types.count("full_attention") == 14
     assert LoopLayout.from_model_config(SimpleNamespace(hf_config=config, hf_text_config=text)) == (
-        LoopLayout(2, True, True, False)
+        LoopLayout(2, True, True, False, supports_adaptive_prefill=True)
     )
     assert type(config).from_dict(config.to_dict()).get_text_config().num_hidden_layers == 56
     info = ModelRegistry._try_inspect_model_cls(checkpoint_config["architectures"][0])
@@ -285,6 +285,124 @@ def test_full_forward_overlapping_chunks_keep_hybrid_cache_until_completion(
         assert complete(scheduler, decode, 8)[0].outputs[0].new_token_ids == [8]
     assert not scheduler.has_request("r")
     assert not any(kv.get_block_ids("r"))
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_full_forward_prefill_uses_live_request_share(
+    scheduler_factory, checkpoint_config, adaptive, async_scheduling
+):
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        async_scheduling,
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        max_num_batched_tokens=12,
+        long_prefill_token_threshold=4,
+        long_prefill_token_threshold_adaptive=adaptive,
+        additional_config={"rlt_sensenova_full_forward": True},
+    )
+    scheduler.add_request(request("long", prompt=[1] * 41, max_tokens=1))
+    first = scheduler.schedule()
+    assert [(s.token_start, s.token_count) for s in first.spans] == [(0, 12)]
+    complete(scheduler, first)
+    scheduler.add_request(request("short", prompt=[2] * 3, max_tokens=1))
+    shared = scheduler.schedule()
+    size = 6 if adaptive else 4
+    assert {s.request_id: s.token_count for s in shared.spans} == {"long": size, "short": 3}
+    complete(scheduler, shared)
+    sole = scheduler.schedule()
+    assert [(s.token_start, s.token_count) for s in sole.spans] == [(12 + size, 12)]
+
+
+def test_cancelled_prefill_keeps_kv_but_releases_budget_share(scheduler_factory, checkpoint_config):
+    from vllm.v1.request import RequestStatus
+
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        True,
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        max_num_batched_tokens=8,
+        long_prefill_token_threshold=4,
+        long_prefill_token_threshold_adaptive=True,
+        prefill_lookahead=True,
+        additional_config={"rlt_sensenova_full_forward": True},
+    )
+    for name in ("abort", "keep"):
+        scheduler.add_request(request(name, prompt=[1] * 16, max_tokens=1))
+    first = scheduler.schedule()
+    assert [s.token_count for s in first.spans] == [4, 4]
+    kv = scheduler._kv_cache_manager
+    blocks = kv.get_block_ids("abort")
+    scheduler.finish_requests("abort", RequestStatus.FINISHED_ABORTED)
+    second = scheduler.schedule()
+    assert [(s.request_id, s.token_start, s.token_count) for s in second.spans] == [("keep", 4, 8)]
+    assert all(blocks) and kv.get_block_ids("abort") == blocks
+    assert not complete(scheduler, first)
+    assert not any(kv.get_block_ids("abort"))
+    assert not complete(scheduler, second)
+    last = scheduler.schedule()
+    assert [(s.token_start, s.token_count, s.sample) for s in last.spans] == [(12, 4, True)]
+    complete(scheduler, last)
+    assert not scheduler.get_num_unfinished_requests()
+
+
+@pytest.mark.parametrize("cdb", [False, True])
+def test_staged_adaptive_prefill_respects_waiting_requests(
+    scheduler_factory, checkpoint_config, cdb
+):
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        max_num_batched_tokens=12,
+        max_num_seqs=1,
+        long_prefill_token_threshold=2,
+        long_prefill_token_threshold_adaptive=True,
+        additional_config={"rlt_sensenova_cdb": cdb},
+    )
+    for name in ("first", "waiting"):
+        scheduler.add_request(request(name, prompt=[1] * 19))
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE
+    assert [(s.request_id, s.token_count) for s in plan.spans] == [("first", 6)]
+
+
+def test_adaptive_prefill_respects_visit_window_on_replay(scheduler_factory, checkpoint_config):
+    from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
+
+    scheduler = scheduler_factory(
+        sensenova_config=SenseNovaLoopConfig.from_dict(checkpoint_config),
+        max_num_batched_tokens=16,
+        long_prefill_token_threshold=4,
+        long_prefill_token_threshold_adaptive=True,
+        prefill_window=16,
+        additional_config={"rlt_sensenova_full_forward": True},
+    )
+    scheduler.add_request(request("r", prompt=[1] * 25, max_tokens=1))
+    first = scheduler.schedule()
+    assert first.spans[0].token_count == 8
+    complete(scheduler, first)
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    scheduler.add_request(request("s", prompt=[2] * 17, max_tokens=1))
+    scheduler.add_request(request("t", prompt=[3] * 17, max_tokens=1))
+    replay = scheduler.schedule()
+    assert replay.spans[0].request_id == "r"
+    assert (replay.spans[0].token_start, replay.spans[0].token_count) == (0, 5)
+    assert replay.total_num_scheduled_tokens <= 8
+
+
+@pytest.mark.parametrize("ouro", [False, True])
+def test_adaptive_flag_preserves_other_layout_chunk_limits(scheduler_factory, ouro):
+    scheduler = scheduler_factory(
+        ouro=ouro,
+        max_num_batched_tokens=16,
+        long_prefill_token_threshold=4,
+        long_prefill_token_threshold_adaptive=True,
+    )
+    scheduler.add_request(request("r", prompt=[1] * 23))
+    assert scheduler.schedule().spans[0].token_count == 4
 
 
 def test_full_forward_rejects_other_models(scheduler_factory):

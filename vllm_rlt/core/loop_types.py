@@ -22,6 +22,7 @@ class LoopLayout:
     full_input_admission: bool = False
     async_core_lookahead: bool = False
     full_forward: bool = False
+    supports_adaptive_prefill: bool = False
 
     @property
     def separate_prelude(self) -> bool:
@@ -93,6 +94,7 @@ class LoopLayout:
                 full_input_admission=full_forward,
                 async_core_lookahead=full_forward,
                 full_forward=full_forward,
+                supports_adaptive_prefill=True,
             )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
