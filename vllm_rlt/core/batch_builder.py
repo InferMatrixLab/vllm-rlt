@@ -435,6 +435,7 @@ class LoopBatchBuilder:
         full_only: bool = False,
         prefer: Iterable[ReadyWork] = (),
         required_work: ReadyWork | None = None,
+        require_prefill: bool = False,
     ) -> Iterator[list[ReadyWork]]:
         q = self.queues
         packed = cross and self.packed_decode.enabled
@@ -480,6 +481,8 @@ class LoopBatchBuilder:
             )
         needs_filter = packed and self.packed_decode.eligible_decode_count < len(q.ready_core_work)
         for group in groups:
+            if require_prefill and not q.core_by_depth[group[0].depth].prefill:
+                continue
             if not cross and full_only and not self.is_batch_full(group):
                 continue
             if required_work is not None and not any(i is required_work for i in group):
@@ -821,7 +824,9 @@ class LoopBatchBuilder:
                 and packed.prefer_prefill
                 and not (self.scheduler._core_fcfs and packed.aged_waiter is not None)
             ):
-                for work in self._core_packs(cross=False, required_work=packed.aged_waiter):
+                for work in self._core_packs(
+                    cross=False, required_work=packed.aged_waiter, require_prefill=True
+                ):
                     if any(
                         item.prefill
                         and (

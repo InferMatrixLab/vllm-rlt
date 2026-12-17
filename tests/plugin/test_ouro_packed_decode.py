@@ -354,6 +354,17 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     pure_pack = next(b_pure._core_packs(cross=True, full_only=True))
     assert {i.request_id for i in pure_pack} == {"p0", "p1", "p2", "p3"}
 
+    # CORE_BEST_EFFORT prefill fallback skips decode-only depth queues before packing.
+    s_pf = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    for rid, d, loops in (("d1", 1, 2), ("d2", 2, 3), ("d3", 3, 4)):
+        seed(s_pf, rid, CORE, 1, depth=d, decode=True, loops=loops)
+    s_pf.add_request(request("w_full", prompt=list(range(8)), max_tokens=4))
+    b_pf = LoopBatchBuilder(s_pf, ReadyQueueView(s_pf, s_pf._collect_ready_work(False, 8)), 8)
+    yielded_packs.clear()
+    pf_cand = next(b_pf.candidates(Op.CORE_BEST_EFFORT))
+    assert [i.request_id for i in pf_cand.batch_work] == ["w_full"]
+    assert yielded_packs == [["w_full"]]
+
 
 @pytest.mark.parametrize(
     ("mode", "packed", "expected"),
