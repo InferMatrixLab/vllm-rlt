@@ -15,6 +15,7 @@ import torch
 from vllm import envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
@@ -37,6 +38,7 @@ from vllm_rlt.config import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+from vllm_rlt.kv_transfer.kv_connector import AscendHcclConnector
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
@@ -124,8 +126,8 @@ class LoopModelRunner(GPUModelRunner):
         self._draft_states: LoopStateStore = {}
         self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
         self._loop_input_builder = LoopInputBuilder()
-        self._uva_pending_events: deque[torch.cuda.Event] = deque()
-        self._uva_current_event: torch.cuda.Event | None = None
+        self._uva_pending_events: deque[Any] = deque()
+        self._uva_current_event: Any | None = None
         self._uva_current_event_recorded = False
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
@@ -224,6 +226,14 @@ class LoopModelRunner(GPUModelRunner):
 
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().update_requests(scheduler_output)
+        if isinstance(scheduler_output, SchedulerOutput):
+            for new_request in scheduler_output.scheduled_new_reqs:
+                if not getattr(new_request, "rlt_remote_prefill", False):
+                    continue
+                if not new_request.prefill_token_ids:
+                    raise RuntimeError("remote prefill request has no input token")
+                slot = self.req_states.req_id_to_index[new_request.req_id]
+                self.req_states.last_sampled_tokens[slot] = new_request.prefill_token_ids[-1]
         step = loop_execution.get()
         if step is None or not (step.explicit_positions or self._decode_pipeline):
             return
@@ -281,6 +291,13 @@ class LoopModelRunner(GPUModelRunner):
             self._uva_current_event.record(self.main_stream)
             self._uva_current_event_recorded = True
 
+    def _new_uva_event(self) -> Any:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+        if isinstance(self, NPUModelRunner):
+            return torch.npu.Event(blocking=True)
+        return torch.cuda.Event(blocking=True)
+
     def _submit_forward(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
@@ -295,7 +312,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._uva_current_event = self._uva_pending_events.popleft()
                 self._uva_current_event.synchronize()
             else:
-                self._uva_current_event = torch.cuda.Event(blocking=True)
+                self._uva_current_event = self._new_uva_event()
             self._uva_current_event_recorded = False
             step = loop_execution.get()
             if (
@@ -643,10 +660,16 @@ class LoopModelRunner(GPUModelRunner):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        step = loop_execution.get()
+        if has_kv_transfer_group() and step is not None:
+            connector = get_kv_transfer_group()
+            if isinstance(connector, AscendHcclConnector):
+                ready = {span.request_id for span in step.spans if span.prefill and span.last_core}
+                if ready:
+                    connector.mark_prefill_ready(ready)
         output, num_sampled, num_rejected = super().sample(
             hidden_states, input_batch, grammar_output
         )
-        step = loop_execution.get()
         if (
             step is not None
             and step.op is LoopOp.CORE

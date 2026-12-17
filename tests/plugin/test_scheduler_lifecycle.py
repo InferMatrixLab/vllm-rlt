@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
@@ -31,6 +32,68 @@ def test_request_depth_applies_after_prompt_and_kv_slots_survive_core_steps(sche
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CORE and plan.spans[0].last_core
     assert not plan.spans[0].prefill
+
+
+def test_remote_kv_waiting_is_capacity_bound_and_resumes_decode(scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    class Connector:
+        def get_num_new_matched_tokens(self, request, num_computed_tokens):
+            del num_computed_tokens
+            return (request.num_prompt_tokens, True)
+
+        def update_state_after_alloc(self, request, blocks, num_external_tokens):
+            del request, blocks, num_external_tokens
+
+        def build_connector_meta(self, output):
+            return None
+
+        def update_connector_output(self, output):
+            del output
+
+        def request_finished(self, request, block_ids):
+            del request, block_ids
+            return False, None
+
+    scheduler = scheduler_factory(ouro=True, max_num_seqs=1, num_kv_blocks=8)
+    scheduler.connector = Connector()
+    first = request("remote-a", prompt=[1, 2, 3], max_tokens=2)
+    second = request("remote-b", prompt=[4, 5, 6], max_tokens=2)
+    first.kv_transfer_params = {"do_remote_prefill": True}
+    second.kv_transfer_params = {"do_remote_prefill": True}
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+
+    waiting = scheduler.schedule()
+    assert not waiting.spans
+    assert [item.req_id for item in waiting.scheduled_new_reqs] == ["remote-a"]
+    assert (
+        scheduler._request_states["remote-a"].request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+    )
+    assert scheduler._request_states["remote-b"].request.status is RequestStatus.WAITING
+
+    connector_output = SimpleNamespace(finished_recving={"remote-a"}, finished_sending=set())
+    scheduler.update_from_output(
+        waiting,
+        SimpleNamespace(
+            kv_connector_output=connector_output,
+            req_ids=[],
+            sampled_token_ids=[],
+            logprobs=None,
+            exit_depths=(),
+            draft_tokens={},
+            iteration_records=None,
+        ),
+    )
+    resumed = scheduler.schedule()
+    assert resumed.spans[0].request_id == "remote-a"
+    assert not resumed.spans[0].prefill
+    assert first.num_computed_tokens == first.num_prompt_tokens
+
+    complete(scheduler, resumed)
+    scheduler.finish_requests("remote-a", RequestStatus.FINISHED_ABORTED)
+    recycled = scheduler.schedule()
+    assert [item.req_id for item in recycled.scheduled_new_reqs] == ["remote-b"]
 
 
 def test_admission_events_are_renewed_after_preemption_but_not_between_chunks(scheduler_factory):

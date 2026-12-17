@@ -303,9 +303,9 @@ class _FullGraphMetadata:
             )
             self.staged = self.metadata if valid else None
             if valid:
-                for layer, fields, _ in self.bindings:
+                for layer, field_specs, _ in self.bindings:
                     value = metadata[layer]
-                    for name, target in fields:
+                    for name, target in field_specs:
                         target.copy_(getattr(value, name))
         return self.staged
 

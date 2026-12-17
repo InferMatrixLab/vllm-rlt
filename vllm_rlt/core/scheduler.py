@@ -163,6 +163,16 @@ class LoopScheduler(SchedulerInterface):
             collect_stats=collect_stats,
         )
         self._needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
+        self.connector = None
+        if vllm_config.kv_transfer_config is not None:
+            from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+            from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
+
+            self.connector = KVConnectorFactory.create_connector(
+                config=vllm_config,
+                role=KVConnectorRole.SCHEDULER,
+                kv_cache_config=kv_cache_config,
+            )
         # Mamba publishes from its cursor on free and tracks one pending range per request.
         self._publish_generated_prefix = not any(
             is_mamba_group(group) for group in kv_cache_config.kv_cache_groups
@@ -174,10 +184,18 @@ class LoopScheduler(SchedulerInterface):
         self._cow_retained_by_output_id: dict[int, list[KVCacheBlock]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
         self._discarded_states: dict[str, tuple[int, ...]] = {}
+        self._deferred_connector_frees: dict[str, tuple[_RequestState, bool]] = {}
+        self._remote_admission_ids: set[str] = set()
+        self._remote_first_tokens: dict[str, int] = {}
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
         self._pause_state = PauseState.UNPAUSED
+
+    def get_kv_connector(self):
+        """Expose the V1 connector to EngineCore's scheduler boundary."""
+
+        return self.connector
 
     @property
     def last_selected_op(self) -> ScheduleOp | None:
@@ -237,6 +255,7 @@ class LoopScheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
+        self._start_remote_admissions()
         capacity = self._prefill_capacity()
         ready = self._collect_ready_work(throttle_prefills, capacity)
         selected, selected_op, admitted_ids = self._select_and_reserve_batch(
@@ -306,6 +325,22 @@ class LoopScheduler(SchedulerInterface):
             )
             spans.append(span)
             submissions.append(_Submission(state, work, span, advanced_after_schedule))
+        for request_id in self._remote_admission_ids:
+            state = self._request_states[request_id]
+            request = state.request
+            new_request = NewRequestData.from_request(
+                request,
+                self._kv_cache_manager.get_block_ids(request_id),
+                list(request.all_token_ids),
+            )
+            # The remote prefill does not send its sampled token.  The first
+            # Decode forward therefore consumes the final prompt token while
+            # attending to the transferred prompt KV, just like a local
+            # prefill-to-decode transition.
+            new_request.rlt_remote_prefill = True
+            output.scheduled_new_reqs.append(new_request)
+            state.new_block_ids = None
+        self._remote_admission_ids.clear()
         if submissions:
             self._submissions_by_output_id[id(output)] = tuple(submissions)
             self._num_dispatches += 1
@@ -329,6 +364,8 @@ class LoopScheduler(SchedulerInterface):
             num_decode_requests=len(selected) - context_requests,
             num_decode_tokens=output.total_num_scheduled_tokens - context_tokens,
         )
+        if self.connector is not None:
+            output.kv_connector_metadata = self.connector.build_connector_meta(output)
         return output
 
     def _select_and_reserve_batch(
@@ -791,10 +828,17 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         last = next(reversed(state.spans.values())) if state.spans else None
         start = request.num_computed_tokens if last is None else last.token_start + last.token_count
-        prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
+        prefill = (
+            start < request.num_prompt_tokens and not state.remote_decode
+        ) or request.status != RequestStatus.RUNNING
         available = request.num_tokens - start
         # Readiness has already qualified a decode with a live span as a one-token lookahead.
         if not prefill and last is not None:
+            available = 1
+        elif state.remote_decode and not prefill and request.num_output_tokens < request.max_tokens:
+            # A remote prefill supplies the complete prompt KV.  The upstream
+            # request has not produced an output token yet, so its current
+            # token count still ends at the prompt even though decode can run.
             available = 1
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
@@ -859,7 +903,7 @@ class LoopScheduler(SchedulerInterface):
                 and state.request.request_id not in failed_entries
             ):
                 waiting.append(state)
-            elif state.num_in_flight_spans:
+            elif status == RequestStatus.WAITING_FOR_REMOTE_KVS or state.num_in_flight_spans:
                 # Worker slots stay occupied until the finished request's receipts drain.
                 num_draining += 1
 
@@ -892,6 +936,74 @@ class LoopScheduler(SchedulerInterface):
             elif update_ready_since:
                 # A capacity-blocked admission is no longer ready.
                 state.ready_since_dispatch = None
+
+    def _start_remote_admissions(self) -> None:
+        """Reserve destination blocks and park asynchronous remote prefills."""
+        if self.connector is None:
+            return
+        num_running = sum(
+            state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
+        )
+        num_draining = sum(
+            state.request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            or state.num_in_flight_spans
+            for state in self._request_states.values()
+        )
+        available = max(
+            0,
+            min(
+                self.max_num_seqs - num_running - num_draining,
+                self.max_num_active_seqs - num_running,
+            ),
+        )
+        for state in self._request_states.values():
+            if available <= 0:
+                break
+            request = state.request
+            if request.status != RequestStatus.WAITING or state.spans:
+                continue
+            matched, load_async = self.connector.get_num_new_matched_tokens(
+                request, request.num_computed_tokens
+            )
+            if not load_async or matched <= 0:
+                continue
+            first_token = (getattr(request, "kv_transfer_params", None) or {}).get(
+                "remote_first_token_id"
+            )
+            appended_first_token = False
+            if first_token is not None:
+                if isinstance(first_token, bool) or not isinstance(first_token, int):
+                    raise VLLMValidationError("remote_first_token_id must be an integer")
+                request.append_output_token_ids(first_token)
+                appended_first_token = True
+            blocks = self._kv_cache_manager.allocate_slots(
+                request,
+                0,
+                num_new_computed_tokens=0,
+                new_computed_blocks=self._kv_cache_manager.empty_kv_cache_blocks,
+                num_external_computed_tokens=int(matched),
+                delay_cache_blocks=True,
+                full_sequence_must_fit=self._reserve_full_input,
+            )
+            if blocks is None:
+                if appended_first_token:
+                    request._output_token_ids.pop()
+                    request._all_token_ids.pop()
+                continue
+            allocated_blocks = self._kv_cache_manager.get_blocks(request.request_id)
+            state.new_block_ids = allocated_blocks.get_block_ids(allow_none=True)
+            state.remote_num_tokens = int(matched)
+            state.remote_decode = True
+            if first_token is not None:
+                self._remote_first_tokens[request.request_id] = first_token
+            # Register the worker-side request at the remote prefix length.
+            # No forward is issued while the request waits for the transfer,
+            # and the first executable span is therefore a decode sample.
+            request.num_computed_tokens = int(matched)
+            request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+            self.connector.update_state_after_alloc(request, allocated_blocks, int(matched))
+            self._remote_admission_ids.add(request.request_id)
+            available -= 1
 
     def _prefill_window_open(self, state: _RequestState) -> bool:
         if len(state.spans) >= self.layout.num_loops:
@@ -1050,9 +1162,18 @@ class LoopScheduler(SchedulerInterface):
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
             count = min(count, self.prefill_chunk_size)
+        prefill = (
+            start < request.num_prompt_tokens and not state.remote_decode
+        ) or request.status != RequestStatus.RUNNING
+        # A remote prefill has already populated the full prompt KV.  Its
+        # first local span is the decode step that samples the first output.
+        if state.remote_decode and not prefill and request.num_output_tokens < request.max_tokens:
+            produces_token = True
+            count = 1
+        if state.remote_decode and not prefill and start >= request.num_tokens:
+            count = 1
         if count < 1:
             return None
-        prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
         depth_limit, adaptive = (
             (self.layout.num_loops, False) if prefill else self._decode_limits(request)
         )
@@ -1260,11 +1381,54 @@ class LoopScheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        connector_output = getattr(model_runner_output, "kv_connector_output", None)
+        if self.connector is not None and connector_output is not None:
+            self.connector.update_connector_output(connector_output)
+            for request_id in connector_output.finished_recving or ():
+                state = self._request_states.get(request_id)
+                if state is None or state.request.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+                    continue
+                request = state.request
+                if state.remote_num_tokens is None:
+                    raise RuntimeError(f"missing remote token count for {request_id}")
+                request.num_computed_tokens = state.remote_num_tokens
+                request.status = RequestStatus.RUNNING
+                state.remote_num_tokens = None
+                # The initial remote admission registers the request with the
+                # worker at computed-token position zero.  Publish the
+                # completed remote prefix on the first post-receive dispatch
+                # so the worker prepares a decode row instead of a prefill.
+                state.new_block_ids = self._kv_cache_manager.get_blocks(request_id).get_block_ids(
+                    allow_none=True
+                )
+                state.ready_since_dispatch = self._num_dispatches
+            for request_id in connector_output.finished_sending or ():
+                self._finish_deferred_connector_free(request_id)
         submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
         grouped, self._rejected_outputs_by_client = (
             self._rejected_outputs_by_client,
             defaultdict(list),
         )
+        finished_recving = connector_output.finished_recving if connector_output is not None else ()
+        for request_id in finished_recving or ():
+            state = self._request_states.get(request_id)
+            if state is None or not state.request.is_finished():
+                continue
+            first_token = self._remote_first_tokens.pop(request_id, None)
+            if first_token is None:
+                continue
+            request = state.request
+            grouped[request.client_index].append(
+                EngineCoreOutput(
+                    request.request_id,
+                    [first_token],
+                    finish_reason=request.get_finished_reason(),
+                    stop_reason=request.stop_reason,
+                    events=request.take_events(),
+                    prefill_stats=request.take_prefill_stats(),
+                )
+            )
+            self._release_finished_request(state, was_admitted=True)
         token_rows = dict(zip(model_runner_output.req_ids, model_runner_output.sampled_token_ids))
         row_indices = (
             {request_id: i for i, request_id in enumerate(model_runner_output.req_ids)}
@@ -1432,6 +1596,9 @@ class LoopScheduler(SchedulerInterface):
         logprobs: LogprobsLists | None,
     ) -> None:
         accepted = []
+        first_token = self._remote_first_tokens.pop(request.request_id, None)
+        if first_token is not None:
+            accepted.append(first_token)
         self._resolve_output_placeholder(request)
         for token in tokens:
             request.append_output_token_ids(token)
@@ -1462,6 +1629,27 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         if not request.is_finished() or state.num_in_flight_spans:
             return
+        if request.request_id in self._deferred_connector_frees:
+            return
+        if self.connector is not None:
+            delay_free, _ = self.connector.request_finished(
+                request, self._kv_cache_manager.get_block_ids(request.request_id)[0]
+            )
+            if delay_free:
+                self._deferred_connector_frees[request.request_id] = (state, was_admitted)
+                if was_admitted:
+                    self._req_ids_to_remove_from_worker.add(request.request_id)
+                return
+        self._free_finished_request_state(state, was_admitted=was_admitted)
+
+    def _finish_deferred_connector_free(self, request_id: str) -> None:
+        deferred = self._deferred_connector_frees.pop(request_id, None)
+        if deferred is not None:
+            state, _ = deferred
+            self._free_finished_request_state(state, was_admitted=False)
+
+    def _free_finished_request_state(self, state: _RequestState, *, was_admitted: bool) -> None:
+        request = state.request
         self._kv_cache_manager.free(request)
         self._request_states.pop(request.request_id)
         if state.spans:

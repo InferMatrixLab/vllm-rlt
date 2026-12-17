@@ -14,6 +14,12 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.config import kv_cache_dtype_supports_packed_ouro
+
+try:
+    from vllm_ascend.worker.v2.model_states.default import AscendModelState
+except ImportError:
+    AscendModelState = DefaultModelState
+
 from vllm_rlt.worker.cuda_graph import LoopGraphCapture
 from vllm_rlt.worker.kv_cache_view import _PagedView, backfill_kv_pages
 from vllm_rlt.worker.loop_execution import loop_execution
@@ -109,7 +115,7 @@ class _OuroState:
     survival_probability: torch.Tensor | None = None
 
 
-class _OuroModelState(DefaultModelState):
+class _OuroModelState(AscendModelState):
     def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
         return LoopGraphCapture()
 

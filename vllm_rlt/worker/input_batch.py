@@ -396,6 +396,9 @@ class LoopInputBuilder:
         num_active_loras: int,
     ) -> InputBatch:
         step = loop_execution.get()
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+
+        is_npu_runner = isinstance(runner, NPUModelRunner)
         explicit_positions = step is not None and step.explicit_positions
         if step is not None and step.compact_core and explicit_positions:
             return self._prepare_explicit_core(
@@ -467,6 +470,7 @@ class LoopInputBuilder:
         if (
             (row_keys is not None or block_rows)
             and (not explicit_positions or block_rows)
+            and not is_npu_runner
             and getattr(runner, "_early_uva_release", False)
             and runner.parallel_config.world_size == 1
             and runner.fast_prefill is None
@@ -502,9 +506,14 @@ class LoopInputBuilder:
                 else 0,
             )
         else:
-            batch = GPUModelRunner.prepare_inputs(
-                runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
-            )
+            if is_npu_runner:
+                batch = NPUModelRunner._prepare_inputs_impl(
+                    runner, scheduler_output, batch_req_state, batch_desc
+                )
+            else:
+                batch = GPUModelRunner.prepare_inputs(
+                    runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
+                )
             if step is not None and step.num_tokens_after_padding is not None:
                 batch.input_ids[batch.num_tokens :].zero_()
                 batch.positions[batch.num_tokens :].zero_()
