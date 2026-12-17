@@ -12,6 +12,7 @@ chosen loop depth.
 | Inkling-2 Mini VarLoop | [thinkingmachines/TML-d24-varloop-research](https://huggingface.co/thinkingmachines/TML-d24-varloop-research) | NVIDIA CUDA, smoke-tested on B300 | Three by default, configurable per request |
 | Ouro-1.4B | [ByteDance/Ouro-1.4B](https://huggingface.co/ByteDance/Ouro-1.4B) | NVIDIA CUDA, synchronous eager recipe | Four by default, fixed budget or learned exit on decode |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
+| Huginn-0125 | [tomg-group-umd/huginn-0125](https://huggingface.co/tomg-group-umd/huginn-0125) | NVIDIA CUDA, single-GPU eager correctness scope (L4 and L40S) | Fixed 32 passes |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 
 ## Adaptive Computation
@@ -151,6 +152,48 @@ recipe yet):
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
+
+## Huginn-0125
+
+Huginn-0125 (`RavenForCausalLM`) runs two Prelude blocks, four Core blocks
+repeated for 32 passes, and two Coda blocks. The plugin serves the default
+Raven behaviour at a fixed 32 passes in prefill and decode. Each Core pass
+keeps its own KV history (132 attention histories with shared weights, about
+2.79 MB of BF16 KV per token). It has no per-request variable depth and no
+learned early exit.
+
+```bash
+hf download tomg-group-umd/huginn-0125 \
+  --revision bb6621b65e90b6a4b9b29ef88dc83866d450470c --local-dir ./huginn-0125
+vllm-rlt serve ./huginn-0125 --served-model-name huginn --dtype bfloat16 \
+  --enforce-eager --no-enable-prefix-caching --no-async-scheduling --max-model-len 4096
+```
+
+The config class is registered by the plugin, so the checkpoint's Python files
+never run and `trust_remote_code` is not needed. Unsupported options are
+refused at startup with a message naming each one.
+
+Current support scope (adapter and correctness scope; no performance recipe):
+
+- **Depth:** Fixed 32 passes only. Other depths are refused.
+- **Context length:** `--max-model-len` at most 4096, the checkpoint's RoPE table.
+- **Execution:** BF16, single GPU, FlashAttention only (head size 96 was checked
+  only there), eager loop execution, synchronous scheduling, no prefix caching.
+- **Not supported:** CUDA Graphs, quantization, tensor, pipeline or data
+  parallelism, LoRA, speculative decoding, KV transfer, self-speculation.
+- **Seeding:** The starting latent is a function of the request `seed` and the
+  token position. Without a `seed` it comes from the request ID, so identical
+  requests can differ, even with greedy sampling. Pass `seed` for repeatable
+  output.
+- **Opt-in switches:** `--additional-config '{"huginn_state_reuse": true,
+  "huginn_fused_norm": true}'`, both off by default. No speed-up is claimed
+  for either.
+- **Evidence:** A tiny random model on L4 and the real checkpoint on L4 against
+  the pinned Raven module, and throughput on L40S. One real-checkpoint BF16
+  parity check, on a 32-token random prompt, exceeds its 5e-2 gate. No
+  task-accuracy evaluation was run.
+
+[Compatibility](compatibility.md#feature-gates)
 
 ## Looped Qwen3.8-27B (v3.1)
 
