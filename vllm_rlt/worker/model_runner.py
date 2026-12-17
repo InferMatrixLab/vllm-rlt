@@ -494,13 +494,8 @@ class LoopModelRunner(GPUModelRunner):
                     and len(groups) == 1
                     and (
                         not step.exit_depths
-                        or (
-                            not self._trace_steps
-                            and all(
-                                span.last_core
-                                for span in spans
-                                if span.request_id in step.exit_depths
-                            )
+                        or all(
+                            span.last_core for span in spans if span.request_id in step.exit_depths
                         )
                     )
                 ):
@@ -512,14 +507,6 @@ class LoopModelRunner(GPUModelRunner):
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )
                 exits.update(step.exit_depths)
-                if self._trace_steps:
-                    for span in spans:
-                        if span.request_id in step.exit_depths:
-                            logger.info(
-                                "rlt exited depth=%d span=%s",
-                                step.exit_depths[span.request_id],
-                                span,
-                            )
             elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
