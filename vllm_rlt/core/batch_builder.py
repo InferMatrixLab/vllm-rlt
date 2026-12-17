@@ -131,6 +131,21 @@ class LoopBatchBuilder:
     def _is_verify_work(cls, item: ReadyWork) -> bool:
         return cls._in_speculative_block(item) and item.token_count > 1
 
+    @staticmethod
+    def _is_lagging_speculative_peer(span: _SpanProgress, item: ReadyWork) -> bool:
+        if span.speculative_block is None:
+            return False
+        if span.next_op is LoopOp.PRELUDE or span.draft_coda:
+            return True
+        if span.next_op is LoopOp.CORE:
+            return item.op is LoopOp.CODA or span.token_count == 1 or span.next_depth < item.depth
+        if span.next_op is LoopOp.CODA:
+            return False
+        # In-flight span: still behind if it has not yet finished the stage preceding item.
+        if item.op is LoopOp.CODA:
+            return span.token_count == 1 or span.completed_depth + 1 < span.depth_limit
+        return span.completed_depth < item.depth
+
     def _is_deferrable_solo_verify(self, work: Sequence[ReadyWork]) -> bool:
         if not self.scheduler.piggyback_draft_coda or len(work) != 1:
             return False
@@ -141,7 +156,11 @@ class LoopBatchBuilder:
             >= self.config.piggyback_verify_coalesce_steps
         ):
             return False
-        return self.scheduler._has_active_speculative_block(exclude=item.state)
+        return any(
+            state is not item.state
+            and any(self._is_lagging_speculative_peer(span, item) for span in state.spans.values())
+            for state in self.scheduler._request_states.values()
+        )
 
     @cached_property
     def _has_ready_verify(self) -> bool:

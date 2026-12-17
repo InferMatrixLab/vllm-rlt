@@ -896,6 +896,10 @@ class LoopScheduler(SchedulerInterface):
                 for state in waiting:
                     state.ready_since_dispatch = None
             return
+        if self.piggyback_draft_coda and num_running and self._has_active_speculative_block():
+            # Hold new prefills across an active speculative burst without resetting
+            # ready_since_dispatch so aging still admits waiting requests afterward.
+            return
         if len(waiting) > available:
             waiting.sort(
                 key=lambda state: (
@@ -1000,10 +1004,16 @@ class LoopScheduler(SchedulerInterface):
             state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
         )
 
-    def _has_active_speculative_block(self, exclude: _RequestState | None = None) -> bool:
+    def _has_active_speculative_block(self) -> bool:
         return any(
-            state is not exclude
-            and any(span.speculative_block is not None for span in state.spans.values())
+            any(span.speculative_block is not None for span in state.spans.values())
+            for state in self._request_states.values()
+        )
+
+    def _has_piggyback_bus(self) -> bool:
+        return any(
+            state.request.status == RequestStatus.RUNNING
+            and self._decode_limits(state.request)[0] == 1
             for state in self._request_states.values()
         )
 
@@ -1095,6 +1105,7 @@ class LoopScheduler(SchedulerInterface):
                 and request.max_tokens - request.num_output_tokens >= 2
                 and self.max_model_len - (work.token_start + 1) >= 2
                 and 2 <= self._num_running_requests() <= self.options.piggyback_max_active_seqs
+                and self._has_piggyback_bus()
             )
         return (
             self.speculative_tokens == 1

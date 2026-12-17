@@ -159,7 +159,7 @@ class SingleLogitInputBuilder:
         self.local_pos = torch.zeros(size, device=device, dtype=torch.int32)
         self.cpu_counts = np.arange(size + 1, dtype=np.int32)
         self._decode_packs: dict[
-            int, tuple[tuple[int, np.dtype, bytes], np.ndarray, torch.Tensor]
+            int, tuple[tuple[int, int, np.dtype, bytes], np.ndarray, torch.Tensor]
         ] = {}
 
     def prepare(
@@ -187,11 +187,14 @@ class SingleLogitInputBuilder:
             positions is None
             and draft_inputs is None
             and not state.has_prefill
-            and num_tokens == num_reqs
+            and num_reqs > 0
+            and num_tokens % num_reqs == 0
         ):
-            # Scheduled rows are positive. Unit query lengths fix the offsets,
-            # and the kernel reads current computed positions by slot.
-            decode_key = (num_reqs, mapping.dtype, mapping.tobytes())
+            width = num_tokens // num_reqs
+            if width == 1 or (int(counts.min()) == width and int(counts.max()) == width):
+                # Uniform query widths fix the offsets, and the kernel reads
+                # current computed positions by slot.
+                decode_key = (num_reqs, width, mapping.dtype, mapping.tobytes())
         cached = self._decode_packs.get(decode_depth)
         if decode_key is not None and cached is not None and decode_key == cached[0]:
             _, cpu_offsets, staged = cached
@@ -423,10 +426,19 @@ class LoopInputBuilder:
                 )
             )
         )
+        piggyback_coda = (
+            runner._piggyback_draft_coda
+            and step is not None
+            and step.op is LoopOp.CODA
+            and all(not span.prefill and span.token_count == 1 for span in step.spans)
+            and any(span.draft_coda for span in step.spans)
+            and any(not span.draft_coda for span in step.spans)
+        )
         keep_model_state = not explicit_positions or block_state
         draft_batch = (
             step is not None
             and not block_state
+            and not piggyback_coda
             and any(
                 span.propose_draft or span.draft_coda or span.block_start is not None
                 for span in step.spans
@@ -461,11 +473,23 @@ class LoopInputBuilder:
         if (
             row_keys is not None
             and prepared is not None
-            and (prepared.row_keys == row_keys and prepared.descriptor == batch_desc)
-            and prepared.keep_model_state == keep_model_state
+            and prepared.descriptor == batch_desc
+            and (piggyback_coda or prepared.keep_model_state == keep_model_state)
             and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
+            and (
+                prepared.row_keys == row_keys
+                or (
+                    piggyback_coda
+                    and len(prepared.row_keys) == len(row_keys)
+                    and set(prepared.row_keys) == set(row_keys)
+                )
+            )
         ):
             assert step is not None
+            if piggyback_coda:
+                # Draft CODA rows read draft_states_by_request, never a continuing
+                # CORE packed_state; unpack any pending state before reusing inputs.
+                prepared.unpack_state()
             order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
             step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
             step.prepared_batch = prepared
@@ -474,20 +498,30 @@ class LoopInputBuilder:
         self.clear_prepared_batch()
         prepare_decode_slots = False
         built_draft_inputs = None
+        verify_block_batch = (
+            step is not None
+            and bool(step.spans)
+            and step.op in (LoopOp.CORE, LoopOp.CODA)
+            and all(span.verifies_block and not span.prefill for span in step.spans)
+        )
         if (
             (row_keys is not None or block_rows)
-            and (not explicit_positions or block_rows)
+            and (not explicit_positions or block_rows or verify_block_batch)
             and getattr(runner, "_early_uva_release", False)
             and runner.parallel_config.world_size == 1
             and runner.fast_prefill is None
             and runner.model_config.rswa_window is None
             and runner.model_state.num_new_sampled_tokens_per_step == 1
-            and self._can_build_single_logit_inputs(input_row_keys, batch_req_state)  # type: ignore[arg-type]
+            and (
+                verify_block_batch
+                or self._can_build_single_logit_inputs(input_row_keys, batch_req_state)  # type: ignore[arg-type]
+            )
         ):
             assert step is not None
             prepare_decode_slots = (
                 row_keys is not None
                 and step.is_uniform_decode is True
+                and batch_req_state.num_tokens == len(batch_req_state.req_ids)
                 and not batch_req_state.has_prefill
                 and runner.pcp_manager is None
                 and runner.block_tables.cp_size == 1
