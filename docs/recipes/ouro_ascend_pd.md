@@ -19,11 +19,20 @@ The checkout path is added to `PYTHONPATH` for the source modules.
 cd /data/disk/lh/vllm-rlt
 export PYTHONPATH=/data/disk/lh/vllm-rlt:/data/disk/lh/vllm-ascend:${PYTHONPATH}
 export VLLM_PLUGINS=rlt,ascend,ascend_kv_connector,ascend_model_loader,ascend_service_profiling,ascend_model
+export VLLM_HOST_IP=192.168.0.130
+export HCCL_IF_IP=192.168.0.130
+export HCCL_SOCKET_IFNAME=enp67s0f5
+export GLOO_SOCKET_IFNAME=enp67s0f5
+export TP_SOCKET_IFNAME=enp67s0f5
+export HCCL_OP_EXPANSION_MODE=AIV
+export HCCL_BUFFSIZE=400
+export TEST_MF_TRANSPORT_FULL_MESH=1
 
 python benchmarks/ascend_pd_2p2d.py \
   --model /data/disk/lh/models/Ouro-1.4B \
   --served-model-name ouro \
   --prefill-devices 0 1 --decode-devices 2 3 \
+  --hccl-if-ip 192.168.0.130 --hccl-socket-ifname enp67s0f5 \
   --master-addr 127.0.0.1 --master-port 29600 \
   --prefill-ports 8100 8101 --decode-ports 8200 8201 \
   --proxy-port 8000 \

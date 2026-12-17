@@ -46,7 +46,13 @@ class PDConnectorMetadata(KVConnectorMetadata):
 class _CacheView:
     """Small geometry view over the native vLLM KV cache tensors."""
 
-    def __init__(self, kv_caches: dict[str, Any], *, layout: str | None = None) -> None:
+    def __init__(
+        self,
+        kv_caches: dict[str, Any],
+        *,
+        layout: str | None = None,
+        block_size: int | None = None,
+    ) -> None:
         if not kv_caches:
             raise ValueError("PD connector requires at least one KV cache tensor")
         tensors = tuple(kv_caches.values())
@@ -77,8 +83,19 @@ class _CacheView:
             # dim], while the explicit HND path uses [block, head, token,
             # dim].  The view is contiguous in both cases, so use the
             # relative token/head extents to preserve the native layout.
-            inferred = "NHD" if self.key_cache.shape[1] > self.key_cache.shape[2] else "HND"
-            self.layout = layout if layout in ("HND", "NHD") and layout == inferred else inferred
+            candidates = []
+            if block_size is not None:
+                if self.key_cache.shape[1] == block_size:
+                    candidates.append("NHD")
+                if self.key_cache.shape[2] == block_size:
+                    candidates.append("HND")
+            if len(candidates) == 1:
+                inferred = candidates[0]
+            elif layout in ("HND", "NHD") and layout in candidates:
+                inferred = layout
+            else:
+                inferred = "NHD" if self.key_cache.shape[1] > self.key_cache.shape[2] else "HND"
+            self.layout = inferred
             self.block_size = int(
                 self.key_cache.shape[2] if self.layout == "HND" else self.key_cache.shape[1]
             )
@@ -160,6 +177,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
         cache = _CacheView(
             self._kv_caches,
             layout=self.get_required_kvcache_layout(self.vllm_config) or "HND",
+            block_size=self.vllm_config.cache_config.block_size,
         )
         role_name = self._pd_config.role
         if role_name is None:

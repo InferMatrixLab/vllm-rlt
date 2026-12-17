@@ -97,3 +97,48 @@ def test_address_view_preserves_padded_block_storage():
     )
 
     assert int(view.sum()) == int(cache.key_cache[1].view(torch.uint8).sum())
+
+
+def test_shared_layer_storage_round_trip_preserves_key_and_value(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import vllm_rlt.kv_transfer.transport as transport_module
+
+    layers, blocks, tokens, heads, dim = 3, 2, 2, 2, 2
+    storage = torch.empty((layers, 2, blocks, tokens, heads, dim), dtype=torch.float16)
+    layer_views = [(storage[layer, 0], storage[layer, 1]) for layer in range(layers)]
+    for layer, (key, value) in enumerate(layer_views):
+        key.fill_(layer + 1)
+        value.fill_(layer + 11)
+    cache = SimpleNamespace(
+        layers=layer_views,
+        key_cache=layer_views[0][0],
+        value_cache=layer_views[0][1],
+        device=torch.device("cpu"),
+    )
+    transport = HcclTransport.__new__(HcclTransport)
+    transport.cache = cache
+    transport.hidden = None
+
+    class _TorchWithNpu:
+        uint8 = torch.uint8
+        npu = SimpleNamespace(synchronize=lambda: None)
+
+        @staticmethod
+        def empty(*args, **kwargs):
+            return torch.empty(*args, **kwargs)
+
+    monkeypatch.setattr(transport_module, "_torch", lambda: _TorchWithNpu)
+    descriptors = [
+        (tensor.data_ptr(), tensor.numel() * tensor.element_size(), None)
+        for key, value in layer_views
+        for tensor in (key, value)
+    ]
+    expected = [tensor.clone() for key, value in layer_views for tensor in (key, value)]
+    buffer = transport._copy_to_buffer(descriptors, sum(length for _, length, _ in descriptors))
+    for key, value in layer_views:
+        key.zero_()
+        value.zero_()
+    transport._copy_from_buffer(buffer, descriptors)
+
+    actual = [tensor for key, value in layer_views for tensor in (key, value)]
+    assert all(torch.equal(result, want) for result, want in zip(actual, expected, strict=True))

@@ -376,7 +376,11 @@ class HcclTransport:
             offset = int(address) - base
             if 0 <= offset <= storage_span - size:
                 byte_tensor = tensor.view(_torch().uint8)
-                byte_storage = byte_tensor.as_strided((storage_span,), (1,), storage_offset=0)
+                byte_storage = byte_tensor.as_strided(
+                    (storage_span,),
+                    (1,),
+                    storage_offset=tensor.storage_offset() * element,
+                )
                 return byte_storage[offset : offset + size]
         raise ValueError("HCCL descriptor is outside local storage")
 
@@ -397,7 +401,11 @@ class HcclTransport:
                 )
                 * element
             ):
-                return tensor.as_strided((size // element,), (1,), storage_offset=offset // element)
+                return tensor.as_strided(
+                    (size // element,),
+                    (1,),
+                    storage_offset=tensor.storage_offset() + offset // element,
+                )
         raise ValueError("HCCL descriptor is outside local storage")
 
     def _cache_regions(self):

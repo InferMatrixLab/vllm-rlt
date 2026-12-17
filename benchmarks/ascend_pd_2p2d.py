@@ -27,6 +27,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decode-devices", nargs="+", type=int, default=(2, 3))
     parser.add_argument("--master-addr", default="127.0.0.1")
     parser.add_argument("--master-port", type=int, default=29600)
+    parser.add_argument("--hccl-if-ip", default=os.environ.get("HCCL_IF_IP"))
+    parser.add_argument("--hccl-socket-ifname", default=os.environ.get("HCCL_SOCKET_IFNAME"))
     parser.add_argument("--prefill-ports", nargs="+", type=int, default=(8100, 8101))
     parser.add_argument("--decode-ports", nargs="+", type=int, default=(8200, 8201))
     parser.add_argument("--proxy-host", default="127.0.0.1")
@@ -57,6 +59,7 @@ def _manifest(args: argparse.Namespace, config: PDConfig) -> dict[str, object]:
             for i in range(len(config.prefill_devices))
         ],
         "proxy": {"host": args.proxy_host, "port": args.proxy_port},
+        "hccl": {"if_ip": args.hccl_if_ip, "socket_ifname": args.hccl_socket_ifname},
         "request": {"greedy": True, "remote_semantics": "KV + Prefill sampled first token"},
     }
 
@@ -329,6 +332,20 @@ def main() -> None:
                         )
                     ),
                 )
+                if args.hccl_if_ip:
+                    env.update(
+                        VLLM_HOST_IP=args.hccl_if_ip,
+                        HCCL_IF_IP=args.hccl_if_ip,
+                    )
+                if args.hccl_socket_ifname:
+                    env.update(
+                        HCCL_SOCKET_IFNAME=args.hccl_socket_ifname,
+                        GLOO_SOCKET_IFNAME=args.hccl_socket_ifname,
+                        TP_SOCKET_IFNAME=args.hccl_socket_ifname,
+                    )
+                env.setdefault("HCCL_OP_EXPANSION_MODE", "AIV")
+                env.setdefault("HCCL_BUFFSIZE", "400")
+                env.setdefault("TEST_MF_TRANSPORT_FULL_MESH", "1")
                 log = (args.log_dir / f"{role}-{pair}.log").open("w")
                 processes.append(
                     subprocess.Popen(
