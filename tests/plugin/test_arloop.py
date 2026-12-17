@@ -469,14 +469,17 @@ def test_arloop_vllm_rope_qk_norm_matches_separate_cuda(head_dim, qk_norm, scale
     cos_sin_cache = rope.cos_sin_cache.to(device=device, dtype=torch.float32).contiguous()
     positions = torch.arange(num_tokens, device=device, dtype=torch.int64)
     qkv = torch.randn(num_tokens, q_size + 2 * kv_size, device=device, dtype=torch.bfloat16) * scale
+    qkv_fused = qkv.clone()
     q_ref, k_ref, v_before = qkv.clone().split([q_size, kv_size, kv_size], dim=-1)
 
-    # Combined QK path used by ARLoopAttention.forward()
+    # Combined QK path used by ARLoopAttention.forward() for non-fused head dims (e.g. 96)
     qk_2d, v_actual = qkv.split([qk_size, kv_size], dim=-1)
     qk = qk_2d.view(num_tokens, num_q + num_kv, head_dim)
     vllm_ops.rotary_embedding(positions, qk, None, head_dim, cos_sin_cache, False)
     if norm is not None:
-        qk = norm(qk)
+        qk_out = torch.empty(qk.shape, device=qk.device, dtype=qk.dtype)
+        vllm_ops.rms_norm(qk_out, qk, None, eps)
+        qk = qk_out
     q_actual, k_actual = qk.reshape(num_tokens, qk_size).split([q_size, kv_size], dim=-1)
 
     # Separate Q and K path
@@ -490,6 +493,28 @@ def test_arloop_vllm_rope_qk_norm_matches_separate_cuda(head_dim, qk_norm, scale
     torch.testing.assert_close(q_actual, q_sep.reshape(num_tokens, q_size), atol=0.0, rtol=0.0)
     torch.testing.assert_close(k_actual, k_sep.reshape(num_tokens, kv_size), atol=0.0, rtol=0.0)
     torch.testing.assert_close(v_actual, v_before, atol=0.0, rtol=0.0)
+
+    if qk_norm and head_dim in (64, 128, 256):
+        ones = torch.ones(head_dim, device=device, dtype=qkv_fused.dtype)
+        vllm_ops.fused_qk_norm_rope(
+            qkv_fused,
+            num_q,
+            num_kv,
+            num_kv,
+            head_dim,
+            eps,
+            ones,
+            ones,
+            cos_sin_cache,
+            False,
+            positions,
+        )
+        q_fused, k_fused, v_fused = qkv_fused.split([q_size, kv_size, kv_size], dim=-1)
+        torch.testing.assert_close(q_fused, q_sep.reshape(num_tokens, q_size), atol=5e-2, rtol=2e-2)
+        torch.testing.assert_close(
+            k_fused, k_sep.reshape(num_tokens, kv_size), atol=5e-2, rtol=2e-2
+        )
+        torch.testing.assert_close(v_fused, v_before, atol=0.0, rtol=0.0)
 
 
 @torch.inference_mode()

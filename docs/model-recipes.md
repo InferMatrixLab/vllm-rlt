@@ -216,8 +216,9 @@ vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 
   `early_exit=False`, `has_prelude=False`, `has_coda=False`).
 - **Execution & kernels:** Reuses vLLM's `kimi_k3` `attn_res` op on CUDA
   (`vllm_rlt/models/arloop/attnres.py`, with PyTorch FP32 fallback on CPU),
-  vLLM's `get_rope` + `rotary_embedding` followed by weightless `RMSNorm` for
-  post-RoPE QK norm (both `head_dim=96` and `128`), `LlamaMLP`, `RMSNorm`,
+  vLLM's `get_rope` + `fused_qk_norm_rope` for `head_dim in (64, 128, 256)`
+  (`1.2B`/`1.3B`) and `rotary_embedding` + `vllm._custom_ops.rms_norm` for
+  other `head_dim` (`0.6B`, `head_dim=96`), `LlamaMLP`, `RMSNorm`,
   asynchronous terminal-core sampling + decode lookahead, and FULL-decode loop
   CUDA Graphs (`LoopARLoopModelState`; `PIECEWISE` capture is disabled because
   the loop model does not use `torch.compile` graph splitting) when

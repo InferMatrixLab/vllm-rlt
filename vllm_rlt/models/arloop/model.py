@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.sequence import IntermediateTensors
 
+_FUSED_QKNORM_ROPE_DIMS = (64, 128, 256)
 _QK_NORM_EPS = float(torch.finfo(torch.float32).eps)
 __all__ = ["ARLoopConfig", "LoopARLoopForCausalLM", "LoopARLoopModelState"]
 
@@ -136,6 +137,7 @@ class ARLoopAttention(nn.Module):
         self.qk_norm: RMSNorm | None = (
             RMSNorm(self.head_dim, eps=_QK_NORM_EPS, has_weight=False) if config.qk_norm else None
         )
+        self._use_fused_qk_norm_rope = config.qk_norm and self.head_dim in _FUSED_QKNORM_ROPE_DIMS
 
         self.c_proj = RowParallelLinear(
             input_size=self.total_num_heads * self.head_dim,
@@ -172,36 +174,64 @@ class ARLoopAttention(nn.Module):
         cos_sin_cache: torch.Tensor,
         value_embedding: torch.Tensor,
         depth: int,
+        qk_norm_weight: torch.Tensor | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
-        qk_size = self.q_size + self.kv_size
-        qk_2d, v_2d = qkv.split([qk_size, self.kv_size], dim=-1)
-
-        qk = qk_2d.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
-        if qk.is_cuda:
-            vllm_ops.rotary_embedding(
-                positions_i64,
-                qk,
-                None,
+        if (
+            qkv.is_cuda
+            and self._use_fused_qk_norm_rope
+            and qkv.dtype in (torch.float16, torch.bfloat16)
+        ):
+            assert qk_norm_weight is not None
+            vllm_ops.fused_qk_norm_rope(
+                qkv,
+                self.num_heads,
+                self.num_kv_heads,
+                self.num_kv_heads,
                 self.head_dim,
+                _QK_NORM_EPS,
+                qk_norm_weight,
+                qk_norm_weight,
                 cos_sin_cache,
                 False,
+                positions_i64,
             )
+            q_2d, k_2d, v_2d = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         else:
-            qk, _ = RotaryEmbedding.forward_static(
-                positions_i64,
-                qk,
-                None,
-                self.head_dim,
-                self.head_dim,
-                cos_sin_cache,
-                False,
-            )
-            qk = qk.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
-        if self.qk_norm is not None:
-            qk = self.qk_norm(qk)
-        q_2d, k_2d = qk.reshape(num_tokens, qk_size).split([self.q_size, self.kv_size], dim=-1)
+            qk_size = self.q_size + self.kv_size
+            qk_2d, v_2d = qkv.split([qk_size, self.kv_size], dim=-1)
+            qk = qk_2d.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
+            if qk.is_cuda:
+                vllm_ops.rotary_embedding(
+                    positions_i64,
+                    qk,
+                    None,
+                    self.head_dim,
+                    cos_sin_cache,
+                    False,
+                )
+                if self.qk_norm is not None:
+                    # Call vLLM's C++ RMSNorm directly because ARLoop is not
+                    # torch.compile-d and vLLM's default Inductor IR priority
+                    # routes RMSNorm(has_weight=False) to unfused PyTorch ops.
+                    qk_out = torch.empty(qk.shape, device=qk.device, dtype=qk.dtype)
+                    vllm_ops.rms_norm(qk_out, qk, None, _QK_NORM_EPS)
+                    qk = qk_out
+            else:
+                qk, _ = RotaryEmbedding.forward_static(
+                    positions_i64,
+                    qk,
+                    None,
+                    self.head_dim,
+                    self.head_dim,
+                    cos_sin_cache,
+                    False,
+                )
+                qk = qk.view(num_tokens, self.num_heads + self.num_kv_heads, self.head_dim)
+                if self.qk_norm is not None:
+                    qk = self.qk_norm(qk)
+            q_2d, k_2d = qk.reshape(num_tokens, qk_size).split([self.q_size, self.kv_size], dim=-1)
 
         if self.ve_gate is not None:
             v_3d = v_2d.view(num_tokens, self.num_kv_heads, self.head_dim)
@@ -268,6 +298,7 @@ class LoopARLoopForCausalLM(nn.Module):
     )
 
     cos_sin_cache: torch.Tensor
+    qk_norm_weight: torch.Tensor | None
 
     @staticmethod
     def get_model_state_cls() -> type[LoopARLoopModelState]:
@@ -368,6 +399,17 @@ class LoopARLoopForCausalLM(nn.Module):
             rope.cos_sin_cache.to(torch.float32).contiguous().clone(),
             persistent=False,
         )
+        model_dtype = (
+            vllm_config.model_config.dtype
+            if isinstance(vllm_config.model_config.dtype, torch.dtype)
+            else None
+        )
+        qk_norm_weight = (
+            torch.ones(config.head_dim, dtype=model_dtype)
+            if config.qk_norm and config.head_dim in _FUSED_QKNORM_ROPE_DIMS
+            else None
+        )
+        self.register_buffer("qk_norm_weight", qk_norm_weight, persistent=False)
 
         self._scratch_slots: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
         self._scratch_ve: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
@@ -499,6 +541,7 @@ class LoopARLoopForCausalLM(nn.Module):
         recent_cap = self.recent_cap
         positions_i64 = positions if positions.dtype == torch.int64 else positions.to(torch.int64)
         cos_sin_cache = self.cos_sin_cache
+        qk_norm_weight = self.qk_norm_weight
 
         for layer_idx, raw_block in enumerate(blocks):
             block = cast(ARLoopBlock, raw_block)
@@ -525,7 +568,7 @@ class LoopARLoopForCausalLM(nn.Module):
                         slots[:, 1 : num_slots - 2] = slots[:, 2 : num_slots - 1].clone()
                     slots[:, num_slots - 2] = slots[:, -1]
 
-            attn_out = block.attn(h, positions_i64, cos_sin_cache, ve, depth)
+            attn_out = block.attn(h, positions_i64, cos_sin_cache, ve, depth, qk_norm_weight)
             if closes:
                 slots[:, -1] = attn_out
             else:
