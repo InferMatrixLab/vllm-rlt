@@ -460,7 +460,7 @@ class LoopModelRunner(GPUModelRunner):
                 store_block_drafts(self, step.ordered_spans)
                 continue
             if manual_coda or (
-                core_samples and (any(span.last_core for span in spans) or step.exit_depths)
+                core_samples and (step.exit_depths or any(span.last_core for span in spans))
             ):
                 if packed_decode:
                     state = self.execute_model_state
@@ -476,7 +476,8 @@ class LoopModelRunner(GPUModelRunner):
                     batch = self._loop_input_builder.packed_decode_sample_rows(
                         state.input_batch, sample_rows
                     )
-                    self.execute_model_state = state._replace(input_batch=batch)
+                    if batch is not state.input_batch:
+                        self.execute_model_state = state._replace(input_batch=batch)
                 context = loop_execution.set(step)
                 try:
                     if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
