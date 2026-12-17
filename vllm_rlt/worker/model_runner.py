@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -338,8 +338,11 @@ class LoopModelRunner(GPUModelRunner):
             core_samples
             and mixed_depth
             and not contains_prefill
-            and all(span.token_count == 1 for span in scheduler_output.spans)
-            and len(scheduler_output.num_scheduled_tokens) == len(scheduler_output.spans)
+            and (
+                scheduler_output.total_num_scheduled_tokens
+                == len(scheduler_output.spans)
+                == len(scheduler_output.num_scheduled_tokens)
+            )
             and (can_pack_decode := getattr(self.model, "can_pack_decode", None)) is not None
             and can_pack_decode(getattr(self, "attn_groups", None))
         )
@@ -405,7 +408,7 @@ class LoopModelRunner(GPUModelRunner):
         groups = self._build_execution_groups(
             scheduler_output.spans,
             op,
-            compact_core=compact_core or packed_decode,
+            single_group=compact_core or packed_decode,
             core_samples=core_samples,
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
@@ -561,19 +564,21 @@ class LoopModelRunner(GPUModelRunner):
         spans: tuple[LoopSpan, ...],
         op: LoopOp,
         *,
-        compact_core: bool,
+        single_group: bool,
         core_samples: bool,
         block_l1: set[LoopSpan],
         merge_block_l1: bool,
         merge_core: bool,
-    ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
+    ) -> Mapping[ExecutionGroupKey, Sequence[LoopSpan]]:
+        if single_group:
+            return {0: spans}
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
         # Learned-gate decode reads a host receipt and keeps its own batch.
         separate_prefill = core_samples and any(span.check_exit for span in spans)
         key: ExecutionGroupKey
         for span in spans:
-            if compact_core or op is LoopOp.PRELUDE:
+            if op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
                 key = span.depth, separate_prefill and span.prefill, False
@@ -594,7 +599,7 @@ class LoopModelRunner(GPUModelRunner):
 
     @staticmethod
     def _build_group_scheduler_output(
-        scheduler_output: LoopSchedulerOutput, spans: list[LoopSpan], *, first: bool
+        scheduler_output: LoopSchedulerOutput, spans: Sequence[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
         """Apply request and block deltas only on the dispatch's first forward."""
         counts: dict[str, int] = defaultdict(int)

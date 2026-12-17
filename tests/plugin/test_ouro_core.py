@@ -18,7 +18,7 @@ def test_ouro_only_separates_prefill_when_a_decode_row_checks_the_gate(has_gate)
     groups = runner._build_execution_groups(
         (prefill, decode),
         LoopOp.CORE,
-        compact_core=False,
+        single_group=False,
         core_samples=True,
         block_l1=set(),
         merge_block_l1=False,
