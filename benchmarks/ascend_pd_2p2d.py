@@ -291,6 +291,10 @@ def _wait_ready(ports: list[int], timeout: float) -> None:
     raise TimeoutError(f"services did not become ready on ports {ports}")
 
 
+def _handle_shutdown(_signum: int, _frame: object) -> None:
+    raise KeyboardInterrupt
+
+
 def main() -> None:
     args = parse_args()
     if len(args.prefill_devices) != len(args.decode_devices):
@@ -317,6 +321,7 @@ def main() -> None:
         return
     args.log_dir.mkdir(parents=True, exist_ok=True)
     processes: list[subprocess.Popen[bytes]] = []
+    signal.signal(signal.SIGTERM, _handle_shutdown)
     try:
         for pair, device in enumerate(config.prefill_devices):
             for role, selected_device, port in (
