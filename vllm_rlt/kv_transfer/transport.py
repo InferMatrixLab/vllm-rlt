@@ -366,11 +366,52 @@ class HcclTransport:
             regions.append(self.hidden)
         for tensor in regions:
             base = tensor.data_ptr()
-            capacity = tensor.numel() * tensor.element_size()
+            # KV cache tensors can contain padding between physical blocks.
+            # Flattening a non-contiguous byte view with ``reshape`` would
+            # copy logical elements and break address-based descriptors.
+            element = tensor.element_size()
+            storage_span = (
+                sum((size - 1) * stride for size, stride in zip(tensor.shape, tensor.stride())) + 1
+            ) * element
             offset = int(address) - base
-            if 0 <= offset <= capacity - size:
-                return tensor.view(_torch().uint8).reshape(-1)[offset : offset + size]
+            if 0 <= offset <= storage_span - size:
+                byte_tensor = tensor.view(_torch().uint8)
+                byte_storage = byte_tensor.as_strided((storage_span,), (1,), storage_offset=0)
+                return byte_storage[offset : offset + size]
         raise ValueError("HCCL descriptor is outside local storage")
+
+    def _address_tensor(self, address: int, size: int):
+        """Return a writable native-dtype view over an address range."""
+        for tensor in self._cache_regions():
+            element = tensor.element_size()
+            base = tensor.data_ptr()
+            offset = int(address) - base
+            if (
+                0 <= offset
+                and offset % element == 0
+                and size % element == 0
+                and offset + size
+                <= (
+                    sum((dim - 1) * stride for dim, stride in zip(tensor.shape, tensor.stride()))
+                    + 1
+                )
+                * element
+            ):
+                return tensor.as_strided((size // element,), (1,), storage_offset=offset // element)
+        raise ValueError("HCCL descriptor is outside local storage")
+
+    def _cache_regions(self):
+        regions = []
+        for layer in getattr(self.cache, "layers", ()):
+            if isinstance(layer, tuple):
+                regions.extend(layer)
+            else:
+                regions.append(layer)
+        if not regions:
+            regions.extend((self.cache.key_cache, self.cache.value_cache))
+        if self.hidden is not None:
+            regions.append(self.hidden)
+        return regions
 
     def _copy_to_buffer(self, descriptors: list[tuple[int, int, Any]], size: int):
         torch = _torch()
@@ -387,11 +428,15 @@ class HcclTransport:
     def _copy_from_buffer(self, buffer: Any, descriptors: list[tuple[int, int, Any]]) -> None:
         offset = 0
         for address, length, _ in descriptors:
-            target = self._address_view(address, int(length))
-            target.copy_(buffer[offset : offset + length])
+            target = self._address_tensor(address, int(length))
+            target.copy_(buffer[offset : offset + length].view(target.dtype))
             offset += length
         if offset != buffer.numel():
             raise ValueError("HCCL target descriptor bytes do not match transfer size")
+        # The receive staging buffer and the KV cache use different NPU
+        # streams.  Make the destination visible before signalling the
+        # scheduler that the remote prefix is ready for decode.
+        _torch().npu.synchronize()
 
     def prepare_receive(
         self,
@@ -448,25 +493,30 @@ class HcclTransport:
         self.receive_started.update(keys)
 
     def arm_receive(self, transfer_id: str, peer: str) -> None:
-        """Arm a control receive so data plans remain unposted until the source starts."""
+        """Post data receives before the source submits its send."""
 
-        if transfer_id in self.start_receives:
+        if transfer_id in self.start_receives or any(
+            key[0] == transfer_id for key in self.receives
+        ):
             return
         peer_info = self.peers[peer]
-        buffer = _torch().empty(1, dtype=_torch().uint8, device=self.cache.device)
-        work = self.dist.irecv(
-            buffer,
-            src=peer_info["rank"],
-            tag=self._tag(transfer_id, -2),
-            group=peer_info["group"],
-        )
-        self.start_receives[transfer_id] = {
-            "peer": peer,
-            "buffer": buffer,
-            "work": work,
-            "future": _work_future(work),
-            "submitted": time.monotonic(),
-        }
+        for key, plan in list(self.receive_plans.items()):
+            if key[0] != transfer_id:
+                continue
+            work = self.dist.irecv(
+                plan["buffer"],
+                src=peer_info["rank"],
+                tag=self._tag(transfer_id, plan["sequence"]),
+                group=peer_info["group"],
+            )
+            self.receives[key] = {
+                **plan,
+                "work": work,
+                "future": _work_future(work),
+                "copied": False,
+                "event": None,
+            }
+            del self.receive_plans[key]
 
     def signal_receive_start(self, transfer_id: str, peer: str) -> None:
         """Signal the destination immediately before the first data send."""

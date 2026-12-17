@@ -19,6 +19,20 @@ from .connector import PDTransferConnector
 from .process_group import destroy_pair_process_group, init_pair_process_group
 
 
+def _canonical_transfer_id(request_id: str) -> str:
+    """Strip vLLM's completion request suffix from a client request ID."""
+    if not request_id.startswith("cmpl-"):
+        return request_id
+    body = request_id[5:]
+    suffix_start = body.rfind("-")
+    if suffix_start <= 0:
+        return request_id
+    client_suffix_start = body.rfind("-", 0, suffix_start)
+    if client_suffix_start <= 0 or not body[client_suffix_start + 1 : suffix_start].isdigit():
+        return request_id
+    return body[:client_suffix_start]
+
+
 @dataclass(frozen=True, slots=True)
 class PDConnectorMetadata(KVConnectorMetadata):
     """Serializable scheduler-to-worker metadata for one engine step."""
@@ -36,10 +50,15 @@ class _CacheView:
         if not kv_caches:
             raise ValueError("PD connector requires at least one KV cache tensor")
         tensors = tuple(kv_caches.values())
-        tensor = tensors[0]
+        first = tensors[0]
+        tensor = first[0] if isinstance(first, (tuple, list)) else first
         self.layers: list[Any] = []
         for layer_tensor in tensors:
-            if layer_tensor.dim() >= 1 and layer_tensor.shape[0] == 2:
+            if isinstance(layer_tensor, (tuple, list)):
+                if len(layer_tensor) != 2:
+                    raise ValueError("PD connector requires key/value cache pairs")
+                self.layers.append((layer_tensor[0], layer_tensor[1]))
+            elif layer_tensor.dim() >= 1 and layer_tensor.shape[0] == 2:
                 self.layers.append((layer_tensor[0], layer_tensor[1]))
             else:
                 self.layers.append((layer_tensor, layer_tensor))
@@ -53,16 +72,21 @@ class _CacheView:
             raise ValueError("PD connector requires block/layer/token KV dimensions")
         self.device = self.key_cache.device
         self.num_blocks = int(self.key_cache.shape[0])
-        self.block_size = (
-            int(self.key_cache.shape[2])
-            if self.key_cache.dim() == 4
-            else int(self.key_cache.shape[-1])
-        )
-        self.layout = layout or ("HND" if self.key_cache.dim() == 4 else "NHD")
+        if self.key_cache.dim() == 4:
+            # Ascend's LBHNC path exposes each layer as [block, token, head,
+            # dim], while the explicit HND path uses [block, head, token,
+            # dim].  The view is contiguous in both cases, so use the
+            # relative token/head extents to preserve the native layout.
+            inferred = "NHD" if self.key_cache.shape[1] > self.key_cache.shape[2] else "HND"
+            self.layout = layout if layout in ("HND", "NHD") and layout == inferred else inferred
+            self.block_size = int(
+                self.key_cache.shape[2] if self.layout == "HND" else self.key_cache.shape[1]
+            )
+        else:
+            self.layout = layout or "NHD"
+            self.block_size = int(self.key_cache.shape[-1])
         if self.layout not in ("HND", "NHD"):
             raise ValueError(f"unsupported KV cache layout {self.layout!r}")
-        if self.key_cache.dim() == 4 and self.layout != "HND":
-            raise ValueError("Ascend HCCL PD currently requires HND KV cache layout")
         self.num_layers = len(self.layers)
         self.storage_depths = 1
         self.fp8_scale = None
@@ -73,9 +97,9 @@ class _CacheView:
                     "key_ptr": key.data_ptr(),
                     "value_ptr": value.data_ptr(),
                     "block_bytes": key.stride(0) * element,
-                    "head_bytes": key.stride(1) * element,
-                    "token_bytes": key.stride(2) * element,
-                    "num_heads": int(key.shape[1]),
+                    "head_bytes": key.stride(1 if self.layout == "HND" else 2) * element,
+                    "token_bytes": key.stride(2 if self.layout == "HND" else 1) * element,
+                    "num_heads": int(key.shape[1] if self.layout == "HND" else key.shape[2]),
                     "layout": self.layout,
                 }
                 for key, value in self.layers
@@ -93,6 +117,10 @@ class AscendHcclConnector(KVConnectorBase_V1):
         super().__init__(vllm_config, role, kv_cache_config)
         self.vllm_config = vllm_config
         self._pd_config = PDConfig.from_additional_config(vllm_config.additional_config)
+        if self._pd_config is None and vllm_config.kv_transfer_config is not None:
+            self._pd_config = PDConfig.from_additional_config(
+                vllm_config.kv_transfer_config.kv_connector_extra_config
+            )
         if self._pd_config is None:
             raise ValueError("AscendHcclConnector requires rlt_pd=true")
         if self._pd_config.device_type != "npu":
@@ -113,6 +141,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
         self._request_operations: dict[str, dict[str, Any]] = {}
         self._request_transfer_ids: dict[str, str] = {}
         self._transfer_request_ids: dict[str, str] = {}
+        self._prefill_ready: set[str] = set()
         self._pair_process_group: Any | None = None
         self._standalone_pair = False
 
@@ -207,10 +236,37 @@ class AscendHcclConnector(KVConnectorBase_V1):
             self._source_operations.pop(tid, None)
             self._queued_sources.discard(tid)
             self._outgoing_requests.discard(tid)
+            self._prefill_ready.discard(tid)
+
+    def mark_prefill_ready(self, request_ids: set[str]) -> None:
+        """Allow source submission after the model's final loop pass."""
+        for request_id in request_ids:
+            self._prefill_ready.add(self._request_transfer_ids.get(request_id, request_id))
 
     def bind_connector_metadata(self, connector_metadata: Any) -> None:
         super().bind_connector_metadata(connector_metadata)
         self._metadata = connector_metadata
+        if self._pd is not None and self._pd.role == "prefill":
+            peer = f"rlt-{1 - self._pd.transport.rank}"
+            for operation in getattr(connector_metadata, "operations", ()):
+                transfer_id = _canonical_transfer_id(operation["tid"])
+                request_id = operation.get("request_id")
+                if isinstance(request_id, str) and request_id:
+                    self._request_transfer_ids[request_id] = transfer_id
+                    self._transfer_request_ids[transfer_id] = request_id
+                self._source_operations[transfer_id] = {
+                    **operation,
+                    "tid": transfer_id,
+                    "peer": peer,
+                    "tables": tuple(tuple(table) for table in operation["tables"]),
+                }
+        elif self._pd is not None and self._pd.role == "decode":
+            for operation in getattr(connector_metadata, "operations", ()):
+                transfer_id = _canonical_transfer_id(operation["tid"])
+                request_id = operation.get("request_id")
+                if isinstance(request_id, str) and request_id:
+                    self._request_transfer_ids[request_id] = transfer_id
+                    self._transfer_request_ids[transfer_id] = request_id
 
     def clear_connector_metadata(self) -> None:
         super().clear_connector_metadata()
@@ -249,6 +305,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
         peer = f"rlt-{peer_rank}"
         for operation in self._metadata.operations:
             tid = operation["tid"]
+            tid = _canonical_transfer_id(tid)
             if tid in self._applied_operations:
                 continue
             tables = tuple(tuple(table) for table in operation["tables"])
@@ -266,13 +323,29 @@ class AscendHcclConnector(KVConnectorBase_V1):
             else:
                 self._source_operations[tid] = {
                     **operation,
+                    "tid": tid,
                     "peer": peer,
                     "tables": tables,
                 }
             self._applied_operations.add(tid)
 
     def start_load_kv(self, forward_context: Any, **kwargs: Any) -> None:
-        del forward_context, kwargs
+        scheduler_output = kwargs.get("scheduler_output")
+        if self._pd is not None and self._pd.role == "prefill" and scheduler_output is not None:
+            for request in getattr(scheduler_output, "scheduled_new_reqs", ()):
+                request_id = request.req_id
+                if request_id in self._source_operations:
+                    continue
+                tables = tuple(tuple(table) for table in request.block_ids)
+                tokens = tuple(request.prompt_token_ids or ())
+                if tables and tokens:
+                    self._source_operations[request_id] = {
+                        "peer": f"rlt-{1 - self._pd.transport.rank}",
+                        "tables": tables,
+                        "end": len(tokens),
+                        "target_slot": 0,
+                    }
+        del forward_context
         self._apply_metadata()
         if self._pd is not None:
             self._pd.progress()
@@ -291,8 +364,13 @@ class AscendHcclConnector(KVConnectorBase_V1):
 
     def wait_for_save(self) -> None:
         if self._pd is not None and self._pd.role == "prefill":
-            for tid, operation in self._source_operations.items():
-                self._queue_source_if_ready(tid, operation)
+            ready = self._prefill_ready.intersection(self._source_operations)
+            if ready:
+                import torch
+
+                torch.npu.synchronize()
+                for tid in ready:
+                    self._queue_source_if_ready(tid, self._source_operations[tid])
         if self._pd is not None:
             self._pd.progress()
 
@@ -370,7 +448,15 @@ class AscendHcclConnector(KVConnectorBase_V1):
             tokens = tuple(request.prompt_token_ids or ())
             tables = tuple(tuple(table) for table in request.block_ids)
             saved = self._request_operations.get(request.req_id)
-            transfer_id = self._request_transfer_ids.get(request.req_id, request.req_id)
+            params = getattr(request, "kv_transfer_params", None) or {}
+            transfer_id = self._request_transfer_ids.get(
+                request.req_id,
+                str(
+                    params.get("transfer_id")
+                    or params.get("remote_request_id")
+                    or _canonical_transfer_id(request.req_id)
+                ),
+            )
             if saved is not None:
                 tables = saved["tables"]
             if tokens and tables:
@@ -378,6 +464,7 @@ class AscendHcclConnector(KVConnectorBase_V1):
                     {
                         "kind": "transfer",
                         "tid": transfer_id,
+                        "request_id": request.req_id,
                         "tables": tables,
                         "end": int(saved["end"] if saved is not None else len(tokens)),
                         "target_slot": 0,
@@ -434,7 +521,6 @@ class AscendHcclConnector(KVConnectorBase_V1):
             final=False,
         )
         self._queued_sources.add(tid)
-        self._pd.progress()
 
     def get_kv_connector_stats(self) -> dict[str, Any] | None:
         return None if self._pd is None else self._pd.transport.transfer_stats

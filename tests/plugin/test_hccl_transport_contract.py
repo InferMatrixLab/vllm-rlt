@@ -73,3 +73,27 @@ def test_kv_segments_reject_unallocated_ranges():
     assert len(list(kv_segments(info, ((0, 1),), 1, 3))) == 2
     with pytest.raises(ValueError, match="exceeds allocation"):
         list(kv_segments(info, ((0,),), 0, 5))
+
+
+def test_address_view_preserves_padded_block_storage():
+    torch = pytest.importorskip("torch")
+    cache = SimpleNamespace(
+        layers=[],
+        key_cache=torch.empty_strided((4, 2, 2), (8, 2, 1), dtype=torch.float16),
+        value_cache=None,
+        device=torch.device("cpu"),
+    )
+    cache.key_cache.zero_()
+    cache.key_cache[1].fill_(3)
+    transport = HcclTransport.__new__(HcclTransport)
+    transport.cache = cache
+    transport.hidden = None
+    address = (
+        cache.key_cache.data_ptr() + cache.key_cache.stride(0) * cache.key_cache.element_size()
+    )
+
+    view = transport._address_view(
+        address, cache.key_cache[1].numel() * cache.key_cache.element_size()
+    )
+
+    assert int(view.sum()) == int(cache.key_cache[1].view(torch.uint8).sum())

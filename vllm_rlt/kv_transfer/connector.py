@@ -358,9 +358,6 @@ class PDTransferConnector:
         event, sequence, local, remote, size = transfer.chunks[0]
         if event is not None and hasattr(event, "query") and not event.query():
             return False
-        if not transfer.start_signaled:
-            self.transport.signal_receive_start(transfer.tid, transfer.peer)
-            transfer.start_signaled = True
         if not self.transport.submit(transfer.tid, sequence, transfer.peer, local, remote, size):
             return False
         transfer.chunks.popleft()

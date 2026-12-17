@@ -1,5 +1,6 @@
 """Map explicit RLT launch flags to the vLLM engine configuration."""
 
+import os
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 
 from vllm_rlt.config import LoopRuntimeConfig
@@ -44,6 +45,7 @@ def add_runtime_args(parser: ArgumentParser) -> None:
 
 def apply_runtime_args(args: Namespace) -> None:
     options = dict(args.additional_config or {})
+    pd_options_values: dict[str, object] = {}
     pd_options = (
         "prefill-devices",
         "decode-devices",
@@ -68,12 +70,23 @@ def apply_runtime_args(args: Namespace) -> None:
         key = "rlt_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:
-            options[key] = value
+            if flag == "pd":
+                pd_options_values[key] = value
+            else:
+                options[key] = value
     for flag in pd_options:
         key = "rlt_pd_" + flag.replace("-", "_")
         value = getattr(args, key)
         if value is not None:
-            options[key] = value
+            pd_options_values[key] = value
+    if pd_options_values:
+        transfer_config = vars(args).get("kv_transfer_config")
+        if transfer_config is None:
+            options.update(pd_options_values)
+        elif isinstance(transfer_config, dict):
+            transfer_config.setdefault("kv_connector_extra_config", {}).update(pd_options_values)
+        else:
+            transfer_config.kv_connector_extra_config.update(pd_options_values)
     LoopRuntimeConfig.from_additional_config(options)
     args.additional_config = options
     if args.scheduler_cls is None:
@@ -83,4 +96,8 @@ def apply_runtime_args(args: Namespace) -> None:
             else "vllm_rlt.core.scheduler.LoopScheduler"
         )
     if args.worker_cls == "auto":
-        args.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"
+        args.worker_cls = (
+            "vllm_rlt.worker.npu_worker.LoopNPUWorker"
+            if os.environ.get("VLLM_TARGET_DEVICE") == "npu"
+            else "vllm_rlt.worker.gpu_worker.LoopWorker"
+        )

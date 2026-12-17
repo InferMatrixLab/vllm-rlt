@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -71,6 +72,18 @@ def _request_json(url: str, payload: dict[str, object], timeout: float) -> dict[
         return json.loads(response.read())
 
 
+def _tokenize(url: str, model: str, prompt: str | list[int], timeout: float) -> list[int]:
+    result = _request_json(
+        f"{url}/tokenize",
+        {"model": model, "prompt": prompt},
+        timeout,
+    )
+    tokens = result.get("tokens")
+    if not isinstance(tokens, list) or not all(isinstance(token, int) for token in tokens):
+        raise ValueError("tokenizer did not return token IDs")
+    return tokens
+
+
 class _ProxyHandler(BaseHTTPRequestHandler):
     server: _ProxyServer
 
@@ -120,6 +133,15 @@ class _ProxyServer(ThreadingHTTPServer):
         pair = self._next_pair % len(self.args.prefill_ports)
         self._next_pair += 1
         request_id = f"rlt-pd-{uuid.uuid4().hex}"
+        prefill_url = f"http://{self.args.proxy_host}:{self.args.prefill_ports[pair]}"
+        decode_url = f"http://{self.args.proxy_host}:{self.args.decode_ports[pair]}"
+        prompt_ids = (
+            [int(token) for token in prompt]
+            if isinstance(prompt, list)
+            else _tokenize(
+                prefill_url, self.args.served_model_name, prompt, self.args.request_timeout
+            )
+        )
         prefill_payload = dict(payload)
         prefill_payload.update(
             model=self.args.served_model_name,
@@ -128,25 +150,43 @@ class _ProxyServer(ThreadingHTTPServer):
             temperature=0,
             return_token_ids=True,
             stream=False,
+            kv_transfer_params={
+                "transfer_id": request_id,
+                "remote_request_id": request_id,
+            },
         )
-        prefill = _request_json(
-            f"http://{self.args.proxy_host}:{self.args.prefill_ports[pair]}/v1/completions",
-            prefill_payload,
-            self.args.request_timeout,
-        )
-        choice = prefill["choices"][0]
-        token_ids = choice.get("token_ids") or []
-        prompt_ids = choice.get("prompt_token_ids")
-        if not token_ids or not prompt_ids:
-            raise ValueError("Prefill did not return prompt_token_ids and token_ids")
-        if max_tokens == 1:
-            return prefill
+        prefill_error: list[BaseException] = []
+        prefill_result: list[dict[str, object]] = []
+
+        def run_prefill() -> None:
+            try:
+                prefill_result.append(
+                    _request_json(
+                        f"{prefill_url}/v1/completions",
+                        prefill_payload,
+                        self.args.request_timeout,
+                    )
+                )
+            except BaseException as error:
+                prefill_error.append(error)
+
+        prefill_thread = threading.Thread(target=run_prefill, daemon=True)
+        prefill_thread.start()
+        prefill_thread.join(timeout=self.args.request_timeout)
+        if prefill_thread.is_alive():
+            raise TimeoutError("Prefill request did not finish")
+        if prefill_error:
+            raise prefill_error[0]
+        try:
+            first_token = int(prefill_result[0]["choices"][0]["token_ids"][0])
+        except (IndexError, KeyError, TypeError, ValueError) as error:
+            raise ValueError("Prefill did not return its sampled first token") from error
         decode_payload = dict(payload)
         decode_payload.update(
             model=self.args.served_model_name,
             request_id=request_id,
-            prompt=list(prompt_ids) + [int(token_ids[0])],
-            max_tokens=max_tokens - 1,
+            prompt=prompt_ids,
+            max_tokens=max_tokens,
             temperature=0,
             return_token_ids=True,
             stream=False,
@@ -155,25 +195,15 @@ class _ProxyServer(ThreadingHTTPServer):
                 "remote_num_tokens": len(prompt_ids),
                 "transfer_id": request_id,
                 "remote_request_id": request_id,
+                "remote_first_token_id": first_token,
             },
         )
         decoded = _request_json(
-            f"http://{self.args.proxy_host}:{self.args.decode_ports[pair]}/v1/completions",
+            f"{decode_url}/v1/completions",
             decode_payload,
             self.args.request_timeout,
         )
-        decode_choice = decoded["choices"][0]
-        merged = dict(decoded)
-        merged["id"] = request_id
-        merged["choices"] = [
-            {
-                **decode_choice,
-                "text": str(choice.get("text", "")) + str(decode_choice.get("text", "")),
-                "token_ids": [int(token_ids[0])] + list(decode_choice.get("token_ids") or []),
-                "prompt_token_ids": prompt_ids,
-            }
-        ]
-        return merged
+        return decoded
 
 
 def _serve_command(args: argparse.Namespace, *, role: str, pair: int, port: int) -> list[str]:
@@ -196,6 +226,7 @@ def _serve_command(args: argparse.Namespace, *, role: str, pair: int, port: int)
         "--trust-remote-code",
         "--enforce-eager",
         "--no-enable-prefix-caching",
+        "--no-enable-chunked-prefill",
         "--max-num-seqs",
         str(args.max_num_seqs),
         "--rlt-pd",
@@ -285,6 +316,7 @@ def main() -> None:
                         "ascend_service_profiling,ascend_model"
                     ),
                     VLLM_USE_V1="1",
+                    VLLM_TARGET_DEVICE="npu",
                     ASCEND_RT_VISIBLE_DEVICES=str(selected_device),
                     PYTHONPATH=os.pathsep.join(
                         filter(
