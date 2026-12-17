@@ -196,7 +196,7 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     # 1. FCFS repro: A (loops=2) and B (loops=3) advance two passes so A starts its next token
     #    at depth 0 and B is on pass 3 (depth 2) while two 2-token prompts wait. q.core_stats has
     #    4 spans (full), but only 2 eligible decodes, so CROSS_DEPTH_CORE_FULL is skipped and
-    #    [B, A] is dispatched with one _pack_in_order() attempt.
+    #    [B, A] is dispatched after yielding a single candidate from _core_packs().
     s = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16))
     seed(s, "A", CORE, 1, depth=0, decode=True, loops=2, max_tokens=4)
     seed(s, "B", CORE, 1, depth=0, decode=True, loops=3, max_tokens=4)
@@ -205,33 +205,33 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     s.add_request(request("w1", prompt=[1, 2], max_tokens=4))
     s.add_request(request("w2", prompt=[1, 2], max_tokens=4))
 
-    pack_calls: list[list[str]] = []
-    orig_pack_in_order = LoopBatchBuilder._pack_in_order
+    yielded_packs: list[list[str]] = []
+    orig_core_packs = LoopBatchBuilder._core_packs
 
-    def _trace_pack(self, candidates):
-        items = list(candidates)
-        pack_calls.append([item.request_id for item in items])
-        return orig_pack_in_order(self, items)
+    def _trace_core_packs(self, *args, **kwargs):
+        for work in orig_core_packs(self, *args, **kwargs):
+            yielded_packs.append([item.request_id for item in work])
+            yield work
 
-    monkeypatch.setattr(LoopBatchBuilder, "_pack_in_order", _trace_pack)
+    monkeypatch.setattr(LoopBatchBuilder, "_core_packs", _trace_core_packs)
     out = s.schedule()
     assert s.last_selected_op is Op.CORE_BEST_EFFORT
     assert [(sp.request_id, sp.depth) for sp in out.spans] == [("B", 2), ("A", 0)]
-    assert pack_calls == [["B", "A"]]
+    assert yielded_packs == [["B", "A"]]
 
     # 2. Priority scheduling: 5 total CORE spans (== 5 slots), but only 2 decodes pass priority
-    #    filtering; CROSS_DEPTH_CORE_FULL is skipped and [A, B] is packed once in best-effort.
+    #    filtering; CROSS_DEPTH_CORE_FULL is skipped and [A, B] yields once in best-effort.
     sp = _enable_packed(batch_scheduler_factory(ouro=True, slots=5, tokens=16, policy="priority"))
     seed(sp, "A", CORE, 1, depth=0, decode=True, loops=2, priority=0)
     seed(sp, "B", CORE, 1, depth=1, decode=True, loops=3, priority=0)
     sp.add_request(request("w", prompt=[1, 2], max_tokens=4, priority=0))
     seed(sp, "C", CORE, 1, depth=0, decode=True, loops=2, priority=10)
     seed(sp, "D", CORE, 1, depth=1, decode=True, loops=3, priority=10)
-    pack_calls.clear()
+    yielded_packs.clear()
     out_p = sp.schedule()
     assert sp.last_selected_op is Op.CORE_BEST_EFFORT
     assert [(spn.request_id, spn.depth) for spn in out_p.spans] == [("A", 0), ("B", 1)]
-    assert pack_calls == [["A", "B"]]
+    assert yielded_packs == [["A", "B"]]
 
     # 3. ReadyQueueView collects packed_core_summary in one pass, LoopBatchBuilder reuses it
     #    without scanning ready_core_work, and non-packed layouts skip summary collection.
@@ -324,13 +324,13 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
         # Seed C before B so C arrives earlier on the equal-priority (0, 1, 1) tie.
         seed(s_top, "C", CORE, 1, depth=1, decode=True, loops=4, priority=prios[2])
         seed(s_top, "B", CORE, 1, depth=0, decode=True, loops=3, priority=prios[1])
-        pack_calls.clear()
+        yielded_packs.clear()
         out_top = s_top.schedule()
         assert s_top.last_selected_op is expected_op
         assert [sp.request_id for sp in out_top.spans] == expected_ids
-        assert len(pack_calls) == expected_calls
+        assert len(yielded_packs) == expected_calls
 
-    # Pure eligible decode batches skip per-row _eligible_packed_decode checks in _core_packs.
+    # Pure eligible decode batches skip per-row filtering and slice directly without _pack_in_order.
     s_pure = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16))
     for rid, d, loops in (("p0", 0, 2), ("p1", 1, 3), ("p2", 2, 4), ("p3", 3, 4)):
         seed(s_pure, rid, CORE, 1, depth=d, decode=True, loops=loops)
@@ -342,6 +342,13 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
         "_eligible_packed_decode",
         lambda item: (_ for _ in ()).throw(
             AssertionError("pure eligible decode batch should skip per-row filtering")
+        ),
+    )
+    monkeypatch.setattr(
+        b_pure,
+        "_pack_in_order",
+        lambda items: (_ for _ in ()).throw(
+            AssertionError("packed decode without required_work should slice directly")
         ),
     )
     pure_pack = next(b_pure._core_packs(cross=True, full_only=True))

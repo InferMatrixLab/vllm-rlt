@@ -507,8 +507,12 @@ class LoopBatchBuilder:
                 ordered = sorted(ordered, key=lambda i: id(i) not in preferred)
             if required_work is not None:
                 ordered = [required_work, *(i for i in ordered if i is not required_work)]
-            if required_work is None and (ordered is group or packed):
+            if packed and required_work is None:
                 # Each packed decode has one single-token row per request.
+                limit = min(self.max_num_tokens, self.max_num_spans)
+                work = ordered[:limit]
+                full = len(work) == limit
+            elif required_work is None and ordered is group:
                 work, full = self._pack_in_order(ordered)
             else:
                 work = self.pack(
