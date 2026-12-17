@@ -21,7 +21,7 @@ def core_sampling_runner():
     runner._pending_loop_output = None
     runner._loop_states, runner._draft_states = {}, {}
     runner._loop_cudagraph_manager = None
-    runner._prefill_pipeline = runner._trace_steps = False
+    runner._prefill_pipeline = runner._trace_steps = runner._async_scheduling = False
     return runner
 
 
@@ -46,6 +46,54 @@ def test_core_sampling_forwards_native_receipt(monkeypatch, core_sampling_runner
 
     assert runner.sample_tokens(None) is receipt
     receipt.get_output.assert_not_called()
+
+
+def test_packed_terminal_subset_keeps_async_receipt(
+    monkeypatch, core_sampling_runner, batch_scheduler_factory
+):
+    from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
+    from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+    from vllm.v1.worker.gpu.model_runner import ExecuteModelState, GPUModelRunner
+
+    from tests.plugin._scheduler_helpers import CORE, seed
+
+    scheduler = batch_scheduler_factory(ouro=True, async_scheduling=True, slots=4)
+    scheduler._packed_cross_depth_decode = True
+    gate = seed(scheduler, "gate", CORE, depth=3, decode=True, threshold=0.5)
+    fixed = seed(scheduler, "fixed", CORE, depth=1, decode=True, loops=4)
+    plan = scheduler.schedule()
+    runner = core_sampling_runner
+    runner.model.can_pack_decode = lambda groups: True
+    batch = InputBatch.make_dummy(2, 2, InputBuffers(2, 2, torch.device("cpu")), is_padding=False)
+    batch.req_ids = ["fixed", "gate"]
+
+    def execute_group(step, *args):
+        assert step.packed_core
+        step.ordered_spans = tuple(sorted(step.spans, key=lambda span: span.request_id))
+        step.exit_depths["gate"] = 3
+        runner.execute_model_state = ExecuteModelState(
+            batch, None, None, None, None, None, set(), None, None, 0
+        )
+
+    receipt = MagicMock(spec=AsyncModelRunnerOutput)
+    receipt.get_output.return_value = ModelRunnerOutput(req_ids=["gate"], sampled_token_ids=[[41]])
+
+    def sample_tokens(self, grammar):
+        assert self.execute_model_state.input_batch.req_ids == ["gate"]
+        assert self.execute_model_state.input_batch.logits_indices.tolist() == [1]
+        self.execute_model_state = None
+        return receipt
+
+    monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample_tokens)
+    runner.execute_model(plan)
+    assert runner.sample_tokens(None) is receipt
+    receipt.get_output.assert_not_called()
+    outputs = scheduler.update_from_output(plan, receipt.get_output())
+    assert [(o.request_id, o.new_token_ids) for o in outputs[0].outputs] == [("gate", [41])]
+    assert gate.request.num_output_placeholders == 0 and not gate.spans
+    assert fixed.request.num_output_tokens == 1
+    assert fixed.spans[1].next_depth == 2 and fixed.num_in_flight_spans == 0
 
 
 @pytest.mark.parametrize("learned_exit", [False, True], ids=["multiple-groups", "early-exit"])

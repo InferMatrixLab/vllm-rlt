@@ -262,7 +262,7 @@ def test_sampling_core_groups_requests_by_depth():
     groups = runner._build_execution_groups(
         spans,
         LoopOp.CORE,
-        compact_core=False,
+        single_group=False,
         core_samples=True,
         block_l1=set(),
         merge_block_l1=False,
@@ -272,3 +272,14 @@ def test_sampling_core_groups_requests_by_depth():
         ["a", "c"],
         ["b", "d"],
     ]
+    single = runner._build_execution_groups(
+        spans,
+        LoopOp.CORE,
+        single_group=True,
+        core_samples=True,
+        block_l1=set(),
+        merge_block_l1=False,
+        merge_core=False,
+    )
+    assert single == {0: spans}
+    assert single[0] is spans

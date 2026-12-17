@@ -22,7 +22,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import LoopRuntimeConfig, piecewise_prefill_graph_sizes
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -57,6 +57,8 @@ class _LiveGraphMetadata:
 
 class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
+
+    full_packed_decode: Callable[[LoopExecution, torch.Tensor, torch.Tensor], None] | None = None
 
     def persistent_metadata_storage(self) -> set[int]:
         return set()
@@ -436,11 +438,7 @@ class LoopCudaGraphManager:
             scheduler.max_num_seqs * config.model_config.max_model_len,
         )
         prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
-        self.prefill_sizes = tuple(
-            size
-            for size in prefill_sizes
-            if mode.mixed_mode() is CUDAGraphMode.PIECEWISE and 0 < size <= prefill_limit
-        )
+        self.prefill_sizes = piecewise_prefill_graph_sizes(config, mode=mode)
         decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
         if mode.decode_mode() is CUDAGraphMode.FULL:
             self.decode_sizes = tuple(
@@ -520,14 +518,15 @@ class LoopCudaGraphManager:
                             break
                         if full_decode:
                             captured = len(self.entries) - before
-                            if captured == graphs_per_size:
+                            expected = graphs_per_size + (capture.full_packed_decode is not None)
+                            if captured == expected:
                                 captured_decode_sizes.append(tokens)
                             else:
                                 logger.warning(
                                     "RLT FULL batch %d captured %d/%d per-op graphs",
                                     tokens,
                                     captured,
-                                    graphs_per_size,
+                                    expected,
                                 )
                     for tokens in reversed(self.prefill_sizes):
                         requests = cdiv(tokens, self.config.model_config.max_model_len)
@@ -775,6 +774,23 @@ class LoopCudaGraphManager:
                             )
                         finally:
                             loop_execution.reset(context)
+                if (
+                    not prefill
+                    and query_len == 1
+                    and not extra
+                    and mode is CUDAGraphMode.FULL
+                    and capture.full_packed_decode is not None
+                ):
+                    step = LoopExecution(LoopOp.CORE, tuple(rows), {}, {}, self)
+                    step.is_uniform_decode = True
+                    step.ordered_spans = step.spans
+                    context = loop_execution.set(step)
+                    try:
+                        capture.full_packed_decode(
+                            step, inputs.input_ids[:tokens], inputs.positions[:tokens]
+                        )
+                    finally:
+                        loop_execution.reset(context)
         finally:
             self._capture_metadata = None
             self._capture_inputs = None

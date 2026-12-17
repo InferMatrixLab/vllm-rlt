@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
@@ -126,6 +127,8 @@ def _ouro_attention_kinds(config, group=None) -> set[str]:
 def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
     """Return whether async scheduling should hold ready adaptive work for batching."""
     text = config.model_config.hf_text_config
+    if getattr(text, "model_type", None) != "ouro" or getattr(text, "total_ut_steps", 1) <= 1:
+        return False
     parallel = config.parallel_config
     attention = getattr(config, "attention_config", None)
     backend = getattr(attention, "backend", None)
@@ -139,9 +142,7 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
         return False
     kinds = _ouro_attention_kinds(config, groups[0] if groups else None)
     return (
-        getattr(text, "model_type", None) == "ouro"
-        and getattr(text, "total_ut_steps", 1) > 1
-        and all(overrides.get(kind, backend) is AttentionBackendEnum.TRITON_ATTN for kind in kinds)
+        all(overrides.get(kind, backend) is AttentionBackendEnum.TRITON_ATTN for kind in kinds)
         and kv_cache_dtype_supports_packed_ouro(cache_dtype)
         and kv_layout_supports_packed_view(cache_config)
         and parallel.world_size == 1
@@ -152,3 +153,26 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
         and config.lora_config is None
         and config.speculative_config is None
     )
+
+
+def supports_packed_cross_depth_decode(config, kv_cache_config=None) -> bool:
+    """Return whether the model and KV cache support packed cross-depth decode."""
+    return coalesce_adaptive_batches(config, kv_cache_config)
+
+
+def piecewise_prefill_graph_sizes(config, *, mode: CUDAGraphMode | None = None) -> tuple[int, ...]:
+    """Return sorted configured piecewise CUDA graph token buckets for `config`."""
+    model = config.model_config
+    if mode is None and getattr(model, "enforce_eager", False):
+        return ()
+    compilation = config.compilation_config
+    resolved_mode = compilation.cudagraph_mode if mode is None else mode
+    if (
+        not isinstance(resolved_mode, CUDAGraphMode)
+        or resolved_mode.mixed_mode() is not CUDAGraphMode.PIECEWISE
+    ):
+        return ()
+    scheduler = config.scheduler_config
+    limit = min(scheduler.max_num_batched_tokens, scheduler.max_num_seqs * model.max_model_len)
+    sizes = compilation.prefill_cudagraph_capture_token_sizes or ()
+    return tuple(sorted({size for size in sizes if 0 < size <= limit}))
