@@ -38,3 +38,8 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+The test reference `tests/reference/raven_literal.py` copies, with modifications,
+equations from `raven_modeling_minimal.py` in tomg-group-umd/huginn-0125, revision
+bb6621b65e90b6a4b9b29ef88dc83866d450470c, under the Apache License, Version 2.0.
+https://huggingface.co/tomg-group-umd/huginn-0125

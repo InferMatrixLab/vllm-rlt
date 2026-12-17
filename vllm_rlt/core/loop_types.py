@@ -1,7 +1,9 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 
 class LoopOp(StrEnum):
@@ -21,6 +23,11 @@ class LoopLayout:
     prefer_running_core: bool = False
     full_input_admission: bool = False
     async_core_lookahead: bool = False
+    # Each request's recurrent state starts from seeded noise.
+    seeded_latent: bool = False
+    # Refuses engine settings the model does not support. The scheduler calls it with
+    # the resolved ``VllmConfig``. It is not part of the loop shape, so not compared.
+    runtime_check: Callable[[Any], None] | None = field(default=None, compare=False)
 
     @property
     def first_op(self) -> LoopOp:
@@ -55,6 +62,17 @@ class LoopLayout:
                 text.n_output_layers > 0,
                 False,
             )
+        if text.model_type == "huginn_raven":
+            from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
+
+            return cls(
+                text.mean_recurrence,
+                True,
+                True,
+                False,
+                seeded_latent=True,
+                runtime_check=validate_huginn_runtime,
+            )
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(
@@ -87,6 +105,7 @@ class LoopSpan:
     chunk_id: int = 0
     explicit_position: bool = False
     block_start: int | None = None
+    latent_seed: int = 0  # the request's seed, for a layout with a seeded latent
 
     def __post_init__(self) -> None:
         if self.token_start < 0 or self.token_count < 1 or self.depth < 0:

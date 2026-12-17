@@ -86,6 +86,8 @@ class LoopScheduler(SchedulerInterface):
         model_config = vllm_config.model_config
         assert model_config is not None
         self.layout = LoopLayout.from_model_config(model_config)
+        if self.layout.runtime_check is not None:
+            self.layout.runtime_check(vllm_config)
         self.max_model_len = model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
@@ -972,6 +974,7 @@ class LoopScheduler(SchedulerInterface):
                 )
             ),
             block_start=block.token_start if block is not None else None,
+            latent_seed=request.latent_seed if self.layout.seeded_latent else 0,
         )
 
     def _proposes_draft(self, work: _SpanProgress) -> bool:

@@ -7,6 +7,8 @@ from typing import Any
 from vllm.exceptions import VLLMValidationError
 from vllm.v1.request import Request
 
+from vllm_rlt.core.latent_seed import latent_seed
+
 
 @dataclass(frozen=True, slots=True)
 class LoopRequestParams:
@@ -69,4 +71,8 @@ class LoopRequest(Request):
         sampling = self.sampling_params
         self.loop_params = LoopRequestParams.from_extra_args(
             sampling.extra_args if sampling is not None else None
+        )
+        # Read only by models with a seeded starting latent.
+        self.latent_seed = latent_seed(
+            self.request_id, sampling.seed if sampling is not None else None
         )
