@@ -53,6 +53,32 @@ def test_arloop_npu_accepts_only_exact_decode_batches():
     assert check(span, other)
 
 
+def test_arloop_fusion_requires_a_complete_single_token_npu_decode(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.arloop import model as model_module
+
+    eligible = model_module._single_step_decode
+    single = LoopSpan("r0", 17, 1, 0, fused_loops=3, last_core=True, sample=True)
+    monkeypatch.setattr(model_module, "current_platform", SimpleNamespace(device_type="cuda"))
+    assert not eligible((single,))
+    monkeypatch.setattr(model_module, "current_platform", SimpleNamespace(device_type="npu"))
+    assert eligible((single,))
+    assert not eligible((single, replace(single, request_id="r1")))
+    for change in (
+        dict(fused_loops=2),
+        dict(depth=1),
+        dict(sample=False),
+        dict(last_core=False),
+        dict(prefill=True),
+        dict(token_count=2),
+        dict(input_token=123),
+        dict(exit_threshold=0.5),
+        dict(explicit_position=True),
+        dict(block_start=17),
+    ):
+        assert not eligible((replace(single, **change),))
+
+
 def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
     pytest.importorskip("vllm")
     from vllm.config import CUDAGraphMode
@@ -167,7 +193,7 @@ def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
     assert "rlt arloop aclgraph replay depth=0 batch=1 request_ids=['test']" in messages
     messages.clear()
 
-    single = step.spans[0]
+    single = replace(step.spans[0], fused_loops=3, last_core=True, sample=True)
     step = LoopExecution(LoopOp.CORE, (single,), {}, {}, manager)
     step.ordered_spans = step.spans
     # The input builder must decide before preparing FULL attention metadata.
@@ -196,20 +222,11 @@ def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
         events.append(("replay", depth))
         slots.add_(depth + 1)
 
-    # Each CORE submission issues exactly one replay. Only the final
-    # submission returns a detached output that survives buffer reuse.
     for depth in range(3):
         patch(manager.graphs[(depth, 1)].graph, "replay", lambda d=depth: replay(d))
-        span = replace(single, depth=depth, last_core=depth == 2, sample=depth == 2)
-        step = LoopExecution(LoopOp.CORE, (span,), {}, {}, manager)
-        step.ordered_spans = step.spans
-        inputs._pad_graph_inputs(runner, step, batch, eager, rows)
-        assert manager.mode_for(step) is CUDAGraphMode.FULL
-        ids, ve = (torch.tensor([6]), None) if depth == 0 else (None, buffers.ve)
-        args = (step, None, slots, ve, ids, torch.tensor([5]))
-        result, _ = manager.run(("core", depth), *args)
-        assert step.graph_stack is (None if depth == 2 else slots)
-        assert len(messages) == depth + 1
+    args = (step, None, slots, None, torch.tensor([6]), torch.tensor([5]))
+    result, _ = manager.run(("core", 0), *args)
+    assert step.graph_stack is None
     assert buffers.input_ids.tolist() == [6]
     slots.zero_()
     assert torch.all(result == 7 + 1 + 2 + 3)
@@ -232,9 +249,9 @@ def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
     def fail():
         raise RuntimeError("device replay failed")
 
-    patch(manager.graphs[(2, 1)].graph, "replay", fail)
+    patch(manager.graphs[(0, 1)].graph, "replay", fail)
     with pytest.raises(RuntimeError, match="device replay failed"):
-        manager.run(("core", 2), *args)
+        manager.run(("core", 0), *args)
     assert not messages
 
 

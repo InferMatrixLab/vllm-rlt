@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from tests.plugin._scheduler_helpers import complete, request
+from tests.plugin._scheduler_helpers import aborted, complete, request
 from tests.reference.arloop import dense_arloop_reference
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.arloop.attnres import attnres_route, attnres_route_torch
@@ -320,7 +320,84 @@ def test_arloop_eager_shares_projection_weights_but_not_kv(monkeypatch):
     assert states == {"a": {}}
 
 
-def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch):
+@torch.inference_mode()
+def test_arloop_single_decode_without_capture_runs_all_passes(monkeypatch):
+    model, _ = _arloop_model(monkeypatch)
+    from vllm_rlt.models.arloop import model as model_module
+
+    monkeypatch.setattr(model_module, "current_platform", SimpleNamespace(device_type="npu"))
+    states = {}
+    for key in (0, 1):
+        _run_span(model, states, str(key), key, torch.tensor([2, 3]), 0, prefill=True)
+    token = torch.tensor([5])
+    expected = _run_span(model, states, "0", 0, token, 2, prefill=False)
+    _set_active_slices(model, [(1, 2, 1)])
+    span = LoopSpan("1", 2, 1, 0, last_core=True, sample=True, fused_loops=3)
+    actual = _run_step(model, (span,), states, token, torch.tensor([2]))
+    torch.testing.assert_close(actual, expected)
+    for block in model.transformer["h"]:
+        for attn in block.attn.pass_attns:
+            torch.testing.assert_close(attn.history[1], attn.history[0])
+    assert states == {"0": {}, "1": {}}
+
+
+@pytest.mark.parametrize("sizes,passes", [((), 1), ((2,), 1), ((1, 2), 3)])
+def test_arloop_npu_single_decode(scheduler_factory, monkeypatch, sizes, passes):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "current_platform", SimpleNamespace(device_type="npu"))
+    scheduler = scheduler_factory(
+        text_config=_arloop_text_config(),
+        decode_graph_sizes=sizes,
+        long_prefill_token_threshold=2,
+    )
+    req = request("a", prompt=[1, 2, 3])
+    scheduler.add_request(req)
+    # The last chunk contains one token but must still use ordinary prefill.
+    for count in (2, 1):
+        for depth in range(3):
+            plan = scheduler.schedule()
+            (span,) = plan.spans
+            assert span.prefill and span.token_count == count
+            assert (span.depth, span.fused_loops) == (depth, 1)
+            complete(scheduler, plan)
+    assert list(req.output_token_ids) == [42]
+
+    for start in (3, 4):
+        for depth in range(0, 3, passes):
+            plan = scheduler.schedule()
+            (span,) = plan.spans
+            assert (span.token_start, span.token_count, span.prefill) == (start, 1, False)
+            assert (span.depth, span.fused_loops) == (depth, passes)
+            assert span.last_core == span.sample == (depth + passes == 3)
+            complete(scheduler, plan, token=start)
+        assert req.num_computed_tokens == start + 1
+    assert list(req.output_token_ids) == [42, 3, 4]
+    assert not scheduler.has_request("a")
+
+
+def test_arloop_npu_abort_inflight_single_decode(scheduler_factory, monkeypatch):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    monkeypatch.setattr(scheduler_module, "current_platform", SimpleNamespace(device_type="npu"))
+    scheduler = scheduler_factory(text_config=_arloop_text_config(), decode_graph_sizes=(1,))
+    req = request("a")
+    scheduler.add_request(req)
+    for _ in range(3):
+        complete(scheduler, scheduler.schedule())
+    plan = scheduler.schedule()
+    assert plan.spans[0].fused_loops == 3
+    scheduler.finish_requests("a", aborted())
+    assert not complete(scheduler, plan, token=43)
+    assert list(req.output_token_ids) == [42]
+    assert not scheduler.has_request("a")
+    scheduler.add_request(request("a", prompt=[9]))
+    (first,) = scheduler.schedule().spans
+    assert first.prefill and (first.token_start, first.depth, first.fused_loops) == (0, 0, 1)
+
+
+@pytest.mark.parametrize("sizes", [(), (1, 2)])
+def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch, sizes):
     from vllm_rlt.core import scheduler as scheduler_module
 
     monkeypatch.setattr(scheduler_module, "current_platform", SimpleNamespace(device_type="npu"))
@@ -328,6 +405,7 @@ def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch):
         text_config=_arloop_text_config(),
         max_num_seqs=2,
         long_prefill_token_threshold=4,
+        decode_graph_sizes=sizes,
     )
     assert not scheduler._mixed_prefill_core
     a = request("a", prompt=[1, 2, 3, 4, 5, 6])
@@ -349,6 +427,7 @@ def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch):
     ]:
         plan = scheduler.schedule()
         assert len(plan.spans) == 2
+        assert all(s.fused_loops == 1 for s in plan.spans)
         assert {s.request_id: (s.depth, s.token_start, s.token_count) for s in plan.spans} == {
             "a": expected_a,
             "b": expected_b,
@@ -356,6 +435,17 @@ def test_arloop_npu_staggered_chunk_and_decode(scheduler_factory, monkeypatch):
         complete(scheduler, plan)
     assert list(a.output_token_ids) == [42]
     assert list(b.output_token_ids) == [42, 42]
+
+    # Leaving a mixed batch mid-token must not restart the surviving request.
+    scheduler.finish_requests("b", aborted())
+    for depth in (1, 2):
+        plan = scheduler.schedule()
+        (span,) = plan.spans
+        assert (span.request_id, span.depth, span.fused_loops) == ("a", depth, 1)
+        complete(scheduler, plan)
+    (next_token,) = scheduler.schedule().spans
+    assert next_token.token_start == 7 and next_token.depth == 0
+    assert next_token.fused_loops == (3 if sizes else 1)
 
 
 @pytest.mark.parametrize("device,async_scheduling", [("cuda", False), ("npu", True)])
@@ -366,9 +456,12 @@ def test_arloop_grouped_dispatch_excludes_other_modes(
 
     monkeypatch.setattr(scheduler_module, "current_platform", SimpleNamespace(device_type=device))
     scheduler = scheduler_factory(
-        text_config=_arloop_text_config(), async_scheduling=async_scheduling
+        text_config=_arloop_text_config(),
+        async_scheduling=async_scheduling,
+        decode_graph_sizes=(1, 2),
     )
     assert not scheduler._grouped_arloop
+    assert not scheduler._single_arloop_decode
 
 
 def test_arloop_rejects_mixed_depth_inside_a_single_forward():

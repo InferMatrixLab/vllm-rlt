@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, Any, cast
 
 import vllm.v1.core.kv_cache_utils as _kv_cache_utils
 import vllm.v1.core.sched.output as _sched_output
+from vllm.config import CUDAGraphMode
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.outputs import RequestError
+from vllm.platforms import current_platform
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -93,6 +95,27 @@ def _get_num_cacheable_tokens(coordinator: Any, num_computed_tokens: int) -> int
         )
 
 
+def _arloop_batch_one_graphs_requested(config: VllmConfig) -> bool:
+    """The worker can still run all passes eagerly if capture fails."""
+    model = config.model_config
+    compilation = getattr(config, "compilation_config", None)
+    if compilation is None or compilation.cudagraph_mode is None:
+        return False
+    sizes = (
+        getattr(compilation, "decode_cudagraph_capture_request_sizes", None)
+        or getattr(compilation, "cudagraph_capture_sizes", None)
+        or ()
+    )
+    return (
+        not config.cache_config.enable_prefix_caching
+        and not getattr(model, "enforce_eager", False)
+        and not getattr(model, "enable_sleep_mode", False)
+        and getattr(model, "rswa_window", None) is None
+        and compilation.cudagraph_mode.decode_mode() is CUDAGraphMode.FULL
+        and 1 in sizes
+    )
+
+
 _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
 
 
@@ -166,11 +189,11 @@ class LoopScheduler(SchedulerInterface):
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
         # ARLoop may share a dispatch across requests, but never pipelines
-        # chunks of one request. The worker runs a separate forward per depth.
+        # chunks of one request. Mixed batches keep separate forwards per depth.
         parallel = vllm_config.parallel_config
         self._grouped_arloop = (
-            is_npu
-            and model_config.hf_text_config.model_type == "arloop"
+            model_config.hf_text_config.model_type == "arloop"
+            and getattr(current_platform, "device_type", None) == "npu"
             and config.async_scheduling is False
             and options.cross_depth_decode
             and not (options.self_speculation or options.decode_pipeline)
@@ -183,6 +206,11 @@ class LoopScheduler(SchedulerInterface):
             and vllm_config.kv_transfer_config is None
             and vllm_config.lora_config is None
             and vllm_config.speculative_config is None
+        )
+        self._single_arloop_decode = (
+            self._grouped_arloop
+            and self.layout.num_loops == 3
+            and _arloop_batch_one_graphs_requested(vllm_config)
         )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
@@ -1020,7 +1048,24 @@ class LoopScheduler(SchedulerInterface):
             previous = work
 
     def _make_span(self, request: LoopRequest, work: _SpanProgress, op: LoopOp) -> LoopSpan:
-        last_core = op is LoopOp.CORE and work.next_depth + 1 == work.depth_limit
+        # A new request can join at the next token boundary. While another
+        # request is queued or active, keep per-depth grouping available.
+        single_arloop = (
+            self._single_arloop_decode
+            and op is LoopOp.CORE
+            and work.next_depth == 0
+            and not work.draft_coda
+            and work.speculative_block is None
+            and len(self._request_states) == 1
+            and not work.prefill
+            and work.token_count == 1
+            and work.produces_token
+            and work.depth_limit == self.layout.num_loops
+            and not work.adaptive
+            and work.input_token is None
+        )
+        fused_loops = work.depth_limit if single_arloop else 1
+        last_core = op is LoopOp.CORE and work.next_depth + fused_loops == work.depth_limit
         block = work.speculative_block
         return LoopSpan(
             request.request_id,
@@ -1052,6 +1097,7 @@ class LoopScheduler(SchedulerInterface):
                 )
             ),
             block_start=block.token_start if block is not None else None,
+            fused_loops=fused_loops,
         )
 
     def _refresh_num_running(self) -> int:
@@ -1582,7 +1628,7 @@ class LoopScheduler(SchedulerInterface):
 
             assert op is not None
             if op is LoopOp.CORE:
-                work.completed_depth = span.depth
+                work.completed_depth = span.depth + span.fused_loops - 1
             if exit_depths:
                 exited = exit_depths[index] is not None
             elif (

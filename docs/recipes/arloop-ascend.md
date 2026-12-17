@@ -73,17 +73,28 @@ one NPU graph per depth and exact batch size. The outer scheduler, sampling,
 prefill and batches containing any prefill work stay eager. The original
 `arloop-ascend` variant sets `--enforce-eager` to disable graph execution.
 
+With only one request in the scheduler, a decode token starting at depth 0
+uses one CORE dispatch. The worker replays the three graphs in order,
+sharing the captured slots and value embeddings until the final pass.
+It samples and commits once. If a graph is unavailable, the worker runs
+all three passes eagerly. Queued or concurrent requests keep the per-depth
+schedule, which can group work from different depths. This also applies
+to a token already partway through its passes when another request leaves.
+
 After running the checks below, inspect the trace in the run directory.
 
 ```bash
 grep 'rlt arloop aclgraph capture .*profile=False' service.log
+grep -m 3 'rlt step core .*fused_loops=3' service.log
 grep 'rlt arloop aclgraph replay ' service.log | \
   sed -E 's/^.*replay //; s/ request_ids=.*//' | sort | uniq -c
 grep -m 3 'rlt arloop aclgraph eager .*reason=prefill' service.log
 ```
 
-Expect six captures and replay counts for depths 0, 1 and 2 at batch
-sizes 1 and 2. The counts depend on request scheduling. Match the ID in
+Expect six captures for depths 0, 1 and 2 at batch sizes 1 and 2.
+Replay counts depend on request scheduling. A pair of prompts can run
+separately. To exercise a batch of two, submit a second request while
+the first is decoding and check for both IDs in a replay. Match the ID in
 each saved completion to the prefixes in `request_ids` and `rlt step core`.
 Check the returned token IDs against the eager run and a local reference.
 Capture alone cannot establish that a request used the graph. A warning
@@ -164,20 +175,31 @@ flowchart TD
     L -->|done| E[Response]
 ```
 
-Each pass runs the same block weights. Every block selects
-`pass_attns[depth]`, which owns its own logical KV layer. AttnRes and
-RoPE with Q/K normalization use the adapter's PyTorch paths on NPU.
+The Ascend and CUDA runners share `LoopARLoopForCausalLM`, including the
+weight loader, AttnRes schedule and per-request state. Each pass runs the
+same block weights. Every block selects `pass_attns[depth]`, which owns
+its own logical KV layer. NPU uses the PyTorch AttnRes path and performs
+RoPE in FP32 before casting back to the activation dtype for Q/K RMSNorm.
+`ARLoopAscendGraphManager` captures the adapter's per-depth functions.
 vLLM-Ascend supplies attention and paged KV management. Using the GPU
 model state here can fail on missing host sequence lengths during the
 first real request even if server startup succeeds.
 
 Inspect `rlt arloop npu kv` in the trace for distinct layer names per pass.
-The expected per-pass counts are 18 or 24. For the first prompt, match its
-HTTP completion ID against `rlt step core` lines. Each group has depths
-0, 1 and 2. Only depth 2 has `sample=True`. Each `rlt commit` reports
-depth 3, the number of completed passes. With 32 outputs there are 96 core
-spans, including the prefill that emits the first token. A mixed batch
-can contain multiple spans on the same line.
+The expected per-pass counts are 18 or 24. Match the first prompt's HTTP
+completion ID to `rlt step core`, replay and commit lines. For 32 outputs
+and one prefill chunk, expect 32 commits at depth 3 in either mode.
+
+| Mode | Prefill spans | Decode spans | Graph replays |
+| --- | ---: | ---: | ---: |
+| Eager | 3 | 93 | 0 |
+| ACLGraph, one request and all captures available | 3 | 31 | 93 |
+
+Prefill emits the first token. With separate spans, only depth 2 has
+`sample=True`. In single-request ACLGraph decode, each span reports
+`depth=0`, `fused_loops=3`, `last_core=True` and `sample=True`. Check for
+replays at depths 0, 1 and 2 before each decode commit. A mixed batch
+can contain multiple spans on one trace line.
 
 This recipe covers the two listed checkpoints on a single device.
 Async scheduling, speculative decoding, LoRA, prefix reuse, distributed

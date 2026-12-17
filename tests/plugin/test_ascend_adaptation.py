@@ -990,12 +990,13 @@ def test_arloop_npu_dispatches_three_distinct_core_steps(scheduler_factory):
         async_scheduling=False,
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
     )
+    assert not scheduler._single_arloop_decode
     scheduler.add_request(request("arloop"))
     for depth in range(3):
         plan = scheduler.schedule()
         assert plan.op is LoopOp.CORE
         (span,) = plan.spans
-        assert (span.depth, span.sample) == (depth, depth == 2)
+        assert (span.depth, span.fused_loops, span.sample) == (depth, 1, depth == 2)
         complete(scheduler, plan)
 
 
