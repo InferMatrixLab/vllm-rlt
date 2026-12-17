@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from importlib.util import find_spec
-from math import gcd
+from math import gcd, lcm
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -14,8 +14,12 @@ import torch
 def scheduler_config_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+        SlidingWindowManager,
+    )
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, MambaSpec
 
     def make(
         async_scheduling=False,
@@ -26,6 +30,7 @@ def scheduler_config_factory():
         speculate=None,
         shared_kv=False,
         long_prefill_token_threshold=0,
+        long_prefill_token_threshold_adaptive=False,
         policy="fcfs",
         decode_graph_sizes=(),
         max_num_seqs=4,
@@ -38,6 +43,7 @@ def scheduler_config_factory():
         block_size=4,
         sliding_window_block_size=None,
         num_loops=3,
+        sensenova_config=None,
     ):
         if text_config is not None and ouro:
             raise ValueError("pass either text_config or ouro=True")
@@ -63,8 +69,13 @@ def scheduler_config_factory():
                 policy=policy,
                 long_prefill_token_threshold=long_prefill_token_threshold,
                 scheduler_reserve_full_isl=reserve_full_input,
+                long_prefill_token_threshold_adaptive=long_prefill_token_threshold_adaptive,
             ),
-            model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
+            model_config=SimpleNamespace(
+                hf_text_config=text,
+                hf_config=SimpleNamespace(loop_settings={"eval_count": 2}),
+                max_model_len=max_model_len,
+            ),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
@@ -88,6 +99,11 @@ def scheduler_config_factory():
             block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
         )
         groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+        if sensenova_config is not None:
+            config.model_config.hf_config = sensenova_config
+            config.model_config.hf_text_config = sensenova_config.get_text_config()
+            state = MambaSpec(block_size=max_model_len, shapes=((4, 4),), dtypes=(torch.float32,))
+            groups.append(KVCacheGroup.from_layers({"gdn": MambaManager.layer_config(state)}))
         if sliding_window is not None:
             window_spec = replace(spec, block_size=sliding_window_block_size or block_size)
             groups.append(
@@ -121,6 +137,7 @@ def scheduler_factory(scheduler_config_factory):
         prefill_lookahead=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
+        long_prefill_token_threshold_adaptive=False,
         prefill_window=None,
         policy="fcfs",
         split_prefill_coda=False,
@@ -136,6 +153,7 @@ def scheduler_factory(scheduler_config_factory):
         block_size=4,
         sliding_window_block_size=None,
         num_loops=3,
+        sensenova_config=None,
         collect_stats=False,
     ):
         config, kv_cache_config = scheduler_config_factory(
@@ -146,6 +164,7 @@ def scheduler_factory(scheduler_config_factory):
             speculate=speculate,
             shared_kv=shared_kv,
             long_prefill_token_threshold=long_prefill_token_threshold,
+            long_prefill_token_threshold_adaptive=long_prefill_token_threshold_adaptive,
             policy=policy,
             decode_graph_sizes=decode_graph_sizes,
             max_num_seqs=max_num_seqs,
@@ -158,8 +177,10 @@ def scheduler_factory(scheduler_config_factory):
             block_size=block_size,
             sliding_window_block_size=sliding_window_block_size,
             num_loops=num_loops,
+            sensenova_config=sensenova_config,
         )
-        block_sizes = (group.block_size for group in kv_cache_config.kv_cache_groups)
+        block_sizes = tuple(group.block_size for group in kv_cache_config.kv_cache_groups)
+        scheduler_block_size = lcm(*block_sizes) if sensenova_config is not None else block_size
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
@@ -176,7 +197,7 @@ def scheduler_factory(scheduler_config_factory):
                 config,
                 kv_cache_config,
                 None,
-                block_size,
+                scheduler_block_size,
                 gcd(*block_sizes),
                 collect_stats=collect_stats,
             )

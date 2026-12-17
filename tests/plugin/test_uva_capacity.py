@@ -11,12 +11,14 @@ INKLING = SimpleNamespace(
     model_type="inkling2", num_loop_passes=3, loop_config={"is_varloop": True}
 )
 OURO = SimpleNamespace(model_type="ouro", total_ut_steps=4)
+SENSENOVA = SimpleNamespace(model_type="sensenova_loop", sensenova_layer_visits=(0, 1, 1, 2))
 
 
 def _config(text, batch_depth, *, optional_pools, async_scheduling=False):
     return Mock(
         model_config=Mock(
             hf_text_config=text,
+            hf_config=SimpleNamespace(loop_settings={"eval_count": 2}),
             dtype=torch.float32,
             max_model_len=32,
             masked_token_ids=None,
@@ -102,17 +104,26 @@ def _patch_cpu_runner(monkeypatch, buffer_utils, model_runner):
 
 
 @pytest.mark.parametrize(
-    ("text", "batch_depth", "capacity", "groups", "optional_pools"),
+    ("text", "batch_depth", "capacity", "groups", "optional_pools", "full_forward"),
     [
-        (INKLING, 2, 10, 12, False),
-        (OURO, 2, 8, 1, True),
-        (OURO, 1, 8, 1, False),
-        (INKLING, 4, 20, 12, False),
+        (INKLING, 2, 10, 12, False, False),
+        (OURO, 2, 8, 1, True, False),
+        (OURO, 1, 8, 1, False, False),
+        (INKLING, 4, 20, 12, False, False),
+        (SENSENOVA, 2, 8, 2, False, False),
+        (SENSENOVA, 2, 2, 2, False, True),
     ],
-    ids=["inkling-wave1", "ouro-optional-pools", "sync-floor", "async-depth-four"],
+    ids=[
+        "inkling-wave1",
+        "ouro-optional-pools",
+        "sync-floor",
+        "async-depth-four",
+        "sensenova-async",
+        "sensenova-full-forward",
+    ],
 )
 def test_runner_allocates_every_uva_slot(
-    monkeypatch, text, batch_depth, capacity, groups, optional_pools
+    monkeypatch, text, batch_depth, capacity, groups, optional_pools, full_forward
 ):
     pytest.importorskip("vllm")
     from vllm.v1.worker.gpu import buffer_utils, model_runner
@@ -137,10 +148,18 @@ def test_runner_allocates_every_uva_slot(
     track(buffer_utils.StagedWriteTensor, writers)
     # A native runner may own a different default before *each* phase.
     monkeypatch.setattr(buffer_utils, "_DEFAULT_MAX_CONCURRENCY", 3)
-    config = _config(text, batch_depth, optional_pools=optional_pools)
+    config = _config(
+        text,
+        batch_depth,
+        optional_pools=optional_pools,
+        async_scheduling=text is SENSENOVA,
+    )
+    if full_forward:
+        config.additional_config = {"rlt_sensenova_full_forward": True}
     runner = LoopModelRunner(config, torch.device("cpu"), graph_mode=None)
     assert runner._uva_capacity == capacity
-    assert len(pools) == 14 + (2 if runner._prefill_pipeline else 0)
+    position_pools = 2 if runner._prefill_pipeline or text is SENSENOVA else 0
+    assert len(pools) == 14 + position_pools
     assert buffer_utils._DEFAULT_MAX_CONCURRENCY == 3
 
     model = torch.nn.Module()
@@ -154,7 +173,7 @@ def test_runner_allocates_every_uva_slot(
     # trace replay, reasoning budget, watermarking and the pinned custom processors.
     sampler_and_state = 43 + (3 + 5 + 5 + 1 + 1 + 9 if optional_pools else 0)
     before_kv = len(pools)
-    assert before_kv == 14 + (2 if runner._prefill_pipeline else 0) + sampler_and_state
+    assert before_kv == 14 + position_pools + sampler_and_state
 
     group = SimpleNamespace(
         block_size=16,

@@ -535,9 +535,23 @@ C_P=\max\left(0,\left\lfloor\frac{W_{\max}-W_{\mathrm{outstanding}}}{L}\right\rf
 $$
 
 $C_P$ is a token allowance for entry. Active-request slots, KV
-capacity, and the chunk limit also apply. The chunk limit is the smaller
-of $B_T$ and the configured long-prefill threshold, with an unset or
-zero threshold using $B_T$.
+capacity, and the chunk limit also apply. The base limit is the smaller
+of $B_T$ and the configured long-prefill threshold. A zero or unset
+threshold uses $B_T$.
+
+Layouts that support adaptive prefill can opt in with
+`--long-prefill-token-threshold-adaptive`. The scheduler raises the base
+limit to at least the integer share of `max_num_batched_tokens` per
+unfinished request. The effective limit cannot exceed $B_T$ or
+$\lfloor W_{\max}/L\rfloor$. Waiting and preempted requests count
+towards the share. A finished request awaiting a worker receipt retains
+its slot and KV until release, but no longer receives a share.
+
+Full-forward execution lets a lone request use the available budget even
+with adaptive prefill off, matching native vLLM. Staged execution with
+adaptive prefill off retains the configured limit so successive chunks
+can overlap. Selection, retries and reservations use the same limit
+throughout a dispatch. The remaining window still constrains admission.
 
 The scheduler sets its blocked flag when capacity reaches zero and
 clears it at $\min(B_T,\lfloor W_{\max}/L\rfloor)$. While the flag is
