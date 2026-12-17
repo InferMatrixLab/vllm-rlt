@@ -586,12 +586,11 @@ class LoopCudaGraphManager:
                     caller_stream.wait_stream(self.capture_stream)
             logger.info(
                 "RLT CUDA Graph %s complete: %d per-op graphs, "
-                "FULL decode batches=%s with %d graphs per batch, "
+                "FULL decode batches=%s, "
                 "PIECEWISE prefill capture sizes=%s",
                 "memory estimate capture" if profile_only else "startup warmup",
                 len(self.entries),
                 sorted(captured_decode_sizes),
-                graphs_per_size,
                 sorted(captured_piecewise_sizes),
             )
             self.warmed_up = not profile_only
@@ -782,8 +781,7 @@ class LoopCudaGraphManager:
                             loop_execution.reset(context)
                 if (
                     not prefill
-                    and query_len == 1
-                    and not extra
+                    and tokens == requests
                     and requests > 1
                     and mode is CUDAGraphMode.FULL
                     and capture.full_packed_decode is not None

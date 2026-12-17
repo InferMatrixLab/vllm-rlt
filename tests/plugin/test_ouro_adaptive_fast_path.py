@@ -237,7 +237,7 @@ def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
-    model._kv_layers_cache = None
+    model.packed_decode = SimpleNamespace(try_same_depth_backfill=lambda *args: False)
     model.model = SimpleNamespace(
         embed_input_ids=lambda ids: (ids.float() + 1.0).unsqueeze(-1).expand(-1, hidden_size),
         layers=[_FakeLayer()],
@@ -267,6 +267,23 @@ def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     assert "r1" in states and "r0" not in states
     assert gate_calls == [2]
 
+    # Depth 0 below min_loops=2: updates survival_probability and skips readback.
+    s_min = LoopExecution(
+        LoopOp.CORE,
+        (LoopSpan("r_min", 2, 1, 0, exit_threshold=0.1, min_loops=2),),
+        states,
+        {},
+    )
+    s_min.ordered_spans = s_min.spans
+    ctx = loop_execution.set(s_min)
+    try:
+        model(torch.tensor([1]), torch.tensor([2]))
+    finally:
+        loop_execution.reset(ctx)
+    assert s_min.exit_depths == {}
+    assert states["r_min"][2].survival_probability is not None
+    assert torch.allclose(states["r_min"][2].survival_probability, torch.tensor(0.5))
+
     # Final loop (d=3, last_core=True): returns directly without running early_exit_gate or
     # populating exit_depths so single-group execution keeps the native async sampling receipt.
     s_last = LoopExecution(
@@ -282,7 +299,7 @@ def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     finally:
         loop_execution.reset(ctx)
     assert s_last.exit_depths == {}
-    assert gate_calls == [2]
+    assert gate_calls == [2, 1]
 
 
 def test_ouro_final_loop_adaptive_preserves_native_async_receipt_and_commits(
@@ -305,7 +322,7 @@ def test_ouro_final_loop_adaptive_preserves_native_async_receipt_and_commits(
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
-    model._kv_layers_cache = None
+    model.packed_decode = SimpleNamespace(try_same_depth_backfill=lambda *args: False)
     model.model = SimpleNamespace(
         embed_input_ids=lambda ids: ids.float().unsqueeze(-1).expand(-1, hidden_size),
         layers=[_FakeLayer()],

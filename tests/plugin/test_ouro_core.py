@@ -43,6 +43,7 @@ def test_ouro_only_backfills_learned_exits(monkeypatch, has_gate, continues):
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4)
+    model.packed_decode = SimpleNamespace(try_same_depth_backfill=lambda *args: False)
     model.model = SimpleNamespace(
         embed_input_ids=Mock(return_value=hidden),
         early_exit_gate=Mock(return_value=torch.zeros(1, 1)),

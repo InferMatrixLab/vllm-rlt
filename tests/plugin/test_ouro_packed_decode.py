@@ -419,6 +419,7 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     )
 
     def execute(step, ids, positions, meta, thresholds, *args):
+        assert meta.shape == (2, 2)
         assert thresholds.data_ptr() == packed._ring.no_exit_thresholds.data_ptr()
         return torch.empty(2, 4), None  # No device mask can be read back.
 
@@ -426,6 +427,20 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     packed.run(step, torch.tensor([1, 2]), torch.tensor([8, 5]))
     assert step.exit_depths == {"gate": 3}
     assert ("fixed" in states) == (not fixed_terminal)
+
+    # Non-terminal adaptive row below min_loops also reuses no_exit_thresholds and skips readback.
+    early_spans = (
+        LoopSpan("min_gate", 9, 1, 0, exit_threshold=0.1, min_loops=2),
+        LoopSpan("fixed2", 6, 1, 0, last_core=True, sample=True),
+    )
+    early_step = LoopExecution(LoopOp.CORE, early_spans, {}, {})
+    early_step.ordered_spans = early_spans
+    early_step.prepared_batch = SimpleNamespace(
+        row_keys=(("min_gate", 1, 9, 1, False), ("fixed2", 0, 6, 1, False))
+    )
+    packed.run(early_step, torch.tensor([1, 2]), torch.tensor([9, 6]))
+    assert early_step.exit_depths == {}
+    assert "min_gate" in early_step.states_by_request
 
 
 def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
@@ -581,8 +596,16 @@ def test_packed_decode_non_contiguous_sampling():
         prefill_runs_as_decode_np=np.zeros(4, dtype=bool),
         max_seq_len_np=np.full(4, 100, dtype=np.int32),
     )
+    assert LoopInputBuilder.packed_decode_sample_rows(batch, [0, 1, 2, 3]) is batch
+    contig = LoopInputBuilder.packed_decode_sample_rows(batch, [1, 2])
+    assert contig.req_ids == ["r1", "r2"]
+    assert contig.logits_indices.tolist() == [1, 2]
+    assert contig.idx_mapping.tolist() == [20, 30]
+    assert contig.expanded_idx_mapping is contig.idx_mapping
+    assert contig.input_ids[contig.logits_indices].tolist() == [101, 102]
     sampled = LoopInputBuilder.packed_decode_sample_rows(batch, [1, 3])
     assert sampled.req_ids == ["r1", "r3"]
     assert sampled.logits_indices.tolist() == [1, 3]
     assert sampled.idx_mapping.tolist() == [20, 40]
+    assert sampled.expanded_idx_mapping is sampled.idx_mapping
     assert sampled.input_ids[sampled.logits_indices].tolist() == [101, 103]

@@ -126,6 +126,7 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4)
+    model.packed_decode = SimpleNamespace(try_same_depth_backfill=lambda *args: False)
     replayed_out = torch.arange(16, dtype=torch.float32).reshape(4, 4)
     replayed_kv = [(torch.zeros(4, 2), torch.zeros(4, 2))]
 
@@ -212,6 +213,7 @@ def test_ouro_pack_hidden_states_preserves_single_unpadded_and_pads_once():
     assert padded_single.tolist() == [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0]]
 
     multi = [torch.tensor([[1.0, 2.0]]), torch.tensor([[3.0, 4.0]])]
+    assert LoopOuroForCausalLM._pack_hidden_states(multi, 2).tolist() == [[1.0, 2.0], [3.0, 4.0]]
     padded_multi = LoopOuroForCausalLM._pack_hidden_states(multi, 4)
     assert padded_multi.tolist() == [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0], [0.0, 0.0]]
 

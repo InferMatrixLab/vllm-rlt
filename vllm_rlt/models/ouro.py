@@ -128,7 +128,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
     rlt_core_fast_path = True
-    packed_decode: OuroPackedDecode | None = None
 
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config
@@ -139,7 +138,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         self.packed_decode = OuroPackedDecode(self, vllm_config.scheduler_config.max_num_seqs)
 
     def can_pack_decode(self, attn_groups=None) -> bool:
-        return self.packed_decode is not None and self.packed_decode.ready(attn_groups)
+        return self.packed_decode.ready(attn_groups)
 
     @staticmethod
     def get_model_state_cls() -> type[_OuroModelState]:
@@ -156,7 +155,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             return hidden_states
 
         if step.packed_core:
-            assert self.packed_decode is not None
             return self.packed_decode.run(step, input_ids, positions)
 
         spans = step.ordered_spans
@@ -175,7 +173,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             ]
             hidden_list = [
                 self.packed_decode.slot_hidden_row(state.slot)
-                if state.hidden_states is None and self.packed_decode is not None
+                if state.slot is not None
                 else state.hidden_states
                 for state in states
             ]
@@ -220,10 +218,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
             ]
             if any(backfill):
-                fused = self.packed_decode is not None and (
-                    self.packed_decode.try_same_depth_backfill(depth, backfill, counts)
-                )
-                if not fused and kv:
+                if not self.packed_decode.try_same_depth_backfill(depth, backfill, counts) and kv:
                     self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
@@ -232,6 +227,8 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         first = hidden_list[0]
         if len(hidden_list) == 1 and first.shape[0] == total_rows:
             return first
+        if len(hidden_list) == total_rows:
+            return torch.cat(hidden_list)
         hidden_states = first.new_empty((total_rows, *first.shape[1:]))
         if len(hidden_list) == 1:
             live_rows = first.shape[0]
@@ -313,6 +310,10 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 for _, state, _ in checked
             ]
             survival = torch.stack(previous) * survival
+        for (_, state, _), surv in zip(checked, survival.unbind(0), strict=True):
+            state.survival_probability = surv
+        if all(span.depth + 1 < span.min_loops for span, _, _ in checked):
+            return set()
         first_threshold = checked[0][0].exit_threshold
         if all(span.exit_threshold == first_threshold for span, _, _ in checked):
             reached = (1.0 - survival) >= first_threshold
@@ -323,8 +324,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 device=device,
             )
             reached = (1.0 - survival) >= thresholds
-        for (_, state, _), surv in zip(checked, survival.unbind(0), strict=True):
-            state.survival_probability = surv
         return {
             span.request_id
             for (span, _, _), done in zip(checked, reached.tolist(), strict=True)

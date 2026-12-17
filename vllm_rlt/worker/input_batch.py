@@ -605,20 +605,21 @@ class LoopInputBuilder:
         count = len(sample_rows)
         if count == batch.num_reqs:
             return batch
-        row_idx_np = np.asarray(sample_rows, dtype=np.intp)
-        row_idx_cpu = torch.from_numpy(row_idx_np)
-        row_idx_gpu = async_tensor_h2d(
-            row_idx_np, device=batch.idx_mapping.device, dtype=torch.long
-        )
+        start = sample_rows[0]
+        row_idx_np: slice | np.ndarray
+        row_idx_cpu: slice | torch.Tensor
+        row_idx_gpu: slice | torch.Tensor
+        if sample_rows[-1] - start + 1 == count:
+            row_idx_np = row_idx_cpu = row_idx_gpu = slice(start, start + count)
+            logits_indices = batch.logits_indices[row_idx_gpu]
+        else:
+            row_idx_np = np.asarray(sample_rows, dtype=np.intp)
+            row_idx_cpu = torch.from_numpy(row_idx_np)
+            row_idx_gpu = async_tensor_h2d(
+                row_idx_np, device=batch.idx_mapping.device, dtype=torch.long
+            )
+            logits_indices = row_idx_gpu
         idx_mapping = batch.idx_mapping[row_idx_gpu]
-        expanded_idx_mapping = (
-            idx_mapping
-            if batch.expanded_idx_mapping is batch.idx_mapping
-            else batch.expanded_idx_mapping[row_idx_gpu]
-        )
-        logits_indices = (
-            row_idx_gpu if batch.num_tokens == batch.num_reqs else batch.logits_indices[row_idx_gpu]
-        )
         return replace(
             batch,
             req_ids=[batch.req_ids[i] for i in sample_rows],
@@ -626,7 +627,7 @@ class LoopInputBuilder:
             num_reqs_after_padding=count,
             idx_mapping=idx_mapping,
             idx_mapping_np=batch.idx_mapping_np[row_idx_np],
-            expanded_idx_mapping=expanded_idx_mapping,
+            expanded_idx_mapping=idx_mapping,
             expanded_local_pos=batch.expanded_local_pos[:count],
             num_scheduled_tokens=batch.num_scheduled_tokens[row_idx_np],
             num_tokens=count,
