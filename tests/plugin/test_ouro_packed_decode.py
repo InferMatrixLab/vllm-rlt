@@ -414,7 +414,9 @@ def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fix
     states = {"gate": {8: _OuroState(None, slot=1)}}
     step = LoopExecution(LoopOp.CORE, spans, states, {})
     step.ordered_spans = spans
-    step.row_slots = np.array([1, 0])
+    step.prepared_batch = SimpleNamespace(
+        row_keys=(("gate", 1, 8, 1, False), ("fixed", 0, 5, 1, False))
+    )
 
     def execute(step, ids, positions, meta, thresholds, *args):
         assert thresholds.data_ptr() == packed._ring.no_exit_thresholds.data_ptr()
@@ -513,7 +515,7 @@ def test_ouro_packed_decode_slots_migration_and_adaptive_exits(monkeypatch):
     )
     s2.ordered_spans = s2.spans
     s2.packed_core = True
-    s2.row_slots = np.array([4, 1], dtype=np.intp)
+    s2.prepared_batch = SimpleNamespace(row_keys=(("r0", 4, 4, 1, False), ("r1", 1, 5, 1, False)))
     ctx = loop_execution.set(s2)
     try:
         out2 = model(torch.tensor([9, 4, 0, 0]), torch.tensor([4, 5, 0, 0]))

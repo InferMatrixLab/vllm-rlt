@@ -283,9 +283,9 @@ class OuroPackedDecode:
             self._slot_hidden is not None
             and self._slot_survival is not None
             and self._ring is not None
-            and step.row_slots is not None
+            and step.prepared_batch is not None
         )
-        slot_ids = [int(slot) for slot in step.row_slots]
+        slot_ids = [row[1] for row in step.prepared_batch.row_keys]
 
         # Migrate states arriving from a same-depth step into persistent MRv2 slots.
         hidden_slots, hidden_rows = [], []

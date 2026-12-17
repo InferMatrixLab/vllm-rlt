@@ -459,7 +459,6 @@ class LoopInputBuilder:
             assert step is not None
             order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
             step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
-            step.row_slots = getattr(prepared.input_batch, "idx_mapping_np", None)
             step.prepared_batch = prepared
             return prepared.input_batch
 
@@ -716,7 +715,6 @@ class LoopInputBuilder:
         step.ordered_spans = tuple(
             span for request_id in batch.req_ids for span in by_id[request_id]
         )
-        step.row_slots = getattr(batch, "idx_mapping_np", None)
         draft_inputs = []
         offset = 0
         for span in step.ordered_spans:
