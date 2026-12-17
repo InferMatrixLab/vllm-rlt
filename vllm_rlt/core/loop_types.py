@@ -63,7 +63,7 @@ class LoopLayout:
                 False,
             )
         if text.model_type == "huginn_raven":
-            from vllm_rlt.models.huginn_runtime import validate_huginn_runtime
+            from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
 
             return cls(
                 text.mean_recurrence,

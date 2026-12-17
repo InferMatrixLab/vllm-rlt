@@ -7,13 +7,15 @@ def register() -> None:
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     from vllm_rlt.compat.request_patch import replace_request_class
-    from vllm_rlt.models.huginn_config import HuginnRavenConfig
-    from vllm_rlt.models.huginn_runtime import HuginnConfigHook
+    from vllm_rlt.models.huginn.config import HuginnRavenConfig
+    from vllm_rlt.models.huginn.runtime import HuginnConfigHook
 
     replace_request_class()
     # huginn_raven is unknown to transformers; this avoids running the Hub's Python files.
     _CONFIG_REGISTRY["huginn_raven"] = HuginnRavenConfig
-    ModelRegistry.register_model("RavenForCausalLM", "vllm_rlt.models.huginn:HuginnForCausalLM")
+    ModelRegistry.register_model(
+        "RavenForCausalLM", "vllm_rlt.models.huginn.model:HuginnForCausalLM"
+    )
     register_model_config("RavenForCausalLM", HuginnConfigHook)
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",

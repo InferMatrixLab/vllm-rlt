@@ -3,7 +3,7 @@
 from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
 
-from vllm_rlt.models.huginn_limits import MAX_POSITIONS
+from vllm_rlt.models.huginn.limits import MAX_POSITIONS
 
 
 @strict

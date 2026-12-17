@@ -81,7 +81,7 @@ def cpu_vllm(
     from vllm.distributed import parallel_state
     from vllm.model_executor.layers import rotary_embedding
 
-    from vllm_rlt.models import huginn_layers
+    from vllm_rlt.models.huginn import layers as huginn_layers
 
     monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(huginn_layers, "Attention", attention)

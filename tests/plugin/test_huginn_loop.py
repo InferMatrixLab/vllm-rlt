@@ -26,7 +26,7 @@ from tests.reference.raven_literal import precompute_freqs_cis
 from tests.test_huginn_depths import TINY, VOCAB, _randomized_literal
 from vllm_rlt.core.latent_seed import latent_seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-from vllm_rlt.models.huginn_latent import initial_latent
+from vllm_rlt.models.huginn.latent import initial_latent
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 ATOL = 1e-5  # FP32 tolerance against the dense oracle
@@ -47,7 +47,7 @@ def _huginn(monkeypatch, weights, passes=4, *, seeded=False, **options):
     With ``seeded`` the model keeps its own generator and ``model.latents`` is unused.
     """
     pytest.importorskip("vllm")
-    from vllm_rlt.models.huginn_config import HuginnRavenConfig
+    from vllm_rlt.models.huginn.config import HuginnRavenConfig
 
     config = HuginnRavenConfig(
         n_embd=WIDTH,
@@ -66,7 +66,7 @@ def _huginn(monkeypatch, weights, passes=4, *, seeded=False, **options):
         additional_config=options,
         attention=HistoryAttention,
     ) as vllm_config:
-        from vllm_rlt.models.huginn import HuginnForCausalLM
+        from vllm_rlt.models.huginn.model import HuginnForCausalLM
 
         model = HuginnForCausalLM(vllm_config=vllm_config)
         freqs_cis = precompute_freqs_cis(96, 4096, 50_000.0)

@@ -8,7 +8,7 @@ Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent:
 * CODA applies ``ln_f``, the Coda blocks and ``ln_f`` again to the last latent.
 
 The starting latent is a function of the request's seed and the token's absolute
-position (``huginn_latent``), so chunking, batching and replay do not change it.
+position (``latent``), so chunking, batching and replay do not change it.
 """
 
 import math
@@ -30,9 +30,9 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-from vllm_rlt.models.huginn_latent import initial_latent
-from vllm_rlt.models.huginn_layers import HuginnBlock
-from vllm_rlt.models.huginn_limits import MAX_POSITIONS
+from vllm_rlt.models.huginn.latent import initial_latent
+from vllm_rlt.models.huginn.layers import HuginnBlock
+from vllm_rlt.models.huginn.limits import MAX_POSITIONS
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 

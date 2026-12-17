@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from vllm_rlt.core.latent_seed import latent_seed
-from vllm_rlt.models.huginn_latent import initial_latent
+from vllm_rlt.models.huginn.latent import initial_latent
 
 WIDTH = 5280
 TRUNCATED_STD = 0.986578  # of a standard normal truncated to +-3

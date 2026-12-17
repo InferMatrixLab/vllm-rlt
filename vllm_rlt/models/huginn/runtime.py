@@ -13,7 +13,7 @@ RLT's: without them nothing checks the graph mode or seeds the latent.
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-from vllm_rlt.models.huginn_limits import MAX_POSITIONS
+from vllm_rlt.models.huginn.limits import MAX_POSITIONS
 
 _DEPTH = 32
 _TEST_DEPTHS = (1, 4)  # reachable only with huginn_allow_test_depth

@@ -130,7 +130,7 @@ def test_worker_copy_hides_the_graph_mode_from_the_model_only(
     """Why the scheduler, not the model, refuses CUDA graphs."""
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_rlt.models.huginn_runtime import validate_huginn_runtime
+    from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
     from vllm_rlt.worker import model_runner
     from vllm_rlt.worker.gpu_worker import LoopWorker
 
@@ -238,7 +238,7 @@ WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
 
 
 def _hook(scheduler_config_factory, scheduler_cls, worker_cls):
-    from vllm_rlt.models.huginn_runtime import HuginnConfigHook
+    from vllm_rlt.models.huginn.runtime import HuginnConfigHook
 
     config, _ = huginn_scheduler_config(scheduler_config_factory)
     config.scheduler_config.scheduler_cls = scheduler_cls

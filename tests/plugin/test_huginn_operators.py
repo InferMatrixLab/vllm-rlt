@@ -82,7 +82,7 @@ def _capture(modules, run):
 
 def compare_block(monkeypatch, dtype, fused_norm):
     """Run both blocks on identical tensors and return stage and final outputs."""
-    from vllm_rlt.models.huginn_layers import HuginnBlock
+    from vllm_rlt.models.huginn.layers import HuginnBlock
 
     positions = torch.arange(ROWS) + 4000  # high positions expose RoPE frequency errors
     hidden = torch.randn(ROWS, 192, generator=torch.Generator().manual_seed(3)).to(dtype)
@@ -134,7 +134,7 @@ def test_block_matches_raven_and_the_dense_oracle_in_fp32(monkeypatch, fused_nor
 @pytest.mark.parametrize("default_dtype", [torch.float32, torch.bfloat16])
 def test_rope_table_is_fp32_and_matches_raven(monkeypatch, default_dtype):
     with cpu_vllm(monkeypatch, dtype=default_dtype):
-        from vllm_rlt.models.huginn_layers import HuginnAttention
+        from vllm_rlt.models.huginn.layers import HuginnAttention
 
         rope = HuginnAttention(CONFIG, None, 1, "model.layers.0.self_attn").rotary_emb
         assert rope.cos_sin_cache.dtype == torch.float32
@@ -152,7 +152,7 @@ def test_rope_table_is_fp32_and_matches_raven(monkeypatch, default_dtype):
 
 def test_each_pass_has_its_own_weight_free_attention(monkeypatch):
     with cpu_vllm(monkeypatch):
-        from vllm_rlt.models.huginn_layers import HuginnBlock
+        from vllm_rlt.models.huginn.layers import HuginnBlock
 
         block = HuginnBlock(CONFIG, None, 4, "model.layers.2", False)
 

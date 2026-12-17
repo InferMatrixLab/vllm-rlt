@@ -22,7 +22,7 @@ TINY = dict(n_embd=192, intermediate_size=64, vocab_size=VOCAB)
 
 def _config(**overrides):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.huginn_config import HuginnRavenConfig
+    from vllm_rlt.models.huginn.config import HuginnRavenConfig
 
     values = TINY | dict(n_heads=2, num_key_value_heads=2, mean_recurrence=4)
     return HuginnRavenConfig(**(values | overrides))
@@ -33,7 +33,7 @@ def _build(monkeypatch, config, *, max_model_len=4096, options=None):
         hf_config=config, max_model_len=max_model_len, head_dtype=None, dtype=torch.float32
     )
     with cpu_vllm(monkeypatch, model_config=model_config, additional_config=options) as vllm_config:
-        from vllm_rlt.models.huginn import HuginnForCausalLM
+        from vllm_rlt.models.huginn.model import HuginnForCausalLM
 
         return HuginnForCausalLM(vllm_config=vllm_config)
 
@@ -68,7 +68,7 @@ def test_layout_is_fixed_depth_with_a_seeded_latent():
 
     assert layout == LoopLayout(32, True, True, False, seeded_latent=True)
     assert not layout.early_exit and not layout.self_speculation
-    from vllm_rlt.models.huginn_runtime import validate_huginn_runtime
+    from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
 
     assert layout.runtime_check is validate_huginn_runtime
 
@@ -194,7 +194,7 @@ def test_fused_norm_switch_reaches_every_block(monkeypatch, fused):
 
 def test_published_config_builds_without_remote_code(tmp_path):
     pytest.importorskip("vllm")
-    from vllm_rlt.models.huginn_config import HuginnRavenConfig
+    from vllm_rlt.models.huginn.config import HuginnRavenConfig
 
     shutil.copy(CONFIG_JSON, tmp_path / "config.json")
 
