@@ -437,13 +437,14 @@ class LoopBatchBuilder:
         required_work: ReadyWork | None = None,
     ) -> Iterator[list[ReadyWork]]:
         q = self.queues
-        if full_only and not is_full(
-            q.core_stats.num_ready_tokens,
-            q.core_stats.num_ready_spans,
-            self.max_num_tokens,
-            self.max_num_spans,
-        ):
-            return
+        packed = cross and self.packed_decode.enabled
+        if full_only:
+            if packed:
+                tokens = spans = self.packed_decode.eligible_decode_count
+            else:
+                tokens, spans = q.core_stats.num_ready_tokens, q.core_stats.num_ready_spans
+            if not is_full(tokens, spans, self.max_num_tokens, self.max_num_spans):
+                return
         preferred = {id(i) for i in prefer}
         groups = self.core_groups
         if len(groups) > 1 and not full_only and not preferred and required_work is None:
@@ -477,7 +478,7 @@ class LoopBatchBuilder:
                     g[0].request_sort_key(),
                 ),
             )
-        packed = cross and self.packed_decode.enabled
+        needs_filter = packed and self.packed_decode.eligible_decode_count < len(q.ready_core_work)
         for group in groups:
             if not cross and full_only and not self.is_batch_full(group):
                 continue
@@ -486,7 +487,7 @@ class LoopBatchBuilder:
             if preferred and not any(id(i) in preferred for i in group):
                 continue
             ordered = group
-            if packed and required_work is None:
+            if needs_filter and required_work is None:
                 ordered = [i for i in group if self._eligible_packed_decode(i)]
                 if not ordered:
                     continue
@@ -497,7 +498,7 @@ class LoopBatchBuilder:
                         i
                         for i in q.ready_core_work
                         if i.depth != group[0].depth
-                        and (not packed or self._eligible_packed_decode(i))
+                        and (not needs_filter or self._eligible_packed_decode(i))
                     ),
                 ]
             if packed and self.scheduler._priority_policy:
@@ -795,8 +796,8 @@ class LoopBatchBuilder:
                 if packed.enabled and not packed.prefer_prefill and any(i.prefill for i in work):
                     continue
                 if packed.min_priority is not None and any(
-                    i.priority_key > packed.min_priority and i is not packed.aged_waiter
-                    for i in work
+                    item.priority_key > peer.priority_key and item is not packed.aged_waiter
+                    for item, peer in zip(work, q.ready_core_work, strict=False)
                 ):
                     continue
                 # Do not admit waiters at depth 0 ahead of mid-pass admitted work.
@@ -832,21 +833,10 @@ class LoopBatchBuilder:
                 yield BatchCandidate(self.best_core_pack)
         elif op is ScheduleOp.CROSS_DEPTH_CORE_FULL:
             packed = self.packed_decode
-            if not self.allow_cross_depth_best_effort or len(q.nonempty_core_queues) < 2:
-                return
-            if packed.enabled:
-                if packed.prefer_prefill or not is_full(
-                    packed.eligible_decode_count,
-                    packed.eligible_decode_count,
-                    self.max_num_tokens,
-                    self.max_num_spans,
-                ):
-                    return
-            elif not is_full(
-                q.core_stats.num_ready_tokens,
-                q.core_stats.num_ready_spans,
-                self.max_num_tokens,
-                self.max_num_spans,
+            if (
+                not self.allow_cross_depth_best_effort
+                or len(q.nonempty_core_queues) < 2
+                or (packed.enabled and packed.prefer_prefill)
             ):
                 return
             for work in self._core_packs(cross=True, full_only=True):

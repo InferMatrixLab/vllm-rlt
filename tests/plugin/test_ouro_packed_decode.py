@@ -309,6 +309,44 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     q_older = ReadyQueueView(s_tie, s_tie._collect_ready_work(False, s_tie._prefill_capacity()))
     assert [i.request_id for i in q_older.aging_candidates(promote_waiter=True)] == ["w_tie", "r1"]
 
+    # SAME_DEPTH_CORE_FULL compares candidate priorities pairwise against the first N entries of
+    # ready_core_work, accepting full same-depth batches that already match the top-N priorities
+    # (including equal-priority ties where a same-depth full batch avoids cross-depth packing).
+    for prios, expected_op, expected_ids, expected_calls in (
+        ((0, 1, 2), Op.SAME_DEPTH_CORE_FULL, ["A", "B"], 1),
+        ((0, 2, 1), Op.CROSS_DEPTH_CORE_FULL, ["A", "C"], 2),
+        ((0, 1, 1), Op.SAME_DEPTH_CORE_FULL, ["A", "B"], 1),
+    ):
+        s_top = _enable_packed(
+            batch_scheduler_factory(ouro=True, slots=4, tokens=2, policy="priority")
+        )
+        seed(s_top, "A", CORE, 1, depth=0, decode=True, loops=3, priority=prios[0])
+        # Seed C before B so C arrives earlier on the equal-priority (0, 1, 1) tie.
+        seed(s_top, "C", CORE, 1, depth=1, decode=True, loops=4, priority=prios[2])
+        seed(s_top, "B", CORE, 1, depth=0, decode=True, loops=3, priority=prios[1])
+        pack_calls.clear()
+        out_top = s_top.schedule()
+        assert s_top.last_selected_op is expected_op
+        assert [sp.request_id for sp in out_top.spans] == expected_ids
+        assert len(pack_calls) == expected_calls
+
+    # Pure eligible decode batches skip per-row _eligible_packed_decode checks in _core_packs.
+    s_pure = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16))
+    for rid, d, loops in (("p0", 0, 2), ("p1", 1, 3), ("p2", 2, 4), ("p3", 3, 4)):
+        seed(s_pure, rid, CORE, 1, depth=d, decode=True, loops=loops)
+    b_pure = LoopBatchBuilder(
+        s_pure, ReadyQueueView(s_pure, s_pure._collect_ready_work(False, 16)), 16
+    )
+    monkeypatch.setattr(
+        b_pure,
+        "_eligible_packed_decode",
+        lambda item: (_ for _ in ()).throw(
+            AssertionError("pure eligible decode batch should skip per-row filtering")
+        ),
+    )
+    pure_pack = next(b_pure._core_packs(cross=True, full_only=True))
+    assert {i.request_id for i in pure_pack} == {"p0", "p1", "p2", "p3"}
+
 
 @pytest.mark.parametrize(
     ("mode", "packed", "expected"),
