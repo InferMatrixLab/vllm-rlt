@@ -123,6 +123,7 @@ class _ProxyServer(ThreadingHTTPServer):
         super().__init__(address, _ProxyHandler)
         self.args = args
         self._next_pair = 0
+        self._pair_locks = [threading.Lock() for _ in args.prefill_ports]
 
     def complete(self, payload: dict[str, object]) -> dict[str, object]:
         if payload.get("stream"):
@@ -135,6 +136,16 @@ class _ProxyServer(ThreadingHTTPServer):
             raise ValueError("max_tokens must be positive")
         pair = self._next_pair % len(self.args.prefill_ports)
         self._next_pair += 1
+        with self._pair_locks[pair]:
+            return self._complete_pair(payload, pair, prompt, max_tokens)
+
+    def _complete_pair(
+        self,
+        payload: dict[str, object],
+        pair: int,
+        prompt: str | list[int],
+        max_tokens: int,
+    ) -> dict[str, object]:
         request_id = f"rlt-pd-{uuid.uuid4().hex}"
         prefill_url = f"http://{self.args.proxy_host}:{self.args.prefill_ports[pair]}"
         decode_url = f"http://{self.args.proxy_host}:{self.args.decode_ports[pair]}"
