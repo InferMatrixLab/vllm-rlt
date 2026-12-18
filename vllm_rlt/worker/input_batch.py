@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
-from itertools import repeat
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -315,23 +314,6 @@ class SingleLogitInputBuilder:
         )
 
 
-def _graph_descriptor(
-    desc: BatchExecutionDescriptor,
-    mode: CUDAGraphMode,
-    tokens: int,
-    query_width: int = 1,
-) -> BatchExecutionDescriptor:
-    full = mode is CUDAGraphMode.FULL
-    return replace(
-        desc,
-        cg_mode=mode,
-        num_reqs=tokens // query_width if full else None,
-        num_tokens=tokens,
-        uniform_token_count=query_width if full else None,
-        max_query_len=query_width if full else None,
-    )
-
-
 def _gather_base_batch_req_state(
     runner: LoopModelRunner, scheduler_output: SchedulerOutput, dummy_run: bool
 ) -> tuple[BatchReqState | None, int | None]:
@@ -438,70 +420,6 @@ class LoopInputBuilder:
             decode_graph_eligible=False,
         ), None
 
-    def _prepare_npu_loop_inputs(
-        self,
-        runner: LoopModelRunner,
-        step: LoopExecution | None,
-        scheduler_output: SchedulerOutput,
-        batch_req_state: BatchReqState,
-        batch_desc: BatchExecutionDescriptor,
-        num_active_loras: int,
-    ) -> InputBatch | None:
-        device = getattr(runner, "device", None)
-        if (
-            getattr(device, "type", None) != "npu"
-            or step is None
-            or step.op is not LoopOp.CORE
-            or num_active_loras
-            or batch_req_state.num_draft_tokens_np is not None
-            or len(step.spans) != len(batch_req_state.req_ids)
-        ):
-            return None
-        can_replay = getattr(runner.model, "rlt_can_replay_decode_graph", None)
-        if can_replay is None or not can_replay(step):
-            return None
-
-        by_id = {span.request_id: span for span in step.spans}
-        row_keys = self._build_input_row_keys(
-            runner,
-            batch_req_state,
-            by_id,
-            repeat(1, len(batch_req_state.req_ids)),
-            repeat(False, len(batch_req_state.req_ids)),
-        )
-        if row_keys is None:
-            return None
-
-        graphs = getattr(runner, "_loop_cudagraph_manager", None)
-        padded = (
-            graphs.padded_decode_size(batch_req_state.num_tokens)
-            if graphs is not None and getattr(graphs, "warmed_up", False)
-            else None
-        )
-        if padded is not None:
-            step.cudagraph_mode_override = CUDAGraphMode.FULL
-            step.num_tokens_after_padding = padded
-            effective_desc = _graph_descriptor(batch_desc, CUDAGraphMode.FULL, padded)
-        else:
-            effective_desc = batch_desc
-
-        prepared = self.prepared_batch
-        if (
-            prepared is not None
-            and prepared.row_keys == row_keys
-            and prepared.descriptor == effective_desc
-        ):
-            return self._reuse_prepared_batch(step, prepared)
-
-        self.clear_prepared_batch()
-        batch = _prepare_base_inputs(
-            runner, scheduler_output, batch_req_state, effective_desc, num_active_loras
-        )
-        self.prepared_batch = PreparedBatch(row_keys, effective_desc, batch)
-        step.prepared_batch = self.prepared_batch
-        self._order_spans_and_apply_drafts(runner, step, batch, None)
-        return batch
-
     def prepare_inputs(
         self,
         runner: LoopModelRunner,
@@ -511,12 +429,6 @@ class LoopInputBuilder:
         num_active_loras: int,
     ) -> InputBatch:
         step = loop_execution.get()
-        if (
-            npu_batch := self._prepare_npu_loop_inputs(
-                runner, step, scheduler_output, batch_req_state, batch_desc, num_active_loras
-            )
-        ) is not None:
-            return npu_batch
         explicit_positions = step is not None and step.explicit_positions
         if step is not None and step.compact_core and explicit_positions:
             return self._prepare_explicit_core(
@@ -577,7 +489,10 @@ class LoopInputBuilder:
             and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
         ):
             assert step is not None
-            return self._reuse_prepared_batch(step, prepared)
+            order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
+            step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
+            step.prepared_batch = prepared
+            return prepared.input_batch
 
         self.clear_prepared_batch()
         prepare_decode_slots = False
@@ -810,7 +725,14 @@ class LoopInputBuilder:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
             query_width = graphs.verify_query_len if verify_requests is not None else 1
-            batch_desc = _graph_descriptor(batch_desc, mode, tokens, query_width)
+            batch_desc = replace(
+                batch_desc,
+                cg_mode=mode,
+                num_reqs=tokens // query_width if mode is CUDAGraphMode.FULL else None,
+                num_tokens=tokens,
+                uniform_token_count=query_width if mode is CUDAGraphMode.FULL else None,
+                max_query_len=query_width if mode is CUDAGraphMode.FULL else None,
+            )
         return batch_desc
 
     def _order_spans_and_apply_drafts(
@@ -864,15 +786,10 @@ class LoopInputBuilder:
         )
 
     def supports_layout(
-        self,
-        runner: LoopModelRunner,
-        spans: tuple[LoopSpan, ...],
-        *,
-        allow_drafts: bool = False,
+        self, runner: LoopModelRunner, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
     ) -> bool:
         return (
-            getattr(getattr(runner, "device", None), "type", None) != "npu"
-            and not runner._decode_pipeline
+            not runner._decode_pipeline
             and (
                 not getattr(runner.model, "rlt_core_samples", False)
                 or getattr(runner.model, "rlt_core_fast_path", False)
@@ -925,31 +842,15 @@ class LoopInputBuilder:
                     return None
                 span = replace(previous, token_count=previous.token_count + span.token_count)
             by_id[span.request_id] = span
-        return self._build_input_row_keys(
-            runner,
-            batch_req_state,
-            by_id,
-            batch_req_state.num_scheduled_tokens,
-            batch_req_state.is_prefilling_np,
-        )
-
-    @staticmethod
-    def _build_input_row_keys(
-        runner: LoopModelRunner,
-        batch_req_state: BatchReqState,
-        by_id: dict[str, LoopSpan],
-        counts: Iterable[int],
-        prefilling_flags: Iterable[bool],
-    ) -> tuple[InputRowKey, ...] | None:
         if len(by_id) != len(batch_req_state.req_ids):
             return None
         computed_tokens = runner.req_states.num_computed_tokens_np
-        rows: list[InputRowKey] = []
+        rows = []
         for req_id, slot, count, prefilling in zip(
             batch_req_state.req_ids,
             batch_req_state.idx_mapping_np,
-            counts,
-            prefilling_flags,
+            batch_req_state.num_scheduled_tokens,
+            batch_req_state.is_prefilling_np,
             strict=True,
         ):
             matched = by_id.get(req_id)
@@ -963,13 +864,6 @@ class LoopInputBuilder:
                 (req_id, int(slot), matched.token_start, matched.token_count, bool(prefilling))
             )
         return tuple(rows)
-
-    @staticmethod
-    def _reuse_prepared_batch(step: LoopExecution, prepared: PreparedBatch) -> InputBatch:
-        order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
-        step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
-        step.prepared_batch = prepared
-        return prepared.input_batch
 
     def prepare_attn(
         self, runner: LoopModelRunner, input_batch: InputBatch

@@ -145,9 +145,6 @@ def scheduler_factory(scheduler_config_factory):
         speculate=False,
         pipeline=False,
         prefill_lookahead=False,
-        npu_ouro=False,
-        adaptive_lookahead=False,
-        fuse_ouro_prefill=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
         prefill_window=None,
@@ -202,13 +199,6 @@ def scheduler_factory(scheduler_config_factory):
             "decode_pipeline": pipeline,
             "async_prefill_lookahead": prefill_lookahead,
             "split_prefill_coda": split_prefill_coda,
-            **({"npu_fused_ouro": npu_ouro} if npu_ouro is not None else {}),
-            **(
-                {"async_adaptive_lookahead": adaptive_lookahead}
-                if adaptive_lookahead is not None
-                else {}
-            ),
-            **({"fuse_ouro_prefill": fuse_ouro_prefill} if fuse_ouro_prefill is not None else {}),
             **(runtime_overrides or {}),
         }
         options = replace(

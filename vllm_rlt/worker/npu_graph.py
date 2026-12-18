@@ -133,7 +133,9 @@ class _AscendGraphEntry:
 
 
 class LoopAscendGraphManager:
-    """Capture and replay fused and per-depth FULL ACLGraphs for Ouro decode."""
+    """Capture and replay per-depth and KV backfill ACLGraphs for Ouro decode."""
+
+    verify_query_len = 1
 
     def __init__(self, config: VllmConfig, mode: CUDAGraphMode, update_stream: Any) -> None:
         self.config = config
@@ -144,7 +146,6 @@ class LoopAscendGraphManager:
         )
         self.sizes: frozenset[int] = frozenset(self.decode_sizes)
         self.full_decode_sizes: tuple[int, ...] = ()
-        self.fused_graphs: dict[int, _AscendGraphEntry] = {}
         self.graphs: dict[tuple[int, int], _AscendGraphEntry] = {}
         self.backfill_graphs: dict[tuple[int, int], Any] = {}
         self.static_hidden: torch.Tensor | None = None
@@ -160,8 +161,13 @@ class LoopAscendGraphManager:
     def padded_decode_size(self, tokens: int) -> int | None:
         return get_padded_size(self.full_decode_sizes, tokens)
 
-    def has_fused_graph(self, batch_size: int) -> bool:
-        return batch_size in self.fused_graphs
+    def get_padded_verify_num_reqs(self, requests: int) -> int | None:
+        del requests
+        return None
+
+    def padded_piecewise_size(self, tokens: int) -> int | None:
+        del tokens
+        return None
 
     def has_graph(self, depth: int, batch_size: int) -> bool:
         return (depth, batch_size) in self.graphs
@@ -203,9 +209,8 @@ class LoopAscendGraphManager:
             self.warmed_up = True
             self.full_decode_sizes = tuple(sorted(captured_sizes))
             logger.info(
-                "RLT Ascend ACLGraph capture complete: %d fused, %d per-depth, %d backfill "
+                "RLT Ascend ACLGraph capture complete: %d per-depth, %d backfill "
                 "graphs across batch_sizes=%s",
-                len(self.fused_graphs),
                 len(self.graphs),
                 len(self.backfill_graphs),
                 list(self.full_decode_sizes),
@@ -279,10 +284,6 @@ class LoopAscendGraphManager:
             runner, layout, batch_size, max_batch_size
         )
         try:
-            if layout.num_loops > 1:
-                self._capture_fused_graph(
-                    model, batch_size, input_ids, positions, attn_metadata, slot_mappings_by_layer
-                )
             for depth in range(layout.num_loops):
                 self._capture_depth_graph(
                     model,
@@ -296,7 +297,6 @@ class LoopAscendGraphManager:
                 )
             self._capture_backfill_graphs(model, layout, batch_size)
         except RuntimeError as exc:
-            self.fused_graphs.pop(batch_size, None)
             for depth in range(layout.num_loops):
                 self.graphs.pop((depth, batch_size), None)
             for td in range(1, layout.num_loops):
@@ -352,23 +352,6 @@ class LoopAscendGraphManager:
             finally:
                 _EXTRA_CTX.capturing = False
         return graph, output
-
-    def _capture_fused_graph(
-        self,
-        model: Any,
-        batch_size: int,
-        input_ids: torch.Tensor,
-        positions: torch.Tensor,
-        attn_metadata: dict[str, Any],
-        slot_mappings_by_layer: dict[str, torch.Tensor],
-    ) -> None:
-        def forward() -> torch.Tensor:
-            return model._run_all_passes_static(input_ids, positions)
-
-        graph, output = self._capture_graph(
-            forward, batch_size, attn_metadata, slot_mappings_by_layer
-        )
-        self.fused_graphs[batch_size] = _AscendGraphEntry(graph=graph, output=output)
 
     def _capture_depth_graph(
         self,
@@ -475,7 +458,6 @@ class LoopAscendGraphManager:
             )
 
     def discard_profile_captures(self) -> None:
-        self.fused_graphs.clear()
         self.graphs.clear()
         self.backfill_graphs.clear()
         self.static_hidden = None
@@ -488,30 +470,15 @@ class LoopAscendGraphManager:
         if npu is not None and npu.is_available():
             npu.empty_cache()
 
-    def resolve_tasks(
-        self, depth: int, batch_size: int, attn_metadata: dict[str, Any]
-    ) -> Any | None:
-        entry = self.graphs.get((depth, batch_size))
-        if entry is None:
-            return None
-        return entry.graph.resolve_tasks(ContextSource(attn_metadata))
-
     def _replay_updatable(
         self,
         entry: _AscendGraphEntry,
         attn_metadata: dict[str, Any],
-        resolved_tasks: Any | None = None,
     ) -> None:
-        if resolved_tasks is None:
-            resolved_tasks = entry.graph.resolve_tasks(ContextSource(attn_metadata))
+        resolved_tasks = entry.graph.resolve_tasks(ContextSource(attn_metadata))
         self.update_stream.wait_stream(_torch_npu().current_stream())
         entry.graph.replay()
         entry.graph.update(self.update_stream, resolved_tasks)
-
-    def replay_fused(self, batch_size: int, attn_metadata: dict[str, Any]) -> torch.Tensor:
-        entry = self.fused_graphs[batch_size]
-        self._replay_updatable(entry, attn_metadata)
-        return entry.output
 
     def replay_depth0(
         self, batch_size: int, attn_metadata: dict[str, Any]
@@ -526,7 +493,6 @@ class LoopAscendGraphManager:
         batch_size: int,
         hidden: torch.Tensor,
         attn_metadata: dict[str, Any],
-        resolved_tasks: Any | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
         entry = self.graphs[(depth, batch_size)]
         assert entry.hidden_in is not None
@@ -534,8 +500,20 @@ class LoopAscendGraphManager:
         entry.hidden_in[:num_real].copy_(hidden)
         if num_real < batch_size:
             entry.hidden_in[num_real:].zero_()
-        self._replay_updatable(entry, attn_metadata, resolved_tasks=resolved_tasks)
+        self._replay_updatable(entry, attn_metadata)
         return entry.output, entry.k_out, entry.v_out, entry.gate_out
+
+    def replay_pass(
+        self,
+        depth: int,
+        batch_size: int,
+        hidden: torch.Tensor | None,
+        attn_metadata: dict[str, Any],
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        if depth == 0:
+            return self.replay_depth0(batch_size, attn_metadata)
+        assert hidden is not None
+        return self.replay(depth, batch_size, hidden, attn_metadata)
 
     def replay_backfill(
         self,

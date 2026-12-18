@@ -6,6 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from functools import wraps
 from threading import RLock
@@ -13,7 +14,7 @@ from typing import Any, ParamSpec, TypeAlias, cast
 
 import torch
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
@@ -49,7 +50,7 @@ from vllm_rlt.worker.speculative import (
 logger = init_logger("vllm.rlt.loop_model_runner")
 
 
-ExecutionGroupKey: TypeAlias = tuple[int, int | bool, bool] | int | str
+ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
 ForwardResult: TypeAlias = ModelRunnerOutput | IntermediateTensors | None
 
 
@@ -104,22 +105,23 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
         _runner_uva_capacity.reset(token)
 
 
-def _torch_npu() -> Any:
-    return getattr(torch, "npu")
+def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> LoopModelRunner:
+    """Create a loop model runner with native worker-level graphs disabled."""
+    parallel = worker.parallel_config
+    if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
+        raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
 
-
-def _make_device_event(device: torch.device | None) -> Any:
-    if getattr(device, "type", None) == "npu":
-        return _torch_npu().Event(blocking=True)
-    return torch.cuda.Event(blocking=True)
-
-
-def _free_device_memory(device: torch.device) -> int:
-    if device.type == "npu":
-        npu = _torch_npu()
-        if hasattr(npu, "mem_get_info"):
-            return int(npu.mem_get_info(device)[0])
-    return int(torch.accelerator.get_memory_info()[0])
+    # UniProc shares the engine config with its worker. Keep the selected
+    # loop graph mode available to the scheduler when disabling native graphs.
+    worker_config = copy(worker.vllm_config)
+    graph_config = copy(worker_config.compilation_config)
+    graph_mode = graph_config.cudagraph_mode
+    graph_config.cudagraph_mode = CUDAGraphMode.NONE
+    worker_config.compilation_config = graph_config
+    worker.vllm_config = worker_config
+    worker.compilation_config = graph_config
+    with set_current_vllm_config(worker_config):
+        return runner_cls(worker_config, worker.device, graph_mode)
 
 
 class LoopModelRunner(GPUModelRunner):
@@ -144,13 +146,7 @@ class LoopModelRunner(GPUModelRunner):
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
-        self._early_uva_release = (
-            self.parallel_config.world_size == 1
-            and vllm_config.kv_transfer_config is None
-            and vllm_config.speculative_config is None
-            and vllm_config.lora_config is None
-            and (not options.self_speculation or options.speculative_tokens > 1)
-        )
+        self._early_uva_release = self._use_early_uva_release(vllm_config, options)
         self._coda_tail_moe = (
             envs.VLLM_MOE_SKIP_PADDING
             and self._early_uva_release
@@ -191,6 +187,24 @@ class LoopModelRunner(GPUModelRunner):
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
 
+    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+        return (
+            self.parallel_config.world_size == 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.speculative_config is None
+            and vllm_config.lora_config is None
+            and (not options.self_speculation or options.speculative_tokens > 1)
+        )
+
+    def _make_device_event(self) -> Any:
+        return torch.cuda.Event(blocking=True)
+
+    def _empty_device_cache(self) -> None:
+        torch.accelerator.empty_cache()
+
+    def _free_device_memory(self) -> int:
+        return int(torch.accelerator.get_memory_info()[0])
+
     def _make_loop_graph_manager(
         self, vllm_config: VllmConfig, graph_mode: CUDAGraphMode | None
     ) -> Any:
@@ -229,18 +243,12 @@ class LoopModelRunner(GPUModelRunner):
         assert self._loop_cudagraph_manager is not None
         layout = LoopLayout.from_model_config(self.model_config)
         with freeze_gc_for_cudagraph_capture():
-            if self.device.type == "npu":
-                _torch_npu().empty_cache()
-            else:
-                torch.accelerator.empty_cache()
-            free_before = _free_device_memory(self.device)
+            self._empty_device_cache()
+            free_before = self._free_device_memory()
             try:
                 self._loop_cudagraph_manager.warmup(self, layout, profile_only=profile_only)
-                if self.device.type == "npu":
-                    _torch_npu().empty_cache()
-                else:
-                    torch.accelerator.empty_cache()
-                memory += max(0, free_before - _free_device_memory(self.device))
+                self._empty_device_cache()
+                memory += max(0, free_before - self._free_device_memory())
             finally:
                 if profile_only:
                     # vLLM releases the temporary KV cache and graph pool next.
@@ -346,7 +354,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._uva_current_event = self._uva_pending_events.popleft()
                 self._uva_current_event.synchronize()
             else:
-                self._uva_current_event = _make_device_event(getattr(self, "device", None))
+                self._uva_current_event = self._make_device_event()
             self._uva_current_event_recorded = False
             step = loop_execution.get()
             if (
@@ -467,16 +475,6 @@ class LoopModelRunner(GPUModelRunner):
             merge_core=merge_core,
         )
         # Worker request/block deltas apply once even when several groups execute.
-        async_terminal_core = (
-            getattr(getattr(self, "device", None), "type", None) == "npu"
-            and len(groups) == 1
-            and core_samples
-            and all(
-                span.last_core
-                and (not span.check_exit or (span.fused_loops > 1 and not self._trace_steps))
-                for span in scheduler_output.spans
-            )
-        )
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
@@ -522,9 +520,7 @@ class LoopModelRunner(GPUModelRunner):
                 store_block_drafts(self, step.ordered_spans)
                 continue
             if manual_coda or (
-                not async_terminal_core
-                and core_samples
-                and (step.exit_depths or any(span.last_core for span in spans))
+                core_samples and (step.exit_depths or any(span.last_core for span in spans))
             ):
                 if packed_decode:
                     state = self.execute_model_state
@@ -571,10 +567,10 @@ class LoopModelRunner(GPUModelRunner):
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )
                 exits.update(step.exit_depths)
-            elif (op is LoopOp.CORE and not async_terminal_core) or op is LoopOp.PRELUDE:
+            elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
-        if (op is not LoopOp.CODA and not async_terminal_core) or manual_coda:
+        if op is not LoopOp.CODA or manual_coda:
             req_ids = list(scheduler_output.num_scheduled_tokens)
             self._pending_loop_output = LoopModelRunnerOutput(
                 req_ids=req_ids,
@@ -633,12 +629,7 @@ class LoopModelRunner(GPUModelRunner):
             if op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
-                if span.fused_loops > 1:
-                    # Keep fused adaptive decode separate from fused fixed decode so fixed decode
-                    # replays the single full-loop graph without per-pass exit checks.
-                    key = span.depth, span.fused_loops, span.check_exit
-                else:
-                    key = span.depth, separate_prefill and span.prefill, False
+                key = span.depth, separate_prefill and span.prefill, False
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
