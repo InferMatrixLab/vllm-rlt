@@ -22,7 +22,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import LoopRuntimeConfig, piecewise_prefill_graph_sizes
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -438,11 +438,7 @@ class LoopCudaGraphManager:
             scheduler.max_num_seqs * config.model_config.max_model_len,
         )
         prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
-        self.prefill_sizes = tuple(
-            size
-            for size in prefill_sizes
-            if mode.mixed_mode() is CUDAGraphMode.PIECEWISE and 0 < size <= prefill_limit
-        )
+        self.prefill_sizes = piecewise_prefill_graph_sizes(config, mode=mode)
         decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
         if mode.decode_mode() is CUDAGraphMode.FULL:
             self.decode_sizes = tuple(

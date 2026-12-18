@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -40,6 +41,7 @@ class BatchCandidate:
     merge_target: list[ReadyWork] = field(default_factory=list)
     required_work: ReadyWork | None = None
     coda_step_limit: int = 1
+    require_prefill: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,6 +50,7 @@ class PackedDecodePlan:
 
     enabled: bool = False
     prefer_prefill: bool = False
+    defer_waiters: bool = False
     aged_waiter: ReadyWork | None = None
     max_decode_priority: tuple[int, int] | None = None
     min_priority: tuple[int, int] | None = None
@@ -87,26 +90,98 @@ class LoopBatchBuilder:
         highest_core_priority = (
             core[0].priority_key if self.scheduler._priority_policy and core else None
         )
-        if len(summary.eligible_decode_depths) < 2 or not (
-            summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
+        aged_waiter = self.queues.aged_waiting_prefill
+        has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
+        # Do not force-age a waiting prompt while running prefills already own the
+        # prefill pipeline or while in-flight prefill spans saturate the prefill window.
+        if aged_waiter is not None and (
+            summary.has_running_prefill
+            or (
+                has_inflight_prefill
+                and self.prefill_capacity < self.scheduler._waiter_chunk(aged_waiter.state.request)
+            )
         ):
+            aged_waiter = None
+
+        is_hetero = summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
+        packed_decode = len(summary.eligible_decode_depths) >= 2 and is_hetero
+        full_target = (
+            self.max_num_tokens
+            if has_inflight_prefill
+            else min(self.max_num_tokens, self.prefill_capacity)
+        )
+        window_clipped = (
+            has_inflight_prefill
+            and bool(summary.waiting_prefill_items)
+            and not summary.has_running_prefill
+            and aged_waiter is None
+            and all(
+                self.prefill_capacity < self.scheduler._waiter_chunk(item.state.request)
+                for item in summary.waiting_prefill_items
+            )
+        )
+        should_defer = window_clipped and is_hetero and bool(summary.eligible_decode_depths)
+        if (
+            not should_defer
+            and is_hetero
+            and (
+                packed_decode
+                or (
+                    len(summary.eligible_decode_depths) == 1
+                    and len(summary.eligible_decode_limits) > 1
+                    and not summary.eligible_decode_adaptive
+                )
+            )
+            and summary.waiting_prefill_items
+            and not summary.has_running_prefill
+            and aged_waiter is None
+            and summary.waiting_prefill_tokens < full_target
+        ):
+            oldest_ready = min(item.ready_since_dispatch for item in summary.waiting_prefill_items)
+            remaining_age = max(
+                1,
+                oldest_ready + self.config.scheduler_aging_steps - self.scheduler._num_dispatches,
+            )
+            horizon = min(remaining_age, 2 * self.scheduler.layout.num_loops)
+            avg_waiter_tokens = max(
+                1, summary.waiting_prefill_tokens // len(summary.waiting_prefill_items)
+            )
+            max_waiter_prio = (
+                summary.waiting_prefill_items[0].state.request.priority
+                if self.scheduler._priority_policy
+                else None
+            )
+            inc_slots, next_waiter_tokens = self.scheduler.predict_incoming_waiter_work(
+                avg_waiter_tokens, horizon, max_priority=max_waiter_prio
+            )
+            if (
+                inc_slots > 0
+                and estimate_dispatches_saved(
+                    summary.waiting_prefill_tokens,
+                    len(summary.waiting_prefill_items),
+                    next_waiter_tokens,
+                    1,
+                    self.max_num_tokens,
+                    self.max_num_spans,
+                )
+                > 0
+            ):
+                should_defer = True
+
+        if not packed_decode:
             if highest_prefill_priority is None:
-                return PackedDecodePlan()
+                return PackedDecodePlan(defer_waiters=should_defer)
             has_mixed_decodes = len(summary.all_decode_depths) >= 2 and (
                 summary.all_decode_adaptive or len(summary.all_decode_limits) > 1
             )
             return PackedDecodePlan(
-                min_priority=highest_core_priority if has_mixed_decodes else None
+                defer_waiters=should_defer,
+                min_priority=highest_core_priority if has_mixed_decodes else None,
             )
-        aged_waiter = self.queues.aged_waiting_prefill
         prefer_prefill = (
             summary.has_running_prefill
             or aged_waiter is not None
-            or (
-                summary.waiting_prefill_tokens > 0
-                and summary.waiting_prefill_tokens
-                >= min(self.max_num_tokens, self.prefill_capacity)
-            )
+            or (summary.waiting_prefill_tokens > 0 and not should_defer)
         )
         return PackedDecodePlan(
             enabled=True,
@@ -483,6 +558,15 @@ class LoopBatchBuilder:
         for group in groups:
             if require_prefill and not q.core_by_depth[group[0].depth].prefill:
                 continue
+            defer_prefill = self.packed_decode.defer_waiters and required_work is None and not cross
+            if defer_prefill:
+                ordered = [i for i in group if not i.prefill]
+                if not ordered or (full_only and not self.is_batch_full(ordered)):
+                    continue
+                work, full = self._pack_in_order(ordered)
+                if work and (not full_only or full):
+                    yield work
+                continue
             if not cross and full_only and not self.is_batch_full(group):
                 continue
             if required_work is not None and not any(i is required_work for i in group):
@@ -525,8 +609,93 @@ class LoopBatchBuilder:
                     required_work=required_work,
                 )
                 full = full_only and self.is_batch_full(work)
+            if work and not cross:
+                trimmed = self._trim_piecewise_bucket_spill(work, required_work)
+                if trimmed is not work:
+                    work = trimmed
+                    full = full_only and self.is_batch_full(work)
             if work and (not full_only or full):
                 yield work
+
+    def _piecewise_bucket(self, tokens: int) -> int | None:
+        sizes = self.scheduler._piecewise_graph_sizes
+        if not sizes:
+            return None
+        index = bisect_left(sizes, tokens)
+        return sizes[index] if index < len(sizes) else None
+
+    # Empirical small-batch guard: avoid trimming tiny mixed batches that stay at or below 128
+    # padded tokens, where piggybacked decodes rarely outweigh an extra decode dispatch.
+    _MIN_SPILL_TRIM_BUCKET = 128
+
+    def _trim_piecewise_bucket_spill(
+        self, work: list[ReadyWork], required_work: ReadyWork | None
+    ) -> list[ReadyWork]:
+        """Drop piggybacked decodes when they spill prefill into a larger piecewise bucket."""
+        if not (self.packed_decode.enabled and self.scheduler._piecewise_graph_sizes):
+            return work
+        if required_work is not None and not required_work.prefill:
+            return work
+        summary = self.queues.packed_core_summary
+        assert summary is not None
+        may_have_adaptive = summary.eligible_decode_adaptive or summary.all_decode_adaptive
+        prio_policy = self.scheduler._priority_policy
+        max_prefill_prio = (
+            max((item.priority_key for item in work if item.prefill), default=None)
+            if prio_policy
+            else None
+        )
+        if prio_policy and max_prefill_prio is None:
+            return work
+        prefix_caching = self.scheduler._kv_cache_manager.enable_caching
+        has_prefill = False
+        base_tokens = 0
+        droppable_tokens = 0
+        for item in work:
+            if item.prefill:
+                has_prefill = True
+                # Preserve running chunked-prefill continuation tails and unadmitted prompts
+                # whose post-prefix-hit length is not yet known before KV reservation.
+                is_continuation = (
+                    item.progress.token_start > 0
+                    if item.progress is not None
+                    else item.state.request.num_computed_tokens > 0 or bool(item.state.spans)
+                )
+                if is_continuation or (
+                    prefix_caching
+                    and item.progress is None
+                    and item.state.request.status != RequestStatus.RUNNING
+                ):
+                    return work
+            else:
+                # Learned-gate decodes already run separately from prefill.
+                if may_have_adaptive and (
+                    item.progress.adaptive
+                    if item.progress is not None
+                    else self.scheduler._decode_limits(item.state.request)[1]
+                ):
+                    return work
+                if max_prefill_prio is None or item.priority_key >= max_prefill_prio:
+                    droppable_tokens += item.token_count
+                    continue
+            base_tokens += item.token_count
+        if not (has_prefill and droppable_tokens):
+            return work
+        base_bucket = self._piecewise_bucket(base_tokens)
+        if base_bucket is None:
+            return work
+        tot_bucket = self._piecewise_bucket(base_tokens + droppable_tokens)
+        if tot_bucket is not None and (
+            tot_bucket <= base_bucket or tot_bucket <= self._MIN_SPILL_TRIM_BUCKET
+        ):
+            return work
+        if not self.scheduler._has_kv_headroom_for_bucket_trim(work):
+            return work
+        # Drop piggybacked decodes atomically rather than partially filling slack so a
+        # synchronized decode cohort is never split across depths.
+        if max_prefill_prio is None:
+            return [item for item in work if item.prefill]
+        return [item for item in work if item.prefill or item.priority_key < max_prefill_prio]
 
     @cached_property
     def best_core_pack(self) -> list[ReadyWork]:
@@ -664,6 +833,8 @@ class LoopBatchBuilder:
         self, op: ScheduleOp, candidate: BatchCandidate, work: list[ReadyWork]
     ) -> bool:
         if not work:
+            return False
+        if candidate.require_prefill and not any(i.prefill for i in work):
             return False
         if op is ScheduleOp.AGING_SUBMIT:
             required_work = candidate.required_work
@@ -836,7 +1007,15 @@ class LoopBatchBuilder:
                         )
                         for item in work
                     ):
-                        yield BatchCandidate(work, required_work=packed.aged_waiter)
+                        has_running_prefill = any(
+                            item.prefill and item.state.request.status == RequestStatus.RUNNING
+                            for item in work
+                        )
+                        yield BatchCandidate(
+                            work,
+                            required_work=packed.aged_waiter,
+                            require_prefill=not has_running_prefill,
+                        )
                         break
             if self.best_core_pack:
                 yield BatchCandidate(self.best_core_pack)
