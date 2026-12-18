@@ -351,8 +351,9 @@ def test_uniform_batch_bypasses_builder_in_request_order(
     if stage is PRE:
         complete(s, dispatch(s, Op.CODA_SUBMIT))
 
-    def unexpected_builder(*args):
+    def unexpected_builder(*args, **kwargs):
         pytest.fail("eligible uniform work should bypass batch construction")
 
-    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
+    monkeypatch.setattr(scheduler_module, "ReadyQueueView", unexpected_builder)
+    monkeypatch.setattr(scheduler_module.LoopBatchBuilder, "__init__", unexpected_builder)
     assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]

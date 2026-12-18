@@ -1,8 +1,9 @@
-"""Operation priority is independent of request priority and worker layout."""
+"""Operation priority, dispatch metrics, and layout-filtered policy order."""
 
 from enum import StrEnum
 
 from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.core.loop_types import LoopLayout
 
 
 class ScheduleOp(StrEnum):
@@ -18,6 +19,22 @@ class ScheduleOp(StrEnum):
 
 
 FALLBACK_OPS = (ScheduleOp.CODA_SUBMIT, ScheduleOp.CORE_BEST_EFFORT, ScheduleOp.PRELUDE_SUBMIT)
+
+
+def _layout_supports_op(op: ScheduleOp, layout: LoopLayout) -> bool:
+    if op in (ScheduleOp.CORE_FOR_CODA_MERGE, ScheduleOp.CODA_SUBMIT):
+        return layout.has_coda
+    if op in (ScheduleOp.PRELUDE_FOR_CORE_REFILL, ScheduleOp.PRELUDE_SUBMIT):
+        return layout.has_prelude
+    if op is ScheduleOp.CODA_FOR_PRELUDE_MERGE:
+        return layout.has_prelude and layout.has_coda
+    return True
+
+
+def fallback_ops(layout: LoopLayout | None = None) -> tuple[ScheduleOp, ...]:
+    if layout is None:
+        return FALLBACK_OPS
+    return tuple(op for op in FALLBACK_OPS if _layout_supports_op(op, layout))
 
 
 def is_full(tokens: int, slots: int, max_tokens: int, max_slots: int) -> bool:
@@ -38,7 +55,9 @@ def estimate_dispatches_saved(
     )
 
 
-def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
+def policy_order(
+    config: LoopRuntimeConfig, layout: LoopLayout | None = None
+) -> tuple[ScheduleOp, ...]:
     op = ScheduleOp
     same = (op.SAME_DEPTH_CORE_FULL,) if config.scheduler_enable_full_core else ()
     cross = (op.CROSS_DEPTH_CORE_FULL,) if same and config.scheduler_enable_cross_depth else ()
@@ -64,4 +83,7 @@ def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
             middle = same + refill + cross + continuation
         case _:
             raise ValueError(f"Unknown scheduler policy order {config.scheduler_policy_order!r}")
-    return (op.AGING_SUBMIT, *middle, *FALLBACK_OPS)
+    order = (op.AGING_SUBMIT, *middle, *FALLBACK_OPS)
+    if layout is None:
+        return order
+    return tuple(step for step in order if _layout_supports_op(step, layout))
