@@ -2449,3 +2449,181 @@ def test_loop_npu_model_runner_mro_and_graph_manager(monkeypatch):
     mgr = runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
     assert isinstance(mgr, LoopAscendGraphManager)
     assert runner.update_stream == "npu_stream"
+
+
+def _make_ouro_adaptive_backfill_harness(
+    monkeypatch, *, num_layers: int = 2, total_ut_steps: int = 4
+):
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.models import ouro
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(total_ut_steps=total_ut_steps)
+    model.rlt_can_replay_decode_graph = lambda step: True
+
+    layers = []
+    for layer_idx in range(num_layers):
+        pass_caches = [
+            SimpleNamespace(
+                layer_name=f"layer.{layer_idx}.pass.{depth}",
+                num_kv_heads=1,
+                head_size=4,
+                head_size_v=4,
+            )
+            for depth in range(1, total_ut_steps)
+        ]
+        layers.append(SimpleNamespace(pass_caches=pass_caches))
+    model.model = SimpleNamespace(layers=layers)
+
+    batch_size = 4
+    static_k = torch.empty((num_layers, batch_size, 4), dtype=torch.float32)
+    static_v = torch.empty((num_layers, batch_size, 4), dtype=torch.float32)
+
+    slot_tensor = torch.tensor([10, 20, 30, -1], dtype=torch.long)
+    ctx_slots = {cache.layer_name: slot_tensor for layer in layers for cache in layer.pass_caches}
+    ctx = SimpleNamespace(slot_mapping=ctx_slots, attn_metadata={})
+    monkeypatch.setattr(ouro, "get_forward_context", lambda: ctx)
+
+    writes: list[tuple[str, list[int], torch.Tensor, torch.Tensor]] = []
+
+    def record_kv_update(key, value, layer_name):
+        active_slots = ctx.slot_mapping[layer_name].clone()
+        writes.append((layer_name, active_slots.tolist(), key.clone(), value.clone()))
+
+    monkeypatch.setattr(ouro, "unified_kv_cache_update", record_kv_update)
+
+    spans = (
+        LoopSpan("a", 0, 1, depth=0, exit_threshold=0.5, min_loops=1),
+        LoopSpan("b", 0, 1, depth=0, exit_threshold=0.5, min_loops=1),
+        LoopSpan("c", 0, 1, depth=0, exit_threshold=0.5, min_loops=1),
+    )
+
+    class FakeGraphs:
+        def __init__(self, hazards_by_depth: dict[int, list[float]]):
+            self.hazards_by_depth = hazards_by_depth
+
+        def has_graph(self, depth: int, bs: int) -> bool:
+            return bs == batch_size and 0 <= depth < total_ut_steps
+
+        def has_backfill_graphs(self, depth: int, bs: int) -> bool:
+            return False
+
+        def _fill_depth(self, depth: int):
+            base = float((depth + 1) * 100)
+            for layer_idx in range(num_layers):
+                for row_idx in range(batch_size):
+                    static_k[layer_idx, row_idx].fill_(base + layer_idx * 10 + row_idx)
+                    static_v[layer_idx, row_idx].fill_(base + 1000 + layer_idx * 10 + row_idx)
+            out = torch.full((batch_size, 4), float(depth + 1), dtype=torch.float32)
+            gate = torch.tensor(self.hazards_by_depth[depth], dtype=torch.float32)
+            return out, static_k, static_v, gate
+
+        def replay_depth0(self, bs: int, attn_metadata):
+            assert bs == batch_size
+            return self._fill_depth(0)
+
+        def replay(self, depth: int, bs: int, hidden, attn_metadata, resolved_tasks=None):
+            assert bs == batch_size
+            return self._fill_depth(depth)
+
+    def make_step(graphs):
+        step = LoopExecution(LoopOp.CORE, spans, {}, {})
+        step.ordered_spans = spans
+        step.cudagraph_manager = graphs
+        step.cudagraph_mode_override = CUDAGraphMode.FULL
+        return step
+
+    return model, slot_tensor, writes, FakeGraphs, make_step
+
+
+def test_ouro_adaptive_fused_graph_preserves_kv_for_eager_backfill(monkeypatch):
+    pytest.importorskip("vllm")
+    model, slot_tensor, writes, FakeGraphs, make_step = _make_ouro_adaptive_backfill_harness(
+        monkeypatch
+    )
+    graphs = FakeGraphs(
+        {
+            0: [0.9, 0.0, 0.0, 0.0],  # Row a exits at depth 0 -> backfill depths 1, 2, 3
+            1: [0.0, 0.0, 0.0, 0.0],
+            2: [0.0, 0.9, 0.0, 0.0],  # Row b exits at depth 2 -> backfill depth 3
+            3: [0.0, 0.0, 0.0, 0.0],  # Row c finishes depth 3 -> no backfill
+        }
+    )
+    step = make_step(graphs)
+    out = model._forward_adaptive_fused(
+        step,
+        torch.zeros(4, dtype=torch.long),
+        torch.zeros(4, dtype=torch.long),
+        fused_loops=4,
+        num_real=3,
+        batch_size=4,
+    )
+
+    assert out.shape == (4, 4)
+    assert step.exit_depths == {"a": 0, "b": 2, "c": 3}
+    assert slot_tensor.tolist() == [10, 20, 30, -1]
+    assert len(writes) == 8
+
+    # First 6 writes: depth 0 backfill for row a across target depths 1, 2, 3 and 2 layers.
+    expected_d0 = [
+        (f"layer.{layer_idx}.pass.{target_depth}", layer_idx)
+        for target_depth in (1, 2, 3)
+        for layer_idx in (0, 1)
+    ]
+    for write, (expected_name, layer_idx) in zip(writes[:6], expected_d0, strict=True):
+        layer_name, active_slots, key, value = write
+        assert layer_name == expected_name
+        assert active_slots == [10, -1, -1, -1]
+        assert key[0, 0, 0].item() == pytest.approx(100.0 + layer_idx * 10)
+        assert value[0, 0, 0].item() == pytest.approx(1100.0 + layer_idx * 10)
+
+    # Last 2 writes: depth 2 backfill for row b across target depth 3 and 2 layers.
+    for write, layer_idx in zip(writes[6:], (0, 1), strict=True):
+        layer_name, active_slots, key, value = write
+        assert layer_name == f"layer.{layer_idx}.pass.3"
+        assert active_slots == [-1, 20, -1, -1]
+        assert key[1, 0, 0].item() == pytest.approx(300.0 + layer_idx * 10 + 1)
+        assert value[1, 0, 0].item() == pytest.approx(1300.0 + layer_idx * 10 + 1)
+
+
+def test_ouro_adaptive_fused_partial_loops_eager_backfill(monkeypatch):
+    pytest.importorskip("vllm")
+    model, slot_tensor, writes, FakeGraphs, make_step = _make_ouro_adaptive_backfill_harness(
+        monkeypatch
+    )
+    graphs = FakeGraphs(
+        {
+            0: [0.9, 0.0, 0.0, 0.0],  # Row a exits at depth 0 -> backfill depths 1, 2, 3 (6 writes)
+            1: [0.0, 0.0, 0.0, 0.0],  # fused_loops=2 ends here -> b, c backfill depths 2, 3 (4)
+        }
+    )
+    step = make_step(graphs)
+    model._forward_adaptive_fused(
+        step,
+        torch.zeros(4, dtype=torch.long),
+        torch.zeros(4, dtype=torch.long),
+        fused_loops=2,
+        num_real=3,
+        batch_size=4,
+    )
+
+    assert step.exit_depths == {"a": 0, "b": 1, "c": 1}
+    assert slot_tensor.tolist() == [10, 20, 30, -1]
+    assert len(writes) == 10
+    expected_tail = [
+        (f"layer.{layer_idx}.pass.{target_depth}", layer_idx)
+        for target_depth in (2, 3)
+        for layer_idx in (0, 1)
+    ]
+    for write, (expected_name, layer_idx) in zip(writes[6:], expected_tail, strict=True):
+        layer_name, active_slots, key, value = write
+        assert layer_name == expected_name
+        assert active_slots == [-1, 20, 30, -1]
+        assert key[1, 0, 0].item() == pytest.approx(200.0 + layer_idx * 10 + 1)
+        assert key[2, 0, 0].item() == pytest.approx(200.0 + layer_idx * 10 + 2)
+        assert value[1, 0, 0].item() == pytest.approx(1200.0 + layer_idx * 10 + 1)
+        assert value[2, 0, 0].item() == pytest.approx(1200.0 + layer_idx * 10 + 2)

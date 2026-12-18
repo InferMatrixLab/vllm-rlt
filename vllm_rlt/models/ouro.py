@@ -855,7 +855,14 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             if not all_backfill_graphs:
                 orig_slots_backup = _clone_slot_mapping_dict(orig_slots)
 
-        def _do_backfill(d: int, exited_mask: torch.Tensor, all_real_exited: bool, kv_layers):
+        def _do_backfill(
+            d: int,
+            exited_mask: torch.Tensor,
+            all_real_exited: bool,
+            kv_layers,
+            k_out: tuple[torch.Tensor, ...] | torch.Tensor | None = None,
+            v_out: tuple[torch.Tensor, ...] | torch.Tensor | None = None,
+        ) -> None:
             if d + 1 >= total_ut_steps:
                 return
             if (
@@ -871,7 +878,14 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     active_full[:num_real] = exited_mask
                     graphs.replay_backfill(d, batch_size, orig_backfill_slots, active=active_full)
                 return
-            if orig_slots_backup is None or not kv_layers:
+            if orig_slots_backup is None:
+                return
+            if use_graph:
+                # Forward used a graph, but this backfill must run eagerly.
+                if k_out is None or v_out is None:
+                    return
+                kv_layers = tuple(zip(k_out, v_out, strict=True))
+            if not kv_layers:
                 return
             saved_ctx_slots = ctx.slot_mapping
             try:
@@ -908,13 +922,16 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
 
                 gate_out = None
                 kv_layers = ()
+                k_out = v_out = None
                 if use_graph:
                     if d == 0:
-                        output, _, _, gate_out = graphs.replay_depth0(batch_size, ctx.attn_metadata)
+                        output, k_out, v_out, gate_out = graphs.replay_depth0(
+                            batch_size, ctx.attn_metadata
+                        )
                     else:
                         assert hidden_states is not None
                         if cur_resolved is not None:
-                            output, _, _, gate_out = graphs.replay(
+                            output, k_out, v_out, gate_out = graphs.replay(
                                 d,
                                 batch_size,
                                 hidden_states,
@@ -922,7 +939,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                                 resolved_tasks=cur_resolved,
                             )
                         else:
-                            output, _, _, gate_out = graphs.replay(
+                            output, k_out, v_out, gate_out = graphs.replay(
                                 d, batch_size, hidden_states, ctx.attn_metadata
                             )
                     cur_resolved = (
@@ -951,7 +968,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                         final_output[:num_real] = torch.where(
                             surviving.unsqueeze(-1), output[:num_real], final_output[:num_real]
                         )
-                    _do_backfill(d, surviving, not ever_exited, kv_layers)
+                    _do_backfill(d, surviving, not ever_exited, kv_layers, k_out, v_out)
                     break
 
                 if gate_out is not None:
@@ -984,7 +1001,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     num_alive -= exited_count
                     all_real_exited = (not ever_exited) and num_alive == 0
                     ever_exited = True
-                    _do_backfill(d, newly_exited, all_real_exited, kv_layers)
+                    _do_backfill(d, newly_exited, all_real_exited, kv_layers, k_out, v_out)
                     if all_real_exited:
                         final_output = output
                         break
