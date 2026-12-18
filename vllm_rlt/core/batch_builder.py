@@ -16,12 +16,12 @@ from vllm_rlt.core.ready_queue import (
     CodaKey,
     ReadyQueueView,
     ReadyWork,
+    aging_cutoffs,
     block_batch_key,
     coda_key,
     is_ordinary_decode,
 )
 from vllm_rlt.core.scheduling_policy import (
-    FALLBACK_OPS,
     ScheduleOp,
     estimate_batches,
     estimate_dispatches_saved,
@@ -60,6 +60,107 @@ def total_tokens(items: Iterable[ReadyWork]) -> int:
 
 class LoopBatchBuilder:
     """Propose ordered dispatches against one view of the ready queues."""
+
+    @staticmethod
+    def _uniform_stage_op(
+        scheduler: LoopScheduler, stage: LoopOp, tokens: int, spans: int
+    ) -> ScheduleOp:
+        if stage is LoopOp.CODA:
+            return ScheduleOp.CODA_SUBMIT
+        if scheduler.options.scheduler_enable_full_core and is_full(
+            tokens, spans, scheduler.max_num_scheduled_tokens, scheduler.max_num_seqs
+        ):
+            return ScheduleOp.SAME_DEPTH_CORE_FULL
+        return ScheduleOp.CORE_BEST_EFFORT
+
+    @staticmethod
+    def select_single_request_op(scheduler: LoopScheduler, item: ReadyWork) -> ScheduleOp | None:
+        if (
+            not scheduler.layout.has_prelude
+            or scheduler.self_speculation
+            or scheduler.split_prefill_coda
+            or item.ready_since_dispatch
+            <= scheduler._num_dispatches - scheduler.options.scheduler_aging_steps
+            or not 0 < item.token_count <= scheduler.max_num_scheduled_tokens
+        ):
+            return None
+        work = item.progress
+        if item.op is LoopOp.PRELUDE:
+            if work is not None:
+                return None
+            if item.prefill and scheduler._mixed_prefill_core:
+                state = item.state
+                last = next(reversed(state.spans.values()), None)
+                start = (
+                    last.token_start + last.token_count
+                    if last
+                    else state.request.num_computed_tokens
+                )
+                if start + item.token_count < state.request.num_prompt_tokens:
+                    return None  # The builder may append another prompt chunk.
+            return ScheduleOp.PRELUDE_SUBMIT
+        if work is None:
+            return None
+        return LoopBatchBuilder._uniform_stage_op(scheduler, item.op, item.token_count, 1)
+
+    @staticmethod
+    def select_uniform_batch_op(
+        scheduler: LoopScheduler, ready: list[ReadyWork]
+    ) -> ScheduleOp | None:
+        if scheduler.decode_pipeline or len(ready) > scheduler.max_num_seqs:
+            return None
+        first = ready[0]
+        stage = first.op
+        prefill_cutoff, decode_cutoff = aging_cutoffs(scheduler)
+        if stage is LoopOp.PRELUDE:
+            if len(ready) <= scheduler.max_num_scheduled_tokens and all(
+                i.op is stage
+                and not i.prefill
+                and i.progress is None
+                and i.token_count == 1
+                and i.ready_since_dispatch > decode_cutoff
+                for i in ready
+            ):
+                # Readiness exposes at most one new entry per request.
+                return ScheduleOp.PRELUDE_SUBMIT
+            return None
+
+        if first.progress is None:
+            return None
+        blockwise = scheduler.speculative_tokens > 1
+        depth = first.depth
+        first_key: CodaKey | tuple[int, bool] | None = None
+        if stage is LoopOp.CODA:
+            first_key = coda_key(first, first.progress.draft_coda, unified=scheduler._unified_coda)
+        elif blockwise:
+            first_key = block_batch_key(first)
+        tokens = 0
+        owners: set[str] = set()
+        for item in ready:
+            work = item.progress
+            if (
+                item.op is not stage
+                or work is None
+                or item.ready_since_dispatch <= (prefill_cutoff if item.prefill else decode_cutoff)
+                or item.token_count <= 0
+            ):
+                return None
+            if stage is LoopOp.CODA:
+                if coda_key(item, work.draft_coda, unified=scheduler._unified_coda) != first_key:
+                    return None
+            elif item.depth != depth or (blockwise and block_batch_key(item) != first_key):
+                return None
+            owner = item.state.request.request_id
+            if owner in owners:
+                return None
+            owners.add(owner)
+            tokens += item.token_count
+        if tokens > scheduler.max_num_scheduled_tokens:
+            return None
+
+        # Every row fits the same execution class. A single stage provides
+        # no merge target, and there is no overdue work to promote.
+        return LoopBatchBuilder._uniform_stage_op(scheduler, stage, tokens, len(ready))
 
     def __init__(
         self, scheduler: LoopScheduler, queues: ReadyQueueView, prefill_capacity: int
@@ -534,11 +635,19 @@ class LoopBatchBuilder:
 
     def fallback_order(self) -> tuple[ScheduleOp, ...]:
         q = self.queues
+        layout = self.scheduler.layout
+        default = self.scheduler._fallback_ops
+        prelude_first = (
+            (ScheduleOp.CODA_SUBMIT, ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT)
+            if layout.has_coda
+            else (ScheduleOp.PRELUDE_SUBMIT, ScheduleOp.CORE_BEST_EFFORT)
+        )
         if self.scheduler.decode_pipeline:
             # A requested one-token pipeline prepares its own draft input
             # before validating the parent. It does not require a CORE refill.
             if (
-                q.ready_core_work
+                layout.has_prelude
+                and q.ready_core_work
                 and not q.coda.ordered_work
                 and any(
                     i.state.spans
@@ -547,14 +656,11 @@ class LoopBatchBuilder:
                     for i in self.prelude_pack
                 )
             ):
-                return (
-                    ScheduleOp.CODA_SUBMIT,
-                    ScheduleOp.PRELUDE_SUBMIT,
-                    ScheduleOp.CORE_BEST_EFFORT,
-                )
+                return prelude_first
         elif self.scheduler.speculative_tokens > 1:
             if (
-                not q.coda.ordered_work
+                layout.has_prelude
+                and not q.coda.ordered_work
                 and q.prelude.prefill
                 and self.is_batch_full(self.prelude_pack)
                 and any(item.prefill for item in self.prelude_pack)
@@ -564,17 +670,22 @@ class LoopBatchBuilder:
                     and self.prelude_pack[0].priority_key <= core[0].priority_key
                 )
             ):
-                return (
-                    ScheduleOp.CODA_SUBMIT,
-                    ScheduleOp.PRELUDE_SUBMIT,
-                    ScheduleOp.CORE_BEST_EFFORT,
-                )
-            if sum(map(bool, (q.coda.ordered_work, q.ready_core_work, q.prelude.ordered_work))) > 1:
-                packs = (self.coda_pack, self.best_core_pack, self.prelude_pack)
-                priority_key = min(work[0].priority_key for work in packs if work)
+                return prelude_first
+            has_coda_work = layout.has_coda and bool(q.coda.ordered_work)
+            has_core_work = bool(q.ready_core_work)
+            has_prelude_work = layout.has_prelude and bool(q.prelude.ordered_work)
+            if has_coda_work + has_core_work + has_prelude_work > 1:
+                stage_packs: list[tuple[ScheduleOp, list[ReadyWork]]] = []
+                if has_coda_work:
+                    stage_packs.append((ScheduleOp.CODA_SUBMIT, self.coda_pack))
+                if has_core_work:
+                    stage_packs.append((ScheduleOp.CORE_BEST_EFFORT, self.best_core_pack))
+                if has_prelude_work:
+                    stage_packs.append((ScheduleOp.PRELUDE_SUBMIT, self.prelude_pack))
+                priority_key = min(work[0].priority_key for _, work in stage_packs if work)
                 peers = [
                     (op, work)
-                    for op, work in zip(FALLBACK_OPS, packs, strict=True)
+                    for op, work in stage_packs
                     if work
                     and work[0].priority_key == priority_key
                     and not any(i.prefill for i in work)
@@ -585,8 +696,8 @@ class LoopBatchBuilder:
                     for i in work
                 ):
                     winner, _ = max(peers, key=lambda p: len(p[1]))
-                    return (winner, *(op for op in FALLBACK_OPS if op is not winner))
-        return FALLBACK_OPS
+                    return (winner, *(op for op in default if op is not winner))
+        return default
 
     def _get_or_plan_span_progress(self, item: ReadyWork) -> _SpanProgress | None:
         if item.progress is not None:
