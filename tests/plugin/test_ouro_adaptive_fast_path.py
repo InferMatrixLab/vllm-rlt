@@ -237,7 +237,7 @@ def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
-    model._kv_layers_cache = None
+    model.packed_decode = SimpleNamespace(try_same_depth_backfill=lambda *args: False)
     model.model = SimpleNamespace(
         embed_input_ids=lambda ids: (ids.float() + 1.0).unsqueeze(-1).expand(-1, hidden_size),
         layers=[_FakeLayer()],
@@ -267,6 +267,23 @@ def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     assert "r1" in states and "r0" not in states
     assert gate_calls == [2]
 
+    # Depth 0 below min_loops=2: updates survival_probability and skips readback.
+    s_min = LoopExecution(
+        LoopOp.CORE,
+        (LoopSpan("r_min", 2, 1, 0, exit_threshold=0.1, min_loops=2),),
+        states,
+        {},
+    )
+    s_min.ordered_spans = s_min.spans
+    ctx = loop_execution.set(s_min)
+    try:
+        model(torch.tensor([1]), torch.tensor([2]))
+    finally:
+        loop_execution.reset(ctx)
+    assert s_min.exit_depths == {}
+    assert states["r_min"][2].survival_probability is not None
+    assert torch.allclose(states["r_min"][2].survival_probability, torch.tensor(0.5))
+
     # Final loop (d=3, last_core=True): returns directly without running early_exit_gate or
     # populating exit_depths so single-group execution keeps the native async sampling receipt.
     s_last = LoopExecution(
@@ -282,7 +299,7 @@ def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     finally:
         loop_execution.reset(ctx)
     assert s_last.exit_depths == {}
-    assert gate_calls == [2]
+    assert gate_calls == [2, 1]
 
 
 def test_ouro_final_loop_adaptive_preserves_native_async_receipt_and_commits(
@@ -305,7 +322,7 @@ def test_ouro_final_loop_adaptive_preserves_native_async_receipt_and_commits(
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(total_ut_steps=4, hidden_size=hidden_size)
-    model._kv_layers_cache = None
+    model.packed_decode = SimpleNamespace(try_same_depth_backfill=lambda *args: False)
     model.model = SimpleNamespace(
         embed_input_ids=lambda ids: ids.float().unsqueeze(-1).expand(-1, hidden_size),
         layers=[_FakeLayer()],
@@ -393,7 +410,7 @@ def test_shared_kv_cache_view_route_clamp(monkeypatch):
 
 def test_backfill_kv_pages_supports_scalar_and_tensor_depths(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro
+    from vllm_rlt.models import ouro_packed
     from vllm_rlt.worker import kv_cache_view
 
     calls: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
@@ -433,17 +450,19 @@ def test_backfill_kv_pages_supports_scalar_and_tensor_depths(monkeypatch):
     assert args_t[2] is row_depths
     assert args_t[-1] is False
 
-    # 3. _try_fused_same_depth_backfill passes scalar depth directly without torch.full().
-    model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
-    model._get_fused_kv_layers = lambda: (((view, ("l0",)),), layer_ptrs)
-    monkeypatch.setattr(ouro, "get_forward_context", lambda: SimpleNamespace(attn_metadata={}))
-    monkeypatch.setattr(ouro, "_shared_triton_slot_mapping", lambda layers, meta: base_slots)
+    # 3. try_same_depth_backfill passes scalar depth directly without torch.full().
+    packed = ouro_packed.OuroPackedDecode.__new__(ouro_packed.OuroPackedDecode)
+    packed._get_layers = lambda: (((view, ("l0",)),), layer_ptrs)
+    monkeypatch.setattr(
+        ouro_packed, "get_forward_context", lambda: SimpleNamespace(attn_metadata={})
+    )
+    monkeypatch.setattr(ouro_packed, "_shared_triton_slot_mapping", lambda layers, meta: base_slots)
     seen_depths: list[object] = []
     monkeypatch.setattr(
-        ouro,
+        ouro_packed,
         "backfill_kv_pages",
         lambda ptrs, vw, slots, dep, ex: seen_depths.append((dep, ex.tolist())),
     )
-    assert model._try_fused_same_depth_backfill(2, [True, False], [1, 1]) is True
+    assert packed.try_same_depth_backfill(2, [True, False], [1, 1]) is True
     assert seen_depths == [(2, [True, False, False])]
     assert isinstance(seen_depths[0][0], int)
