@@ -101,6 +101,7 @@ class PrefillDecodeQueue:
     prefill_stats: QueueStats = field(default_factory=QueueStats)
     decode_stats: QueueStats = field(default_factory=QueueStats)
     ordered_work: list[ReadyWork] = field(default_factory=list)
+    num_ready_tokens: int = 0
 
     @property
     def stats(self) -> QueueStats:
@@ -114,6 +115,7 @@ class PrefillDecodeQueue:
             self.decode.append(item)
             stats = self.decode_stats
         self.ordered_work.append(item)
+        self.num_ready_tokens += item.token_count
         stats.num_ready_tokens += item.token_count
         stats.num_ready_spans += 1
         if known_exit:
