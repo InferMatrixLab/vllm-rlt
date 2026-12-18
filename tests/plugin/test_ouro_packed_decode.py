@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, complete, request, seed
+from tests.plugin._scheduler_helpers import CORE, aborted, complete, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -609,3 +609,248 @@ def test_packed_decode_non_contiguous_sampling():
     assert sampled.idx_mapping.tolist() == [20, 40]
     assert sampled.expanded_idx_mapping is sampled.idx_mapping
     assert sampled.input_ids[sampled.logits_indices].tolist() == [101, 103]
+
+
+def test_ouro_aged_waiter_guarded_by_running_prefill_and_inflight_window(batch_scheduler_factory):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    # 1. Active running prefill prevents an overdue waiter from hijacking AGING_SUBMIT.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=4)
+    seed(s, "p_run", CORE, 8, depth=1, decode=False, prompt=list(range(8)), loops=4)
+    s._num_dispatches = s.options.scheduler_aging_steps + 5
+    s.add_request(request("w_aged", prompt=list(range(8)), max_tokens=4))
+    s._request_states["w_aged"].ready_since_dispatch = 0
+    out = s.schedule()
+    assert s.last_selected_op is not Op.AGING_SUBMIT
+    assert "p_run" in {sp.request_id for sp in out.spans}
+    assert "w_aged" not in {sp.request_id for sp in out.spans}
+
+    # 2. When an in-flight prefill span saturates prefill_window so prefill_capacity < waiter_chunk,
+    #    the overdue waiter is not Zeno-sliced; packed decodes run until the window refills.
+    s2 = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=16, async_scheduling=True, prefill_window=64
+        )
+    )
+    seed(s2, "p_if", CORE, 12, depth=3, decode=False, prompt=list(range(12)), loops=4)
+    out_p = s2.schedule()
+    assert [sp.request_id for sp in out_p.spans] == ["p_if"]
+    # p_if is in flight at final depth (outstanding = 12 * 1 = 12 -> available = (64 - 12) // 4 = 13
+    # < waiter_chunk 16).
+    assert s2._prefill_capacity() == 13
+    seed(s2, "d0", CORE, 1, depth=0, decode=True, loops=2)
+    seed(s2, "d1", CORE, 1, depth=1, decode=True, loops=4)
+    s2._num_dispatches = s2.options.scheduler_aging_steps + 5
+    s2.add_request(request("w_big", prompt=list(range(16)), max_tokens=4))
+    s2._request_states["w_big"].ready_since_dispatch = 0
+    out2 = s2.schedule()
+    assert all(not sp.prefill for sp in out2.spans)
+    assert {"d0", "d1"} <= {sp.request_id for sp in out2.spans}
+    assert "w_big" not in {sp.request_id for sp in out2.spans}
+
+    # 3. Once the in-flight prefill completes and the window refills, the aged waiter runs without
+    #    starvation at its full chunk size.
+    s2.update_from_output(out_p, LoopModelRunnerOutput(req_ids=["p_if"], sampled_token_ids=[[9]]))
+    s2.finish_requests(["p_if"], aborted())
+    s2.update_from_output(
+        out2,
+        LoopModelRunnerOutput(
+            req_ids=[sp.request_id for sp in out2.spans],
+            sampled_token_ids=[[] for _ in out2.spans],
+        ),
+    )
+    out3 = s2.schedule()
+    assert s2.last_selected_op is Op.AGING_SUBMIT
+    w_spans = [sp for sp in out3.spans if sp.request_id == "w_big"]
+    assert len(w_spans) == 1 and w_spans[0].token_count == 16
+
+    # 4. Transient same-depth mixed-budget decode also defers a window-clipped waiter instead of
+    #    emitting a fragmented prefill chunk.
+    s3 = _enable_packed(
+        batch_scheduler_factory(
+            ouro=True, slots=8, tokens=16, async_scheduling=True, prefill_window=64
+        )
+    )
+    seed(s3, "p_if", CORE, 12, depth=3, decode=False, prompt=list(range(12)), loops=4)
+    s3.schedule()
+    seed(s3, "d0", CORE, 1, depth=0, decode=True, loops=2)
+    seed(s3, "d1", CORE, 1, depth=0, decode=True, loops=4)
+    s3.add_request(request("w_clip", prompt=list(range(16)), max_tokens=4))
+    out_clip = s3.schedule()
+    assert {"d0", "d1"} <= {sp.request_id for sp in out_clip.spans}
+    assert "w_clip" not in {sp.request_id for sp in out_clip.spans}
+    assert all(not sp.prefill for sp in out_clip.spans)
+
+
+def test_ouro_incremental_chunk_reservation_bounds_queue_scans(
+    batch_scheduler_factory, monkeypatch
+):
+    from unittest.mock import Mock
+
+    from tests.plugin._scheduler_helpers import complete
+
+    # Eight pages. The first two prompts each take one now and need two more later.
+    s = batch_scheduler_factory(
+        ouro=True, slots=8, tokens=32, block_size=4, long_prefill_token_threshold=4, num_kv_blocks=9
+    )
+    scan = Mock(wraps=s._inflight_prefill_reserved_blocks)
+    monkeypatch.setattr(s, "_inflight_prefill_reserved_blocks", scan)
+    for name, length in (("a", 12), ("b", 12), ("c", 4), ("d", 4), ("blocked", 4)):
+        s.add_request(request(name, prompt=list(range(length)), max_tokens=1))
+
+    first = s.schedule()
+    assert first.num_scheduled_tokens == {"a": 4, "b": 4, "c": 4, "d": 4}
+    assert scan.call_count == 1
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == 4
+    complete(s, first)
+    for _ in range(3):
+        complete(s, s.schedule())
+
+    # The two short prompts have finished. The continuing chunks spend their reserved
+    # pages, and the previously blocked waiter can now be admitted.
+    scan.reset_mock()
+    second = s.schedule()
+    assert second.num_scheduled_tokens == {"a": 4, "b": 4, "blocked": 4}
+    assert scan.call_count == 1
+
+
+def test_ouro_kv_blocked_waiter_falls_back_to_packed_decode_and_reserves_inflight_blocks(
+    batch_scheduler_factory,
+):
+    # 1. When a waiting prefill cannot fit in KV, CORE_BEST_EFFORT rejects the depth-0-only
+    #    prefill candidate and falls back to full packed cross-depth decode instead of emitting
+    #    an unpacked depth-0-only decode batch.
+    s = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=32, max_model_len=256, num_kv_blocks=6)
+    )
+    s._reserve_full_input = True
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=20)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20)
+    # 5 usable blocks total; d0 & d1 hold 2 blocks -> 3 free blocks.
+    # w_huge needs 96 tokens -> full_sequence_must_fit fails.
+    s.add_request(request("w_huge", prompt=list(range(96)), max_tokens=4))
+    out = s.schedule()
+    assert {sp.request_id: sp.depth for sp in out.spans} == {"d0": 0, "d1": 1}
+
+    # 2. In-flight prefill reserved_blocks prevents admitting a second chunked prompt whose
+    #    full sequence would oversubscribe KV alongside the first running prompt's remaining chunks.
+    s2 = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=32, max_model_len=256, num_kv_blocks=7)
+    )
+    s2._reserve_full_input = True
+    bs = s2._kv_cache_manager.coordinator.single_type_managers[0].block_size
+    s2.prefill_chunk_size = 2 * bs
+    # 6 usable blocks (6 * bs tokens). p1 (4 * bs tokens = 4 blocks) takes 2 blocks for chunk 0,
+    # leaving 4 free blocks while committing 2 unallocated blocks for chunk 1.
+    s2.add_request(request("p1", prompt=list(range(4 * bs)), max_tokens=4))
+    out_p1 = s2.schedule()
+    assert [sp.request_id for sp in out_p1.spans] == ["p1"]
+    assert s2._inflight_prefill_reserved_blocks() == 2
+
+    # p2 (3 * bs tokens = 3 blocks): 3 + 2 reserved = 5 > 4 free blocks -> rejected!
+    s2.add_request(request("p2", prompt=list(range(3 * bs)), max_tokens=4))
+    p2_state = s2._request_states["p2"]
+    assert s2._reserve_span(p2_state, 2 * bs, [], allow_preemption=False) is None
+    # p3 (2 * bs tokens = 2 blocks): 2 + 2 reserved = 4 <= 4 free blocks -> admitted!
+    s2.add_request(request("p3", prompt=list(range(2 * bs)), max_tokens=4))
+    p3_state = s2._request_states["p3"]
+    assert s2._reserve_span(p3_state, 2 * bs, [], allow_preemption=False) is not None
+
+
+def test_predict_incoming_waiter_work_draining_horizon_and_priority_backlog(
+    batch_scheduler_factory,
+):
+    from vllm.v1.request import RequestStatus
+
+    # 1. Closed-loop horizon counts draining slots and running decodes finishing within horizon,
+    #    while ignoring long-remaining decodes and running prefills.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    seed(s, "fin_soon", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s, "long_run", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20)
+    seed(s, "run_pref", CORE, 4, depth=0, decode=False, prompt=[1, 2, 3, 4], loops=2, max_tokens=1)
+    drain_state = seed(s, "draining", CORE, 1, depth=1, decode=True, loops=2, max_tokens=2)
+    drain_state.request.status = RequestStatus.FINISHED_LENGTH_CAPPED
+    drain_state.num_in_flight_spans = 1
+
+    # fin_soon has remaining_tokens=1, limit=2 -> 2 passes <= horizon=4; draining adds 1.
+    assert s.predict_incoming_waiter_work(8, horizon=4) == (2, 8)
+    # With horizon=1, only the draining slot qualifies.
+    assert s.predict_incoming_waiter_work(8, horizon=1) == (1, 8)
+
+    # 2. Priority backlog: when queued waiters beyond available slots all have strictly lower
+    #    priority than max_priority, return (0, 0) instead of falling back to closed-loop estimate.
+    sp = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16, policy="priority"))
+    seed(sp, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2, priority=-10)
+    seed(sp, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=20, priority=-10)
+    sp.add_request(request("w_hi", prompt=[1, 2], max_tokens=4, priority=-10))
+    sp.add_request(request("w_low1", prompt=[1, 2, 3], max_tokens=4, priority=10))
+    sp.add_request(request("w_low2", prompt=[1, 2, 3, 4], max_tokens=4, priority=10))
+    # available = 4 - 2 = 2 -> waiting[2:] = [w_low2] (priority 10 > -10) -> no high-prio incoming.
+    assert sp.predict_incoming_waiter_work(2, horizon=4, max_priority=-10) == (0, 0)
+    # Allowing priority <= 10 sees w_low2 (4 prompt tokens) constrained by soon_free_slots=1.
+    assert sp.predict_incoming_waiter_work(2, horizon=4, max_priority=10) == (1, 4)
+
+
+def test_ouro_predictive_waiter_coalescing_horizon_transient_sync_and_limits(
+    batch_scheduler_factory,
+):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    # 1. No near-term completions (inc_slots == 0): small waiter admits immediately instead of
+    #    idling until scheduler_aging_steps.
+    s_imm = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_imm, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=50)
+    seed(s_imm, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50)
+    s_imm.add_request(request("w_lone", prompt=[1, 2, 3], max_tokens=4))
+    out_imm = s_imm.schedule()
+    assert "w_lone" in {sp.request_id for sp in out_imm.spans if sp.prefill}
+
+    # 2. Transient same-depth alignment in mixed-budget decode: when a running decode finishes
+    #    within horizon and merging saves a dispatch, defer the partial waiter instead of firing
+    #    a fragmented prefill.
+    s_sync = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_sync, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s_sync, "r1", CORE, 1, depth=0, decode=True, loops=4, max_tokens=50)
+    s_sync.add_request(request("w_part", prompt=[1, 2, 3], max_tokens=4))
+    out_sync = s_sync.schedule()
+    assert {sp.request_id for sp in out_sync.spans} == {"r0", "r1"}
+    assert all(not sp.prefill for sp in out_sync.spans)
+
+    # Reaching scheduler_aging_steps overrides transient deferral so waiters cannot starve.
+    s_sync._num_dispatches += s_sync.options.scheduler_aging_steps
+    out_aged = s_sync.schedule()
+    assert "w_part" in {sp.request_id for sp in out_aged.spans if sp.prefill}
+
+    # 3. Non-mergeable waiter (5 + 5 > 8 -> estimate_dispatches_saved == 0) admits immediately even
+    #    when another slot is finishing within horizon.
+    s_nomerge = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_nomerge, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s_nomerge, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50)
+    s_nomerge.add_request(request("w_big", prompt=[1, 2, 3, 4, 5], max_tokens=4))
+    out_nomerge = s_nomerge.schedule()
+    assert "w_big" in {sp.request_id for sp in out_nomerge.spans if sp.prefill}
+
+    # 4. Priority fairness: a high-priority waiter is not deferred when queued backlog is strictly
+    #    lower priority.
+    s_prio = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=4, tokens=8, policy="priority")
+    )
+    seed(s_prio, "r0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2, priority=-10)
+    seed(s_prio, "r1", CORE, 1, depth=1, decode=True, loops=4, max_tokens=50, priority=-10)
+    s_prio.add_request(request("w_hi", prompt=[1, 2, 3], max_tokens=4, priority=-10))
+    s_prio.add_request(request("w_low1", prompt=[1, 2], max_tokens=4, priority=10))
+    s_prio.add_request(request("w_low2", prompt=[1, 2], max_tokens=4, priority=10))
+    out_prio = s_prio.schedule()
+    assert "w_hi" in {sp.request_id for sp in out_prio.spans if sp.prefill}
+
+    # 5. Inkling (packed decode disabled) keeps packed_decode disabled and defer_waiters False.
+    s_ink = batch_scheduler_factory(ouro=False, slots=8, tokens=8)
+    seed(s_ink, "i0", CORE, 1, depth=0, decode=True, loops=2, max_tokens=2)
+    seed(s_ink, "i1", CORE, 1, depth=0, decode=True, loops=3, max_tokens=50)
+    s_ink.add_request(request("iw", prompt=[1, 2, 3], max_tokens=4))
+    b_ink = LoopBatchBuilder(s_ink, ReadyQueueView(s_ink, s_ink._collect_ready_work(False, 8)), 8)
+    assert b_ink.packed_decode.enabled is False
+    assert b_ink.packed_decode.defer_waiters is False
