@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -171,17 +172,12 @@ class LoopAscendGraphManager:
         )
 
     def warmup(self, runner: Any, layout: LoopLayout, *, profile_only: bool = False) -> None:
-        create_capture = getattr(runner.model_state, "create_loop_graph_capture", None)
-        capture_ok = (
-            bool(create_capture(runner, has_prefill_shapes=False))
-            if create_capture is not None
-            else False
+        capture_ok = bool(
+            runner.model_state.create_loop_graph_capture(runner, has_prefill_shapes=False)
         )
         if not capture_ok or not self.decode_sizes:
             self.warmed_up = not profile_only
             return
-
-        from vllm_rlt.models.ouro import _backfill_kv
 
         if profile_only and len(self.decode_sizes) > 2:
             sizes_to_capture = [self.decode_sizes[-1], self.decode_sizes[0]]
@@ -190,253 +186,16 @@ class LoopAscendGraphManager:
 
         self._num_loops = layout.num_loops
         model = runner.get_model()
-        hidden_size = int(model.config.hidden_size)
-        num_layers = len(model.model.layers)
-        kv_size = int(model.model.layers[0].self_attn.kv_size)
-        dtype = runner.model_config.dtype
         max_b = max(sizes_to_capture)
-
-        self.static_hidden = torch.zeros((max_b, hidden_size), dtype=dtype, device=runner.device)
-        if layout.num_loops > 1:
-            self.static_k = torch.empty(
-                (num_layers, max_b, kv_size), dtype=dtype, device=runner.device
-            )
-            self.static_v = torch.empty(
-                (num_layers, max_b, kv_size), dtype=dtype, device=runner.device
-            )
-        else:
-            self.static_k = None
-            self.static_v = None
-        if layout.early_exit and layout.num_loops > 1 and hasattr(model.model, "early_exit_gate"):
-            self.static_gate = torch.empty((max_b,), dtype=torch.float32, device=runner.device)
-        else:
-            self.static_gate = None
-        self.static_backfill_slots = None
-        self.graph_pool = _torch_npu().graph_pool_handle()
+        self._allocate_static_buffers(runner, model, layout, max_b)
 
         self.warming_up = True
         captured_sizes: list[int] = []
         try:
             for batch_size in sizes_to_capture:
-                input_batch = AscendInputBatch.make_dummy(
-                    num_reqs=batch_size,
-                    num_tokens=batch_size,
-                    input_buffers=runner.input_buffers,
-                    max_query_len=1,
-                )
-                block_tables, slot_mappings = runner.prepare_dummy_attn(input_batch)
-                slot_mappings_by_layer = build_slot_mappings_by_layer(
-                    slot_mappings, runner.kv_cache_config
-                )
-                attn_metadata = runner.model_state.prepare_attn(
-                    input_batch,
-                    CUDAGraphMode.FULL,
-                    block_tables,
-                    slot_mappings,
-                    runner.attn_groups,
-                    runner.kv_cache_config,
-                    for_capture=True,
-                )
-                if self.static_backfill_slots is None and layout.num_loops > 1:
-                    self.static_backfill_slots = torch.full(
-                        (max_b,), -1, dtype=slot_mappings.dtype, device=runner.device
-                    )
-                input_ids_in = input_batch.input_ids
-                hidden_in = self.static_hidden[:batch_size]
-                positions_in = input_batch.positions
-
-                try:
-                    if layout.num_loops > 1:
-                        with (
-                            set_current_vllm_config(self.config),
-                            set_forward_context(
-                                attn_metadata,
-                                self.config,
-                                num_tokens=batch_size,
-                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                                slot_mapping=slot_mappings_by_layer,
-                            ),
-                        ):
-                            _EXTRA_CTX.capturing = False
-                            model._run_all_passes_static(input_ids_in, positions_in)
-                        _torch_npu().synchronize()
-
-                        fused_graph = UpdatableGraph()
-                        with (
-                            set_current_vllm_config(self.config),
-                            communicator_switch(),
-                            set_forward_context(
-                                attn_metadata,
-                                self.config,
-                                num_tokens=batch_size,
-                                cudagraph_runtime_mode=CUDAGraphMode.FULL,
-                                slot_mapping=slot_mappings_by_layer,
-                            ),
-                            _torch_npu().graph(fused_graph, pool=self.graph_pool),
-                        ):
-                            _EXTRA_CTX.capturing = True
-                            try:
-                                fused_output = model._run_all_passes_static(
-                                    input_ids_in, positions_in
-                                )
-                            finally:
-                                _EXTRA_CTX.capturing = False
-                        self.fused_graphs[batch_size] = _AscendGraphEntry(
-                            graph=fused_graph,
-                            output=fused_output,
-                        )
-
-                    for depth in range(layout.num_loops):
-                        k_out = (
-                            self.static_k[:, :batch_size, :]
-                            if self.static_k is not None and depth + 1 < layout.num_loops
-                            else None
-                        )
-                        v_out = (
-                            self.static_v[:, :batch_size, :]
-                            if self.static_v is not None and depth + 1 < layout.num_loops
-                            else None
-                        )
-                        gate_out = (
-                            self.static_gate[:batch_size]
-                            if self.static_gate is not None and depth + 1 < layout.num_loops
-                            else None
-                        )
-                        with (
-                            set_current_vllm_config(self.config),
-                            set_forward_context(
-                                attn_metadata,
-                                self.config,
-                                num_tokens=batch_size,
-                                cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                                slot_mapping=slot_mappings_by_layer,
-                            ),
-                        ):
-                            _EXTRA_CTX.capturing = False
-                            if depth == 0:
-                                model._run_depth0_static(
-                                    input_ids_in, positions_in, k_out, v_out, gate_out
-                                )
-                            else:
-                                model._run_pass_static(
-                                    positions_in, hidden_in, depth, k_out, v_out, gate_out
-                                )
-                        _torch_npu().synchronize()
-
-                        graph = UpdatableGraph()
-                        with (
-                            set_current_vllm_config(self.config),
-                            communicator_switch(),
-                            set_forward_context(
-                                attn_metadata,
-                                self.config,
-                                num_tokens=batch_size,
-                                cudagraph_runtime_mode=CUDAGraphMode.FULL,
-                                slot_mapping=slot_mappings_by_layer,
-                            ),
-                            _torch_npu().graph(graph, pool=self.graph_pool),
-                        ):
-                            _EXTRA_CTX.capturing = True
-                            try:
-                                if depth == 0:
-                                    output = model._run_depth0_static(
-                                        input_ids_in, positions_in, k_out, v_out, gate_out
-                                    )
-                                else:
-                                    output = model._run_pass_static(
-                                        positions_in, hidden_in, depth, k_out, v_out, gate_out
-                                    )
-                            finally:
-                                _EXTRA_CTX.capturing = False
-                        self.graphs[(depth, batch_size)] = _AscendGraphEntry(
-                            graph=graph,
-                            output=output,
-                            hidden_in=None if depth == 0 else hidden_in,
-                            k_out=k_out,
-                            v_out=v_out,
-                            gate_out=gate_out,
-                        )
-
-                    if (
-                        layout.num_loops > 1
-                        and self.static_k is not None
-                        and self.static_v is not None
-                        and self.static_backfill_slots is not None
-                    ):
-                        bf_slots = self.static_backfill_slots[:batch_size]
-                        bf_slots.fill_(-1)
-                        try:
-                            for target_depth in range(1, layout.num_loops):
-                                cache_idx = target_depth - 1
-                                bf_slot_map = {
-                                    layer.pass_caches[cache_idx].layer_name: bf_slots
-                                    for layer in model.model.layers
-                                }
-                                with (
-                                    set_current_vllm_config(self.config),
-                                    set_forward_context(
-                                        None,
-                                        self.config,
-                                        num_tokens=batch_size,
-                                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                                        slot_mapping=bf_slot_map,
-                                    ),
-                                ):
-                                    for layer_idx, layer in enumerate(model.model.layers):
-                                        _backfill_kv(
-                                            layer.pass_caches[cache_idx],
-                                            self.static_k[layer_idx, :batch_size, :],
-                                            self.static_v[layer_idx, :batch_size, :],
-                                        )
-                                _torch_npu().synchronize()
-
-                                bf_graph = _torch_npu().NPUGraph()
-                                with (
-                                    set_current_vllm_config(self.config),
-                                    set_forward_context(
-                                        None,
-                                        self.config,
-                                        num_tokens=batch_size,
-                                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
-                                        slot_mapping=bf_slot_map,
-                                    ),
-                                    _torch_npu().graph(bf_graph, pool=self.graph_pool),
-                                ):
-                                    for layer_idx, layer in enumerate(model.model.layers):
-                                        _backfill_kv(
-                                            layer.pass_caches[cache_idx],
-                                            self.static_k[layer_idx, :batch_size, :],
-                                            self.static_v[layer_idx, :batch_size, :],
-                                        )
-                                self.backfill_graphs[(target_depth, batch_size)] = bf_graph
-                        except RuntimeError as exc:
-                            for td in range(1, layout.num_loops):
-                                self.backfill_graphs.pop((td, batch_size), None)
-                            if not _is_stream_resource_capture_error(exc):
-                                raise
-                            logger.warning(
-                                "Ascend ACLGraph stream resource limit capturing backfill at "
-                                "batch_size=%d; using eager KV backfill (%s)",
-                                batch_size,
-                                exc,
-                            )
-
-                    captured_sizes.append(batch_size)
-                except RuntimeError as exc:
-                    self.fused_graphs.pop(batch_size, None)
-                    for depth in range(layout.num_loops):
-                        self.graphs.pop((depth, batch_size), None)
-                    for td in range(1, layout.num_loops):
-                        self.backfill_graphs.pop((td, batch_size), None)
-                    if _is_stream_resource_capture_error(exc):
-                        logger.warning(
-                            "Ascend ACLGraph stream resource limit at batch_size=%d; "
-                            "stopping further capture (%s)",
-                            batch_size,
-                            exc,
-                        )
-                        break
-                    raise
+                if not self._capture_batch_size(runner, model, layout, batch_size, max_b):
+                    break
+                captured_sizes.append(batch_size)
         finally:
             self.warming_up = False
 
@@ -450,6 +209,269 @@ class LoopAscendGraphManager:
                 len(self.graphs),
                 len(self.backfill_graphs),
                 list(self.full_decode_sizes),
+            )
+
+    def _allocate_static_buffers(
+        self, runner: Any, model: Any, layout: LoopLayout, max_batch_size: int
+    ) -> None:
+        hidden_size = int(model.config.hidden_size)
+        num_layers = len(model.model.layers)
+        kv_size = int(model.model.layers[0].self_attn.kv_size)
+        dtype = runner.model_config.dtype
+
+        self.static_hidden = torch.zeros(
+            (max_batch_size, hidden_size), dtype=dtype, device=runner.device
+        )
+        if layout.num_loops > 1:
+            self.static_k = torch.empty(
+                (num_layers, max_batch_size, kv_size), dtype=dtype, device=runner.device
+            )
+            self.static_v = torch.empty(
+                (num_layers, max_batch_size, kv_size), dtype=dtype, device=runner.device
+            )
+        else:
+            self.static_k = None
+            self.static_v = None
+        if layout.early_exit and layout.num_loops > 1 and hasattr(model.model, "early_exit_gate"):
+            self.static_gate = torch.empty(
+                (max_batch_size,), dtype=torch.float32, device=runner.device
+            )
+        else:
+            self.static_gate = None
+        self.static_backfill_slots = None
+        self.graph_pool = _torch_npu().graph_pool_handle()
+
+    def _prepare_capture_inputs(
+        self, runner: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, torch.Tensor]]:
+        input_batch = AscendInputBatch.make_dummy(
+            num_reqs=batch_size,
+            num_tokens=batch_size,
+            input_buffers=runner.input_buffers,
+            max_query_len=1,
+        )
+        block_tables, slot_mappings = runner.prepare_dummy_attn(input_batch)
+        slot_mappings_by_layer = build_slot_mappings_by_layer(slot_mappings, runner.kv_cache_config)
+        attn_metadata = runner.model_state.prepare_attn(
+            input_batch,
+            CUDAGraphMode.FULL,
+            block_tables,
+            slot_mappings,
+            runner.attn_groups,
+            runner.kv_cache_config,
+            for_capture=True,
+        )
+        if self.static_backfill_slots is None and layout.num_loops > 1:
+            self.static_backfill_slots = torch.full(
+                (max_batch_size,), -1, dtype=slot_mappings.dtype, device=runner.device
+            )
+        return (
+            input_batch.input_ids,
+            input_batch.positions,
+            attn_metadata,
+            slot_mappings_by_layer,
+        )
+
+    def _capture_batch_size(
+        self, runner: Any, model: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
+    ) -> bool:
+        input_ids, positions, attn_metadata, slot_mappings_by_layer = self._prepare_capture_inputs(
+            runner, layout, batch_size, max_batch_size
+        )
+        try:
+            if layout.num_loops > 1:
+                self._capture_fused_graph(
+                    model, batch_size, input_ids, positions, attn_metadata, slot_mappings_by_layer
+                )
+            for depth in range(layout.num_loops):
+                self._capture_depth_graph(
+                    model,
+                    layout,
+                    depth,
+                    batch_size,
+                    input_ids,
+                    positions,
+                    attn_metadata,
+                    slot_mappings_by_layer,
+                )
+            self._capture_backfill_graphs(model, layout, batch_size)
+        except RuntimeError as exc:
+            self.fused_graphs.pop(batch_size, None)
+            for depth in range(layout.num_loops):
+                self.graphs.pop((depth, batch_size), None)
+            for td in range(1, layout.num_loops):
+                self.backfill_graphs.pop((td, batch_size), None)
+            if _is_stream_resource_capture_error(exc):
+                logger.warning(
+                    "Ascend ACLGraph stream resource limit at batch_size=%d; "
+                    "stopping further capture (%s)",
+                    batch_size,
+                    exc,
+                )
+                return False
+            raise
+        return True
+
+    def _capture_graph(
+        self,
+        forward: Callable[[], torch.Tensor],
+        batch_size: int,
+        attn_metadata: dict[str, Any],
+        slot_mappings_by_layer: dict[str, torch.Tensor],
+    ) -> tuple[Any, torch.Tensor]:
+        with (
+            set_current_vllm_config(self.config),
+            set_forward_context(
+                attn_metadata,
+                self.config,
+                num_tokens=batch_size,
+                cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                slot_mapping=slot_mappings_by_layer,
+            ),
+        ):
+            _EXTRA_CTX.capturing = False
+            forward()
+        _torch_npu().synchronize()
+
+        graph = UpdatableGraph()
+        with (
+            set_current_vllm_config(self.config),
+            communicator_switch(),
+            set_forward_context(
+                attn_metadata,
+                self.config,
+                num_tokens=batch_size,
+                cudagraph_runtime_mode=CUDAGraphMode.FULL,
+                slot_mapping=slot_mappings_by_layer,
+            ),
+            _torch_npu().graph(graph, pool=self.graph_pool),
+        ):
+            _EXTRA_CTX.capturing = True
+            try:
+                output = forward()
+            finally:
+                _EXTRA_CTX.capturing = False
+        return graph, output
+
+    def _capture_fused_graph(
+        self,
+        model: Any,
+        batch_size: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: dict[str, Any],
+        slot_mappings_by_layer: dict[str, torch.Tensor],
+    ) -> None:
+        def forward() -> torch.Tensor:
+            return model._run_all_passes_static(input_ids, positions)
+
+        graph, output = self._capture_graph(
+            forward, batch_size, attn_metadata, slot_mappings_by_layer
+        )
+        self.fused_graphs[batch_size] = _AscendGraphEntry(graph=graph, output=output)
+
+    def _capture_depth_graph(
+        self,
+        model: Any,
+        layout: LoopLayout,
+        depth: int,
+        batch_size: int,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        attn_metadata: dict[str, Any],
+        slot_mappings_by_layer: dict[str, torch.Tensor],
+    ) -> None:
+        assert self.static_hidden is not None
+        hidden_in = self.static_hidden[:batch_size]
+        has_next = depth + 1 < layout.num_loops
+        k_out = self.static_k[:, :batch_size, :] if self.static_k is not None and has_next else None
+        v_out = self.static_v[:, :batch_size, :] if self.static_v is not None and has_next else None
+        gate_out = (
+            self.static_gate[:batch_size] if self.static_gate is not None and has_next else None
+        )
+
+        def forward() -> torch.Tensor:
+            if depth == 0:
+                return model._run_depth0_static(input_ids, positions, k_out, v_out, gate_out)
+            return model._run_pass_static(positions, hidden_in, depth, k_out, v_out, gate_out)
+
+        graph, output = self._capture_graph(
+            forward, batch_size, attn_metadata, slot_mappings_by_layer
+        )
+        self.graphs[(depth, batch_size)] = _AscendGraphEntry(
+            graph=graph,
+            output=output,
+            hidden_in=None if depth == 0 else hidden_in,
+            k_out=k_out,
+            v_out=v_out,
+            gate_out=gate_out,
+        )
+
+    def _backfill_layers(self, model: Any, cache_idx: int, batch_size: int) -> None:
+        from vllm_rlt.models.ouro import _backfill_kv
+
+        assert self.static_k is not None and self.static_v is not None
+        for layer_idx, layer in enumerate(model.model.layers):
+            _backfill_kv(
+                layer.pass_caches[cache_idx],
+                self.static_k[layer_idx, :batch_size, :],
+                self.static_v[layer_idx, :batch_size, :],
+            )
+
+    def _capture_backfill_graphs(self, model: Any, layout: LoopLayout, batch_size: int) -> None:
+        if (
+            layout.num_loops <= 1
+            or self.static_k is None
+            or self.static_v is None
+            or self.static_backfill_slots is None
+        ):
+            return
+        bf_slots = self.static_backfill_slots[:batch_size]
+        bf_slots.fill_(-1)
+        try:
+            for target_depth in range(1, layout.num_loops):
+                cache_idx = target_depth - 1
+                bf_slot_map = {
+                    layer.pass_caches[cache_idx].layer_name: bf_slots
+                    for layer in model.model.layers
+                }
+                with (
+                    set_current_vllm_config(self.config),
+                    set_forward_context(
+                        None,
+                        self.config,
+                        num_tokens=batch_size,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                        slot_mapping=bf_slot_map,
+                    ),
+                ):
+                    self._backfill_layers(model, cache_idx, batch_size)
+                _torch_npu().synchronize()
+
+                bf_graph = _torch_npu().NPUGraph()
+                with (
+                    set_current_vllm_config(self.config),
+                    set_forward_context(
+                        None,
+                        self.config,
+                        num_tokens=batch_size,
+                        cudagraph_runtime_mode=CUDAGraphMode.NONE,
+                        slot_mapping=bf_slot_map,
+                    ),
+                    _torch_npu().graph(bf_graph, pool=self.graph_pool),
+                ):
+                    self._backfill_layers(model, cache_idx, batch_size)
+                self.backfill_graphs[(target_depth, batch_size)] = bf_graph
+        except RuntimeError as exc:
+            for td in range(1, layout.num_loops):
+                self.backfill_graphs.pop((td, batch_size), None)
+            if not _is_stream_resource_capture_error(exc):
+                raise
+            logger.warning(
+                "Ascend ACLGraph stream resource limit capturing backfill at "
+                "batch_size=%d; using eager KV backfill (%s)",
+                batch_size,
+                exc,
             )
 
     def discard_profile_captures(self) -> None:

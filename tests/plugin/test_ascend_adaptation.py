@@ -2793,3 +2793,205 @@ def test_ouro_adaptive_fused_partial_loops_eager_backfill(monkeypatch):
         assert value[1, 0, 0].item() == pytest.approx(1200.0 + layer_idx * 10 + 1)
         assert value[2, 0, 0].item() == pytest.approx(1200.0 + layer_idx * 10 + 2)
 
+
+def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
+    from contextlib import nullcontext
+
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopLayout
+    from vllm_rlt.models import ouro as ouro_mod
+    from vllm_rlt.worker import npu_graph
+
+    extra_ctx = SimpleNamespace(capturing=False)
+    events: list[tuple] = []
+
+    class FakeUpdatableGraph:
+        def __init__(self):
+            self.kind = "updatable"
+
+    class FakeNPUGraph:
+        def __init__(self):
+            self.kind = "npu"
+
+    fake_npu = SimpleNamespace(
+        graph_pool_handle=lambda: "pool",
+        synchronize=lambda: events.append(("sync",)),
+        graph=lambda graph, pool=None: nullcontext(),
+        NPUGraph=FakeNPUGraph,
+    )
+    monkeypatch.setattr(npu_graph, "_EXTRA_CTX", extra_ctx)
+    monkeypatch.setattr(npu_graph, "UpdatableGraph", FakeUpdatableGraph)
+    monkeypatch.setattr(npu_graph, "communicator_switch", nullcontext)
+    monkeypatch.setattr(npu_graph, "set_current_vllm_config", lambda cfg: nullcontext())
+    monkeypatch.setattr(npu_graph, "set_forward_context", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(npu_graph, "build_slot_mappings_by_layer", lambda s, cfg: {"layer": s})
+    monkeypatch.setattr(
+        npu_graph,
+        "AscendInputBatch",
+        SimpleNamespace(
+            make_dummy=lambda *,
+            num_reqs,
+            num_tokens,
+            input_buffers,
+            max_query_len: SimpleNamespace(
+                num_tokens=num_tokens,
+                input_ids=torch.zeros(num_tokens, dtype=torch.long),
+                positions=torch.zeros(num_tokens, dtype=torch.long),
+            )
+        ),
+    )
+    monkeypatch.setattr(npu_graph, "_torch_npu", lambda: fake_npu)
+    monkeypatch.setattr(
+        npu_graph,
+        "_is_stream_resource_capture_error",
+        lambda exc: "stream" in str(exc).lower(),
+    )
+    monkeypatch.setattr(
+        ouro_mod,
+        "_backfill_kv",
+        lambda cache, k, v: events.append(("backfill_kv", cache.layer_name, k.shape[0])),
+    )
+
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(kv_size=8),
+            pass_caches=[
+                SimpleNamespace(layer_name=f"layer.0.pass.{d}") for d in range(1, num_loops)
+            ],
+        )
+    ]
+
+    class FakeModel:
+        config = SimpleNamespace(hidden_size=4)
+        model = SimpleNamespace(layers=layers, early_exit_gate=object())
+
+        def _run_all_passes_static(self, input_ids, positions):
+            events.append(("fused", input_ids.shape[0], extra_ctx.capturing))
+            return torch.zeros((input_ids.shape[0], 4), dtype=torch.float32)
+
+        def _run_depth0_static(self, input_ids, positions, k_out, v_out, gate_out):
+            events.append(("depth0", input_ids.shape[0], k_out is not None, extra_ctx.capturing))
+            return torch.zeros((input_ids.shape[0], 4), dtype=torch.float32)
+
+        def _run_pass_static(self, positions, hidden_in, depth, k_out, v_out, gate_out):
+            events.append(
+                ("depth", depth, positions.shape[0], k_out is not None, extra_ctx.capturing)
+            )
+            return torch.zeros((positions.shape[0], 4), dtype=torch.float32)
+
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=sizes,
+            cudagraph_capture_sizes=None,
+            max_decode_cudagraph_capture_tokens=None,
+            max_cudagraph_capture_size=max(sizes),
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=16),
+    )
+    model = FakeModel()
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(dtype=torch.float32),
+        input_buffers=None,
+        kv_cache_config=None,
+        attn_groups=[],
+        get_model=lambda: model,
+        prepare_dummy_attn=lambda batch: ((), torch.arange(batch.num_tokens, dtype=torch.long)),
+        model_state=SimpleNamespace(
+            create_loop_graph_capture=lambda r, *, has_prefill_shapes: True,
+            prepare_attn=lambda *a, **kw: {"batch_size": a[0].num_tokens},
+        ),
+    )
+    mgr = npu_graph.LoopAscendGraphManager(cfg, CUDAGraphMode.FULL_DECODE_ONLY, update_stream=None)
+    layout = LoopLayout(
+        num_loops=num_loops,
+        has_prelude=False,
+        has_coda=False,
+        variable_depth=True,
+        early_exit=True,
+    )
+    return mgr, runner, model, layout, extra_ctx, events
+
+
+def test_ascend_warmup_cleanup_scopes_and_profile_only(monkeypatch):
+    pytest.importorskip("vllm")
+
+    # 1. Backfill stream limit preserves forward graphs & publishes batch_size.
+    mgr, runner, model, layout, extra_ctx, events = _make_ascend_warmup_harness(
+        monkeypatch, sizes=(1, 2), num_loops=3
+    )
+
+    from vllm_rlt.models import ouro as ouro_mod
+
+    orig_backfill = ouro_mod._backfill_kv
+
+    def fail_backfill_at_bs2(cache, k, v):
+        if k.shape[0] == 2:
+            raise RuntimeError("ACL stream resource limit exceeded")
+        orig_backfill(cache, k, v)
+
+    monkeypatch.setattr(ouro_mod, "_backfill_kv", fail_backfill_at_bs2)
+    mgr.warmup(runner, layout)
+    assert mgr.warmed_up is True
+    assert mgr.warming_up is False
+    assert extra_ctx.capturing is False
+    assert mgr.full_decode_sizes == (1, 2)
+    assert set(mgr.fused_graphs) == {1, 2}
+    assert (2, 1) in mgr.graphs and (2, 2) in mgr.graphs
+    # Last depth (depth=2) leaves k_out/v_out/gate_out disabled.
+    assert mgr.graphs[(2, 1)].k_out is None and mgr.graphs[(2, 1)].gate_out is None
+    assert mgr.graphs[(0, 1)].k_out is not None and mgr.graphs[(0, 1)].gate_out is not None
+    # Backfill graphs kept for batch_size=1, cleaned up for batch_size=2.
+    assert mgr.has_backfill_graphs(0, 1) is True
+    assert mgr.has_backfill_graphs(0, 2) is False
+
+    # 2. Forward stream limit cleans up partial batch_size=2 & stops before batch_size=4.
+    mgr2, runner2, model2, layout2, extra_ctx2, events2 = _make_ascend_warmup_harness(
+        monkeypatch, sizes=(1, 2, 4), num_loops=3
+    )
+    orig_pass = model2._run_pass_static
+
+    def fail_depth1_at_bs2(positions, hidden_in, depth, k_out, v_out, gate_out):
+        if positions.shape[0] == 2 and depth == 1:
+            raise RuntimeError("ACL stream resource limit exceeded")
+        return orig_pass(positions, hidden_in, depth, k_out, v_out, gate_out)
+
+    monkeypatch.setattr(model2, "_run_pass_static", fail_depth1_at_bs2)
+    mgr2.warmup(runner2, layout2)
+    assert mgr2.warmed_up is True
+    assert mgr2.full_decode_sizes == (1,)
+    assert mgr2.padded_decode_size(2) is None
+    assert 2 not in mgr2.fused_graphs
+    assert all(bs == 1 for _, bs in mgr2.graphs)
+    assert all(bs == 1 for _, bs in mgr2.backfill_graphs)
+    assert all(e[2] != 4 for e in events2 if e[0] == "depth")
+
+    # 3. Non-stream-limit error resets flags, cleans partial entries, and propagates.
+    mgr3, runner3, model3, layout3, extra_ctx3, _ = _make_ascend_warmup_harness(
+        monkeypatch, sizes=(1, 2), num_loops=3
+    )
+    orig_depth0 = model3._run_depth0_static
+
+    def fail_unexpected(input_ids, positions, k_out, v_out, gate_out):
+        if input_ids.shape[0] == 2:
+            raise RuntimeError("unexpected failure")
+        return orig_depth0(input_ids, positions, k_out, v_out, gate_out)
+
+    monkeypatch.setattr(model3, "_run_depth0_static", fail_unexpected)
+    with pytest.raises(RuntimeError, match="unexpected failure"):
+        mgr3.warmup(runner3, layout3)
+    assert mgr3.warming_up is False
+    assert extra_ctx3.capturing is False
+    assert 2 not in mgr3.fused_graphs
+    assert mgr3.full_decode_sizes == ()
+
+    # 4. profile_only captures only [max, min] temporarily and does not publish warmed_up.
+    mgr4, runner4, _, layout4, _, events4 = _make_ascend_warmup_harness(
+        monkeypatch, sizes=(1, 2, 4), num_loops=2
+    )
+    mgr4.warmup(runner4, layout4, profile_only=True)
+    assert mgr4.warmed_up is False
+    assert mgr4.full_decode_sizes == ()
+    assert set(mgr4.fused_graphs) == {4, 1}
+    assert any(e[0] == "backfill_kv" for e in events4)
