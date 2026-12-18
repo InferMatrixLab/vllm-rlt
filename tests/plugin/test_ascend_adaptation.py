@@ -2439,7 +2439,9 @@ def test_loop_npu_model_runner_mro_and_graph_manager(monkeypatch):
             decode_cudagraph_capture_request_sizes=(1, 2),
             cudagraph_capture_sizes=None,
             max_decode_cudagraph_capture_requests=None,
+            max_decode_cudagraph_capture_tokens=None,
             max_cudagraph_capture_size=2,
+            prefill_cudagraph_capture_token_sizes=(),
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
     )
@@ -2590,6 +2592,169 @@ def test_ouro_adaptive_fused_graph_preserves_kv_for_eager_backfill(monkeypatch):
         assert value[1, 0, 0].item() == pytest.approx(1300.0 + layer_idx * 10 + 1)
 
 
+def test_shared_full_decode_sizes_and_padded_size(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
+    from vllm_rlt.worker.npu_graph import LoopAscendGraphManager
+
+    monkeypatch.setattr(torch.cuda, "Stream", lambda: None)
+
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=(1, 2, 4, 8),
+            prefill_cudagraph_capture_token_sizes=(),
+            cudagraph_capture_sizes=None,
+            max_decode_cudagraph_capture_requests=None,
+            max_decode_cudagraph_capture_tokens=6,
+            max_cudagraph_capture_size=8,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=8),
+        model_config=SimpleNamespace(max_model_len=64),
+        additional_config=None,
+    )
+    assert get_full_decode_sizes(cfg) == (1, 2, 4, 6)
+
+    cuda_mgr = LoopCudaGraphManager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
+    npu_mgr = LoopAscendGraphManager(cfg, CUDAGraphMode.FULL_DECODE_ONLY, update_stream=None)
+    assert cuda_mgr.decode_sizes == (1, 2, 4, 6)
+    assert npu_mgr.decode_sizes == (1, 2, 4, 6)
+
+    # Capture stopped at 4: 5 must return None even though 6 was planned.
+    npu_mgr.full_decode_sizes = (1, 2, 4)
+    npu_mgr.warmed_up = True
+    assert get_padded_size((1, 2, 4), 3) == 4
+    assert npu_mgr.padded_decode_size(5) is None
+    cuda_mgr.full_decode_sizes = (1, 2, 4)
+    assert cuda_mgr.padded_decode_size(5) is None
+
+
+def test_loop_ouro_ascend_model_state_prepare_attn_caches_and_sets_attr(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.worker import npu_graph
+    from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
+
+    build_calls: list[CUDAGraphMode] = []
+
+    def fake_base_prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+    ):
+        build_calls.append(cudagraph_mode)
+        return {"mode": cudagraph_mode, "n": len(build_calls)}
+
+    if npu_graph.AscendModelState is object:
+
+        class FakeBaseState:
+            prepare_attn = fake_base_prepare_attn
+
+        class FakeAscendState(npu_graph.LoopOuroAscendModelState, FakeBaseState):
+            pass
+
+        state = object.__new__(FakeAscendState)
+    else:
+        monkeypatch.setattr(npu_graph.AscendModelState, "prepare_attn", fake_base_prepare_attn)
+        state = object.__new__(npu_graph.LoopOuroAscendModelState)
+    state.attn_metadata = None
+    batch = SimpleNamespace(req_ids=["r1"])
+    tables = (torch.zeros((1, 1), dtype=torch.int32),)
+    slots = torch.zeros(1, dtype=torch.int32)
+    desc = SimpleNamespace(cg_mode=CUDAGraphMode.FULL)
+    prepared = PreparedBatch((), desc, batch, attn_inputs=(tables, slots))
+
+    step = LoopExecution(LoopOp.CORE, (LoopSpan("r1", 5, 1, depth=0),), {}, {})
+    step.prepared_batch = prepared
+    step.cudagraph_mode_override = CUDAGraphMode.FULL
+    tok = loop_execution.set(step)
+    try:
+        meta0 = state.prepare_attn(batch, CUDAGraphMode.NONE, tables, slots, [], None)
+        assert meta0 == {"mode": CUDAGraphMode.FULL, "n": 1}
+        assert state.attn_metadata is meta0
+        # Simulate another component clearing self.attn_metadata before next depth.
+        state.attn_metadata = None
+        meta1 = state.prepare_attn(batch, CUDAGraphMode.NONE, tables, slots, [], None)
+        assert meta1 is meta0
+        assert state.attn_metadata is meta0
+        assert build_calls == [CUDAGraphMode.FULL]
+
+        # Capture bypasses the prepared metadata cache.
+        cap_meta = state.prepare_attn(
+            batch, CUDAGraphMode.FULL, tables, slots, [], None, for_capture=True
+        )
+        assert cap_meta == {"mode": CUDAGraphMode.FULL, "n": 2}
+        assert state.attn_metadata is cap_meta
+    finally:
+        loop_execution.reset(tok)
+
+
+def test_input_builder_shared_helpers():
+    pytest.importorskip("vllm")
+    import numpy as np
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.worker.input_batch import LoopInputBuilder, _graph_descriptor
+    from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch
+
+    eager_desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 4, 4)
+    full_desc = _graph_descriptor(eager_desc, CUDAGraphMode.FULL, 4)
+    assert (
+        full_desc.cg_mode,
+        full_desc.num_tokens,
+        full_desc.num_reqs,
+        full_desc.uniform_token_count,
+        full_desc.max_query_len,
+    ) == (CUDAGraphMode.FULL, 4, 4, 1, 1)
+
+    verify_desc = _graph_descriptor(eager_desc, CUDAGraphMode.FULL, 8, query_width=2)
+    assert (verify_desc.num_tokens, verify_desc.num_reqs, verify_desc.uniform_token_count) == (
+        8,
+        4,
+        2,
+    )
+
+    pw_desc = _graph_descriptor(full_desc, CUDAGraphMode.PIECEWISE, 8)
+    assert (
+        pw_desc.cg_mode,
+        pw_desc.num_tokens,
+        pw_desc.num_reqs,
+        pw_desc.uniform_token_count,
+        pw_desc.max_query_len,
+    ) == (CUDAGraphMode.PIECEWISE, 8, None, None, None)
+
+    builder = LoopInputBuilder()
+    runner = SimpleNamespace(
+        req_states=SimpleNamespace(num_computed_tokens_np=np.array([10, 20], dtype=np.int32))
+    )
+    batch_state = SimpleNamespace(
+        req_ids=["b", "a"], idx_mapping_np=np.array([1, 0], dtype=np.intp)
+    )
+    by_id = {"a": LoopSpan("a", 10, 1, 0), "b": LoopSpan("b", 20, 1, 0)}
+    keys = builder._build_input_row_keys(runner, batch_state, by_id, (1, 1), (False, False))
+    assert keys == (("b", 1, 20, 1, False), ("a", 0, 10, 1, False))
+
+    step = LoopExecution(LoopOp.CORE, (by_id["a"], by_id["b"]), {}, {})
+    prepared = PreparedBatch(keys, full_desc, SimpleNamespace(req_ids=["b", "a"]))
+    reused = builder._reuse_prepared_batch(step, prepared)
+    assert reused is prepared.input_batch
+    assert step.prepared_batch is prepared
+    assert tuple(s.request_id for s in step.ordered_spans) == ("b", "a")
+
+
 def test_ouro_adaptive_fused_partial_loops_eager_backfill(monkeypatch):
     pytest.importorskip("vllm")
     model, slot_tensor, writes, FakeGraphs, make_step = _make_ouro_adaptive_backfill_harness(
@@ -2627,3 +2792,4 @@ def test_ouro_adaptive_fused_partial_loops_eager_backfill(monkeypatch):
         assert key[2, 0, 0].item() == pytest.approx(200.0 + layer_idx * 10 + 2)
         assert value[1, 0, 0].item() == pytest.approx(1200.0 + layer_idx * 10 + 1)
         assert value[2, 0, 0].item() == pytest.approx(1200.0 + layer_idx * 10 + 2)
+

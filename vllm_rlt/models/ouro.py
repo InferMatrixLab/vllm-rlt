@@ -17,7 +17,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm_rlt.config import supports_packed_cross_depth_decode
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.ouro_packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
-from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
 
 
 def _backfill_kv(layer, key, value):
@@ -211,19 +211,40 @@ class _OuroModelState(DefaultModelState):
             ),
         )
 
-    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
-        step = loop_execution.get()
-        if step is not None and step.cudagraph_mode_override is not None:
-            # The outer MRv2 forward still uses its original eager descriptor.
-            cudagraph_mode = step.cudagraph_mode_override
-        prepared = step.prepared_batch if step is not None else None
-        if prepared is None:
-            return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-        if prepared.attn_metadata is None:
-            prepared.attn_metadata = super().prepare_attn(
-                input_batch, cudagraph_mode, *args, **kwargs
-            )
-        return prepared.attn_metadata
+    def prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata=None,
+    ):
+        build_attn = super().prepare_attn
+        return prepare_cached_attn_metadata(
+            loop_execution.get(),
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            build=lambda mode: build_attn(
+                input_batch,
+                mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture,
+                ubatch_idx,
+                model_specific_attn_metadata,
+            ),
+        )
 
 
 class LoopOuroForCausalLM(LlamaForCausalLM):

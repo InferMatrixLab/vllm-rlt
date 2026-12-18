@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from bisect import bisect_left
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -13,10 +12,12 @@ from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import build_slot_mappings_by_layer
 
 from vllm_rlt.core.loop_types import LoopLayout
-from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
+from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
+    from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
     from vllm.v1.worker.utils import AttentionGroup
     from vllm_ascend.ascend_forward_context import _EXTRA_CTX
@@ -91,30 +92,32 @@ class LoopOuroAscendModelState(AscendModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        step = loop_execution.get()
-        if (
-            step is not None
-            and not for_capture
-            and step.prepared_batch is not None
-            and step.prepared_batch.attn_metadata is not None
-        ):
-            self.attn_metadata = cast(dict[str, Any], step.prepared_batch.attn_metadata)
-            return self.attn_metadata
-        if step is not None and step.cudagraph_mode_override is CUDAGraphMode.FULL:
-            cudagraph_mode = CUDAGraphMode.FULL
-        attn_metadata = super().prepare_attn(
-            input_batch,
+        build_attn = super().prepare_attn  # type: ignore[misc]
+        attn_metadata = prepare_cached_attn_metadata(
+            loop_execution.get(),
+            cast("InputBatch", input_batch),
             cudagraph_mode,
             block_tables,
             slot_mappings,
-            attn_groups,
-            kv_cache_config,
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,
+            build=lambda mode: cast(
+                dict[str, Any],
+                build_attn(
+                    input_batch,
+                    mode,
+                    block_tables,
+                    slot_mappings,
+                    attn_groups,
+                    kv_cache_config,
+                    for_capture=for_capture,
+                    ubatch_idx=ubatch_idx,
+                    model_specific_attn_metadata=model_specific_attn_metadata,
+                ),
+            ),
         )
-        if step is not None and not for_capture and step.prepared_batch is not None:
-            step.prepared_batch.attn_metadata = attn_metadata
+        self.attn_metadata = attn_metadata
         return attn_metadata
 
 
@@ -135,23 +138,8 @@ class LoopAscendGraphManager:
         self.config = config
         self.mode = mode
         self.update_stream = update_stream
-        compilation = config.compilation_config
-        scheduler = config.scheduler_config
-        raw_sizes = (
-            compilation.decode_cudagraph_capture_request_sizes
-            or compilation.cudagraph_capture_sizes
-            or ()
-        )
-        max_decode_cap = (
-            getattr(compilation, "max_decode_cudagraph_capture_requests", None)
-            or compilation.max_cudagraph_capture_size
-            or scheduler.max_num_seqs
-        )
-        limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens, max_decode_cap)
         self.decode_sizes: tuple[int, ...] = (
-            tuple(sorted({int(s) for s in raw_sizes if 0 < int(s) <= limit}))
-            if mode.decode_mode() is CUDAGraphMode.FULL
-            else ()
+            get_full_decode_sizes(config) if mode.decode_mode() is CUDAGraphMode.FULL else ()
         )
         self.sizes: frozenset[int] = frozenset(self.decode_sizes)
         self.full_decode_sizes: tuple[int, ...] = ()
@@ -169,10 +157,7 @@ class LoopAscendGraphManager:
         self.warmed_up = False
 
     def padded_decode_size(self, tokens: int) -> int | None:
-        index = bisect_left(self.full_decode_sizes, tokens)
-        if index >= len(self.full_decode_sizes):
-            return None
-        return self.full_decode_sizes[index]
+        return get_padded_size(self.full_decode_sizes, tokens)
 
     def has_fused_graph(self, batch_size: int) -> bool:
         return batch_size in self.fused_graphs
