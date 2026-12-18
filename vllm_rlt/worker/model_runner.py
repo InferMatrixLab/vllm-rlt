@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -334,6 +334,18 @@ class LoopModelRunner(GPUModelRunner):
         )
         contains_prefill = any(span.prefill for span in scheduler_output.spans)
         mixed_depth = len({span.depth for span in scheduler_output.spans}) > 1
+        packed_decode = (
+            core_samples
+            and mixed_depth
+            and not contains_prefill
+            and (
+                scheduler_output.total_num_scheduled_tokens
+                == len(scheduler_output.spans)
+                == len(scheduler_output.num_scheduled_tokens)
+            )
+            and (can_pack_decode := getattr(self.model, "can_pack_decode", None)) is not None
+            and can_pack_decode(getattr(self, "attn_groups", None))
+        )
         mixed_prefill = (
             op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth
         )
@@ -396,7 +408,7 @@ class LoopModelRunner(GPUModelRunner):
         groups = self._build_execution_groups(
             scheduler_output.spans,
             op,
-            compact_core=compact_core,
+            single_group=compact_core or packed_decode,
             core_samples=core_samples,
             block_l1=block_l1,
             merge_block_l1=merge_block_l1,
@@ -428,6 +440,7 @@ class LoopModelRunner(GPUModelRunner):
             step.max_model_len = getattr(self, "max_model_len", None)
             step.coda_tail_moe = op is LoopOp.CODA and self._coda_tail_moe
             step.compact_core = compact_core
+            step.packed_core = packed_decode
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
             step.merged_core = (
                 not compact_core
@@ -447,8 +460,24 @@ class LoopModelRunner(GPUModelRunner):
                 store_block_drafts(self, step.ordered_spans)
                 continue
             if manual_coda or (
-                core_samples and (any(span.last_core for span in spans) or step.exit_depths)
+                core_samples and (step.exit_depths or any(span.last_core for span in spans))
             ):
+                if packed_decode:
+                    state = self.execute_model_state
+                    assert state is not None
+                    sample_rows = [
+                        i
+                        for i, span in enumerate(step.ordered_spans)
+                        if span.sample or span.request_id in step.exit_depths
+                    ]
+                    if not sample_rows:
+                        self.execute_model_state = None
+                        continue
+                    batch = self._loop_input_builder.packed_decode_sample_rows(
+                        state.input_batch, sample_rows
+                    )
+                    if batch is not state.input_batch:
+                        self.execute_model_state = state._replace(input_batch=batch)
                 context = loop_execution.set(step)
                 try:
                     if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
@@ -460,23 +489,24 @@ class LoopModelRunner(GPUModelRunner):
                         sample_result = super().sample_tokens(None)
                 finally:
                     loop_execution.reset(context)
-                if core_samples and len(groups) == 1 and not step.exit_depths:
-                    # The scheduler already knows the planned depths and can
-                    # read the native receipt without merging sampling rows.
+                if (
+                    core_samples
+                    and len(groups) == 1
+                    and (
+                        not step.exit_depths
+                        or all(
+                            span.last_core for span in spans if span.request_id in step.exit_depths
+                        )
+                    )
+                ):
+                    # The scheduler already knows planned depths (including final-loop
+                    # adaptive spans) and can read the native receipt without host merge.
                     self._pending_loop_output = sample_result
                     return None
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )
                 exits.update(step.exit_depths)
-                if self._trace_steps:
-                    for span in spans:
-                        if span.request_id in step.exit_depths:
-                            logger.info(
-                                "rlt exited depth=%d span=%s",
-                                step.exit_depths[span.request_id],
-                                span,
-                            )
             elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
@@ -522,19 +552,21 @@ class LoopModelRunner(GPUModelRunner):
         spans: tuple[LoopSpan, ...],
         op: LoopOp,
         *,
-        compact_core: bool,
+        single_group: bool,
         core_samples: bool,
         block_l1: set[LoopSpan],
         merge_block_l1: bool,
         merge_core: bool,
-    ) -> dict[ExecutionGroupKey, list[LoopSpan]]:
+    ) -> Mapping[ExecutionGroupKey, Sequence[LoopSpan]]:
+        if single_group:
+            return {0: spans}
         groups: dict[ExecutionGroupKey, list[LoopSpan]] = defaultdict(list)
         request_lanes: dict[str, int] = defaultdict(int)
         # Learned-gate decode reads a host receipt and keeps its own batch.
         separate_prefill = core_samples and any(span.check_exit for span in spans)
         key: ExecutionGroupKey
         for span in spans:
-            if compact_core or op is LoopOp.PRELUDE:
+            if op is LoopOp.PRELUDE:
                 key = 0
             elif core_samples:
                 key = span.depth, separate_prefill and span.prefill, False
@@ -555,7 +587,7 @@ class LoopModelRunner(GPUModelRunner):
 
     @staticmethod
     def _build_group_scheduler_output(
-        scheduler_output: LoopSchedulerOutput, spans: list[LoopSpan], *, first: bool
+        scheduler_output: LoopSchedulerOutput, spans: Sequence[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
         """Apply request and block deltas only on the dispatch's first forward."""
         counts: dict[str, int] = defaultdict(int)
@@ -650,6 +682,7 @@ class LoopModelRunner(GPUModelRunner):
         if (
             step is not None
             and step.op is LoopOp.CORE
+            and not step.packed_core
             and getattr(self.model, "rlt_core_samples", False)
         ):
             # A prefill chunk on its last loop can advance without emitting a token.

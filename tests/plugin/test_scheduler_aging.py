@@ -280,7 +280,7 @@ def test_aging_threshold_for_prefill_and_speculative_decode(
         work.token_count = work.speculative_block.token_count
     work.ready_since_dispatch = 0
     s._num_dispatches = age - 1
-    assert view(s).oldest_overdue_work() is None
+    assert view(s).aging_candidates() == ()
     s._num_dispatches = age
     assert dispatch(s, Op.AGING_SUBMIT).num_scheduled_tokens == {"waiting": work.token_count}
 
@@ -306,7 +306,7 @@ def test_pd_queues_stats_request_order_and_aging_are_independent(batch_scheduler
     assert names == (
         ["higher-priority", "older"] if policy == "priority" else ["older", "higher-priority"]
     )
-    assert q.oldest_overdue_work().request_id == "higher-priority"
+    assert [i.request_id for i in q.aging_candidates()] == ["higher-priority"]
 
 
 def test_throttled_waiter_does_not_age_while_other_dispatches_run(batch_scheduler_factory):

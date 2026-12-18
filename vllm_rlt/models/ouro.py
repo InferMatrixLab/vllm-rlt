@@ -1,7 +1,5 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
-from dataclasses import dataclass
-
 import torch
 from torch import nn
 from vllm.config.compilation import CUDAGraphMode
@@ -10,9 +8,11 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from vllm_rlt.worker.cuda_graph import LoopGraphCapture
+from vllm_rlt.config import supports_packed_cross_depth_decode
+from vllm_rlt.models.ouro_packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
 from vllm_rlt.worker.loop_execution import loop_execution
 
 
@@ -78,23 +78,36 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
     def _get_attention_for_depth(self, depth):
         return self.pass_caches[depth - 1] if depth else self.self_attn.attn
 
-    def forward(self, positions, hidden_states, residual, depth):
+    def forward(self, positions, hidden_states, residual, depth, *, packed=None):
+        if packed is not None:
+            return self._forward_packed(positions, hidden_states, residual, *packed)
         query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
         hidden_states, residual = self._apply_attention_output_and_mlp(
             self._get_attention_for_depth(depth)(query, key, value), residual
         )
         return hidden_states, residual, key, value
 
-
-@dataclass(slots=True)
-class _OuroState:
-    hidden_states: torch.Tensor
-    survival_probability: torch.Tensor | None = None
+    def _forward_packed(self, positions, hidden_states, residual, view, metadata):
+        query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
+        owner = self.self_attn.attn
+        query = query.view(-1, owner.num_heads, owner.head_size)
+        key_3d = key.view(-1, owner.num_kv_heads, owner.head_size)
+        value_3d = value.view(-1, owner.num_kv_heads, owner.head_size_v)
+        attention_output = torch.empty_like(query, memory_format=torch.contiguous_format)
+        owner.impl.do_kv_cache_update(owner, key_3d, value_3d, view.cache, metadata.slot_mapping)
+        owner.impl.forward(owner, query, key_3d, value_3d, view.cache, metadata, attention_output)
+        return self._apply_attention_output_and_mlp(attention_output.flatten(1), residual)
 
 
 class _OuroModelState(DefaultModelState):
     def create_loop_graph_capture(self, runner, *, has_prefill_shapes):
-        return LoopGraphCapture()
+        return _OuroGraphCapture(
+            runner,
+            runner.get_model(),
+            supports_packed_cross_depth_decode(
+                self.vllm_config, getattr(runner, "kv_cache_config", None)
+            ),
+        )
 
     def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
         step = loop_execution.get()
@@ -122,6 +135,10 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             config.rope_parameters = {"rope_type": "default", "rope_theta": config.rope_theta}
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
+        self.packed_decode = OuroPackedDecode(self, vllm_config.scheduler_config.max_num_seqs)
+
+    def can_pack_decode(self, attn_groups=None) -> bool:
+        return self.packed_decode.ready(attn_groups)
 
     @staticmethod
     def get_model_state_cls() -> type[_OuroModelState]:
@@ -137,6 +154,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 hidden_states, _ = self._run_pass(positions, hidden_states, depth, capture_kv=False)
             return hidden_states
 
+        if step.packed_core:
+            return self.packed_decode.run(step, input_ids, positions)
+
         spans = step.ordered_spans
         first = spans[0]
         depth = first.depth
@@ -151,7 +171,13 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             states = [
                 step.states_by_request[span.request_id].pop(span.token_start) for span in spans
             ]
-            hidden_states = self._pack_hidden_states(states, positions.numel())
+            hidden_list = [
+                self.packed_decode.slot_hidden_row(state.slot)
+                if state.slot is not None
+                else state.hidden_states
+                for state in states
+            ]
+            hidden_states = self._pack_hidden_states(hidden_list, positions.numel())
         (hidden_states, kv), used_graph = self._execute_pass(
             step,
             positions,
@@ -160,7 +186,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             can_backfill=can_backfill,
             needs_kv_for_backfill=adaptive_kv,
         )
-        if not needs_exit_check and all(span.last_core for span in spans):
+        if all(span.last_core for span in spans) and not adaptive_kv:
             return hidden_states
 
         counts = [span.token_count for span in spans]
@@ -169,7 +195,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         if states is None:
             states = [_OuroState(rows) for rows in hidden_rows]
         adaptive_exits = (
-            self._adaptive_exits(spans, states, hidden_rows) if needs_exit_check else ()
+            self._adaptive_exits(spans, states, hidden_rows, live_hidden)
+            if needs_exit_check
+            else ()
         )
         finished = [span.last_core or span.request_id in adaptive_exits for span in spans]
         clone_continuing = used_graph
@@ -183,27 +211,31 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     step.exit_depths[span.request_id] = depth
             else:
                 state.hidden_states = rows.clone() if clone_continuing else rows
+                state.slot = None
                 step.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
-        if kv and adaptive_kv:
+        if adaptive_kv:
             backfill = [
                 terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
             ]
             if any(backfill):
-                self._backfill(depth, kv, backfill, counts)
+                if not self.packed_decode.try_same_depth_backfill(depth, backfill, counts) and kv:
+                    self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
     @staticmethod
-    def _pack_hidden_states(states: list[_OuroState], total_rows: int) -> torch.Tensor:
-        first = states[0].hidden_states
-        if len(states) == 1 and first.shape[0] == total_rows:
+    def _pack_hidden_states(hidden_list: list[torch.Tensor], total_rows: int) -> torch.Tensor:
+        first = hidden_list[0]
+        if len(hidden_list) == 1 and first.shape[0] == total_rows:
             return first
+        if len(hidden_list) == total_rows:
+            return torch.cat(hidden_list)
         hidden_states = first.new_empty((total_rows, *first.shape[1:]))
-        if len(states) == 1:
+        if len(hidden_list) == 1:
             live_rows = first.shape[0]
             hidden_states[:live_rows].copy_(first)
         else:
-            live_rows = sum(state.hidden_states.shape[0] for state in states)
-            torch.cat([state.hidden_states for state in states], out=hidden_states[:live_rows])
+            live_rows = sum(tensor.shape[0] for tensor in hidden_list)
+            torch.cat(hidden_list, out=hidden_states[:live_rows])
         if live_rows < total_rows:
             hidden_states[live_rows:].zero_()
         return hidden_states
@@ -248,7 +280,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             positions_index=1,
         )
 
-    def _adaptive_exits(self, spans, states, hidden_rows):
+    def _adaptive_exits(self, spans, states, hidden_rows, live_hidden=None):
         checked = [
             (span, state, rows)
             for span, state, rows in zip(spans, states, hidden_rows, strict=True)
@@ -256,23 +288,46 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         ]
         if not checked:
             return set()
-        gate_input = (
-            checked[0][2] if len(checked) == 1 else torch.cat([row for _, _, row in checked])
-        )
+        if (
+            live_hidden is not None
+            and len(checked) == len(spans)
+            and live_hidden.shape[0] == len(spans)
+        ):
+            gate_input = live_hidden
+        elif len(checked) == 1:
+            gate_input = checked[0][2]
+        else:
+            gate_input = torch.cat([row for _, _, row in checked])
         hazards = self.model.early_exit_gate(gate_input).float().sigmoid().squeeze(-1)
-        reached = []
-        for (span, state, _), hazard in zip(checked, hazards, strict=True):
-            survival = 1.0 - hazard
-            if state.survival_probability is not None:
-                survival = state.survival_probability * survival
-            state.survival_probability = survival
-            reached.append(
-                (1.0 - survival >= span.exit_threshold) & (span.depth + 1 >= span.min_loops)
+        device = hazards.device
+        survival = 1.0 - hazards
+        if checked[0][0].depth > 0:
+            # A preceding pass saved every checked row, either directly or in its MRv2 slot.
+            previous = [
+                state.survival_probability
+                if state.slot is None
+                else self.packed_decode.slot_survival(state.slot)
+                for _, state, _ in checked
+            ]
+            survival = torch.stack(previous) * survival
+        for (_, state, _), surv in zip(checked, survival.unbind(0), strict=True):
+            state.survival_probability = surv
+        if all(span.depth + 1 < span.min_loops for span, _, _ in checked):
+            return set()
+        first_threshold = checked[0][0].exit_threshold
+        if all(span.exit_threshold == first_threshold for span, _, _ in checked):
+            reached = (1.0 - survival) >= first_threshold
+        else:
+            thresholds = async_tensor_h2d(
+                [span.exit_threshold for span, _, _ in checked],
+                dtype=torch.float32,
+                device=device,
             )
+            reached = (1.0 - survival) >= thresholds
         return {
             span.request_id
-            for (span, _, _), done in zip(checked, torch.stack(reached).tolist(), strict=True)
-            if done
+            for (span, _, _), done in zip(checked, reached.tolist(), strict=True)
+            if done and span.depth + 1 >= span.min_loops
         }
 
     def _backfill(self, depth, kv, backfill, counts):

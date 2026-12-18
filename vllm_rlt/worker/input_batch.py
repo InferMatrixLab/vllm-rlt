@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -497,9 +498,15 @@ class LoopInputBuilder:
                 batch_desc,
                 prepare_decode_slots=prepare_decode_slots,
                 draft_inputs=built_draft_inputs,
-                decode_depth=step.spans[0].depth
-                if getattr(runner.model, "rlt_core_fast_path", False)
-                else 0,
+                decode_depth=(
+                    -1
+                    if step.packed_core
+                    else (
+                        step.spans[0].depth
+                        if getattr(runner.model, "rlt_core_fast_path", False)
+                        else 0
+                    )
+                ),
             )
         else:
             batch = GPUModelRunner.prepare_inputs(
@@ -592,6 +599,61 @@ class LoopInputBuilder:
             ),
         )
 
+    @staticmethod
+    def packed_decode_sample_rows(batch: InputBatch, sample_rows: Sequence[int]) -> InputBatch:
+        """Select exiting single-token rows without reordering the packed decode batch."""
+        count = len(sample_rows)
+        if count == batch.num_reqs:
+            return batch
+        start = sample_rows[0]
+        row_idx_np: slice | np.ndarray
+        row_idx_cpu: slice | torch.Tensor
+        row_idx_gpu: slice | torch.Tensor
+        if sample_rows[-1] - start + 1 == count:
+            row_idx_np = row_idx_cpu = row_idx_gpu = slice(start, start + count)
+            logits_indices = batch.logits_indices[row_idx_gpu]
+        else:
+            row_idx_np = np.asarray(sample_rows, dtype=np.intp)
+            row_idx_cpu = torch.from_numpy(row_idx_np)
+            row_idx_gpu = async_tensor_h2d(
+                row_idx_np, device=batch.idx_mapping.device, dtype=torch.long
+            )
+            logits_indices = row_idx_gpu
+        idx_mapping = batch.idx_mapping[row_idx_gpu]
+        return replace(
+            batch,
+            req_ids=[batch.req_ids[i] for i in sample_rows],
+            num_reqs=count,
+            num_reqs_after_padding=count,
+            idx_mapping=idx_mapping,
+            idx_mapping_np=batch.idx_mapping_np[row_idx_np],
+            expanded_idx_mapping=idx_mapping,
+            expanded_local_pos=batch.expanded_local_pos[:count],
+            num_scheduled_tokens=batch.num_scheduled_tokens[row_idx_np],
+            num_tokens=count,
+            num_tokens_after_padding=count,
+            query_start_loc=batch.query_start_loc[: count + 1],
+            query_start_loc_np=batch.query_start_loc_np[: count + 1],
+            seq_lens=batch.seq_lens[row_idx_gpu],
+            seq_lens_cpu_upper_bound=batch.seq_lens_cpu_upper_bound[row_idx_cpu],
+            num_computed_tokens_np=batch.num_computed_tokens_np[row_idx_np],
+            prefill_len_np=batch.prefill_len_np[row_idx_np],
+            num_computed_prefill_tokens_np=batch.num_computed_prefill_tokens_np[row_idx_np],
+            is_prefilling_np=batch.is_prefilling_np[row_idx_np],
+            prefill_runs_as_decode_np=(
+                None
+                if batch.prefill_runs_as_decode_np is None
+                else batch.prefill_runs_as_decode_np[row_idx_np]
+            ),
+            max_seq_len_np=(
+                None if batch.max_seq_len_np is None else batch.max_seq_len_np[row_idx_np]
+            ),
+            # Keep full input_ids/positions because Sampler indexes them by logits_indices.
+            logits_indices=logits_indices,
+            cu_num_logits=batch.cu_num_logits[: count + 1],
+            cu_num_logits_np=batch.cu_num_logits_np[: count + 1],
+        )
+
     def _pad_graph_inputs(
         self,
         runner: LoopModelRunner,
@@ -617,11 +679,16 @@ class LoopInputBuilder:
             tokens = verify_requests * graphs.verify_query_len
         elif mode is CUDAGraphMode.FULL and uniform_decode and not batch_req_state.has_prefill:
             tokens = graphs.padded_decode_size(real_tokens)
-        elif mode is CUDAGraphMode.PIECEWISE:
+        elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
+            # Packed Ouro decode only replays FULL graphs.
             tokens = graphs.padded_piecewise_size(real_tokens)
         else:
             tokens = None
-        if tokens is not None and (tokens > real_tokens or verify_requests is not None):
+        if tokens is not None and (
+            tokens > real_tokens
+            or verify_requests is not None
+            or (mode is CUDAGraphMode.FULL and batch_desc.cg_mode is not CUDAGraphMode.FULL)
+        ):
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
@@ -725,6 +792,7 @@ class LoopInputBuilder:
             or (
                 step.op is LoopOp.CORE
                 and not step.merged_core
+                and not step.packed_core
                 and len({(span.depth, span.last_core) for span in step.spans}) > 1
             )
         ):

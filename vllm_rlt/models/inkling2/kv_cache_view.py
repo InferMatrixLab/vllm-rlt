@@ -4,76 +4,9 @@ from copy import copy
 from dataclasses import dataclass, replace
 
 import torch
-from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import async_tensor_h2d
 
-
-@dataclass(frozen=True)
-class _PagedView:
-    cache: torch.Tensor
-    first_pages: tuple[int, ...]
-
-    @classmethod
-    def from_passes(cls, caches):
-        first = caches[0]
-        if first.ndim != 4 or not first.numel():
-            return None
-        storage = first.untyped_storage().data_ptr()
-        if any(
-            cache.shape != first.shape
-            or cache.stride() != first.stride()
-            or cache.dtype != first.dtype
-            or cache.untyped_storage().data_ptr() != storage
-            for cache in caches[1:]
-        ):
-            return None
-        offsets = tuple(cache.storage_offset() for cache in caches)
-        start = min(offsets)
-        stride = first.stride(0)
-        if any((offset - start) % stride for offset in offsets):
-            return None
-        first_pages = tuple((offset - start) // stride for offset in offsets)
-        pages = max(first_pages) + first.shape[0]
-        if pages >= 2**31:
-            return None
-        # Each pass keeps its allocated blocks. The view only re-expresses
-        # the addresses of those blocks relative to its first page.
-        view = first.as_strided((pages, *first.shape[1:]), first.stride(), start)
-        return cls(view, first_pages)
-
-
-@triton.jit
-def _route_pages(
-    Depths,
-    QueryStarts,
-    Table,
-    Slots,
-    tables,
-    mappings,
-    source_strides: tl.constexpr,
-    source_widths: tl.constexpr,
-    bases: tl.constexpr,
-    block_size: tl.constexpr,
-    columns: tl.constexpr,
-    tile: tl.constexpr,
-):
-    row = tl.program_id(0)
-    x = tl.program_id(1) * tile + tl.arange(0, tile)
-    depth = tl.load(Depths + row)
-    start = tl.load(QueryStarts + row)
-    end = tl.load(QueryStarts + row + 1)
-    for i in tl.static_range(len(bases)):
-        if depth == i:
-            page = tl.load(
-                tables[i] + row * source_strides[i] + x,
-                x < source_widths[i],
-                other=0,
-            )
-            page = tl.where(page >= 0, page + bases[i], page)
-            tl.store(Table + row * columns + x, page, x < columns)
-            slot = tl.load(mappings[i] + start + x, start + x < end, other=-1)
-            slot = tl.where(slot >= 0, slot + bases[i] * block_size, slot)
-            tl.store(Slots + start + x, slot, start + x < end)
+from vllm_rlt.worker.kv_cache_view import _PagedView, route_kv_pages
 
 
 @dataclass(frozen=True)
@@ -141,44 +74,21 @@ class PackedInklingCache:
     @staticmethod
     def _route(metadata, names, view, depths, inputs, remapped):
         entries = tuple(metadata[name] for name in names)
-        tables = tuple(entry.block_table for entry in entries)
-        slots = tuple(entry.slot_mapping for entry in entries)
-        key = (
-            tuple(map(id, entries)),
-            view.first_pages,
-            view.cache.shape[2],
-        )
+        key = (tuple(map(id, entries)), view.first_pages, view.cache.shape[2])
         cached = remapped.get(key)
         if cached is not None:
             return cached
         if all(entry is entries[0] for entry in entries) and not any(view.first_pages):
-            routed = replace(entries[0], slot_mapping=slots[0][: inputs.num_tokens])
+            routed = replace(entries[0], slot_mapping=entries[0].slot_mapping[: inputs.num_tokens])
             remapped[key] = routed
             return routed
-
-        requests = depths.numel()
-        # Slots for the real query rows only. CUDA graph padding is carried
-        # by the dense operations and never reaches these cache addresses.
-        tokens = inputs.num_tokens
-        columns = max(table.shape[1] for table in tables)
-        table = tables[0].new_empty((requests, columns))
-        mapping = slots[0].new_empty(tokens)
-        tile = 128
-        max_query = int(inputs.num_scheduled_tokens.max())
-        _route_pages[(requests, triton.cdiv(max(columns, max_query), tile))](
+        routed = route_kv_pages(
+            view,
+            entries,
             depths,
             inputs.query_start_loc,
-            table,
-            mapping,
-            tables,
-            slots,
-            tuple(table.stride(0) for table in tables),
-            tuple(table.shape[1] for table in tables),
-            view.first_pages,
-            view.cache.shape[2],
-            columns,
-            tile,
+            inputs.num_tokens,
+            int(inputs.num_scheduled_tokens.max()),
         )
-        routed = replace(entries[0], block_table=table, slot_mapping=mapping)
         remapped[key] = routed
         return routed
