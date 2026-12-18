@@ -60,6 +60,106 @@ def total_tokens(items: Iterable[ReadyWork]) -> int:
     return sum(item.token_count for item in items)
 
 
+def _uniform_stage_op(
+    scheduler: LoopScheduler, stage: LoopOp, tokens: int, spans: int
+) -> ScheduleOp:
+    if stage is LoopOp.CODA:
+        return ScheduleOp.CODA_SUBMIT
+    if scheduler.options.scheduler_enable_full_core and is_full(
+        tokens, spans, scheduler.max_num_scheduled_tokens, scheduler.max_num_seqs
+    ):
+        return ScheduleOp.SAME_DEPTH_CORE_FULL
+    return ScheduleOp.CORE_BEST_EFFORT
+
+
+def select_fast_path_op(
+    scheduler: LoopScheduler, ready: list[ReadyWork], *, sole_request: bool = False
+) -> ScheduleOp | None:
+    if scheduler.decode_pipeline or len(ready) > scheduler.max_num_seqs:
+        return None
+    first = ready[0]
+    stage = first.op
+    prefill_cutoff, decode_cutoff = scheduler.aging_cutoffs()
+    if stage is LoopOp.PRELUDE:
+        if first.prefill:
+            if (
+                not sole_request
+                or len(ready) != 1
+                or scheduler.self_speculation
+                or first.progress is not None
+                or first.ready_since_dispatch <= prefill_cutoff
+                or not 0 < first.token_count <= scheduler.max_num_scheduled_tokens
+            ):
+                return None
+            if scheduler._mixed_prefill_core:
+                state = first.state
+                last = next(reversed(state.spans.values()), None)
+                start = (
+                    last.token_start + last.token_count
+                    if last
+                    else state.request.num_computed_tokens
+                )
+                if start + first.token_count < state.request.num_prompt_tokens:
+                    return None  # The builder may append another prompt chunk.
+            return ScheduleOp.PRELUDE_SUBMIT
+        if len(ready) <= scheduler.max_num_scheduled_tokens and all(
+            i.op is stage
+            and not i.prefill
+            and i.progress is None
+            and i.token_count == 1
+            and i.ready_since_dispatch > decode_cutoff
+            for i in ready
+        ):
+            # Readiness exposes at most one new entry per request.
+            return ScheduleOp.PRELUDE_SUBMIT
+        return None
+
+    work = first.progress
+    if (
+        work is None
+        or first.ready_since_dispatch <= (prefill_cutoff if first.prefill else decode_cutoff)
+        or not 0 < first.token_count <= scheduler.max_num_scheduled_tokens
+    ):
+        return None
+    if len(ready) == 1:
+        return _uniform_stage_op(scheduler, stage, first.token_count, 1)
+
+    blockwise = scheduler._block_verification_enabled
+    depth = first.depth
+    first_key: CodaKey | tuple[int, bool] | None = None
+    if stage is LoopOp.CODA:
+        first_key = coda_key(first, work.draft_coda, unified=scheduler._unified_coda)
+    elif blockwise:
+        first_key = block_batch_key(first)
+    tokens = first.token_count
+    owners = {first.state.request.request_id}
+    for item in ready[1:]:
+        work = item.progress
+        if (
+            item.op is not stage
+            or work is None
+            or item.ready_since_dispatch <= (prefill_cutoff if item.prefill else decode_cutoff)
+            or item.token_count <= 0
+        ):
+            return None
+        if stage is LoopOp.CODA:
+            if coda_key(item, work.draft_coda, unified=scheduler._unified_coda) != first_key:
+                return None
+        elif item.depth != depth or (blockwise and block_batch_key(item) != first_key):
+            return None
+        owner = item.state.request.request_id
+        if owner in owners:
+            return None
+        owners.add(owner)
+        tokens += item.token_count
+    if tokens > scheduler.max_num_scheduled_tokens:
+        return None
+
+    # Every row fits the same execution class. A single stage provides
+    # no merge target, and there is no overdue work to promote.
+    return _uniform_stage_op(scheduler, stage, tokens, len(ready))
+
+
 class LoopBatchBuilder:
     """Propose ordered dispatches against one view of the ready queues."""
 

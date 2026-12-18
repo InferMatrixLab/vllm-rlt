@@ -1,8 +1,9 @@
-"""Operation priority is independent of request priority and worker layout."""
+"""Operation priority, dispatch metrics, and layout-filtered policy order."""
 
 from enum import StrEnum
 
 from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.core.loop_types import LoopLayout
 
 
 class ScheduleOp(StrEnum):
@@ -38,18 +39,23 @@ def estimate_dispatches_saved(
     )
 
 
-def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
+def policy_order(
+    config: LoopRuntimeConfig, layout: LoopLayout | None = None
+) -> tuple[ScheduleOp, ...]:
     op = ScheduleOp
+    has_prelude = True if layout is None else layout.has_prelude
+    has_coda = True if layout is None else layout.has_coda
     same = (op.SAME_DEPTH_CORE_FULL,) if config.scheduler_enable_full_core else ()
     cross = (op.CROSS_DEPTH_CORE_FULL,) if same and config.scheduler_enable_cross_depth else ()
-    refill = (
-        (op.CORE_FOR_CODA_MERGE, op.PRELUDE_FOR_CORE_REFILL)
-        if config.scheduler_enable_merge
-        else ()
-    )
+    refill: tuple[ScheduleOp, ...] = ()
+    if config.scheduler_enable_merge:
+        refill = (
+            *((op.CORE_FOR_CODA_MERGE,) if has_coda else ()),
+            *((op.PRELUDE_FOR_CORE_REFILL,) if has_prelude else ()),
+        )
     continuation = (
         (op.CODA_FOR_PRELUDE_MERGE,)
-        if (refill and config.scheduler_enable_coda_for_prelude_merge)
+        if (refill and has_prelude and has_coda and config.scheduler_enable_coda_for_prelude_merge)
         else ()
     )
     merge = refill + continuation
@@ -64,4 +70,9 @@ def policy_order(config: LoopRuntimeConfig) -> tuple[ScheduleOp, ...]:
             middle = same + refill + cross + continuation
         case _:
             raise ValueError(f"Unknown scheduler policy order {config.scheduler_policy_order!r}")
-    return (op.AGING_SUBMIT, *middle, *FALLBACK_OPS)
+    fallback = (
+        *((op.CODA_SUBMIT,) if has_coda else ()),
+        op.CORE_BEST_EFFORT,
+        *((op.PRELUDE_SUBMIT,) if has_prelude else ()),
+    )
+    return (op.AGING_SUBMIT, *middle, *fallback)

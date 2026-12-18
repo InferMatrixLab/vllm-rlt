@@ -1,8 +1,13 @@
 """Operation-driven scheduler regressions with real KV reservations."""
 
+from types import SimpleNamespace
+
 import pytest
 
-from vllm_rlt.config import LoopRuntimeConfig
+from tests.plugin._scheduler_helpers import CODA, CORE, PRE, dispatch, seed
+from vllm_rlt.config import POLICY_ORDERS, LoopRuntimeConfig
+from vllm_rlt.core.batch_builder import LoopBatchBuilder
+from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 from vllm_rlt.core.scheduling_policy import (
     estimate_batches,
@@ -44,3 +49,74 @@ def test_ablation_switches(merge, full, reservation):
     assert (Op.SAME_DEPTH_CORE_FULL in order) == (Op.CROSS_DEPTH_CORE_FULL in order) == full
     assert (Op.CORE_FOR_CODA_MERGE in order) == (Op.PRELUDE_FOR_CORE_REFILL in order) == merge
     assert (Op.CODA_FOR_PRELUDE_MERGE in order) == merge
+
+
+@pytest.mark.parametrize("policy_name", POLICY_ORDERS)
+@pytest.mark.parametrize(
+    ("has_prelude", "has_coda"), [(False, False), (True, False), (False, True), (True, True)]
+)
+def test_policy_order_filters_unsupported_stage_ops_while_preserving_order(
+    policy_name, has_prelude, has_coda
+):
+    config = LoopRuntimeConfig(scheduler_policy_order=policy_name)
+    layout = LoopLayout(4, has_prelude=has_prelude, has_coda=has_coda, variable_depth=False)
+    full_order = policy_order(config)
+    filtered = policy_order(config, layout)
+    assert [full_order.index(op) for op in filtered] == sorted(
+        full_order.index(op) for op in filtered
+    )
+    assert (Op.PRELUDE_FOR_CORE_REFILL in filtered) is has_prelude
+    assert (Op.PRELUDE_SUBMIT in filtered) is has_prelude
+    assert (Op.CORE_FOR_CODA_MERGE in filtered) is has_coda
+    assert (Op.CODA_SUBMIT in filtered) is has_coda
+    assert (Op.CODA_FOR_PRELUDE_MERGE in filtered) is (has_prelude and has_coda)
+
+
+@pytest.mark.parametrize(
+    ("pre", "coda", "work", "expected", "merge_op"),
+    [
+        (0, 0, ((CORE, 0), (CORE, 1)), Op.CORE_BEST_EFFORT, None),
+        (1, 0, ((PRE, 0), (CORE, 1)), Op.CORE_BEST_EFFORT, Op.PRELUDE_FOR_CORE_REFILL),
+        (0, 1, ((CORE, 0), (CODA, 2)), Op.CODA_SUBMIT, Op.CORE_FOR_CODA_MERGE),
+    ],
+    ids=("core-only", "prelude-core", "core-coda"),
+)
+def test_core_only_and_two_stage_schedulers_visit_only_applicable_policies(
+    batch_scheduler_factory, monkeypatch, pre, coda, work, expected, merge_op
+):
+    decode = not (pre or coda)
+    dory = SimpleNamespace(
+        model_type="dory", n_recurrent_loops=3, n_input_layers=pre, n_output_layers=coda
+    )
+    s = batch_scheduler_factory(
+        tokens=16, slots=4, ouro=decode, text_config=None if decode else dory
+    )
+    for idx, (stage, depth) in enumerate(work):
+        seed(s, f"r{idx}", stage, 1 if decode else 2, depth=depth, decode=decode)
+    visited: list[Op] = []
+    orig = LoopBatchBuilder.candidates
+    monkeypatch.setattr(
+        LoopBatchBuilder, "candidates", lambda self, op: (visited.append(op), orig(self, op))[1]
+    )
+    dispatch(s, expected)
+    head = (Op.AGING_SUBMIT, Op.SAME_DEPTH_CORE_FULL, Op.CROSS_DEPTH_CORE_FULL)
+    assert visited == [*head, *((merge_op,) if merge_op else ()), expected]
+
+
+def test_block_spec_decode_fast_path_uses_block_aging_cutoff(batch_scheduler_factory, monkeypatch):
+    from vllm_rlt.core import scheduler as scheduler_module
+
+    s = batch_scheduler_factory(
+        tokens=16, slots=4, speculate=True, additional_config={"rlt_speculative_tokens": 4}
+    )
+    st = seed(s, "blk", CORE, 1, depth=1, decode=True, loops=3)
+    next(iter(st.spans.values())).ready_since_dispatch = 0
+    s._num_dispatches = 6  # >= base_age (4) but < block_age (15)
+
+    def unexpected_build(*args, **kwargs):
+        pytest.fail("fast path should bypass ReadyQueueView and LoopBatchBuilder")
+
+    monkeypatch.setattr(scheduler_module, "ReadyQueueView", unexpected_build)
+    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_build)
+    plan = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert plan.op is CORE and plan.num_scheduled_tokens == {"blk": 1}
