@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -102,6 +101,7 @@ class PrefillDecodeQueue:
     prefill_stats: QueueStats = field(default_factory=QueueStats)
     decode_stats: QueueStats = field(default_factory=QueueStats)
     ordered_work: list[ReadyWork] = field(default_factory=list)
+    num_ready_tokens: int = 0
 
     @property
     def stats(self) -> QueueStats:
@@ -115,6 +115,7 @@ class PrefillDecodeQueue:
             self.decode.append(item)
             stats = self.decode_stats
         self.ordered_work.append(item)
+        self.num_ready_tokens += item.token_count
         stats.num_ready_tokens += item.token_count
         stats.num_ready_spans += 1
         if known_exit:
@@ -192,18 +193,35 @@ class PackedCoreSummary:
         self.eligible_decode_adaptive |= adaptive
 
 
+def aging_cutoffs(scheduler: LoopScheduler) -> tuple[int, int]:
+    """Return (prefill_cutoff, decode_cutoff) dispatch thresholds for aging."""
+    base_age = scheduler.options.scheduler_aging_steps
+    base_cutoff = scheduler._num_dispatches - base_age
+    if scheduler.speculative_tokens <= 1:
+        return base_cutoff, base_cutoff
+    draft_stages = int(scheduler.layout.has_prelude) + 1 + int(scheduler.layout.has_coda)
+    block_age = (
+        base_age
+        + draft_stages * (scheduler.speculative_tokens - 1)
+        + (scheduler.layout.num_loops - 1)
+    )
+    return base_cutoff, scheduler._num_dispatches - block_age
+
+
 class ReadyQueueView:
     """Ordered dispatch-local views for stage packing and aging."""
 
     def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]) -> None:
+        has_coda = scheduler.layout.has_coda
+        build_coda_exits = has_coda and scheduler.options.scheduler_enable_merge
         self.prelude = PrefillDecodeQueue()
         self.core_by_depth = [PrefillDecodeQueue() for _ in range(scheduler.layout.num_loops)]
         self.nonempty_core_queues: list[PrefillDecodeQueue] = []
         self.coda = PrefillDecodeQueue()
         self.core_stats = QueueStats()
         self.ready_core_work: list[ReadyWork] = []
-        self.exits_by_coda = defaultdict(list)
-        self.coda_by_key = defaultdict(list)
+        self.exits_by_coda: dict[CodaKey, list[ReadyWork]] = {}
+        self.coda_by_key: dict[CodaKey, list[ReadyWork]] = {}
         self.coda_may_continue = False
         self._overdue: ReadyWork | None = None
         self.aged_waiting_prefill: ReadyWork | None = None
@@ -215,17 +233,7 @@ class ReadyQueueView:
         )
         self.packed_core_summary: PackedCoreSummary | None = packed_summary
         prio_policy = scheduler._priority_policy
-        base_age = scheduler.options.scheduler_aging_steps
-        base_cutoff = scheduler._num_dispatches - base_age
-        block_cutoff = base_cutoff
-        if scheduler.speculative_tokens > 1:
-            draft_stages = int(scheduler.layout.has_prelude) + 1 + int(scheduler.layout.has_coda)
-            block_age = (
-                base_age
-                + draft_stages * (scheduler.speculative_tokens - 1)
-                + (scheduler.layout.num_loops - 1)
-            )
-            block_cutoff = scheduler._num_dispatches - block_age
+        base_cutoff, block_cutoff = aging_cutoffs(scheduler)
         fcfs_entries = scheduler._core_fcfs and all(item.progress is None for item in ready)
         if scheduler._core_fcfs:
             # Native FCFS services running requests before
@@ -250,16 +258,16 @@ class ReadyQueueView:
                 if packed_summary is not None:
                     packed_summary.add(item, scheduler, prio_policy=prio_policy)
                 if work is not None:
-                    draft = scheduler._proposes_draft(work)
+                    draft = has_coda and scheduler._proposes_draft(work)
                     known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
-                    if known_exit:
+                    if build_coda_exits and known_exit:
                         key = coda_key(item, draft, unified=scheduler._unified_coda)
-                        self.exits_by_coda[key].append(item)
+                        self.exits_by_coda.setdefault(key, []).append(item)
             elif item.op is LoopOp.CODA:
                 queue = self.coda
                 assert work is not None
                 key = coda_key(item, work.draft_coda, unified=scheduler._unified_coda)
-                self.coda_by_key[key].append(item)
+                self.coda_by_key.setdefault(key, []).append(item)
                 if work.produces_token and work.speculative_block is None and not work.draft_coda:
                     self.coda_may_continue = True
             else:

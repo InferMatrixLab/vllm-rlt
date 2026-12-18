@@ -351,8 +351,239 @@ def test_uniform_batch_bypasses_builder_in_request_order(
     if stage is PRE:
         complete(s, dispatch(s, Op.CODA_SUBMIT))
 
-    def unexpected_builder(*args):
+    def unexpected_builder(*args, **kwargs):
         pytest.fail("eligible uniform work should bypass batch construction")
 
-    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
+    monkeypatch.setattr(scheduler_module, "ReadyQueueView", unexpected_builder)
+    monkeypatch.setattr(scheduler_module.LoopBatchBuilder, "__init__", unexpected_builder)
     assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
+
+
+def test_core_batch_building_avoids_redundant_token_scans_and_tracks_block_groups(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm_rlt.core import batch_builder as builder_module
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.state import _SpeculativeBlock
+
+    # 1. Mixed-depth CORE where no single depth fills the batch, but combined depths do:
+    #    SAME_DEPTH_CORE_FULL screening and CROSS_DEPTH_CORE_FULL sorting/packing must not
+    #    rescan rows with total_tokens().
+    s = batch_scheduler_factory(tokens=8, slots=4)
+    seed(s, "p0", CORE, 5, depth=0)
+    seed(s, "d1", CORE, 3, depth=1)
+
+    def unexpected_total_tokens(*args, **kwargs):
+        pytest.fail("CORE group screening and sorting should reuse precomputed token counts")
+
+    monkeypatch.setattr(builder_module, "total_tokens", unexpected_total_tokens)
+    plan = dispatch(s, Op.CROSS_DEPTH_CORE_FULL)
+    assert plan.num_scheduled_tokens == {"p0": 5, "d1": 3}
+
+    # 2. Under block speculation (speculative_tokens > 1), two groups at the same depth with
+    #    different block_batch_key must retain exact per-group token counts instead of sharing
+    #    the depth queue's combined token total.
+    sb = batch_scheduler_factory(
+        tokens=8,
+        slots=4,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 4},
+    )
+    a = seed(sb, "ordinary", CORE, 4, depth=1)
+    b = seed(sb, "block", CORE, 4, depth=1)
+    b_work = next(iter(b.spans.values()))
+    b_work.speculative_block = _SpeculativeBlock(token_start=b_work.token_start, token_count=4)
+    assert a.spans and b.spans
+
+    builder = LoopBatchBuilder(sb, view(sb), sb._prefill_capacity())
+    assert sorted(g.token_count for g in builder.core_groups) == [4, 4]
+    # Depth 1 has 8 total tokens, but neither 4-token block-key group fills an 8-token batch.
+    assert list(builder.candidates(Op.SAME_DEPTH_CORE_FULL)) == []
+
+
+def test_fullness_and_cross_depth_predicates_short_circuit_and_skip_unchanged_revalidation(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm_rlt.core import batch_builder as builder_module
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder, has_multiple_depths
+
+    # 1. Slot-full batches short-circuit is_batch_full() without calling total_tokens().
+    s = batch_scheduler_factory(tokens=64, slots=2)
+    seed(s, "d0", CORE, 1, depth=0, decode=True)
+    seed(s, "d1", CORE, 1, depth=1, decode=True)
+    q = view(s)
+    builder = LoopBatchBuilder(s, q, s._prefill_capacity())
+
+    def unexpected_total_tokens(*args, **kwargs):
+        pytest.fail("slot-full is_batch_full() should not scan row token counts")
+
+    monkeypatch.setattr(builder_module, "total_tokens", unexpected_total_tokens)
+    assert builder.is_batch_full(q.ready_core_work) is True
+
+    # 2. has_multiple_depths() short-circuits on the first differing depth without reading tail.
+    class _PrefixOnlySequence:
+        def __init__(self, items):
+            self._items = items
+
+        def __len__(self):
+            return 10
+
+        def __iter__(self):
+            yield from self._items
+            raise AssertionError("has_multiple_depths() should stop at the first diff")
+
+    assert has_multiple_depths(_PrefixOnlySequence(q.ready_core_work)) is True
+
+    # 3. Unchanged reserved cross-depth candidate does not trigger post-KV is_candidate_valid().
+    def unexpected_revalidate(*args, **kwargs):
+        pytest.fail("unchanged reserved candidates should not invoke is_candidate_valid()")
+
+    monkeypatch.setattr(LoopBatchBuilder, "is_candidate_valid", unexpected_revalidate)
+    plan = dispatch(s, Op.CROSS_DEPTH_CORE_FULL)
+    assert plan.num_scheduled_tokens == {"d0": 1, "d1": 1}
+
+    # 4. Single-depth full groups are never yielded as CROSS_DEPTH_CORE_FULL candidates.
+    s_same = batch_scheduler_factory(tokens=8, slots=2)
+    seed(s_same, "a0", CORE, 4, depth=0)
+    seed(s_same, "a1", CORE, 4, depth=0)
+    seed(s_same, "b1", CORE, 1, depth=1, decode=True)
+    b_same = LoopBatchBuilder(s_same, view(s_same), s_same._prefill_capacity())
+    for candidate in b_same.candidates(Op.CROSS_DEPTH_CORE_FULL):
+        assert has_multiple_depths(candidate.batch_work)
+
+
+def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    s = batch_scheduler_factory(ouro=True, prefix=True, tokens=8, slots=4, block_size=4)
+    prompt = [1, 2, 3, 4, 5, 6, 7, 8]
+    s.add_request(request("warm", prompt=prompt, max_tokens=1, block_hasher=hasher))
+    for _ in range(4):
+        complete(s, s.schedule())
+
+    revalidations: list[Op] = []
+    orig_valid = LoopBatchBuilder.is_candidate_valid
+
+    def trace_valid(self, op, candidate, work):
+        revalidations.append(op)
+        return orig_valid(self, op, candidate, work)
+
+    monkeypatch.setattr(LoopBatchBuilder, "is_candidate_valid", trace_valid)
+    s.add_request(
+        request("hit", prompt=prompt[:4] + [9, 10, 11, 12], max_tokens=1, block_hasher=hasher)
+    )
+    plan = dispatch(s, Op.CORE_BEST_EFFORT)
+    assert plan.num_scheduled_tokens == {"hit": 4}
+    assert revalidations == [Op.SAME_DEPTH_CORE_FULL]
+
+    # Exact-size new entries filling SAME_DEPTH_CORE_FULL without prefix hit skip revalidation.
+    s_clean = batch_scheduler_factory(ouro=True, tokens=8, slots=4)
+    for i in range(4):
+        s_clean.add_request(request(f"n{i}", prompt=[1, 2], max_tokens=1))
+    revalidations.clear()
+    plan_clean = dispatch(s_clean, Op.SAME_DEPTH_CORE_FULL)
+    assert sum(plan_clean.num_scheduled_tokens.values()) == 8
+    assert revalidations == []
+
+
+def test_block_groups_and_merge_refill_reuse_computed_summaries(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm_rlt.core import batch_builder as builder_module
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.state import _SpeculativeBlock
+
+    # A1: Non-None block-key groups skip cross-depth expansion and redundant block_batch_key().
+    sb = batch_scheduler_factory(
+        tokens=16,
+        slots=8,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 4},
+    )
+    for idx, loops in enumerate((2, 2, 3, 3)):
+        st = seed(sb, f"blk{idx}", CORE, 4, depth=1, loops=loops)
+        work = next(iter(st.spans.values()))
+        work.prefill = False
+        work.depth_limit = loops
+        work.speculative_block = _SpeculativeBlock(token_start=work.token_start, token_count=4)
+    key_calls = 0
+    orig_block_key = builder_module.block_batch_key
+
+    def trace_block_key(item):
+        nonlocal key_calls
+        key_calls += 1
+        return orig_block_key(item)
+
+    monkeypatch.setattr(builder_module, "block_batch_key", trace_block_key)
+    b_blk = LoopBatchBuilder(sb, view(sb), sb._prefill_capacity())
+    assert len(b_blk.best_core_pack) == 2
+    assert key_calls == 4
+
+    # A2: CODA_FOR_PRELUDE_MERGE computes _continues_to_prelude and combined limits once.
+    sc = batch_scheduler_factory(tokens=8, slots=4)
+    seed(sc, "p", PRE, 3)
+    seed(sc, "emit", CODA, 1, depth=2, decode=True, max_tokens=5)
+    continues_calls = 0
+    orig_continues = LoopBatchBuilder._continues_to_prelude
+
+    def trace_continues(self, item):
+        nonlocal continues_calls
+        continues_calls += 1
+        return orig_continues(self, item)
+
+    limits_calls = 0
+    orig_limits = LoopBatchBuilder.get_decode_reserved_batch_limits
+
+    def trace_limits(self, work, required_work=None):
+        nonlocal limits_calls
+        limits_calls += 1
+        return orig_limits(self, work, required_work)
+
+    monkeypatch.setattr(LoopBatchBuilder, "_continues_to_prelude", trace_continues)
+    monkeypatch.setattr(LoopBatchBuilder, "get_decode_reserved_batch_limits", trace_limits)
+    bc = LoopBatchBuilder(sc, view(sc), sc._prefill_capacity())
+    assert list(bc.candidates(Op.CODA_FOR_PRELUDE_MERGE))
+    assert continues_calls == 1
+    # 1 for _prelude_pack_batch, 1 for prelude_extensions, 1 for combined validation (not 2).
+    assert limits_calls == 3
+
+    # A3: Failed PRELUDE_FOR_CORE_REFILL does not re-predict successors for the same queue.
+    sr = batch_scheduler_factory(tokens=8, slots=4)
+    seed(sr, "core0", CORE, 7, depth=0)
+    seed(sr, "pre", PRE, 2)
+    predict_calls = 0
+    orig_predict = LoopBatchBuilder._predict_first_core_work
+
+    def trace_predict(self, item):
+        nonlocal predict_calls
+        predict_calls += 1
+        return orig_predict(self, item)
+
+    monkeypatch.setattr(LoopBatchBuilder, "_predict_first_core_work", trace_predict)
+    br = LoopBatchBuilder(sr, view(sr), sr._prefill_capacity())
+    assert list(br.candidates(Op.PRELUDE_FOR_CORE_REFILL)) == []
+    assert predict_calls == 1
+
+    # A4: Failed CROSS_DEPTH_CORE_FULL caches its pack for CORE_BEST_EFFORT in the same builder.
+    sx = batch_scheduler_factory(tokens=8, slots=4)
+    seed(sx, "c0", CORE, 5, depth=0)
+    seed(sx, "c1", CORE, 4, depth=1)
+    pack_calls = 0
+    orig_pack_batch = LoopBatchBuilder._pack_batch
+
+    def trace_pack_batch(self, *args, **kwargs):
+        nonlocal pack_calls
+        pack_calls += 1
+        return orig_pack_batch(self, *args, **kwargs)
+
+    monkeypatch.setattr(LoopBatchBuilder, "_pack_batch", trace_pack_batch)
+    plan_x = dispatch(sx, Op.CORE_BEST_EFFORT)
+    assert plan_x.num_scheduled_tokens == {"c1": 4}
+    assert pack_calls == 2
