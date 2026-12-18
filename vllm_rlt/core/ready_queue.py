@@ -40,10 +40,15 @@ class ReadyWork:
 CodaKey = tuple[int | None, int | None, bool]
 
 
-def block_batch_key(item: ReadyWork) -> tuple[int, bool] | None:
+def block_batch_key(item: ReadyWork, *, merge_core: bool = False) -> tuple[int, bool] | None:
     work = item.progress
     if work is None or work.speculative_block is None:
         return None
+    if merge_core and item.op is LoopOp.CORE:
+        # Merge depth-0 draft rows with ordinary decode, and terminal/continuing verify CORE.
+        if item.depth == 0 and item.token_count == 1:
+            return None
+        return item.token_count, False
     # Draft and verification Coda use different samplers. Verification
     # graphs require uniform query widths and CORE terminal variants.
     if item.op is LoopOp.CODA:
@@ -218,7 +223,7 @@ class ReadyQueueView:
         base_age = scheduler.options.scheduler_aging_steps
         base_cutoff = scheduler._num_dispatches - base_age
         block_cutoff = base_cutoff
-        if scheduler.speculative_tokens > 1:
+        if scheduler.block_speculation:
             draft_stages = int(scheduler.layout.has_prelude) + 1 + int(scheduler.layout.has_coda)
             block_age = (
                 base_age
@@ -250,8 +255,12 @@ class ReadyQueueView:
                 if packed_summary is not None:
                     packed_summary.add(item, scheduler, prio_policy=prio_policy)
                 if work is not None:
-                    draft = scheduler._proposes_draft(work)
-                    known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
+                    draft = scheduler._proposes_standalone_draft(work, item.state.request)
+                    known_exit = draft or (
+                        item.depth + 1 == work.depth_limit
+                        and not work.adaptive
+                        and not work.draft_eligible
+                    )
                     if known_exit:
                         key = coda_key(item, draft, unified=scheduler._unified_coda)
                         self.exits_by_coda[key].append(item)

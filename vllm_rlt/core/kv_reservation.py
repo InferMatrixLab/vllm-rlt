@@ -153,16 +153,11 @@ def reserve_slots(
     )
 
 
-def commit_reservation(
+def append_new_block_ids(
     kv_cache_manager: KVCacheManager,
     state: _RequestState,
-    work: _SpanProgress,
     blocks: KVCacheBlocks,
-    hit_count: int,
 ) -> None:
-    request = state.request
-    request.num_computed_tokens += hit_count
-    request.status = RequestStatus.RUNNING
     new_blocks = (
         None
         if blocks is kv_cache_manager.empty_kv_cache_blocks
@@ -174,6 +169,19 @@ def commit_reservation(
                 old + new for old, new in zip(state.new_block_ids, new_blocks, strict=True)
             )
         state.new_block_ids = new_blocks
+
+
+def commit_reservation(
+    kv_cache_manager: KVCacheManager,
+    state: _RequestState,
+    work: _SpanProgress,
+    blocks: KVCacheBlocks,
+    hit_count: int,
+) -> None:
+    request = state.request
+    request.num_computed_tokens += hit_count
+    request.status = RequestStatus.RUNNING
+    append_new_block_ids(kv_cache_manager, state, blocks)
     state.spans[work.token_start] = work
     state.ready_since_dispatch = None
     state.next_chunk_id += 1

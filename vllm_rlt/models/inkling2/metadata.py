@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from types import MethodType
 from typing import TYPE_CHECKING, Any
 
+import torch
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.models.inkling.nvidia.sconv_swa_attn import (
@@ -30,6 +31,9 @@ if TYPE_CHECKING:
 
 sconv_sequence_metadata: ContextVar[dict[tuple[int, int, int], InklingSconvMetadata] | None] = (
     ContextVar("rlt_sconv_sequence_metadata", default=None)
+)
+inkling_attn_metadata: ContextVar[dict[tuple[Any, ...], Any] | None] = ContextVar(
+    "rlt_inkling_attn_metadata", default=None
 )
 
 
@@ -66,12 +70,61 @@ def _share_sconv_sequence_metadata(builder: AttentionMetadataBuilder) -> None:
     builder._rlt_shared_sequence = True  # type: ignore[attr-defined]
 
 
+def _share_inkling_attn_metadata(builder: Inkling2AttentionMetadataBuilder) -> None:
+    if getattr(builder, "_rlt_shared_attn", False):
+        return
+    native = builder.build
+
+    def build(
+        common_prefix_len: int,
+        common_attn_metadata: CommonAttentionMetadata,
+        fast_build: bool = False,
+    ) -> Any:
+        common = common_attn_metadata
+        cache = inkling_attn_metadata.get()
+        if (
+            cache is None
+            or builder.aot_schedule
+            or builder.dcp_world_size > 1
+            or builder.rswa_window is not None
+            or common.mm_req_doc_ranges is not None
+            or isinstance(common.causal, torch.Tensor)
+        ):
+            return native(common_prefix_len, common, fast_build)
+        key = (
+            id(common.query_start_loc),
+            common.num_reqs,
+            common.num_actual_tokens,
+            common.max_query_len,
+            common.max_seq_len,
+            common.causal,
+            builder.reorder_batch_threshold,
+            builder.use_full_cuda_graph,
+            builder.max_num_splits,
+            builder.max_cudagraph_size,
+        )
+        source = cache.get(key)
+        if source is not None:
+            return builder.update_block_table(
+                source,
+                common.block_table_tensor,
+                common.slot_mapping,
+            )
+        result = native(common_prefix_len, common, fast_build)
+        cache[key] = result
+        return result
+
+    builder.build = build  # type: ignore[method-assign]
+    builder._rlt_shared_attn = True  # type: ignore[attr-defined]
+
+
 def configure_metadata_builders(group: AttentionGroup) -> None:
     for builder in group.metadata_builders:
         if type(builder) is Inkling2AttentionMetadataBuilder:
             # Inkling's relative attention never reads FlashAttention's FA3
             # schedule. Its size can differ between FULL capture and replay.
             builder.aot_schedule = False
+            _share_inkling_attn_metadata(builder)
         else:
             _share_sconv_sequence_metadata(builder)
 

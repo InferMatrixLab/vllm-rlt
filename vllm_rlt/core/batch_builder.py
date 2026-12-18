@@ -120,17 +120,114 @@ class LoopBatchBuilder:
     def is_batch_full(self, work: Sequence[ReadyWork]) -> bool:
         return is_full(total_tokens(work), len(work), self.max_num_tokens, self.max_num_spans)
 
+    def _block_key(self, item: ReadyWork) -> tuple[int, bool] | None:
+        return block_batch_key(item, merge_core=self.scheduler.piggyback_draft_coda)
+
+    @staticmethod
+    def _in_speculative_block(item: ReadyWork) -> bool:
+        return item.progress is not None and item.progress.speculative_block is not None
+
+    @classmethod
+    def _is_verify_work(cls, item: ReadyWork) -> bool:
+        return cls._in_speculative_block(item) and item.token_count > 1
+
+    @staticmethod
+    def _is_lagging_speculative_peer(span: _SpanProgress, item: ReadyWork) -> bool:
+        if span.speculative_block is None:
+            return False
+        if span.next_op is LoopOp.PRELUDE or span.draft_coda:
+            return True
+        if span.next_op is LoopOp.CORE:
+            return item.op is LoopOp.CODA or span.token_count == 1 or span.next_depth < item.depth
+        if span.next_op is LoopOp.CODA:
+            return False
+        # In-flight span: still behind if it has not yet finished the stage preceding item.
+        if item.op is LoopOp.CODA:
+            return span.token_count == 1 or span.completed_depth + 1 < span.depth_limit
+        return span.completed_depth < item.depth
+
+    def _is_deferrable_solo_verify(self, work: Sequence[ReadyWork]) -> bool:
+        if not self.scheduler.piggyback_draft_coda or len(work) != 1:
+            return False
+        item = work[0]
+        if (
+            not self._is_verify_work(item)
+            or self.scheduler._num_dispatches - item.ready_since_dispatch
+            >= self.config.piggyback_verify_coalesce_steps
+        ):
+            return False
+        return any(
+            state is not item.state
+            and any(self._is_lagging_speculative_peer(span, item) for span in state.spans.values())
+            for state in self.scheduler._request_states.values()
+        )
+
+    @cached_property
+    def _has_ready_verify(self) -> bool:
+        return any(
+            self._is_verify_work(i)
+            for i in chain(self.queues.ready_core_work, self.queues.coda.ordered_work)
+        )
+
+    @cached_property
+    def _has_piggyback_candidates(self) -> bool:
+        s = self.scheduler
+        return (
+            s.piggyback_draft_coda
+            and len(self.queues.core_by_depth) > 1
+            and not s._has_active_speculative_block()
+            and s._num_running_requests() <= self.config.piggyback_max_active_seqs
+            and any(
+                i.progress is not None and i.progress.draft_eligible
+                for i in self.queues.core_by_depth[1].decode
+            )
+        )
+
+    def _is_deferrable_target_coda_for_verify(self, work: Sequence[ReadyWork]) -> bool:
+        return (
+            self.scheduler.piggyback_draft_coda
+            and self._has_ready_verify
+            and all(
+                i.op is LoopOp.CODA
+                and not i.prefill
+                and i.token_count == 1
+                and i.progress is not None
+                and i.progress.speculative_block is None
+                and not i.progress.draft_coda
+                for i in work
+            )
+        )
+
+    def _piggyback_defer_rank(self, work: Sequence[ReadyWork]) -> tuple[bool, bool]:
+        return (
+            self._is_deferrable_solo_verify(work),
+            self._is_deferrable_target_coda_for_verify(work),
+        )
+
+    @staticmethod
+    def _produces_ordinary_target_coda(item: ReadyWork) -> bool:
+        prog = item.progress
+        return (
+            prog is not None
+            and not item.prefill
+            and item.token_count == 1
+            and prog.speculative_block is None
+            and not prog.adaptive
+            and not prog.draft_eligible
+            and item.depth + 1 == prog.depth_limit
+        )
+
     @cached_property
     def core_groups(self) -> list[list[ReadyWork]]:
         groups: Iterable[list[ReadyWork]]
-        if self.scheduler.speculative_tokens == 1:
+        if not self.scheduler.block_speculation:
             groups = [d.ordered_work for d in self.queues.nonempty_core_queues]
         else:
             by_key: defaultdict[tuple[int, tuple[int, bool] | None], list[ReadyWork]] = defaultdict(
                 list
             )
             for item in self.queues.ready_core_work:
-                by_key[item.depth, block_batch_key(item)].append(item)
+                by_key[item.depth, self._block_key(item)].append(item)
             groups = by_key.values()
         if self.scheduler._core_fcfs:
             # ReadyQueueView already inserts Ouro candidates in FCFS order.
@@ -191,6 +288,7 @@ class LoopBatchBuilder:
                 groups.values(),
                 key=lambda group: (
                     group[0].priority_key,
+                    *self._piggyback_defer_rank(group),
                     -min(len(group), self.max_num_spans),
                     -min(total_tokens(group), self.max_num_tokens),
                     group[0].ready_since_dispatch,
@@ -220,7 +318,7 @@ class LoopBatchBuilder:
             and (
                 stage is not LoopOp.CORE  # CODA candidates already share one sampler class.
                 or (
-                    block_batch_key(i) == block_batch_key(first)
+                    self._block_key(i) == self._block_key(first)
                     and (
                         i.depth == first.depth
                         or (self.config.scheduler_enable_cross_depth and s._mixed_prefill_core)
@@ -310,8 +408,8 @@ class LoopBatchBuilder:
         keys = set()
         anchor = items[0]
         stage = anchor.op
-        blockwise = s.speculative_tokens > 1
-        block = block_batch_key(anchor) if blockwise else None
+        blockwise = s.block_speculation
+        block = self._block_key(anchor) if blockwise else None
         coda = None
         if stage is LoopOp.CODA:
             assert anchor.progress is not None
@@ -341,10 +439,14 @@ class LoopBatchBuilder:
                     continue
                 different = item.depth != anchor.depth
                 if stage is LoopOp.CORE:
-                    if blockwise and block_batch_key(item) != block:
+                    if blockwise and self._block_key(item) != block:
                         continue
                     if different:
-                        if not cross or block is not None:
+                        if (
+                            not cross
+                            or self._in_speculative_block(item)
+                            or self._in_speculative_block(anchor)
+                        ):
                             continue
                         if s.decode_pipeline:
                             # Pipeline CORE candidates have reserved progress.
@@ -448,6 +550,7 @@ class LoopBatchBuilder:
                 return
         preferred = {id(i) for i in prefer}
         groups = self.core_groups
+        piggyback_coda_bus = self._has_piggyback_candidates
         if len(groups) > 1 and not full_only and not preferred and required_work is None:
             if self.scheduler._core_fcfs:
                 # Drain admitted mid-pass work before starting depth-0 work or admitting waiters.
@@ -463,6 +566,11 @@ class LoopBatchBuilder:
                     groups,
                     key=lambda g: (
                         g[0].priority_key,
+                        self._is_deferrable_solo_verify(g),
+                        not (
+                            piggyback_coda_bus
+                            and any(self._produces_ordinary_target_coda(i) for i in g)
+                        ),
                         -min(len(g), self.max_num_spans),
                         -g[0].depth,
                         g[0].ready_since_dispatch,
@@ -495,6 +603,9 @@ class LoopBatchBuilder:
                 if not ordered:
                     continue
             if cross and len(group) < len(q.ready_core_work):
+                preserve_draft = piggyback_coda_bus and any(
+                    self._produces_ordinary_target_coda(i) for i in ordered
+                )
                 ordered = [
                     *ordered,
                     *(
@@ -502,6 +613,9 @@ class LoopBatchBuilder:
                         for i in q.ready_core_work
                         if i.depth != group[0].depth
                         and (not needs_filter or self._eligible_packed_decode(i))
+                        and not (
+                            preserve_draft and i.progress is not None and i.progress.draft_eligible
+                        )
                     ),
                 ]
             if packed and self.scheduler._priority_policy:
@@ -586,6 +700,21 @@ class LoopBatchBuilder:
                 ):
                     winner, _ = max(peers, key=lambda p: len(p[1]))
                     return (winner, *(op for op in FALLBACK_OPS if op is not winner))
+        elif self.scheduler.piggyback_draft_coda:
+            packs = (self.coda_pack, self.best_core_pack, self.prelude_pack)
+            non_empty = [(op, work) for op, work in zip(FALLBACK_OPS, packs, strict=True) if work]
+            if len(non_empty) > 1:
+                min_prio = min(work[0].priority_key for _, work in non_empty)
+                ordered = sorted(
+                    non_empty,
+                    key=lambda pair: (
+                        pair[1][0].priority_key > min_prio,
+                        *self._piggyback_defer_rank(pair[1]),
+                    ),
+                )
+                return tuple(op for op, _ in ordered) + tuple(
+                    op for op in FALLBACK_OPS if all(op is not o for o, _ in ordered)
+                )
         return FALLBACK_OPS
 
     def _get_or_plan_span_progress(self, item: ReadyWork) -> _SpanProgress | None:
@@ -627,7 +756,9 @@ class LoopBatchBuilder:
         work = item.progress
         if work is None or next(iter(item.state.spans.values())) is not work:
             return False  # An earlier chunk owns the next commit position.
-        draft = self.scheduler._proposes_draft(work)
+        if work.draft_eligible:
+            return False
+        draft = self.scheduler._proposes_standalone_draft(work, item.state.request)
         if step_limit == 1:
             exits = draft or (not work.adaptive and item.depth + 1 == work.depth_limit)
         else:
@@ -649,6 +780,7 @@ class LoopBatchBuilder:
             or w.tentative
             or w.speculative_block is not None
             or self.scheduler.self_speculation
+            and not self.scheduler.piggyback_draft_coda
             and next_depth > 1
             or len(item.state.spans) != 1
             or req.stop_reason is not None
@@ -694,12 +826,12 @@ class LoopBatchBuilder:
             if step_limit > 1 and len(incoming) != len(work):
                 return False
         elif op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
-            key = block_batch_key(head)
+            key = self._block_key(head)
             incoming = [
                 next_i
                 for i in work
                 if (next_i := self._predict_first_core_work(i)) is not None
-                and block_batch_key(next_i) == key
+                and self._block_key(next_i) == key
             ]
         else:
             incoming = [
@@ -911,7 +1043,7 @@ class LoopBatchBuilder:
                 return
             groups = (
                 (core0.ordered_work,)
-                if self.scheduler.speculative_tokens == 1
+                if not self.scheduler.block_speculation
                 else (g for g in self.core_groups if g[0].depth == 0)
             )
             for group in groups:
@@ -921,12 +1053,12 @@ class LoopBatchBuilder:
                 yield BatchCandidate(self.prelude_pack, target)
                 # A blocked later chunk or a different verification width at
                 # the head need not hide a ready producer.
-                block = block_batch_key(target[0])
+                block = self._block_key(target[0])
                 eligible = [
                     i
                     for i in q.prelude.ordered_work
                     if (succ := self._predict_first_core_work(i)) is not None
-                    and block_batch_key(succ) == block
+                    and self._block_key(succ) == block
                 ]
                 if eligible and len(eligible) != len(q.prelude.ordered_work):
                     ids = {id(i) for i in eligible}

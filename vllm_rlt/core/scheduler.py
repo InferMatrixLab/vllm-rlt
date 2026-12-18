@@ -35,6 +35,7 @@ from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
 from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
     LoopKVCacheManager,
+    append_new_block_ids,
     commit_reservation,
     discard_failed_entry,
     reserve_slots,
@@ -123,6 +124,8 @@ class LoopScheduler(SchedulerInterface):
         self._core_fcfs = self.layout.prefer_running_core and not self._priority_policy
         self.self_speculation = options.self_speculation
         self.speculative_tokens = options.speculative_tokens
+        self.piggyback_draft_coda = options.piggyback_draft_coda
+        self.block_speculation = options.block_speculation
         self.trace_steps = options.trace_steps
         self.decode_pipeline = options.decode_pipeline
         self.async_prefill_lookahead = options.async_prefill_lookahead
@@ -135,7 +138,7 @@ class LoopScheduler(SchedulerInterface):
         self._unified_coda = options.unified_coda and self.layout.has_coda
         if self.decode_pipeline and (
             not self.self_speculation
-            or self.speculative_tokens > 1
+            or self.block_speculation
             or not config.async_scheduling
             or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
@@ -144,7 +147,7 @@ class LoopScheduler(SchedulerInterface):
             )
         if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
             raise ValueError("This model does not support RLT self-speculation.")
-        if self.speculative_tokens > 1 and (
+        if self.block_speculation and (
             vllm_config.parallel_config.tensor_parallel_size != 1
             or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
             or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
@@ -343,6 +346,12 @@ class LoopScheduler(SchedulerInterface):
         if not ready:
             return [], None, set()
         if (
+            self.piggyback_draft_coda
+            and all(item.op is LoopOp.PRELUDE and not item.prefill for item in ready)
+            and self._has_inflight_verify_coda()
+        ):
+            return [], None, set()
+        if (
             len(ready) == 1
             and len(self._request_states) == 1
             and (single := self._select_single_request(ready[0])) is not None
@@ -368,9 +377,7 @@ class LoopScheduler(SchedulerInterface):
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
         for op in ops:
-            if op is ScheduleOp.CODA_SUBMIT and (
-                self.speculative_tokens > 1 or self.decode_pipeline
-            ):
+            if op is ScheduleOp.CODA_SUBMIT and (self.block_speculation or self.decode_pipeline):
                 fallback = iter(builder.fallback_order())
             if fallback is not None:
                 op = next(fallback)
@@ -382,7 +389,9 @@ class LoopScheduler(SchedulerInterface):
                     selected, admitted_ids = self._reserve_batch(builder, op, candidate, failed)
                     if selected:
                         self._last_selected_op = op
-                        return selected, candidate.batch_work[0].op, admitted_ids
+                        stage = candidate.batch_work[0].op
+                        self._attach_piggyback_draft_coda(builder.queues, selected, stage)
+                        return selected, stage, admitted_ids
                     if len(failed) != before:
                         break
                 if len(failed) == before:
@@ -469,13 +478,14 @@ class LoopScheduler(SchedulerInterface):
 
         if first.progress is None:
             return None
-        blockwise = self.speculative_tokens > 1
+        blockwise = self.block_speculation
+        merge_core = self.piggyback_draft_coda
         depth = first.depth
         first_key: CodaKey | tuple[int, bool] | None = None
         if stage is LoopOp.CODA:
             first_key = coda_key(first, first.progress.draft_coda, unified=self._unified_coda)
         elif blockwise:
-            first_key = block_batch_key(first)
+            first_key = block_batch_key(first, merge_core=merge_core)
         tokens = 0
         owners = set()
         for item in ready:
@@ -490,7 +500,9 @@ class LoopScheduler(SchedulerInterface):
             if stage is LoopOp.CODA:
                 if coda_key(item, work.draft_coda, unified=self._unified_coda) != first_key:
                     return None
-            elif item.depth != depth or (blockwise and block_batch_key(item) != first_key):
+            elif item.depth != depth or (
+                blockwise and block_batch_key(item, merge_core=merge_core) != first_key
+            ):
                 return None
             owner = item.state.request.request_id
             if owner in owners:
@@ -884,6 +896,10 @@ class LoopScheduler(SchedulerInterface):
                 for state in waiting:
                     state.ready_since_dispatch = None
             return
+        if self.piggyback_draft_coda and num_running and self._has_active_speculative_block():
+            # Hold new prefills across an active speculative burst without resetting
+            # ready_since_dispatch so aging still admits waiting requests afterward.
+            return
         if len(waiting) > available:
             waiting.sort(
                 key=lambda state: (
@@ -965,7 +981,7 @@ class LoopScheduler(SchedulerInterface):
                 request.loop_params.exit_threshold if op is LoopOp.CORE and work.adaptive else None
             ),
             min_loops=request.loop_params.min_loops or 1,
-            propose_draft=op is LoopOp.CORE and self._proposes_draft(work),
+            propose_draft=op is LoopOp.CORE and self._proposes_draft(work, request),
             draft_coda=work.draft_coda,
             input_token=work.input_token,
             chunk_id=work.chunk_id,
@@ -983,19 +999,118 @@ class LoopScheduler(SchedulerInterface):
             block_start=block.token_start if block is not None else None,
         )
 
-    def _proposes_draft(self, work: _SpanProgress) -> bool:
-        block = work.speculative_block
-        return (
+    def _num_running_requests(self) -> int:
+        return sum(
+            state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
+        )
+
+    def _has_active_speculative_block(self) -> bool:
+        return any(
+            any(span.speculative_block is not None for span in state.spans.values())
+            for state in self._request_states.values()
+        )
+
+    def _has_piggyback_bus(self) -> bool:
+        return any(
+            state.request.status == RequestStatus.RUNNING
+            and self._decode_limits(state.request)[0] == 1
+            for state in self._request_states.values()
+        )
+
+    def _proposes_standalone_draft(self, work: _SpanProgress, request: LoopRequest) -> bool:
+        return not self.piggyback_draft_coda and self._proposes_draft(work, request)
+
+    def _has_inflight_verify_coda(self) -> bool:
+        return any(
+            sub.span.verifies_block and sub.span.sample
+            for subs in self._submissions_by_output_id.values()
+            for sub in subs
+        )
+
+    def _attach_piggyback_draft_coda(
+        self, queues: ReadyQueueView, selected: ScheduledSpans, stage: LoopOp
+    ) -> None:
+        if (
+            not self.piggyback_draft_coda
+            or stage is not LoopOp.CODA
+            or len(queues.core_by_depth) <= 1
+            or not all(
+                not span.prefill and span.token_count == 1 and not span.draft_coda
+                for _, span in selected
+            )
+            or self._num_running_requests() > self.options.piggyback_max_active_seqs
+            or self._has_active_speculative_block()
+        ):
+            return
+        cap = min(self.max_num_seqs, self.max_num_scheduled_tokens)
+        if len(selected) >= cap:
+            return
+        candidates = [
+            item
+            for item in queues.core_by_depth[1].decode
+            if (work := item.progress) is not None
+            and work.draft_eligible
+            and len(item.state.spans) == 1
+            and work.token_start == item.state.request.num_computed_tokens
+            and item.state.request.max_tokens - item.state.request.num_output_tokens >= 2
+        ]
+        if not candidates:
+            return
+        candidates.sort(
+            key=lambda item: (
+                item.priority_key,
+                item.ready_since_dispatch,
+                item.state.request.arrival_time,
+            )
+        )
+        kv = self._kv_cache_manager
+        for item in candidates:
+            if len(selected) >= cap:
+                break
+            state, work = item.state, item.progress
+            assert work is not None
+            request = state.request
+            if isinstance(kv, LoopKVCacheManager) and kv.can_reuse_slots(request, 2):
+                blocks: KVCacheBlocks | None = kv.empty_kv_cache_blocks
+            else:
+                blocks = reserve_slots(kv, request, 2, kv.empty_kv_cache_blocks, 0)
+            if blocks is None:
+                continue
+            append_new_block_ids(kv, state, blocks)
+            work.speculative_block = _SpeculativeBlock(work.token_start, 2)
+            work.draft_coda = True
+            work.draft_eligible = False
+            work.next_depth = 0
+            work.next_op = LoopOp.CODA
+            selected.append((state, self._make_span(request, work, LoopOp.CODA)))
+
+    def _proposes_draft(self, work: _SpanProgress, request: LoopRequest) -> bool:
+        if not (
             self.self_speculation
             and not work.prefill
             and work.next_depth == 0
             and not work.tentative
             and work.depth_limit > 1
-            and (
-                self.speculative_tokens == 1
-                or block is not None
-                and work.token_start < block.token_start + block.token_count - 1
+        ):
+            return False
+        block = work.speculative_block
+        if self.piggyback_draft_coda:
+            return (
+                block is None
+                and not work.adaptive
+                and work.token_count == 1
+                and work.produces_token
+                and self._can_sample_block(request)
+                and self.max_num_scheduled_tokens >= 2
+                and request.max_tokens - request.num_output_tokens >= 2
+                and self.max_model_len - (work.token_start + 1) >= 2
+                and 2 <= self._num_running_requests() <= self.options.piggyback_max_active_seqs
+                and self._has_piggyback_bus()
             )
+        return (
+            self.speculative_tokens == 1
+            or block is not None
+            and work.token_start < block.token_start + block.token_count - 1
         )
 
     @staticmethod
@@ -1072,13 +1187,14 @@ class LoopScheduler(SchedulerInterface):
             and not adaptive
             and depth_limit > 1
             and count == 1
+            and start + count == request.num_tokens
             and self._can_sample_block(request)
         ):
             width = min(
                 self.speculative_tokens + 1,
                 self.max_num_scheduled_tokens,
                 request.max_tokens - request.num_output_tokens,
-                self.max_model_len - start,
+                self.max_model_len - (start + 1),
             )
             if width > 1:
                 block = _SpeculativeBlock(start, width)
@@ -1227,6 +1343,7 @@ class LoopScheduler(SchedulerInterface):
         self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
     ) -> bool:
         """Update a scheduled span and report whether its loop state advanced."""
+        work.draft_eligible = False
         work.next_op = None
         return False
 
@@ -1237,8 +1354,13 @@ class LoopScheduler(SchedulerInterface):
             work.next_op = LoopOp.CORE
         elif op is LoopOp.CORE:
             if span.propose_draft:
-                work.draft_coda = True
-                work.next_op = LoopOp.CODA
+                if self.piggyback_draft_coda:
+                    work.draft_eligible = True
+                    work.next_depth = 1
+                    work.next_op = LoopOp.CORE
+                else:
+                    work.draft_coda = True
+                    work.next_op = LoopOp.CODA
             elif span.last_core or exited:
                 work.next_op = LoopOp.CODA if self.layout.has_coda else None
             else:
