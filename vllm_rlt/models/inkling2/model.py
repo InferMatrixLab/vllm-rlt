@@ -89,6 +89,8 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             and step.max_model_len <= floor
         )
         scale_tau = floor is not None and not identity_scale
+        if step.op is LoopOp.CORE:
+            self._drop_unused_draft_states(step, step.ordered_spans)
         if step.compact_core:
             tau = model._log_scaling_tau(positions) if scale_tau else None
             return execute_compact_core(self, step, positions, tau)
@@ -235,6 +237,10 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         if step.graph_stack is not None:
             state.stack = step.graph_stack
             state.uses_graph_stack = True
+        if conv is not None or routes is not None:
+            self._store_propose_drafts(
+                step, state.stack, state.prelude, inputs, state.prelude_blocks, blocks
+            )
         if conv is not None:
             self._store_fused_core_routes(step, state, blocks, inputs, routes, conv.seq_idx)
             return state.stack[blocks]
@@ -249,13 +255,9 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         else:
             if proposal:
                 if step.merged_block_l1:
-                    # The shared L1 computes Coda inputs. Only rows
-                    # sending a draft to Coda need to retain those inputs.
-                    for row, span in enumerate(step.ordered_spans):
-                        if span.propose_draft:
-                            step.draft_states_by_request.setdefault(span.request_id, {})[
-                                span.token_start
-                            ] = state.slice_rows(row, row + 1)
+                    self._store_propose_drafts(
+                        step, state.stack, state.prelude, inputs, state.prelude_blocks, blocks
+                    )
                 else:
                     state.store_draft_rows(step.ordered_spans, step.draft_states_by_request)
             self._prepare_next_core_state(state, prelude_dests)
@@ -282,6 +284,45 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             tuple(row[1] for row in prepared.row_keys) if pool is not None else (),
             prepared.input_batch.idx_mapping if pool is not None else None,
         )
+
+    @staticmethod
+    def _drop_unused_draft_states(step: LoopExecution, spans: tuple[LoopSpan, ...]) -> None:
+        if not step.draft_states_by_request:
+            return
+        for span in spans:
+            if (
+                span.depth == 1
+                and not span.verifies_block
+                and (drafts := step.draft_states_by_request.get(span.request_id))
+            ):
+                drafts.pop(span.token_start, None)
+
+    @staticmethod
+    def _store_propose_drafts(
+        step: LoopExecution,
+        stack: torch.Tensor,
+        prelude: torch.Tensor,
+        inputs: torch.Tensor,
+        prelude_blocks: int,
+        blocks: int,
+    ) -> None:
+        proposals: list[tuple[int, int, LoopSpan]] = []
+        offset = 0
+        for span in step.ordered_spans:
+            end = offset + span.token_count
+            if span.propose_draft:
+                proposals.append((offset, end, span))
+            offset = end
+        if not proposals:
+            return
+        draft_state = _InklingState(stack, prelude, inputs, None, prelude_blocks, blocks)
+        first_start, last_end = proposals[0][0], proposals[-1][1]
+        # One contiguous snapshot clone covers all proposal rows (avoids per-request clones).
+        snapshot = draft_state.slice_rows(first_start, last_end)
+        for start, end, span in proposals:
+            step.draft_states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                snapshot.slice_rows(start - first_start, end - first_start, copy=False)
+            )
 
     @staticmethod
     def _pop_core_states(
@@ -461,13 +502,15 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
         continuing_rows = routes.lengths[0]
         continue_width = continuing_rows
         if step.cudagraph_manager is not None:
-            prefill = any(span.prefill for span in routes.spans[0])
-            choose = (
-                step.cudagraph_manager.padded_piecewise_size
-                if prefill
-                else step.cudagraph_manager.padded_decode_size
-            )
-            continue_width = choose(continuing_rows) or continuing_rows
+            cg = step.cudagraph_manager
+            if any(span.prefill for span in routes.spans[0]):
+                padded = cg.padded_piecewise_size(continuing_rows)
+            elif routes.spans[0][0].verifies_block:
+                reqs = cg.get_padded_verify_num_reqs(len(routes.spans[0]))
+                padded = None if reqs is None else reqs * cg.verify_query_len
+            else:
+                padded = cg.padded_decode_size(continuing_rows)
+            continue_width = padded or continuing_rows
         cont_stack, cont_prelude, cont_inputs, bank, term_stack, term_prelude, term_inputs = (
             route_live_rows(state, blocks, inputs, routes, seq_idx, continue_width)
         )
