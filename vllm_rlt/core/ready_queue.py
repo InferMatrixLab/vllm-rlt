@@ -140,6 +140,7 @@ class PackedCoreSummary:
     highest_prefill_priority: tuple[int, int] | None = None
     highest_decode_priority: tuple[int, int] | None = None
     has_running_prefill: bool = False
+    waiting_prefill_items: list[ReadyWork] = field(default_factory=list)
     waiting_prefill_tokens: int = 0
     has_multi_token_decode: bool = False
     all_decode_depths: set[int] = field(default_factory=set)
@@ -164,6 +165,7 @@ class PackedCoreSummary:
             if item.state.request.status == RequestStatus.RUNNING:
                 self.has_running_prefill = True
             else:
+                self.waiting_prefill_items.append(item)
                 self.waiting_prefill_tokens += item.token_count
             return
         if item.token_count != 1:

@@ -35,6 +35,7 @@ from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
 from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
     LoopKVCacheManager,
+    blocks_for_full_request,
     commit_reservation,
     discard_failed_entry,
     reserve_slots,
@@ -535,10 +536,15 @@ class LoopScheduler(SchedulerInterface):
             and not (i.prefill and i.state.spans)
             and self._get_pending_span_for_lookahead(i.state) is None
         )
+        reserved_blocks = None
         for item, size, preempt in chain(minimum, reclaim):
             state = item.state
             admitting = state.request.status != RequestStatus.RUNNING
-            work = self._reserve_span(state, size, [], allow_preemption=preempt)
+            if admitting and self._reserve_full_input and reserved_blocks is None:
+                reserved_blocks = self._inflight_prefill_reserved_blocks()
+            work = self._reserve_span(
+                state, size, [], allow_preemption=preempt, reserved_blocks=reserved_blocks
+            )
             if work is None:
                 discard_failed_entry(self._kv_cache_manager, state)
                 continue
@@ -561,7 +567,7 @@ class LoopScheduler(SchedulerInterface):
         if candidate.batch_work[0].op is not self.layout.first_op:
             return self._make_reserved_spans(candidate.batch_work), set()
         # Only conditional operations at the entry stage need an undo log.
-        conditional = op in (
+        conditional = candidate.require_prefill or op in (
             ScheduleOp.SAME_DEPTH_CORE_FULL,
             ScheduleOp.CROSS_DEPTH_CORE_FULL,
             ScheduleOp.PRELUDE_FOR_CORE_REFILL,
@@ -571,6 +577,8 @@ class LoopScheduler(SchedulerInterface):
         admitted_ids: set[str] = set()
         prefill_reserved = 0
         preempted = False
+        # Start at the first admission. Rollback or preemption ends this admission sequence.
+        reserved_blocks = None
         for item in candidate.batch_work:
             state = item.state
             running = state.request.status == RequestStatus.RUNNING
@@ -583,17 +591,24 @@ class LoopScheduler(SchedulerInterface):
             checkpoint = (
                 EntryCheckpoint.capture(self._kv_cache_manager, state) if conditional else None
             )
-            work = self._reserve_span(state, item.token_count, [], allow_preemption=False)
+            if not running and self._reserve_full_input and reserved_blocks is None:
+                reserved_blocks = self._inflight_prefill_reserved_blocks()
+            # Priority order can interleave an existing request with new admissions.
+            prior = self._remaining_prefill_blocks(state) if running and reserved_blocks else 0
+            work = self._reserve_span(
+                state, item.token_count, [], allow_preemption=False, reserved_blocks=reserved_blocks
+            )
             fcfs_entry = self._core_fcfs and not state.num_in_flight_spans
             if work is None and fcfs_entry and running and not conditional:
                 protected = {entry.request_id for entry in selected_work}
                 while work is None and self._try_preempt_for_kv(state, protected):
                     preempted = True
+                    reserved_blocks = None
                     work = self._reserve_span(state, item.token_count, [], allow_preemption=False)
 
             if work is None:
                 discard_failed_entry(self._kv_cache_manager, state)
-                if fcfs_entry and conditional:
+                if fcfs_entry and conditional and not candidate.require_prefill:
                     # Roll back and let best effort reconsider the original queue.
                     selected_work.clear()
                     break
@@ -619,6 +634,8 @@ class LoopScheduler(SchedulerInterface):
                     break
                 continue
 
+            if reserved_blocks is not None:
+                reserved_blocks += self._remaining_prefill_blocks(state) - prior
             if checkpoint is not None:
                 undo.append((checkpoint, work))
             if not running:
@@ -1097,6 +1114,24 @@ class LoopScheduler(SchedulerInterface):
             speculative_block=block,
         )
 
+    def _waiter_chunk(self, req: LoopRequest) -> int:
+        return min(max(1, req.num_tokens - req.num_computed_tokens), self.prefill_chunk_size)
+
+    def _inflight_prefill_reserved_blocks(self) -> int:
+        """Unallocated KV blocks already committed to running chunked prefills."""
+        return sum(
+            self._remaining_prefill_blocks(state)
+            for state in self._request_states.values()
+            if state.request.status == RequestStatus.RUNNING
+        )
+
+    def _remaining_prefill_blocks(self, state: _RequestState) -> int:
+        allocated = state.request.num_computed_tokens
+        if state.spans:
+            last = next(reversed(state.spans.values()))
+            allocated = max(allocated, last.token_start + last.token_count)
+        return blocks_for_full_request(self._kv_cache_manager, state.request, allocated)
+
     def _reserve_span(
         self,
         state: _RequestState,
@@ -1104,6 +1139,7 @@ class LoopScheduler(SchedulerInterface):
         selected: Sequence[tuple[_RequestState, LoopSpan]],
         *,
         allow_preemption: bool = True,
+        reserved_blocks: int | None = None,
     ) -> _SpanProgress | None:
         request = state.request
         start = request.num_computed_tokens
@@ -1132,15 +1168,19 @@ class LoopScheduler(SchedulerInterface):
         ):
             blocks: KVCacheBlocks | None = kv.empty_kv_cache_blocks
         else:
+            full_fit = self._reserve_full_input and request.status != RequestStatus.RUNNING
+            if not full_fit:
+                reserved_blocks = 0
+            elif reserved_blocks is None:
+                reserved_blocks = self._inflight_prefill_reserved_blocks()
             blocks = reserve_slots(
                 kv,
                 request,
                 reserve,
                 hit_blocks,
                 hit_count,
-                full_sequence_must_fit=(
-                    self._reserve_full_input and request.status != RequestStatus.RUNNING
-                ),
+                full_sequence_must_fit=full_fit,
+                reserved_blocks=reserved_blocks,
             )
         if blocks is None and block is not None:
             # Speculative positions are optional. Keep decode moving under KV pressure.
