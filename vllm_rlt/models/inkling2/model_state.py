@@ -44,6 +44,19 @@ class LoopInklingModelState(DefaultModelState):
 
     _packed_loop_cache: PackedInklingCache | None = None
 
+    def supports_tp_graph_padding(self, runner: LoopModelRunner) -> bool:
+        from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+        from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
+
+        # Each pass must own its KV. These builders mask padded slots and
+        # provide the live attention and fixed short-conv views for replay.
+        text = self.vllm_config.model_config.hf_text_config
+        backends = {g.backend for groups in runner.attn_groups for g in groups}
+        return not text.loop_share_cache and backends == {
+            Inkling2AttentionBackend,
+            InklingSconvBackend,
+        }
+
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables
     ) -> None:

@@ -381,7 +381,11 @@ def test_ouro_decode_pads_only_for_replayable_modes(mode, packed, expected):
     graphs.mode = CUDAGraphMode[mode]
     graphs.piecewise_sizes = (1, 64)
     graphs.full_decode_sizes = (1, 4)
-    runner = SimpleNamespace(_loop_cudagraph_manager=graphs)
+    runner = SimpleNamespace(
+        _loop_cudagraph_manager=graphs,
+        dp_size=1,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
     spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 12, 1, int(packed)))
     step = LoopExecution(LoopOp.CORE, spans, {}, {})
     step.packed_core = packed

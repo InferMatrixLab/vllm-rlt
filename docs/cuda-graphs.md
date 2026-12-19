@@ -58,3 +58,52 @@ messages, compare token output with eager, and measure graph coverage
 with the actual workload. Padding can change numerical rounding when
 nearby logits produce competing token IDs.
 [Profiling](profiling.md) · [Troubleshooting](troubleshooting.md#cuda-graphs-and-tracing)
+
+## Automatic padding for Inkling
+
+The existing graph configuration controls padding. With decode buckets
+`[1, 2, 4, 8]`, five one-token decode requests can share the width-eight
+FULL graph. A prefill chunk containing one token still counts as prefill.
+PIECEWISE uses the **total live token count**. For example, 29 prefill
+tokens and two decode tokens fit a 32-token graph. Attention keeps the
+live query lengths, and only real rows own KV, loop state and sampling slots.
+
+The worker classifies each execution group separately. Inkling Fixed and
+VarLoop can use the same buckets, including groups from requests with
+different decode budgets. Each Core graph belongs to a specific pass.
+For overlapping prefill, the worker binds the scheduled start position
+before preparing the graph inputs. Each request needs a single contiguous
+query. Verification and packed Core retain their own dispatch rules.
+
+### Tensor parallel execution
+
+After startup capture, the workers exchange completed FULL and PIECEWISE
+inventories and graph modes once on the TP CPU group. A bucket must cover every operation
+and Core pass with compatible variants and layouts on every rank. Profile
+captures do not count. The shared schedule selects the smallest compatible
+bucket without a per-step collective. A missing common bucket keeps the
+group eager. Check the `RLT shared TP graphs` startup message for coverage.
+
+Once workers select a graph, a local row, input or metadata binding failure
+stops the worker so its executor can tear down the group. A peer may already
+have launched a captured collective. This applies equally to exact and
+padded replay. Physical shape changes can affect floating-point rounding.
+
+The direct path checks the following contracts.
+
+- Per-pass Inkling KV, attention and short convolution must support masked
+  slots and the captured metadata layouts. Shared KV and external transfer
+  have different ownership rules.
+- Context parallelism, split microbatches, fast prefill and speculation
+  change token or row routing. Expert parallelism and LoRA add dispatch
+  choices the direct graph inventory does not describe.
+- The executor must propagate worker death even on a rank that does not
+  return an RPC result. The pinned vLLM multiprocessing executor provides
+  this monitor. External launchers keep their existing path.
+- LoopWorker requires DP=1 and PP=1. Once native DP dispatch synchronizes
+  token counts, a worker must preserve that descriptor. Any future DP
+  padding needs to participate in the original size agreement.
+
+The single-node checks use Inkling-2 Mini Fixed and Mini VarLoop with
+TP2 and TP4. This test matrix does not establish TP8, multi-node or Ray
+coverage.
