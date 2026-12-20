@@ -1,7 +1,7 @@
 """Resolve public RLT settings and internal execution defaults."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
@@ -13,6 +13,7 @@ POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 class LoopRuntimeConfig:
     """RLT runtime settings shared by the scheduler and worker."""
 
+    inkling_scheduling: str | None = field(default=None, kw_only=True)
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
@@ -34,6 +35,7 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
+        scheduling: str | None = None
         trace_steps = self_speculation = False
         speculative_tokens = 1
         for key, value in (config or {}).items():
@@ -43,6 +45,17 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
+            elif key == "rlt_inkling_scheduling":
+                if not isinstance(value, str) or value not in (
+                    "legacy",
+                    "default",
+                    "lookahead",
+                    "running_first",
+                    "shared_prefill",
+                ):
+                    raise ValueError(f"Invalid {key} policy")
+                # Preserve explicit opt-out in launchers from the opt-in prototype.
+                scheduling = "legacy" if value == "default" else value
             elif key in ("rlt_trace_steps", "rlt_self_speculation"):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
@@ -59,6 +72,7 @@ class LoopRuntimeConfig:
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
             async_prefill_lookahead=not self_speculation,
+            inkling_scheduling=scheduling,
             scheduler_aging_steps=4 if self_speculation else 16,
         )
 

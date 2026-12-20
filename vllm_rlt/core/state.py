@@ -29,6 +29,7 @@ class _SpanProgress:
     tentative: bool = False
     awaiting_commit_at: int | None = None
     coda_tail: bool = False
+    first_decode_eligible: bool = False
     chunk_id: int = 0
     speculative_block: _SpeculativeBlock | None = None
     ready_since_dispatch: int | None = None

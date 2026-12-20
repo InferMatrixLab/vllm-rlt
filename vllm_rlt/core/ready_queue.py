@@ -226,8 +226,8 @@ class ReadyQueueView:
                 + (scheduler.layout.num_loops - 1)
             )
             block_cutoff = scheduler._num_dispatches - block_age
-        fcfs_entries = scheduler._core_fcfs and all(item.progress is None for item in ready)
-        if scheduler._core_fcfs:
+        fcfs_entries = scheduler._running_first and all(item.progress is None for item in ready)
+        if scheduler._running_first:
             # Native FCFS services running requests before
             # admitting waiters, including a running request's next prefill chunk.
             ready = sorted(
@@ -267,9 +267,10 @@ class ReadyQueueView:
             queue.add(item, known_exit)
             cutoff = base_cutoff if item.prefill else block_cutoff
             if item.ready_since_dispatch <= cutoff:
-                # Ouro FCFS ages only work already admitted to KV.
+                # Running-first ages only work already admitted to KV.
                 if not fcfs_entries and (
-                    not scheduler._core_fcfs or item.state.request.status == RequestStatus.RUNNING
+                    not scheduler._running_first
+                    or item.state.request.status == RequestStatus.RUNNING
                 ):
                     self._overdue = _older(self._overdue, item)
                 if (
