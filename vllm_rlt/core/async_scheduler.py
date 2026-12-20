@@ -43,7 +43,22 @@ class LoopAsyncScheduler(LoopScheduler):
         if work.prefill:
             if can_lookahead_prefill and not self.decode_pipeline:
                 return work
-        elif self._can_lookahead_decode(request, work):
+            # Only the sampling Coda of the last chunk can supply a token
+            # for Decode. awaiting_commit_at still fences the first Core.
+            if not (
+                work.first_decode_eligible
+                and not request.num_preemptions
+                and not request.num_output_tokens
+                and work.token_start == request.num_computed_tokens
+                and work.token_start + work.token_count == request.num_prompt_tokens
+            ):
+                return None
+            kv = self._kv_cache_manager
+            if kv.block_pool.get_num_free_blocks() - kv.watermark_blocks < len(
+                kv.empty_kv_cache_blocks.blocks
+            ):
+                return None
+        if self._can_lookahead_decode(request, work):
             return work
         return None
 

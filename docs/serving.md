@@ -32,6 +32,42 @@ The runtime picks its internal batch, layout, and prefill policy from
 readiness and compatibility.
 [CLI mapping](../vllm_rlt/entrypoints/runtime_args.py) · [Scheduling policy](scheduling-policy.md)
 
+## Inkling scheduling
+
+An eligible Inkling server now uses `running_first` when the key is omitted.
+The scheduler keeps its previous behavior for other models and unsupported
+configurations, including synchronous or priority scheduling. To restore
+the previous order and receipt handling explicitly, pass
+`--additional-config '{"rlt_inkling_scheduling":"legacy"}'`. Set this key
+alongside any existing RLT options in the same JSON object.
+
+| Policy | Behavior |
+| --- | --- |
+| `legacy` | Keep the original order and wait for the final sampling receipt. Explicit `default` in older launch scripts also selects this mode. |
+| `lookahead` | Submit the first Decode Prelude while waiting for the final Prefill sampling receipt. Keep the original admission order. |
+| `running_first` | Add priority for admitted work. Only admitted requests can age into priority. A waiting request can take longer to start under load. |
+| `shared_prefill` | Also allow up to two whole prompts at the front of the waiting queue to share at most half of a contended Prefill budget. |
+
+The three optimized policies require async FCFS Inkling with independent per-pass KV and support
+single-device and TP execution. Disable prefix caching, speculation, adapters,
+KV transfer and other parallelism. Incompatible explicit settings fail at startup.
+First Decode Core still waits for the receipt. A final sampling batch that
+includes a reduced-depth prompt waits as a group. Requests with
+prior preemption, no output room or insufficient free pages use ordinary receipt
+ordering. No policy changes how Core passes are selected or preempted.
+
+Sharing keeps Decode reservations, existing Prefill owners and natural
+admissions. A shared slice must fit the allocator and preserve the projected
+number of chunks after allowing for the new streams' Decode tokens. Actual
+future budgets may change. An unsuccessful reservation rolls back before
+retrying the original pack. Earlier first tokens can come with longer gaps
+during subsequent mixed batches.
+
+For sustained generation, start with `running_first`. When short arrivals
+behind a long queue matter more, compare `lookahead` with `legacy`. Try
+`shared_prefill` for short prompts arriving during long prefills. It does
+not guarantee a maximum wait when KV or request slots are exhausted.
+
 ## API and Streaming
 
 The examples use `POST /v1/completions`. Text chat requests can use the

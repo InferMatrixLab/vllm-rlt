@@ -118,7 +118,7 @@ recipe for your checkpoint. The runtime guides explain how the scheduler,
 GPU worker, and model adapter share responsibility for that request.
 The evaluation guides help measure and diagnose the running service.
 
-- [Serving and Configuration](docs/serving.md)
+- [Serving and Configuration](docs/serving.md) · [Inkling scheduling](docs/serving.md#inkling-scheduling)
 - [Model Recipes](docs/model-recipes.md) and [Compatibility](docs/compatibility.md)
 - [Architecture](docs/architecture.md), [Scheduling Policy](docs/scheduling-policy.md), and [Model Runner](docs/model-runner.md)
 - [KV Cache](docs/kv-cache.md), [CUDA Graphs](docs/cuda-graphs.md), and [Speculative Decoding](docs/speculative-decoding.md)

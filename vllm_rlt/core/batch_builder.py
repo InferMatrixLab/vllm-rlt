@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.prefill_sharing import share_prefill
 from vllm_rlt.core.ready_queue import (
     CodaKey,
     ReadyQueueView,
@@ -40,6 +41,7 @@ class BatchCandidate:
     merge_target: list[ReadyWork] = field(default_factory=list)
     required_work: ReadyWork | None = None
     coda_step_limit: int = 1
+    atomic_share: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,11 +64,17 @@ class LoopBatchBuilder:
     """Propose ordered dispatches against one view of the ready queues."""
 
     def __init__(
-        self, scheduler: LoopScheduler, queues: ReadyQueueView, prefill_capacity: int
+        self,
+        scheduler: LoopScheduler,
+        queues: ReadyQueueView,
+        prefill_capacity: int,
+        *,
+        retry: bool = False,
     ) -> None:
         self.scheduler = scheduler
         self.queues = queues
         self.config = scheduler.options
+        self._share_prefill = self.config.inkling_scheduling == "shared_prefill" and not retry
         self.max_num_tokens = scheduler.max_num_scheduled_tokens
         self.max_num_spans = scheduler.max_num_seqs
         self.prefill_capacity = prefill_capacity
@@ -146,12 +154,25 @@ class LoopBatchBuilder:
         )
 
     @cached_property
-    def prelude_pack(self) -> list[ReadyWork]:
+    def ordinary_prelude(self) -> list[ReadyWork]:
         queue = self.queues.prelude
         if not queue.prefill:
             work, _ = self._pack_in_order(queue.decode)
             return work
         return self.pack(queue.ordered_work, reserve=True)
+
+    @cached_property
+    def prelude_pack(self) -> list[ReadyWork]:
+        ordinary = self.ordinary_prelude
+        if self._share_prefill and self.queues.prelude.prefill:
+            return share_prefill(self, ordinary) or ordinary
+        return ordinary
+
+    def _prelude_candidates(self, target: list[ReadyWork]) -> Iterator[BatchCandidate]:
+        if self.prelude_pack is not self.ordinary_prelude:
+            # Reserve the whole proposed prefix or retry the unmodified pack.
+            yield BatchCandidate(self.prelude_pack, target, atomic_share=True)
+        yield BatchCandidate(self.ordinary_prelude, target)
 
     def _pack_in_order(self, candidates: Iterable[ReadyWork]) -> tuple[list[ReadyWork], bool]:
         chosen: list[ReadyWork] = []
@@ -918,7 +939,7 @@ class LoopBatchBuilder:
                 target = self.pack(group, cross=False)
                 if not target:
                     continue
-                yield BatchCandidate(self.prelude_pack, target)
+                yield from self._prelude_candidates(target)
                 # A blocked later chunk or a different verification width at
                 # the head need not hide a ready producer.
                 block = block_batch_key(target[0])
@@ -965,4 +986,4 @@ class LoopBatchBuilder:
                 yield BatchCandidate(self.coda_pack)
         elif op is ScheduleOp.PRELUDE_SUBMIT:
             if q.prelude.ordered_work:
-                yield BatchCandidate(self.prelude_pack)
+                yield from self._prelude_candidates([])

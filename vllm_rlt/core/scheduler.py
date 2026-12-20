@@ -121,6 +121,11 @@ class LoopScheduler(SchedulerInterface):
         self._prefill_window_blocked = False
         self._priority_policy = getattr(config, "policy", "fcfs") == "priority"
         self._core_fcfs = self.layout.prefer_running_core and not self._priority_policy
+        mode = self._resolve_inkling_scheduling(vllm_config)
+        self._first_decode_lookahead = mode != "legacy"
+        # Only queue ordering and aging are common with Ouro. In particular,
+        # leave Core selection and preemption on their original paths.
+        self._running_first = self._core_fcfs or mode in ("running_first", "shared_prefill")
         self.self_speculation = options.self_speculation
         self.speculative_tokens = options.speculative_tokens
         self.trace_steps = options.trace_steps
@@ -311,6 +316,13 @@ class LoopScheduler(SchedulerInterface):
             )
             spans.append(span)
             submissions.append(_Submission(state, work, span, advanced_after_schedule))
+        # Splitting a mixed-depth sampling batch changes the first Decode
+        # geometry for its short-depth requests. Keep that cohort together.
+        if self._first_decode_lookahead and context_requests and selected_op is LoopOp.CODA:
+            final_prompts = [sub for sub in submissions if sub.span.prefill and sub.span.sample]
+            if all(self._can_replay_at_full_depth(sub.state.request) for sub in final_prompts):
+                for sub in final_prompts:
+                    sub.work.first_decode_eligible = True
         if submissions:
             self._submissions_by_output_id[id(output)] = tuple(submissions)
             self._num_dispatches += 1
@@ -335,6 +347,44 @@ class LoopScheduler(SchedulerInterface):
             num_decode_tokens=output.total_num_scheduled_tokens - context_tokens,
         )
         return output
+
+    def _resolve_inkling_scheduling(self, config: VllmConfig) -> str:
+        """Select the default only for the supported async Inkling execution path."""
+        requested = self.options.inkling_scheduling
+        if requested == "legacy":
+            return requested
+        parallel = config.parallel_config
+        assert config.model_config is not None
+        text = config.model_config.hf_text_config
+        eligible = (
+            text.model_type in ("inkling2_model", "inkling2_loop_text")
+            and hasattr(text, "num_loop_passes")
+            and getattr(text, "loop_share_cache", None) is False
+            and self.layout.has_prelude
+            and self.layout.has_coda
+            and not self.layout.early_exit
+            and config.scheduler_config.policy == "fcfs"
+            and config.scheduler_config.async_scheduling
+            and self.options.async_prefill_lookahead
+            and not self.options.self_speculation
+            and not self.options.decode_pipeline
+            and not config.cache_config.enable_prefix_caching
+            and config.kv_transfer_config is None
+            and config.speculative_config is None
+            and config.lora_config is None
+            and parallel.prefill_context_parallel_size == parallel.decode_context_parallel_size == 1
+            and getattr(parallel, "pipeline_parallel_size", 1) == 1
+            and getattr(parallel, "data_parallel_size", 1) == 1
+            and not parallel.use_ubatching
+        )
+        if requested is None:
+            return "running_first" if eligible else "legacy"
+        if not eligible:
+            raise ValueError(
+                "rlt_inkling_scheduling requires async FCFS Inkling with per-pass KV, "
+                "no prefix caching, speculation, adapters, KV transfer or parallelism beyond TP"
+            )
+        return requested
 
     def _select_and_reserve_batch(
         self, ready: list[ReadyWork], capacity: int, throttle_prefills: bool
@@ -365,7 +415,7 @@ class LoopScheduler(SchedulerInterface):
             # waiting entries and reclaiming pages after all ordinary choices.
             ready = self._collect_ready_work(throttle_prefills, capacity, failed)
             ops = (uniform_op,)
-        builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
+        builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity, retry=bool(failed))
         fallback = None
         for op in ops:
             if op is ScheduleOp.CODA_SUBMIT and (
@@ -390,7 +440,9 @@ class LoopScheduler(SchedulerInterface):
                 # A failed admission leaves an active-request slot available
                 # for the next waiter, even if the first view had only one slot.
                 available = self._collect_ready_work(throttle_prefills, capacity, failed)
-                builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
+                builder = LoopBatchBuilder(
+                    self, ReadyQueueView(self, available), capacity, retry=True
+                )
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
                 if op not in (
@@ -561,7 +613,7 @@ class LoopScheduler(SchedulerInterface):
         if candidate.batch_work[0].op is not self.layout.first_op:
             return self._make_reserved_spans(candidate.batch_work), set()
         # Only conditional operations at the entry stage need an undo log.
-        conditional = op in (
+        conditional = candidate.atomic_share or op in (
             ScheduleOp.SAME_DEPTH_CORE_FULL,
             ScheduleOp.CROSS_DEPTH_CORE_FULL,
             ScheduleOp.PRELUDE_FOR_CORE_REFILL,
@@ -593,7 +645,7 @@ class LoopScheduler(SchedulerInterface):
 
             if work is None:
                 discard_failed_entry(self._kv_cache_manager, state)
-                if fcfs_entry and conditional:
+                if candidate.atomic_share or (fcfs_entry and conditional):
                     # Roll back and let best effort reconsider the original queue.
                     selected_work.clear()
                     break
