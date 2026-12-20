@@ -38,6 +38,7 @@ from vllm_rlt.models.looped_qwen35.layers import (
     SlicedLoRALinear,
     apply_loopcd_hidden,
     fold_lora_pair,
+    project_cross_pass_mids,
 )
 from vllm_rlt.worker.loop_execution import (
     LoopExecution,
@@ -331,6 +332,7 @@ class LoopQwen3_5Model(Qwen3_5Model):
         self.loop_pass_layers = nn.ModuleList()
         self.workspace_entries = nn.ModuleList()
         self.cross_pass_mixers = nn.ModuleList()
+        self._pass_mix_a_eff: list[torch.Tensor | None] = []
 
         if num_passes > 1:
             layer_types = self.config.layer_types
@@ -398,13 +400,22 @@ class LoopQwen3_5Model(Qwen3_5Model):
         max_slot = self.loop_cfg.effective_max_slot()
         total_loras = 0
 
+        self._pass_mix_a_eff = []
         for p in range(1, num_passes):
             p_idx = p - 1
             rem_idx = num_passes - 1 - p
             we = cast(PreFoldedWorkspaceEntry, self.workspace_entries[p - 1])
-            we.load_from_ckpt(tensors, p_idx=p_idx, rem_idx=rem_idx, dev=dev, max_slot=max_slot)
+            we.load_from_ckpt(
+                tensors,
+                p_idx=p_idx,
+                rem_idx=rem_idx,
+                dev=dev,
+                dtype=dtype,
+                max_slot=max_slot,
+            )
             pass_mixers = cast(nn.ModuleList, self.cross_pass_mixers[p - 1])
             pass_layers = cast(nn.ModuleList, self.loop_pass_layers[p - 1])
+            stacked_a_parts: list[torch.Tensor] = []
             for i in range(ce - cs):
                 mx = cast(PreFoldedCrossPassMixer, pass_mixers[i])
                 mx.load_from_ckpt(
@@ -413,8 +424,10 @@ class LoopQwen3_5Model(Qwen3_5Model):
                     p_idx=p_idx,
                     rem_idx=rem_idx,
                     dev=dev,
+                    dtype=dtype,
                     max_slot=max_slot,
                 )
+                stacked_a_parts.append(mx._mix_a_eff_t)
                 total_loras += _attach_layer_loras(
                     cast(Qwen3_5DecoderLayer, pass_layers[i]),
                     tensors,
@@ -427,6 +440,9 @@ class LoopQwen3_5Model(Qwen3_5Model):
                     config=self.config,
                     max_slot=max_slot,
                 )
+            self._pass_mix_a_eff.append(
+                torch.cat(stacked_a_parts, dim=1).contiguous() if stacked_a_parts else None
+            )
 
         n_coda_lora = min(self.loop_cfg.coda_lora_layers, len(self.layers) - ce)
         for j in range(n_coda_lora):
@@ -502,15 +518,30 @@ class LoopQwen3_5Model(Qwen3_5Model):
         x = self.workspace_entries[depth - 1](anchor, m_prev)
         pass_layers = cast(nn.ModuleList, self.loop_pass_layers[depth - 1])
         pass_mixers = cast(nn.ModuleList, self.cross_pass_mixers[depth - 1])
+        pass_mix_a_eff = getattr(self, "_pass_mix_a_eff", ())
+        stacked_a_eff = pass_mix_a_eff[depth - 1] if depth - 1 < len(pass_mix_a_eff) else None
+        mid_all: torch.Tensor | None = None
+        rank = self.loop_cfg.mixer_rank
+        if (
+            stacked_a_eff is not None
+            and m_prev.is_cuda
+            and m_prev.numel() > 0
+            and m_prev.dtype == stacked_a_eff.dtype
+            and ce > cs
+        ):
+            first_mx = cast(PreFoldedCrossPassMixer, pass_mixers[0])
+            mid_all = project_cross_pass_mids(m_prev, stacked_a_eff, eps=first_mx.norm.eps)
+
+        res: torch.Tensor | None = None
         for i in range(ce - cs):
-            x = pass_mixers[i](x, m_prev)
-            h_out, res_out = pass_layers[i](
+            mid_i = mid_all[:, i * rank : (i + 1) * rank] if mid_all is not None else None
+            x = pass_mixers[i](x, m_prev, residual=res, precomputed_mid=mid_i)
+            x, res = pass_layers[i](
                 positions=positions,
                 hidden_states=x,
                 residual=None,
             )
-            x = h_out if res_out is None else h_out + res_out
-        return x
+        return x if res is None else x + res
 
     def forward_coda(
         self,
