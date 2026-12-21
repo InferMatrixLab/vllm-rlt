@@ -6,6 +6,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from functools import wraps
 from threading import RLock
@@ -13,7 +14,7 @@ from typing import Any, ParamSpec, TypeAlias, cast
 
 import torch
 from vllm import envs
-from vllm.config import VllmConfig
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.sequence import IntermediateTensors
@@ -105,6 +106,25 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
         _runner_uva_capacity.reset(token)
 
 
+def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> LoopModelRunner:
+    """Create a loop model runner with native worker-level graphs disabled."""
+    parallel = worker.parallel_config
+    if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
+        raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
+
+    # UniProc shares the engine config with its worker. Keep the selected
+    # loop graph mode available to the scheduler when disabling native graphs.
+    worker_config = copy(worker.vllm_config)
+    graph_config = copy(worker_config.compilation_config)
+    graph_mode = graph_config.cudagraph_mode
+    graph_config.cudagraph_mode = CUDAGraphMode.NONE
+    worker_config.compilation_config = graph_config
+    worker.vllm_config = worker_config
+    worker.compilation_config = graph_config
+    with set_current_vllm_config(worker_config):
+        return runner_cls(worker_config, worker.device, graph_mode)
+
+
 class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
 
@@ -116,28 +136,18 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
         with _loop_uva_defaults(self._uva_capacity):
             super().__init__(vllm_config, device)
-        self._loop_cudagraph_manager = (
-            LoopCudaGraphManager(vllm_config, graph_mode)
-            if graph_mode not in (None, CUDAGraphMode.NONE)
-            else None
-        )
+        self._loop_cudagraph_manager = self._make_loop_graph_manager(vllm_config, graph_mode)
         self._loop_states: LoopStateStore = {}
         self._draft_states: LoopStateStore = {}
         self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
         self._loop_input_builder = LoopInputBuilder()
-        self._uva_pending_events: deque[torch.cuda.Event] = deque()
-        self._uva_current_event: torch.cuda.Event | None = None
+        self._uva_pending_events: deque[Any] = deque()
+        self._uva_current_event: Any | None = None
         self._uva_current_event_recorded = False
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
-        self._early_uva_release = (
-            self.parallel_config.world_size == 1
-            and vllm_config.kv_transfer_config is None
-            and vllm_config.speculative_config is None
-            and vllm_config.lora_config is None
-            and (not options.self_speculation or options.speculative_tokens > 1)
-        )
+        self._early_uva_release = self._use_early_uva_release(vllm_config, options)
         self._coda_tail_moe = (
             envs.VLLM_MOE_SKIP_PADDING
             and self._early_uva_release
@@ -178,6 +188,31 @@ class LoopModelRunner(GPUModelRunner):
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
 
+    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+        return (
+            self.parallel_config.world_size == 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.speculative_config is None
+            and vllm_config.lora_config is None
+            and (not options.self_speculation or options.speculative_tokens > 1)
+        )
+
+    def _make_device_event(self) -> Any:
+        return torch.cuda.Event(blocking=True)
+
+    def _empty_device_cache(self) -> None:
+        torch.accelerator.empty_cache()
+
+    def _free_device_memory(self) -> int:
+        return int(torch.accelerator.get_memory_info()[0])
+
+    def _make_loop_graph_manager(
+        self, vllm_config: VllmConfig, graph_mode: CUDAGraphMode | None
+    ) -> Any:
+        if graph_mode in (None, CUDAGraphMode.NONE):
+            return None
+        return LoopCudaGraphManager(vllm_config, graph_mode)
+
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
             return super().load_model(*args, **kwargs)
@@ -209,12 +244,12 @@ class LoopModelRunner(GPUModelRunner):
         assert self._loop_cudagraph_manager is not None
         layout = LoopLayout.from_model_config(self.model_config)
         with freeze_gc_for_cudagraph_capture():
-            torch.accelerator.empty_cache()
-            free_before = torch.accelerator.get_memory_info()[0]
+            self._empty_device_cache()
+            free_before = self._free_device_memory()
             try:
                 self._loop_cudagraph_manager.warmup(self, layout, profile_only=profile_only)
-                torch.accelerator.empty_cache()
-                memory += max(0, free_before - torch.accelerator.get_memory_info()[0])
+                self._empty_device_cache()
+                memory += max(0, free_before - self._free_device_memory())
             finally:
                 if profile_only:
                     # vLLM releases the temporary KV cache and graph pool next.
@@ -249,11 +284,34 @@ class LoopModelRunner(GPUModelRunner):
             )
             slots.append(slot)
             positions.append(start)
-        req_states.num_computed_tokens.gpu.index_copy_(
-            0,
-            self._loop_position_slots.copy_to_uva(slots),
-            self._loop_positions.copy_to_uva(positions),
+        if hasattr(self, "_loop_position_slots"):
+            slot_tensor = self._loop_position_slots.copy_to_uva(slots)
+            pos_tensor = self._loop_positions.copy_to_uva(positions)
+        else:
+            slot_tensor = async_tensor_h2d(slots, device=self.device, dtype=torch.int64)
+            pos_tensor = async_tensor_h2d(positions, device=self.device, dtype=torch.int32)
+        req_states.num_computed_tokens.gpu.index_copy_(0, slot_tensor, pos_tensor)
+
+    def _base_gather_batch_req_state(
+        self, scheduler_output: SchedulerOutput, dummy_run: bool
+    ) -> tuple[BatchReqState | None, int | None]:
+        return super().gather_batch_req_state(scheduler_output, dummy_run)
+
+    def _base_prepare_inputs(
+        self,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: BatchReqState,
+        batch_desc: BatchExecutionDescriptor,
+        num_active_loras: int,
+    ) -> InputBatch:
+        return super().prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras
         )
+
+    def _base_prepare_attn(
+        self, input_batch: InputBatch
+    ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        return super().prepare_attn(input_batch)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -288,7 +346,8 @@ class LoopModelRunner(GPUModelRunner):
     def _submit_forward(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
-        if not kwargs.get("dummy_run"):
+        is_dummy = bool(kwargs.get("dummy_run") or (len(args) >= 2 and args[1] is True))
+        if not is_dummy:
             # An intermediate RLT receipt can reach EngineCore before device work
             # finishes, and one plan can issue several MRv2 forwards. Count the
             # actual consumers before rotating MRv2's host-visible staging slots.
@@ -299,7 +358,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._uva_current_event = self._uva_pending_events.popleft()
                 self._uva_current_event.synchronize()
             else:
-                self._uva_current_event = torch.cuda.Event(blocking=True)
+                self._uva_current_event = self._make_device_event()
             self._uva_current_event_recorded = False
             step = loop_execution.get()
             if (
@@ -316,7 +375,8 @@ class LoopModelRunner(GPUModelRunner):
     def execute_model(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
-        if not isinstance(scheduler_output, LoopSchedulerOutput) or kwargs.get("dummy_run"):
+        is_dummy = bool(kwargs.get("dummy_run") or (len(args) >= 2 and args[1] is True))
+        if not isinstance(scheduler_output, LoopSchedulerOutput) or is_dummy:
             self._loop_input_builder.clear_prepared_batch()
             return self._submit_forward(scheduler_output, *args, **kwargs)
 

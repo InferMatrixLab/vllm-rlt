@@ -11,11 +11,7 @@ from typing import Any, Protocol
 import torch
 from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
 from vllm.compilation.cuda_graph import CUDAGraphOptions, CUDAGraphWrapper
-from vllm.config.compilation import (
-    CUDAGraphMode,
-    decode_cudagraph_capture_max_tokens,
-    decode_cudagraph_capture_shapes,
-)
+from vllm.config.compilation import CUDAGraphMode, decode_cudagraph_capture_max_tokens
 from vllm.distributed.parallel_state import graph_capture
 from vllm.forward_context import BatchDescriptor, get_forward_context, set_forward_context
 from vllm.logger import init_logger
@@ -25,6 +21,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback
 
@@ -447,14 +444,7 @@ class LoopCudaGraphManager:
         )
         decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
         if mode.decode_mode() is CUDAGraphMode.FULL:
-            self.decode_sizes = tuple(
-                requests
-                for requests, _ in decode_cudagraph_capture_shapes(
-                    compilation.decode_cudagraph_capture_request_sizes or (),
-                    {1: decode_limit},
-                    decode_cudagraph_capture_max_tokens(compilation),
-                )
-            )
+            self.decode_sizes = get_full_decode_sizes(config)
         elif mode.decode_mode() is CUDAGraphMode.PIECEWISE:
             self.decode_sizes = tuple(size for size in prefill_sizes if 0 < size <= decode_limit)
         else:
@@ -633,22 +623,13 @@ class LoopCudaGraphManager:
         self.packed_core_graphs.clear()
 
     def padded_decode_size(self, tokens):
-        index = bisect_left(self.full_decode_sizes, tokens)
-        if index >= len(self.full_decode_sizes):
-            return None
-        return self.full_decode_sizes[index]
+        return get_padded_size(self.full_decode_sizes, tokens)
 
     def get_padded_verify_num_reqs(self, requests):
-        index = bisect_left(self.full_verify_sizes, requests)
-        if index < len(self.full_verify_sizes):
-            return self.full_verify_sizes[index]
-        return None
+        return get_padded_size(self.full_verify_sizes, requests)
 
     def padded_piecewise_size(self, tokens):
-        index = bisect_left(self.piecewise_sizes, tokens)
-        if index >= len(self.piecewise_sizes):
-            return None
-        return self.piecewise_sizes[index]
+        return get_padded_size(self.piecewise_sizes, tokens)
 
     def padded_compact_size(self, tokens, packed):
         index = bisect_left(self.prefill_sizes, tokens)
