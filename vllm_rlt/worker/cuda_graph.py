@@ -57,6 +57,7 @@ class _LiveGraphMetadata:
 class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
 
+    supports_piecewise: bool = True
     full_packed_decode: Callable[[LoopExecution, torch.Tensor, torch.Tensor], None] | None = None
 
     def persistent_metadata_storage(self) -> set[int]:
@@ -367,7 +368,7 @@ class _GraphEntry:
 
     def stage_inputs(self, inputs):
         copies = []
-        if self.inputs[0] is not inputs[0]:
+        if self.stack_input_blocks and self.inputs[0] is not inputs[0]:
             blocks = self.stack_input_blocks
             copies.append((self.inputs[0][:blocks], inputs[0][:blocks]))
         for index, buffer in self.copy_targets:
@@ -429,12 +430,28 @@ class _PreparedGraphCache:
 class LoopCudaGraphManager:
     def __init__(self, config, mode):
         self.config = config
+        self._configure_mode(mode)
+        self.entries = {}
+        self._full_layout_ids = {}
+        self.compact_core_graphs = {}
+        self.packed_core_graphs = {}
+        self.capture_stream = torch.cuda.Stream()
+        self._capture_metadata: GraphMetadata | None = None
+        self._capture_inputs = None
+        self._capture_stacks = {}
+        self.full_decode_sizes: tuple[int, ...] = ()
+        self.full_verify_sizes: tuple[int, ...] = ()
+        self.piecewise_sizes: tuple[int, ...] = ()
+        self.warming_up = False
+        self.warmed_up = False
+
+    def _configure_mode(self, mode: CUDAGraphMode) -> None:
         self.mode = mode
-        compilation = config.compilation_config
-        scheduler = config.scheduler_config
+        compilation = self.config.compilation_config
+        scheduler = self.config.scheduler_config
         prefill_limit = min(
             scheduler.max_num_batched_tokens,
-            scheduler.max_num_seqs * config.model_config.max_model_len,
+            scheduler.max_num_seqs * self.config.model_config.max_model_len,
         )
         prefill_sizes = sorted(set(compilation.prefill_cudagraph_capture_token_sizes or ()))
         self.prefill_sizes = tuple(
@@ -444,13 +461,13 @@ class LoopCudaGraphManager:
         )
         decode_limit = min(scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
         if mode.decode_mode() is CUDAGraphMode.FULL:
-            self.decode_sizes = get_full_decode_sizes(config)
+            self.decode_sizes = get_full_decode_sizes(self.config)
         elif mode.decode_mode() is CUDAGraphMode.PIECEWISE:
             self.decode_sizes = tuple(size for size in prefill_sizes if 0 < size <= decode_limit)
         else:
             self.decode_sizes = ()
         options = LoopRuntimeConfig.from_additional_config(
-            getattr(config, "additional_config", None)
+            getattr(self.config, "additional_config", None)
         )
         self.verify_query_len = options.speculative_tokens + 1
         verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
@@ -466,32 +483,21 @@ class LoopCudaGraphManager:
             + self.decode_sizes
             + tuple(size * self.verify_query_len for size in self.verify_sizes)
         )
-        self.entries = {}
-        self._full_layout_ids = {}
-        self.compact_core_graphs = {}
-        self.packed_core_graphs = {}
-        self.capture_stream = torch.cuda.Stream()
-        self._capture_metadata: GraphMetadata | None = None
-        self._capture_inputs = None
-        self._capture_stacks = {}
-        self.full_decode_sizes: tuple[int, ...] = ()
-        self.full_verify_sizes: tuple[int, ...] = ()
-        self.piecewise_sizes: tuple[int, ...] = ()
-        self.warming_up = False
-        self.warmed_up = False
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
         # Each CORE graph serves both continuing and terminal rows.
         graphs_per_size = depth + layout.has_prelude + layout.has_coda
         self.warming_up = True
-        full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
         captured_decode_sizes = []
         captured_piecewise_sizes = []
         try:
             capture: LoopGraphCapture = runner.model_state.create_loop_graph_capture(
                 runner, has_prefill_shapes=bool(self.prefill_sizes)
             )
+            if not capture.supports_piecewise:
+                self._configure_mode(self.mode.without_piecewise())
+            full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
             if full_decode and self.decode_sizes:
                 max_full_tokens = max(
                     (
