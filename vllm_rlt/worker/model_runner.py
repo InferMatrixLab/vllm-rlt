@@ -111,6 +111,7 @@ class LoopModelRunner(GPUModelRunner):
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
         layout = LoopLayout.from_model_config(vllm_config.model_config)
+        self._first_op = layout.first_op
         stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
         with _loop_uva_defaults(self._uva_capacity):
@@ -394,16 +395,18 @@ class LoopModelRunner(GPUModelRunner):
             # chunks. Each depth still needs one unique MRv2 row per request.
             requests_by_depth = {(span.depth, span.request_id) for span in scheduler_output.spans}
             merge_core = len(requests_by_depth) == len(scheduler_output.spans)
-        block_l1 = {
-            span
-            for span in scheduler_output.spans
-            if op is LoopOp.CORE
-            and not contains_prefill
-            and span.depth == 0
-            and not span.last_core
-            and span.block_start is not None
-            and span.token_count == 1
-        }
+        block_l1 = (
+            {
+                span
+                for span in scheduler_output.spans
+                if span.depth == 0
+                and not span.last_core
+                and span.block_start is not None
+                and span.token_count == 1
+            }
+            if op is LoopOp.CORE and not contains_prefill and not core_samples
+            else set()
+        )
         merge_block_l1 = len({span.propose_draft for span in block_l1}) == 2
         groups = self._build_execution_groups(
             scheduler_output.spans,
@@ -452,11 +455,7 @@ class LoopModelRunner(GPUModelRunner):
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
-            if (
-                op is LoopOp.CODA
-                and step.ordered_spans[0].draft_coda
-                and (step.ordered_spans[0].block_start is not None)
-            ):
+            if key == "block_draft":
                 store_block_drafts(self, step.ordered_spans)
                 continue
             if manual_coda or (
@@ -480,18 +479,16 @@ class LoopModelRunner(GPUModelRunner):
                         self.execute_model_state = state._replace(input_batch=batch)
                 context = loop_execution.set(step)
                 try:
-                    if op is LoopOp.CODA and step.ordered_spans[0].verifies_block:
-                        sample_result = verify_speculative_block(self)
-                        if len(groups) == 1:
-                            self._pending_loop_output = sample_result
-                            return None
-                    else:
-                        sample_result = super().sample_tokens(None)
+                    sample_result = (
+                        verify_speculative_block(self)
+                        if key == "block_verify"
+                        else super().sample_tokens(None)
+                    )
                 finally:
                     loop_execution.reset(context)
                 if (
-                    core_samples
-                    and len(groups) == 1
+                    len(groups) == 1
+                    and (core_samples or key == "block_verify")
                     and (
                         not step.exit_depths
                         or all(
@@ -499,8 +496,7 @@ class LoopModelRunner(GPUModelRunner):
                         )
                     )
                 ):
-                    # The scheduler already knows planned depths (including final-loop
-                    # adaptive spans) and can read the native receipt without host merge.
+                    # Forward the async receipt when no group or early-exit rows need merging.
                     self._pending_loop_output = sample_result
                     return None
                 self._collect_group_outputs(
@@ -568,6 +564,10 @@ class LoopModelRunner(GPUModelRunner):
         for span in spans:
             if op is LoopOp.PRELUDE:
                 key = 0
+            elif core_samples and span.propose_draft:
+                key = "block_draft"
+            elif core_samples and span.last_core and span.verifies_block:
+                key = "block_verify"
             elif core_samples:
                 key = span.depth, separate_prefill and span.prefill, False
             elif merge_block_l1 and span in block_l1:
