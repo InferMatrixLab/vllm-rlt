@@ -181,4 +181,5 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
 
 def supports_packed_cross_depth_decode(config, kv_cache_config=None) -> bool:
     """Return whether the model and KV cache support packed cross-depth decode."""
-    return coalesce_adaptive_batches(config, kv_cache_config)
+    options = LoopRuntimeConfig.from_additional_config(getattr(config, "additional_config", None))
+    return not options.self_speculation and coalesce_adaptive_batches(config, kv_cache_config)

@@ -75,26 +75,47 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
         assert following.op is LoopOp.PRELUDE and following.spans[0].input_token is None
 
 
+def test_ouro_block_waits_for_recompute_tail_before_drafting(scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        ouro=True, speculate=True, max_model_len=8, additional_config={"rlt_speculative_tokens": 4}
+    )
+    req = request("recompute", prompt=[1, 2, 3, 4], max_tokens=8)
+    req.append_output_token_ids([43, 44])
+    scheduler.add_request(req)
+    state = scheduler._request_states[req.request_id]
+    req.status = RequestStatus.RUNNING
+
+    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
+    assert mid is not None and not mid.produces_token and mid.speculative_block is None
+    tail = scheduler._plan_entry_span(state, budget=1, start=5, pending=None)
+    assert tail is not None and tail.produces_token and tail.speculative_block.token_count == 2
+
+
 @pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("temperature", [0.0, 0.65])
+@pytest.mark.parametrize("ouro", [False, True], ids=["inkling", "ouro"])
 def test_block_speculation_commits_only_verified_positions(
     scheduler_factory,
     target_tokens,
     async_scheduling,
     temperature,
+    ouro,
 ):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
     scheduler = scheduler_factory(
         async_scheduling=async_scheduling,
+        ouro=ouro,
         speculate=True,
         additional_config={"rlt_speculative_tokens": 2},
     )
     decoder = request("a", max_tokens=8)
     decoder.sampling_params.temperature = temperature
     scheduler.add_request(decoder)
-    for _ in range(5):
+    for _ in range(4 if ouro else 5):
         complete(scheduler, scheduler.schedule())
     start = decoder.num_computed_tokens
     pending = []
@@ -106,17 +127,18 @@ def test_block_speculation_commits_only_verified_positions(
             assert not complete(scheduler, plan)
 
     for offset in range(3):
-        prelude = scheduler.schedule()
-        assert prelude.op is LoopOp.PRELUDE
-        (span,) = prelude.spans
+        if not ouro:
+            prelude = scheduler.schedule()
+            assert prelude.op is LoopOp.PRELUDE
+            receive_or_queue(prelude)
+        shallow = scheduler.schedule()
+        (span,) = shallow.spans
+        assert shallow.op is LoopOp.CORE and span.depth == 0
         assert span.token_start == start + offset
         assert span.block_start == start and span.input_token is None
-        receive_or_queue(prelude)
-        shallow = scheduler.schedule()
-        assert shallow.op is LoopOp.CORE and shallow.spans[0].depth == 0
-        assert shallow.spans[0].propose_draft == (offset < 2)
+        assert span.propose_draft == (offset < 2)
         receive_or_queue(shallow)
-        if offset < 2:
+        if not ouro and offset < 2:
             draft = scheduler.schedule()
             assert draft.op is LoopOp.CODA and draft.spans[0].draft_coda
             receive_or_queue(draft)
@@ -129,7 +151,8 @@ def test_block_speculation_commits_only_verified_positions(
         assert (span.token_start, span.token_count, span.depth) == (start, 3, depth)
         receive_or_queue(verify)
     verify = scheduler.schedule()
-    assert verify.op is LoopOp.CODA and verify.spans[0].verifies_block
+    assert verify.op is (LoopOp.CORE if ouro else LoopOp.CODA)
+    assert verify.spans[0].verifies_block and verify.spans[0].sample
     assert not scheduler.schedule().spans
     for plan in pending:
         assert not complete(scheduler, plan)
@@ -271,3 +294,36 @@ def test_single_candidate_stochastic_uses_width2_block_or_falls_back(scheduler_f
     target = scheduler.schedule()
     assert target.op is LoopOp.CODA and target.spans[0].sample and not target.spans[0].draft_coda
     assert complete(scheduler, target)[0].outputs[0].new_token_ids == [42]
+
+
+def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(scheduler_factory, caplog):
+    from vllm_rlt.core import scheduler as scheduler_mod
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        ouro=True,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 2, "rlt_trace_steps": True},
+    )
+    decoder = request("a", max_tokens=8, stop_token_ids=[8])
+    scheduler.add_request(decoder)
+    prefill = [scheduler.schedule() for _ in range(4)]
+    assert prefill[-1].spans[0].sample and not scheduler.schedule().spans
+    for plan in prefill:
+        complete(scheduler, plan)
+
+    start = decoder.num_computed_tokens
+    pending = [scheduler.schedule() for _ in range(5)]
+    verify = scheduler.schedule()
+    assert (
+        verify.spans[0].verifies_block and verify.spans[0].sample and not scheduler.schedule().spans
+    )
+    assert not any(complete(scheduler, plan) for plan in pending)
+    caplog.clear()
+    with caplog.at_level("INFO", logger=scheduler_mod.logger.name):
+        scheduler.update_from_output(
+            verify, LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[7, 8, 43]])
+        )
+    commits = [r.getMessage() for r in caplog.records if "rlt commit" in r.getMessage()]
+    assert commits == [f"rlt commit request=a position={start + i} depth=4" for i in (1, 2)]
