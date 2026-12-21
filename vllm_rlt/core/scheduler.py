@@ -9,6 +9,7 @@ from importlib.metadata import entry_points
 from itertools import chain
 from typing import TYPE_CHECKING, cast
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -148,6 +149,8 @@ class LoopScheduler(SchedulerInterface):
             or (self.speculative_tokens == 1 and not self.layout.has_coda)
         ):
             raise ValueError("This model does not support RLT self-speculation.")
+        if getattr(model_config, "return_sampling_mask", False):
+            raise ValueError("rlt scheduler does not yet support --return-sampling-mask")
         if self.speculative_tokens > 1:
             if (
                 vllm_config.parallel_config.tensor_parallel_size != 1
@@ -170,6 +173,7 @@ class LoopScheduler(SchedulerInterface):
                     "rlt block speculation does not support custom logits processor plugins: "
                     f"{names}"
                 )
+        self._allow_block_sampling = not envs.VLLM_COMPUTE_NANS_IN_LOGITS
         self.collect_stats = collect_stats
         self._num_preempted_reqs = 0
         self._kv_cache_manager: KVCacheManager = LoopKVCacheManager(
@@ -250,7 +254,7 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("the checkpoint has no adaptive exit gate")
         if request.use_structured_output:
             raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
-        if self.self_speculation and request.sampling_params.temperature != 0:
+        if self.self_speculation and self.speculative_tokens == 1 and sampling.temperature != 0:
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
@@ -1082,6 +1086,7 @@ class LoopScheduler(SchedulerInterface):
         block = None
         if (
             self.speculative_tokens > 1
+            and self._allow_block_sampling
             and not prefill
             and produces
             and not adaptive
@@ -1180,22 +1185,19 @@ class LoopScheduler(SchedulerInterface):
     @staticmethod
     def _can_sample_block(request: LoopRequest) -> bool:
         params = request.sampling_params
+        assert params is not None
         return (
-            params is not None
-            and params.temperature == 0
-            and params.presence_penalty == params.frequency_penalty == 0
+            params.presence_penalty == params.frequency_penalty == 0
             and params.repetition_penalty == 1
-            and params.logprobs is None
-            and params.prompt_logprobs is None
-            and params.structured_outputs is None
-            and getattr(params, "thinking_token_budget", None) is None
+            and params.num_logprobs is None
+            and params.thinking_token_budget is None
+            and request.num_output_tokens >= params.min_tokens
             and not (
-                params.min_tokens
+                params.watermarking
                 or params.allowed_token_ids
                 or params.bad_words
                 or params.logit_bias
-                or params.logprob_token_ids
-                or getattr(params, "trace_decode_token_ids", None)
+                or params.trace_decode_token_ids
             )
         )
 

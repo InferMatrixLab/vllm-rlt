@@ -75,32 +75,23 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
         assert following.op is LoopOp.PRELUDE and following.spans[0].input_token is None
 
 
-def test_ouro_block_waits_for_recompute_tail_before_drafting(scheduler_factory):
-    from vllm.v1.request import RequestStatus
-
-    scheduler = scheduler_factory(
-        ouro=True, speculate=True, max_model_len=8, additional_config={"rlt_speculative_tokens": 4}
-    )
-    req = request("recompute", prompt=[1, 2, 3, 4], max_tokens=8)
-    req.append_output_token_ids([43, 44])
-    scheduler.add_request(req)
-    state = scheduler._request_states[req.request_id]
-    req.status = RequestStatus.RUNNING
-
-    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
-    assert mid is not None and not mid.produces_token and mid.speculative_block is None
-    tail = scheduler._plan_entry_span(state, budget=1, start=5, pending=None)
-    assert tail is not None and tail.produces_token and tail.speculative_block.token_count == 2
-
-
-@pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
-@pytest.mark.parametrize("async_scheduling", [False, True])
-@pytest.mark.parametrize("ouro", [False, True], ids=["inkling", "ouro"])
+@pytest.mark.parametrize(
+    ("ouro", "async_scheduling", "temperature", "target_tokens"),
+    [
+        (False, False, 0.0, [43]),
+        (False, True, 0.65, [7, 43]),
+        (False, True, 0.0, [7, 8, 43]),
+        (True, False, 0.0, [43]),
+        (True, False, 0.65, [7, 43]),
+        (True, True, 0.65, [7, 8, 43]),
+    ],
+)
 def test_block_speculation_commits_only_verified_positions(
     scheduler_factory,
-    target_tokens,
-    async_scheduling,
     ouro,
+    async_scheduling,
+    temperature,
+    target_tokens,
 ):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
@@ -111,6 +102,7 @@ def test_block_speculation_commits_only_verified_positions(
         additional_config={"rlt_speculative_tokens": 2},
     )
     decoder = request("a", max_tokens=8)
+    decoder.sampling_params.temperature = temperature
     scheduler.add_request(decoder)
     for _ in range(4 if ouro else 5):
         complete(scheduler, scheduler.schedule())
@@ -224,3 +216,40 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(scheduler_fa
         )
     commits = [r.getMessage() for r in caplog.records if "rlt commit" in r.getMessage()]
     assert commits == [f"rlt commit request=a position={start + i} depth=4" for i in (1, 2)]
+
+
+@pytest.mark.parametrize("ouro", [False, True], ids=["inkling", "ouro"])
+def test_block_speculation_entry_boundaries(scheduler_factory, ouro):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        ouro=ouro, speculate=True, max_model_len=12, additional_config={"rlt_speculative_tokens": 4}
+    )
+    req = request("recompute", prompt=[1, 2], max_tokens=16)
+    req.sampling_params.temperature = 0.75
+    req.append_output_token_ids([10, 11, 12, 13, 14, 15, 16])
+    scheduler.add_request(req)
+    state = scheduler._request_states[req.request_id]
+    req.status = RequestStatus.RUNNING
+
+    # Mid-history recompute capped to one token must not open a speculative block.
+    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
+    assert mid is not None and not mid.produces_token and mid.speculative_block is None
+    # At the recompute tail (start=8, max_model_len=12), width is capped at max_model_len-start-1=3.
+    tail = scheduler._plan_entry_span(state, budget=1, start=8, pending=None)
+    assert tail is not None and tail.produces_token and tail.speculative_block.token_count == 3
+    # Ineligible sampling controls suppress Block until cleared; one slot left caps width to 1.
+    req.sampling_params.min_tokens = req.num_output_tokens + 1
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=8, pending=None).speculative_block is None
+    )
+    req.sampling_params.min_tokens, req.sampling_params.watermarking = 0, True
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=8, pending=None).speculative_block is None
+    )
+    req.sampling_params.watermarking = False
+    req.append_output_token_ids([17, 18])
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=10, pending=None).speculative_block
+        is None
+    )

@@ -19,7 +19,7 @@ explicitly when invoking upstream `vllm serve` directly.
 | RLT flag | Default | Effect |
 | --- | --- | --- |
 | `--rlt-trace-steps` | False | Log loop spans, stages, and applicable exits or verification results. |
-| `--rlt-self-speculation` | False | Enable greedy self-speculation. Ouro requires Block mode. |
+| `--rlt-self-speculation` | False | Enable self-speculation. Single-candidate mode requires Inkling and greedy sampling; Ouro requires Block mode. |
 | `--rlt-speculative-tokens` | 1 | Maximum candidates per block. Values above one require self-speculation. |
 
 The two boolean flags also accept their `--no-rlt-...` forms. With
