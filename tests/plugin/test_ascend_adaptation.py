@@ -368,9 +368,7 @@ def test_unified_input_builder_reuses_prepared_batch_and_pads_full_graph_on_npu(
     runner._loop_cudagraph_manager = SimpleNamespace(
         mode=CUDAGraphMode.FULL_DECODE_ONLY,
         warmed_up=True,
-        verify_query_len=1,
-        padded_decode_size=lambda n: 4 if n <= 4 else None,
-        get_padded_verify_num_reqs=lambda n: None,
+        get_padded_num_reqs=lambda n, q=1: 4 if q == 1 and n <= 4 else None,
         padded_piecewise_size=lambda n: None,
     )
 
@@ -708,9 +706,10 @@ def test_shared_full_decode_sizes_and_padded_size(monkeypatch):
     npu_mgr.full_decode_sizes = (1, 2, 4)
     npu_mgr.warmed_up = True
     assert get_padded_size((1, 2, 4), 3) == 4
-    assert npu_mgr.padded_decode_size(5) is None
+    assert npu_mgr.get_padded_num_reqs(5) is None
+    assert npu_mgr.get_padded_num_reqs(2, 2) is None
     cuda_mgr.full_decode_sizes = (1, 2, 4)
-    assert cuda_mgr.padded_decode_size(5) is None
+    assert cuda_mgr.get_padded_num_reqs(5) is None
 
 
 def test_loop_ouro_ascend_model_state_prepare_attn_caches_and_sets_attr(monkeypatch):
@@ -935,7 +934,7 @@ def test_ascend_warmup_cleanup_scopes_and_profile_only(monkeypatch):
     mgr2.warmup(runner2, layout2)
     assert mgr2.warmed_up is True
     assert mgr2.full_decode_sizes == (1,)
-    assert mgr2.padded_decode_size(2) is None
+    assert mgr2.get_padded_num_reqs(2) is None
     assert all(bs == 1 for _, bs in mgr2.graphs)
     assert all(bs == 1 for _, bs in mgr2.backfill_graphs)
     assert all(e[2] != 4 for e in events2 if e[0] == "depth")

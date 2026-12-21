@@ -233,6 +233,56 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     assert calls == ["inputs", "block tables", "builder"] * 3
 
 
+def test_prepared_hit_preserves_input_order_and_contiguous_prefill_chunks(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "prepare_inputs",
+        lambda self, output, state, *args: SimpleNamespace(req_ids=state.req_ids),
+    )
+    runner = _make_runner()
+    runner._loop_cudagraph_manager = None
+    runner._decode_pipeline = False
+    runner.model = object()
+    runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
+    runner.dcp_size = 1
+    runner.req_states = SimpleNamespace(num_computed_tokens_np=[8, 0])
+    batch = SimpleNamespace(
+        req_ids=["decode", "prefill"],
+        idx_mapping_np=[0, 1],
+        num_scheduled_tokens=[1, 7],
+        is_prefilling_np=[False, True],
+        has_prefill=True,
+        num_draft_tokens_np=None,
+    )
+    descriptor = object()
+    decode = LoopSpan("decode", 8, 1, 0)
+    chunk0 = LoopSpan("prefill", 0, 3, 0, prefill=True)
+    chunk1 = LoopSpan("prefill", 3, 4, 0, prefill=True)
+
+    def run(op, spans, *, explicit=False):
+        step = LoopExecution(op, spans, {}, {})
+        step.explicit_positions = explicit
+        token = loop_execution.set(step)
+        try:
+            return runner.prepare_inputs(None, batch, descriptor, 0), step.ordered_spans
+        finally:
+            loop_execution.reset(token)
+
+    first, ordered = run(LoopOp.PRELUDE, (chunk0, decode, chunk1), explicit=True)
+    assert ordered == (decode, chunk0, chunk1)
+    second, hit_ordered = run(LoopOp.PRELUDE, (chunk0, decode, chunk1), explicit=True)
+    assert second is first and hit_ordered == (decode, chunk0, chunk1)
+
+    single = LoopSpan("prefill", 0, 7, 0, prefill=True)
+    third, single_ordered = run(LoopOp.CORE, (single, decode), explicit=True)
+    assert third is first and single_ordered == (decode, single)
+
+
 @pytest.mark.parametrize(("rows", "expected"), ((1, 1), (3, 4), (15, 16), (16, 16), (17, None)))
 def test_decode_padding_chooses_smallest_captured_bucket(rows, expected):
     pytest.importorskip("vllm")
@@ -241,7 +291,7 @@ def test_decode_padding_chooses_smallest_captured_bucket(rows, expected):
     graphs = object.__new__(LoopCudaGraphManager)
     graphs.full_decode_sizes = (1, 2, 4, 8, 16)
 
-    assert graphs.padded_decode_size(rows) == expected
+    assert graphs.get_padded_num_reqs(rows) == expected
 
 
 def test_graph_input_layout_ignores_only_singleton_strides():
@@ -333,6 +383,7 @@ def test_graph_padding_preserves_actual_token_positions(
     runner.dcp_size = 1
     runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
     runner._loop_input_builder.tp_graph_padding = tp > 1
+    runner._loop_input_builder.self_speculation = draft_op is not None
     runner._loop_cudagraph_manager.mode = CUDAGraphMode.FULL_AND_PIECEWISE
     runner._loop_cudagraph_manager.piecewise_sizes = (8, 16, 32)
     runner._loop_cudagraph_manager.full_decode_sizes = (1, 2, 4)

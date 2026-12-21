@@ -33,7 +33,7 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
     runner.dcp_size = 1
     runner._loop_cudagraph_manager = SimpleNamespace(
         mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-        padded_decode_size=lambda tokens: tokens + 1,
+        get_padded_num_reqs=lambda tokens, query_len=1: tokens + 1 if query_len == 1 else None,
     )
     prepared, metadata_modes = [], []
 
@@ -108,6 +108,7 @@ def test_ouro_graph_miss_and_lora_use_eager_without_kv_capture_or_clone(monkeypa
     graphs = cuda_graph.LoopCudaGraphManager.__new__(cuda_graph.LoopCudaGraphManager)
     graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
     graphs.warming_up = False
+    graphs.warmed_up = False
     graphs.sizes = frozenset({1, 2} if case == "uncaptured-size" else {3})
     graphs.config = SimpleNamespace(lora_config=object() if case == "lora-enabled" else None)
 
@@ -394,14 +395,9 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
     cuda_graph._configure_full_graph_builders(
         runner, SimpleNamespace(scheduler_config=SimpleNamespace(max_num_seqs=4)), max_tokens=4
     )
-    graphs = SimpleNamespace(
-        mode=CUDAGraphMode.FULL_AND_PIECEWISE,
-        decode_sizes=(2, 4),
-        full_decode_sizes=(2, 4),
-        full_verify_sizes=(),
-        warmed_up=True,
-        mode_for=lambda st: CUDAGraphMode.FULL if st.is_uniform_decode else CUDAGraphMode.PIECEWISE,
-    )
+    graphs = object.__new__(cuda_graph.LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.full_decode_sizes, graphs.full_verify_sizes, graphs.warmed_up = (2, 4), {2: (2,)}, True
 
     def build_step(meta_common, *, capturing=False, decode=True, padded=None):
         if capturing:
@@ -410,9 +406,8 @@ def test_fa3_full_graph_builder_scopes_fixed_splits_to_full_decode(monkeypatch):
                 return builder.build(0, meta_common)
             finally:
                 cuda_graph._capturing_full_graph.reset(tok)
-        st = LoopExecution(
-            LoopOp.CORE, (LoopSpan("r0", 31, 1, 0, prefill=not decode),), {}, {}, graphs
-        )
+        span = LoopSpan("r0", 31, meta_common.max_query_len, 0, prefill=not decode)
+        st = LoopExecution(LoopOp.CORE, (span,), {}, {}, graphs)
         st.is_uniform_decode, st.num_tokens_after_padding = decode, padded
         ctx = loop_execution.set(st)
         try:

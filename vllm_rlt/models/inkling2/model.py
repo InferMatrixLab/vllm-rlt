@@ -465,7 +465,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             choose = (
                 step.cudagraph_manager.padded_piecewise_size
                 if prefill
-                else step.cudagraph_manager.padded_decode_size
+                else step.cudagraph_manager.get_padded_num_reqs
             )
             continue_width = choose(continuing_rows) or continuing_rows
         cont_stack, cont_prelude, cont_inputs, bank, term_stack, term_prelude, term_inputs = (
