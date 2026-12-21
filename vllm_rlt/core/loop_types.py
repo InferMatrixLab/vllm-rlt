@@ -64,6 +64,8 @@ class LoopLayout:
                 text.n_output_layers > 0,
                 False,
             )
+        if text.model_type == "nanbeige":
+            return cls(max(getattr(text, "num_loops", 1), 1), False, False, False)
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(
