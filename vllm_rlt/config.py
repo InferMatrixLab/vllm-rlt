@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from importlib.metadata import entry_points
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
@@ -61,6 +62,30 @@ class LoopRuntimeConfig:
             async_prefill_lookahead=not self_speculation,
             scheduler_aging_steps=4 if self_speculation else 16,
         )
+
+
+def block_speculation_plugins() -> tuple[str, ...]:
+    return tuple(plugin.name for plugin in entry_points(group="vllm.logits_processors"))
+
+
+def supports_block_speculation(config, options: LoopRuntimeConfig) -> bool:
+    if not options.self_speculation or options.decode_pipeline:
+        return False
+    model = config.model_config
+    parallel = config.parallel_config
+    return (
+        parallel.tensor_parallel_size == 1
+        and getattr(parallel, "pipeline_parallel_size", 1) == 1
+        and getattr(parallel, "data_parallel_size", 1) == 1
+        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
+        and getattr(parallel, "decode_context_parallel_size", 1) == 1
+        and config.kv_transfer_config is None
+        and config.lora_config is None
+        and config.speculative_config is None
+        and not getattr(model, "logits_processors", None)
+        and not getattr(model.hf_text_config, "loop_share_cache", False)
+        and not block_speculation_plugins()
+    )
 
 
 def supports_prefill_pipeline(config, options):

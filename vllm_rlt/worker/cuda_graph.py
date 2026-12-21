@@ -475,7 +475,11 @@ class LoopCudaGraphManager:
             tuple(
                 size for size in self.decode_sizes if size * self.verify_query_len <= verify_limit
             )
-            if options.speculative_tokens > 1 and mode.decode_mode() is CUDAGraphMode.FULL
+            if (
+                options.self_speculation
+                and not options.decode_pipeline
+                and mode.decode_mode() is CUDAGraphMode.FULL
+            )
             else ()
         )
         self.sizes = frozenset(

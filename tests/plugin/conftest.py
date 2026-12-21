@@ -65,7 +65,9 @@ def scheduler_config_factory():
                 long_prefill_token_threshold=long_prefill_token_threshold,
                 scheduler_reserve_full_isl=reserve_full_input,
             ),
-            model_config=SimpleNamespace(hf_text_config=text, max_model_len=max_model_len),
+            model_config=SimpleNamespace(
+                hf_text_config=text, max_model_len=max_model_len, return_sampling_mask=False
+            ),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,

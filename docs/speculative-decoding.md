@@ -7,38 +7,49 @@ uncommitted until target verification.
 
 ## Single-Candidate Mode
 
-Enable `--rlt-self-speculation` and use greedy sampling with
-`temperature=0`. The default draft count is one. An eligible decode step
-runs a shallow Core pass, uses a draft Coda to propose, then resumes the
-target passes on the original span. Target Coda decides the sampled token.
-The scheduler records whether it matches the proposal. A request at
-depth one has no deeper target work to verify.
+Enable `--rlt-self-speculation`. The default draft count is one. For greedy
+requests (`temperature=0`), an eligible decode step runs a shallow Core pass,
+uses a draft Coda to propose, then resumes the target passes on the original
+span; target Coda decides the sampled token and the scheduler records whether
+it matches the proposal. For eligible stochastic requests (`temperature > 0`),
+single-candidate mode reuses the width-2 Block path below, including draft
+logits caching and rejection sampling. When Block verification is unavailable
+or the request uses unsupported sampling features, stochastic requests fall
+back to ordinary target sampling and honor their requested temperature. A
+request at depth one has no deeper target work to verify.
 [Serving flags](serving.md#launch-flags)
 
 ## Block Mode
 
 Set `--rlt-speculative-tokens N` along with self-speculation, where
-`N > 1`. The scheduler can reserve room for up to `N + 1` verification
-positions, including the bonus or replacement position. It bounds the
-width by context, remaining output and scheduled token limits. The
+`N > 1` (single-candidate mode with `N = 1` reuses the same path at width `2`
+for eligible stochastic requests). The scheduler can reserve room for up to
+`N + 1` verification positions, including the bonus or replacement position. It
+bounds the width by context, remaining output and scheduled token limits. The
 worker keeps draft tokens on the device while the target verifies the
 block. The scheduler can recover ordinary decode when additional KV
 cannot be reserved or the request's shape or sampling options do not fit
 block execution.
 
 The service needs Inkling with per-pass KV, one GPU, the parallel sizes
-and exclusions in [Compatibility](compatibility.md#feature-gates), and
-greedy sampling. In block mode, requests with sampling features such
-as generated logprobs, penalties, or constrained token lists may use
-the ordinary path. Larger blocks also require more verification rows and
-temporary cache capacity.
+and exclusions in [Compatibility](compatibility.md#feature-gates).
+Block mode supports greedy sampling and stochastic sampling with temperature,
+top-k, top-p, and min-p. Requests with features such as generated logprobs,
+penalties, watermarking, or constrained token lists use the ordinary path.
+Larger blocks require more verification rows and temporary cache capacity.
+Block mode reserves FP32 draft logits before vLLM sizes the KV cache. The
+reservation scales with the request slots, draft width, and vocabulary.
 
 ## Acceptance and Rejection
 
-The verifier takes the longest contiguous prefix of equal draft and
-target tokens. It returns that prefix plus the target token at the first
-mismatch, or the bonus token if every draft matches. The worker reports
-sampled and rejected counts. The scheduler commits the valid length and
+Greedy verification takes the longest matching prefix, then returns the
+target token at the first mismatch or the bonus token if every draft
+matches. Stochastic verification uses the filtered draft and target
+probabilities with MRv2's rejection sampler. At the first rejection it samples
+the positive part of the target probability minus the draft probability.
+When every draft is accepted it samples the bonus token from the target.
+
+The worker reports sampled and rejected counts. The scheduler commits the valid length and
 uses it as the boundary for subsequent attention. Rejected suffix slots
 can be overwritten while the physical pages remain allocated as needed.
 [Worker verification](../vllm_rlt/worker/speculative.py) · [KV lifetime](kv-cache.md#speculative-writes-and-release)

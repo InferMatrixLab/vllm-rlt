@@ -244,6 +244,7 @@ def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_fa
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
                 max_model_len=64,
+                return_sampling_mask=False,
             ),
             cache_config=SimpleNamespace(enable_prefix_caching=False),
             parallel_config=SimpleNamespace(

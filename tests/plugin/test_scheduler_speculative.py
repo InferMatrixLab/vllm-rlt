@@ -77,10 +77,12 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
 
 @pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("temperature", [0.0, 0.65])
 def test_block_speculation_commits_only_verified_positions(
     scheduler_factory,
     target_tokens,
     async_scheduling,
+    temperature,
 ):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
@@ -90,6 +92,7 @@ def test_block_speculation_commits_only_verified_positions(
         additional_config={"rlt_speculative_tokens": 2},
     )
     decoder = request("a", max_tokens=8)
+    decoder.sampling_params.temperature = temperature
     scheduler.add_request(decoder)
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
@@ -168,3 +171,103 @@ def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     (span,) = decode.spans
     assert span.token_count == 1
     assert span.block_start is None
+
+
+def test_block_speculation_entry_boundaries(scheduler_factory, monkeypatch):
+    from vllm import envs
+    from vllm.v1.request import RequestStatus
+
+    monkeypatch.setattr(envs, "VLLM_COMPUTE_NANS_IN_LOGITS", True)
+    monkeypatch.setattr(envs, "VLLM_RAISE_ON_LOGIT_NANS", True)
+    scheduler = scheduler_factory(
+        speculate=True, max_model_len=12, additional_config={"rlt_speculative_tokens": 4}
+    )
+    req = request("recompute", prompt=[1, 2], max_tokens=16)
+    req.sampling_params.temperature = 0.75
+    req.append_output_token_ids([10, 11, 12, 13, 14, 15, 16])
+    scheduler.add_request(req)
+    state = scheduler._request_states[req.request_id]
+    req.status = RequestStatus.RUNNING
+
+    # Mid-history recompute capped to one token must not open a speculative block.
+    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
+    assert mid is not None and not mid.produces_token and mid.speculative_block is None
+    # At the recompute tail (start=8, max_model_len=12), width is capped at max_model_len-start-1=3,
+    # and Block stays enabled for greedy and stochastic requests under NaN checks.
+    tail = scheduler._plan_entry_span(state, budget=1, start=8, pending=None)
+    assert tail is not None and tail.produces_token and tail.speculative_block.token_count == 3
+    req.sampling_params.temperature = 0.0
+    greedy_tail = scheduler._plan_entry_span(state, budget=1, start=8, pending=None)
+    assert greedy_tail is not None and greedy_tail.speculative_block.token_count == 3
+    req.sampling_params.temperature = 0.75
+    # Ineligible sampling controls suppress Block until cleared; one slot left caps width to 1.
+    req.sampling_params.min_tokens = req.num_output_tokens + 1
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=8, pending=None).speculative_block is None
+    )
+    req.sampling_params.min_tokens, req.sampling_params.watermarking = 0, True
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=8, pending=None).speculative_block is None
+    )
+    req.sampling_params.watermarking = False
+    req.append_output_token_ids([17, 18])
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=10, pending=None).speculative_block
+        is None
+    )
+
+
+@pytest.mark.parametrize("shared_kv", [False, True])
+def test_single_candidate_stochastic_uses_width2_block_or_falls_back(scheduler_factory, shared_kv):
+    from vllm_rlt.core.output import LoopModelRunnerOutput
+
+    scheduler = scheduler_factory(speculate=True, shared_kv=shared_kv)
+    req = request("s", max_tokens=8)
+    req.sampling_params.temperature = 0.75
+    scheduler.add_request(req)
+    for _ in range(5):
+        complete(scheduler, scheduler.schedule())
+    start = req.num_computed_tokens
+    if not shared_kv:
+        # Eligible stochastic K=1 request reuses the width-2 Block path.
+        for offset in (0, 1):
+            prelude = scheduler.schedule()
+            assert prelude.op is LoopOp.PRELUDE
+            assert prelude.spans[0].block_start == start
+            assert prelude.spans[0].token_start == start + offset
+            complete(scheduler, prelude)
+            shallow = scheduler.schedule()
+            assert shallow.op is LoopOp.CORE and shallow.spans[0].depth == 0
+            assert shallow.spans[0].propose_draft == (offset == 0)
+            complete(scheduler, shallow)
+            if offset == 0:
+                draft = scheduler.schedule()
+                assert draft.op is LoopOp.CODA and draft.spans[0].draft_coda
+                assert draft.spans[0].block_start == start
+                complete(scheduler, draft)
+        for depth in (1, 2):
+            verify_core = scheduler.schedule()
+            assert verify_core.op is LoopOp.CORE
+            assert (verify_core.spans[0].token_count, verify_core.spans[0].depth) == (2, depth)
+            complete(scheduler, verify_core)
+        verify = scheduler.schedule()
+        assert verify.op is LoopOp.CODA and verify.spans[0].verifies_block
+        result = scheduler.update_from_output(
+            verify, LoopModelRunnerOutput(req_ids=["s"], sampled_token_ids=[[7, 8]])
+        )
+        assert result[0].outputs[0].new_token_ids == [7, 8]
+        assert req.num_computed_tokens == start + 2
+        return
+
+    # Shared KV disables Block verification; stochastic K=1 falls back to ordinary target sampling.
+    prelude = scheduler.schedule()
+    assert prelude.op is LoopOp.PRELUDE and prelude.spans[0].block_start is None
+    complete(scheduler, prelude)
+    for depth in (0, 1, 2):
+        core = scheduler.schedule()
+        assert core.op is LoopOp.CORE and core.spans[0].depth == depth
+        assert not core.spans[0].propose_draft and core.spans[0].block_start is None
+        complete(scheduler, core)
+    target = scheduler.schedule()
+    assert target.op is LoopOp.CODA and target.spans[0].sample and not target.spans[0].draft_coda
+    assert complete(scheduler, target)[0].outputs[0].new_token_ids == [42]
