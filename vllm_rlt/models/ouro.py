@@ -8,17 +8,26 @@ from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.attention.attention import unified_kv_cache_update
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.config import supports_packed_cross_depth_decode
+from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.ouro_packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
-from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
 
 
 def _backfill_kv(layer, key, value):
     key = key.view(-1, layer.num_kv_heads, layer.head_size)
     value = value.view(-1, layer.num_kv_heads, layer.head_size_v)
+    slots = get_forward_context().slot_mapping
+    if isinstance(slots, dict):
+        layer_slots = slots.get(layer.layer_name)
+        if layer_slots is not None and key.shape[0] > layer_slots.shape[0]:
+            n = layer_slots.shape[0]
+            key = key[:n]
+            value = value[:n]
     unified_kv_cache_update(key, value, layer.layer_name)
 
 
@@ -28,7 +37,16 @@ def _mask_slot_mapping(slot_mapping, active):
     result = {}
     for name, slots in slot_mapping.items():
         if id(slots) not in by_tensor:
-            by_tensor[id(slots)] = slots.masked_fill(~active, -1)
+            n = slots.shape[0]
+            if active.shape[0] == n:
+                mask = ~active
+            elif active.shape[0] > n:
+                mask = ~active[:n]
+            else:
+                padded_active = torch.zeros(n, dtype=torch.bool, device=slots.device)
+                padded_active[: active.shape[0]] = active
+                mask = ~padded_active
+            by_tensor[id(slots)] = slots.masked_fill(mask, -1)
         result[name] = by_tensor[id(slots)]
     return result
 
@@ -109,25 +127,54 @@ class _OuroModelState(DefaultModelState):
             ),
         )
 
-    def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
-        step = loop_execution.get()
-        if step is not None and step.cudagraph_mode_override is not None:
-            # The outer MRv2 forward still uses its original eager descriptor.
-            cudagraph_mode = step.cudagraph_mode_override
-        prepared = step.prepared_batch if step is not None else None
-        if prepared is None:
-            return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)
-        if prepared.attn_metadata is None:
-            prepared.attn_metadata = super().prepare_attn(
-                input_batch, cudagraph_mode, *args, **kwargs
-            )
-        return prepared.attn_metadata
+    def prepare_attn(
+        self,
+        input_batch,
+        cudagraph_mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata=None,
+    ):
+        build_attn = super().prepare_attn
+        return prepare_cached_attn_metadata(
+            loop_execution.get(),
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            build=lambda mode: build_attn(
+                input_batch,
+                mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture,
+                ubatch_idx,
+                model_specific_attn_metadata,
+            ),
+        )
 
 
 class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
     rlt_core_fast_path = True
+
+    @staticmethod
+    def get_model_state_cls():
+        if getattr(current_platform, "device_type", None) == "npu":
+            from vllm_rlt.worker.npu_graph import LoopOuroAscendModelState
+
+            return LoopOuroAscendModelState
+        return _OuroModelState
 
     def __init__(self, *, vllm_config, prefix=""):
         config = vllm_config.model_config.hf_config
@@ -140,9 +187,43 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     def can_pack_decode(self, attn_groups=None) -> bool:
         return self.packed_decode.ready(attn_groups)
 
-    @staticmethod
-    def get_model_state_cls() -> type[_OuroModelState]:
-        return _OuroModelState
+    def rlt_can_replay_decode_graph(self, step) -> bool:
+        if step.op is not LoopOp.CORE or not step.spans:
+            return False
+        depth = step.spans[0].depth
+        return all(
+            span.depth == depth and not span.prefill and span.token_count == 1
+            for span in step.spans
+        )
+
+    def _can_replay_ascend_graph(self, step, depth: int, batch_size: int) -> bool:
+        graphs = step.cudagraph_manager
+        return (
+            graphs is not None
+            and getattr(graphs.config, "lora_config", None) is None
+            and hasattr(graphs, "replay_pass")
+            and step.cudagraph_mode_override is CUDAGraphMode.FULL
+            and graphs.has_graph(depth, batch_size)
+            and self.rlt_can_replay_decode_graph(step)
+        )
+
+    def _run_pass_static(
+        self, positions, hidden_states, depth, k_out=None, v_out=None, gate_out=None
+    ):
+        residual = None
+        for layer_idx, layer in enumerate(self.model.layers):
+            hidden_states, residual, key, value = layer(positions, hidden_states, residual, depth)
+            if k_out is not None and v_out is not None:
+                k_out[layer_idx].copy_(key)
+                v_out[layer_idx].copy_(value)
+        output, _ = self.model.norm(hidden_states, residual)
+        if gate_out is not None:
+            gate_out.copy_(self.model.early_exit_gate(output).float().sigmoid().squeeze(-1))
+        return output
+
+    def _run_depth0_static(self, input_ids, positions, k_out=None, v_out=None, gate_out=None):
+        hidden_states = self.model.embed_input_ids(input_ids)
+        return self._run_pass_static(positions, hidden_states, 0, k_out, v_out, gate_out)
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
         step = loop_execution.get()
@@ -158,15 +239,19 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             return self.packed_decode.run(step, input_ids, positions)
 
         spans = step.ordered_spans
-        first = spans[0]
-        depth = first.depth
+        depth = spans[0].depth
+        batch_size = positions.numel()
         needs_exit_check = any(span.check_exit for span in spans)
         states = None
         # Only adaptive decode can later visit a depth skipped for this token.
         can_backfill = depth + 1 < self.config.total_ut_steps
         adaptive_kv = needs_exit_check and can_backfill
         if depth == 0:
-            hidden_states = self.model.embed_input_ids(input_ids)
+            hidden_states = (
+                None
+                if self._can_replay_ascend_graph(step, 0, batch_size)
+                else self.model.embed_input_ids(input_ids)
+            )
         else:
             states = [
                 step.states_by_request[span.request_id].pop(span.token_start) for span in spans
@@ -177,8 +262,8 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 else state.hidden_states
                 for state in states
             ]
-            hidden_states = self._pack_hidden_states(hidden_list, positions.numel())
-        (hidden_states, kv), used_graph = self._execute_pass(
+            hidden_states = self._pack_hidden_states(hidden_list, batch_size)
+        (hidden_states, kv), used_graph, gate_out = self._execute_pass(
             step,
             positions,
             hidden_states,
@@ -195,7 +280,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         if states is None:
             states = [_OuroState(rows) for rows in hidden_rows]
         adaptive_exits = (
-            self._adaptive_exits(spans, states, hidden_rows, live_hidden)
+            self._adaptive_exits(spans, states, hidden_rows, live_hidden, gate_out=gate_out)
             if needs_exit_check
             else ()
         )
@@ -217,8 +302,19 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             backfill = [
                 terminal and span.check_exit for span, terminal in zip(spans, finished, strict=True)
             ]
-            if any(backfill):
-                if not self.packed_decode.try_same_depth_backfill(depth, backfill, counts) and kv:
+            if any(backfill) and not self.packed_decode.try_same_depth_backfill(
+                depth, backfill, counts
+            ):
+                graphs = step.cudagraph_manager
+                if (
+                    used_graph
+                    and graphs is not None
+                    and hasattr(graphs, "replay_backfill")
+                    and graphs.has_backfill_graphs(depth, batch_size)
+                    and self._replay_backfill_graph(graphs, depth, batch_size, backfill, counts)
+                ):
+                    return hidden_states
+                if kv:
                     self._backfill(depth, kv, backfill, counts)
         return hidden_states
 
@@ -243,10 +339,29 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     def _execute_pass(
         self, step, positions, hidden_states, depth, *, can_backfill, needs_kv_for_backfill
     ):
+        batch_size = positions.numel()
+        if self._can_replay_ascend_graph(step, depth, batch_size):
+            graphs = step.cudagraph_manager
+            output, k_out, v_out, gate_out = graphs.replay_pass(
+                depth, batch_size, hidden_states, get_forward_context().attn_metadata
+            )
+            need_eager_kv = needs_kv_for_backfill and not (
+                hasattr(graphs, "has_backfill_graphs")
+                and graphs.has_backfill_graphs(depth, batch_size)
+            )
+            kv = (
+                tuple(zip(k_out, v_out, strict=True))
+                if need_eager_kv and k_out is not None and v_out is not None
+                else ()
+            )
+            return (output, kv), True, gate_out
+
         graphs = step.cudagraph_manager
         mode = (
             graphs.mode_for(step)
-            if graphs is not None and getattr(graphs.config, "lora_config", None) is None
+            if graphs is not None
+            and hasattr(graphs, "mode_for")
+            and getattr(graphs.config, "lora_config", None) is None
             else CUDAGraphMode.NONE
         )
         if mode is CUDAGraphMode.NONE or (
@@ -255,6 +370,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             return (
                 self._run_pass(positions, hidden_states, depth, capture_kv=needs_kv_for_backfill),
                 False,
+                None,
             )
 
         # A decode graph can serve both exiting and continuing rows at the same depth.
@@ -268,7 +384,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 capture_kv=capture_kv if graphs.warming_up else needs_kv_for_backfill,
             )
 
-        return graphs.run(
+        result, used_graph = graphs.run(
             (depth, capture_kv),
             step,
             run_pass,
@@ -279,8 +395,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             stack_output_blocks=0,
             positions_index=1,
         )
+        return result, used_graph, None
 
-    def _adaptive_exits(self, spans, states, hidden_rows, live_hidden=None):
+    def _adaptive_exits(self, spans, states, hidden_rows, live_hidden=None, *, gate_out=None):
         checked = [
             (span, state, rows)
             for span, state, rows in zip(spans, states, hidden_rows, strict=True)
@@ -288,17 +405,23 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         ]
         if not checked:
             return set()
-        if (
-            live_hidden is not None
-            and len(checked) == len(spans)
-            and live_hidden.shape[0] == len(spans)
-        ):
-            gate_input = live_hidden
-        elif len(checked) == 1:
-            gate_input = checked[0][2]
+        if gate_out is not None:
+            checked_indices = [
+                idx for idx, span in enumerate(spans) if span.check_exit and not span.last_core
+            ]
+            hazards = gate_out[checked_indices]
         else:
-            gate_input = torch.cat([row for _, _, row in checked])
-        hazards = self.model.early_exit_gate(gate_input).float().sigmoid().squeeze(-1)
+            if (
+                live_hidden is not None
+                and len(checked) == len(spans)
+                and live_hidden.shape[0] == len(spans)
+            ):
+                gate_input = live_hidden
+            elif len(checked) == 1:
+                gate_input = checked[0][2]
+            else:
+                gate_input = torch.cat([row for _, _, row in checked])
+            hazards = self.model.early_exit_gate(gate_input).float().sigmoid().squeeze(-1)
         device = hazards.device
         survival = 1.0 - hazards
         if checked[0][0].depth > 0:
@@ -330,19 +453,42 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             if done and span.depth + 1 >= span.min_loops
         }
 
+    @staticmethod
+    def _replay_backfill_graph(graphs, depth, batch_size, backfill, counts) -> bool:
+        slots = get_forward_context().slot_mapping
+        if (
+            not isinstance(slots, dict)
+            or not slots
+            or (src_slots := next(iter(slots.values()))[:batch_size]).shape[0] != batch_size
+        ):
+            return False
+        rows = [
+            terminal for terminal, count in zip(backfill, counts, strict=True) for _ in range(count)
+        ]
+        if all(rows) and len(rows) == batch_size:
+            graphs.replay_backfill(depth, batch_size, src_slots, active=None)
+        else:
+            active = torch.as_tensor(
+                rows + [False] * (batch_size - len(rows)),
+                dtype=torch.bool,
+                device=src_slots.device,
+            )
+            graphs.replay_backfill(depth, batch_size, src_slots, active=active)
+        return True
+
     def _backfill(self, depth, kv, backfill, counts):
         context = get_forward_context()
         slots = context.slot_mapping
         try:
-            if not all(backfill):
-                key = kv[0][0]
-                rows = [
-                    terminal
-                    for terminal, count in zip(backfill, counts, strict=True)
-                    for _ in range(count)
-                ]
+            rows = [
+                terminal
+                for terminal, count in zip(backfill, counts, strict=True)
+                for _ in range(count)
+            ]
+            key_rows = kv[0][0].shape[0]
+            if (not all(rows) or len(rows) < key_rows) and isinstance(slots, dict):
                 active = torch.as_tensor(
-                    rows + [False] * (key.shape[0] - len(rows)), device=key.device
+                    rows + [False] * (key_rows - len(rows)), device=kv[0][0].device
                 )
                 context.slot_mapping = _mask_slot_mapping(slots, active)
             for layer, (key, value) in zip(self.model.layers, kv, strict=True):

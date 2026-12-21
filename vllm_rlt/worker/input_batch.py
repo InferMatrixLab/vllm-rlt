@@ -314,6 +314,38 @@ class SingleLogitInputBuilder:
         )
 
 
+def _gather_base_batch_req_state(
+    runner: LoopModelRunner, scheduler_output: SchedulerOutput, dummy_run: bool
+) -> tuple[BatchReqState | None, int | None]:
+    if hasattr(runner, "_base_gather_batch_req_state"):
+        return runner._base_gather_batch_req_state(scheduler_output, dummy_run)
+    return GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+
+
+def _prepare_base_inputs(
+    runner: LoopModelRunner,
+    scheduler_output: SchedulerOutput,
+    batch_req_state: BatchReqState,
+    batch_desc: BatchExecutionDescriptor,
+    num_active_loras: int,
+) -> InputBatch:
+    if hasattr(runner, "_base_prepare_inputs"):
+        return runner._base_prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras
+        )
+    return GPUModelRunner.prepare_inputs(
+        runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
+    )
+
+
+def _prepare_base_attn(
+    runner: LoopModelRunner, input_batch: InputBatch
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    if hasattr(runner, "_base_prepare_attn"):
+        return runner._base_prepare_attn(input_batch)
+    return GPUModelRunner.prepare_attn(runner, input_batch)
+
+
 class LoopInputBuilder:
     """Own loop input views until MRv2 reuses their backing buffers."""
 
@@ -333,7 +365,7 @@ class LoopInputBuilder:
     ) -> tuple[BatchReqState | None, int | None]:
         step = loop_execution.get()
         if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
-            return GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+            return _gather_base_batch_req_state(runner, scheduler_output, dummy_run)
 
         model_state = getattr(runner, "model_state", None)
         can_pack = getattr(model_state, "can_pack_core", None)
@@ -341,7 +373,7 @@ class LoopInputBuilder:
         if step.packed_core and len(step.spans) == len(scheduler_output.num_scheduled_tokens):
             # update_requests has already published each request's query start.
             step.core_row_positions = None
-            batch, _ = GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+            batch, _ = _gather_base_batch_req_state(runner, scheduler_output, dummy_run)
             assert batch is not None
             by_id = {span.request_id: span for span in step.spans}
             step.ordered_spans = tuple(by_id[req_id] for req_id in batch.req_ids)
@@ -509,7 +541,7 @@ class LoopInputBuilder:
                 ),
             )
         else:
-            batch = GPUModelRunner.prepare_inputs(
+            batch = _prepare_base_inputs(
                 runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             if step is not None and step.num_tokens_after_padding is not None:
@@ -838,7 +870,7 @@ class LoopInputBuilder:
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         prepared = self.prepared_batch
         if prepared is None or prepared.input_batch is not input_batch:
-            return GPUModelRunner.prepare_attn(runner, input_batch)
+            return _prepare_base_attn(runner, input_batch)
         if prepared.attn_inputs is None:
             if prepared.decode_slots_prepared:
                 tables = runner.block_tables
@@ -851,7 +883,7 @@ class LoopInputBuilder:
                     tables.slot_mappings[:, : input_batch.num_tokens_after_padding],
                 )
             else:
-                prepared.attn_inputs = GPUModelRunner.prepare_attn(runner, input_batch)
+                prepared.attn_inputs = _prepare_base_attn(runner, input_batch)
         return prepared.attn_inputs
 
     def clear_prepared_batch(self) -> None:
