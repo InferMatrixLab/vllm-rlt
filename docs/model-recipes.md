@@ -19,6 +19,7 @@ after checking output at the chosen loop depth.
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
 | [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device BF16 eager and ACLGraph decode with async scheduling | Three fixed passes with independent per-pass KV |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
+| Nanbeige4.2-3B | [Nanbeige/Nanbeige4.2-3B](https://huggingface.co/Nanbeige/Nanbeige4.2-3B) | NVIDIA CUDA, single-GPU RTX 5090 recipe | Two passes, fixed |
 
 ## Adaptive Computation
 
@@ -239,6 +240,28 @@ vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 
 - **Context length:** Released checkpoints set `max_position_embeddings=4096`.
 - **Parallelism:** Single-GPU (`DP=1`, `PP=1` enforced by `LoopWorker`;
   validated at `TP=1` on H100).
+
+## Nanbeige4.2-3B
+
+Nanbeige4.2-3B stores a Llama-layout dense Core of 22 layers and always
+executes two passes per token: 22 layers plus the final norm, twice, with
+each pass reading its own per-pass KV cache. There is no Prelude, variable
+depth, or learned exit — the adapter runs a fixed budget only (an optional
+`VLLM_RLT_NANBEIGE_CODA` span enables async-scheduler lookahead, not
+self-speculation). Because the checkpoint keeps Llama naming, the adapter
+inherits vLLM's Llama weight loading unchanged. For a first run, use eager
+serving and validate greedy token ids against the checkpoint's reference
+semantics; for throughput under load, switch to PIECEWISE loop CUDA graphs
+(the strict paired single-GPU RFC #236 qualification passes 70/70 gates on an
+RTX 5090 — see the recipe and scorecard).
+
+```bash
+vllm-rlt serve ./Nanbeige4.2-3B --served-model-name nanbeige \
+  --dtype bfloat16 --attention-backend TRITON_ATTN --enforce-eager
+```
+
+[Nanbeige4.2-3B recipe](recipes/nanbeige-4.2-3b.md) ·
+[Current single-GPU RFC #236 scorecard](recipes/nanbeige-5090-rfc-native-70-strict.md)
 
 ## Choosing a Runtime Configuration
 

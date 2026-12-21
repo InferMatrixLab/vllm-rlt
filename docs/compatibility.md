@@ -11,19 +11,19 @@ vLLM-RLT supports. The evidence column lists the checks run for each setup.
 | Python | Python 3.11 through 3.14 in package metadata. CI and the published installation example use 3.12. |
 | PyTorch | Use the build compatible with the vLLM tag. Its CUDA requirements pin PyTorch 2.14.0, and CPU CI uses the 2.14.0 CPU wheel. [Pinned CUDA requirements](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/requirements/cuda.txt) |
 | CUDA | A CUDA-enabled vLLM build and a compatible driver are required for serving. Building from source also needs a CUDA toolkit and compiler. The single-GPU B300 checks used CUDA 13-compatible PyTorch. [Pinned vLLM build instructions](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/docs/getting_started/installation/gpu.cuda.inc.md) |
-| Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. The checkpoint recipes record Inkling on B300, Ouro on H20e, and Dory single-GPU eager parity; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`); ARLoop (0.6B / 1.2B) is validated on NVIDIA H100 80GB on pinned `vllm==0.35.0rc0`. |
+| Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. The checkpoint recipes record Inkling on B300, Ouro on H20e, and Dory single-GPU eager parity; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`); ARLoop (0.6B / 1.2B) is validated on NVIDIA H100 80GB on pinned `vllm==0.35.0rc0`. Nanbeige4.2-3B has single-GPU checks on an RTX 5090 (strict paired RFC #236 run: 70/70 gates; see [recipe](recipes/nanbeige-4.2-3b.md) and [scorecard](recipes/nanbeige-5090-rfc-native-70-strict.md)). |
 | Parallelism | The loop worker requires DP=1 and PP=1. TP is subject to the model backend and the feature restrictions below. Single-GPU is the documented recipe. |
 
 ## Model and Feature Matrix
 
-| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen3.8-27B (v3.1) | ARLoop (0.6B / 1.2B) |
-| --- | --- | --- | --- | --- | --- | --- |
-| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) | Three by default (`loop_count`) |
-| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | At most the checkpoint depth | Configured depth only |
-| Learned per-token early exit | No | No | Yes, for decode | No | No | No |
-| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path (same-depth Core & unified Coda enabled) | Outside the Inkling packed path |
-| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | FULL decode and eligible PIECEWISE prefill | Not qualified (no loop capture hooks; runs eager) | Per-op `FULL_DECODE_ONLY` capture (`num_passes + 2` graphs/size; `5` at default `T=3`) | FULL-decode loop CUDA Graphs (`LoopARLoopModelState`) |
-| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | Block mode with more than one candidate | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) |
+| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen3.8-27B (v3.1) | ARLoop (0.6B / 1.2B) | Nanbeige4.2-3B |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) | Three by default (`loop_count`) | Two configured passes |
+| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | At most the checkpoint depth | Configured depth only | Configured depth only |
+| Learned per-token early exit | No | No | Yes, for decode | No | No | No | No |
+| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path (same-depth Core & unified Coda enabled) | Outside the Inkling packed path | Eligible on the row-slice path |
+| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | FULL decode and eligible PIECEWISE prefill | Not qualified (no loop capture hooks; runs eager) | Per-op `FULL_DECODE_ONLY` capture (`num_passes + 2` graphs/size; `5` at default `T=3`) | FULL-decode loop CUDA Graphs (`LoopARLoopModelState`) | Adapter supports decode and prefill capture |
+| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | Block mode with more than one candidate | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) | No Coda path for RLT self-speculation |
 
 Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
 with the pinned vLLM build. Graph, batching, and speculation entries describe
@@ -84,6 +84,15 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   `variable_depth=False`, `early_exit=False`) with per-pass attention KV caches,
   FULL-decode loop CUDA Graphs, and async terminal-core sampling + decode
   lookahead. No `--trust-remote-code` is required.
+- `LoopNanbeigeForCausalLM` (Nanbeige4.2-3B) runs a fixed two-pass budget
+  with per-pass KV and no Prelude (an optional `VLLM_RLT_NANBEIGE_CODA`
+  span enables async-scheduler lookahead, not self-speculation), so
+  request-level depth overrides and RLT self-speculation do not apply. The
+  documented single-GPU recipe enables decode and prefill loop CUDA Graphs
+  (PIECEWISE segments) and disables cross-depth Core packing
+  (`VLLM_RLT_NO_CROSS_DEPTH=1`). The strict paired single-GPU RTX 5090
+  qualification passes 70/70 RFC #236 gates; see the
+  [current scorecard](recipes/nanbeige-5090-rfc-native-70-strict.md).
 
 The complete request validation rules are in [Serving](serving.md).
 [Runtime configuration](../vllm_rlt/config.py) ·
