@@ -8,10 +8,12 @@ def register() -> None:
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
+    from vllm_rlt.models.ouro_config import OuroConfig
 
     patch_ascend_additional_config()
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
+    AutoConfig.register("ouro", OuroConfig, exist_ok=True)
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",

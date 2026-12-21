@@ -109,7 +109,7 @@ run, use synchronous eager serving and the checkpoint's full depth.
 
 ```bash
 hf download ByteDance/Ouro-1.4B --revision 574fa66cb8bf5abdc979642d01cf2b79b16bfab1 --local-dir ./ouro
-vllm-rlt serve ./ouro --served-model-name ouro --trust-remote-code \
+vllm-rlt serve ./ouro --served-model-name ouro \
   --dtype bfloat16 --attention-backend TRITON_ATTN --no-async-scheduling --enforce-eager
 ```
 
