@@ -5,9 +5,11 @@ def register() -> None:
     from transformers import AutoConfig
     from vllm.model_executor.models import ModelRegistry
 
+    from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
 
+    patch_ascend_additional_config()
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     ModelRegistry.register_model(

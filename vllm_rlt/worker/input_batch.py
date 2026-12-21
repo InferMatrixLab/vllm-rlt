@@ -18,6 +18,7 @@ from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import InputRowKey, LoopExecution, PreparedBatch, loop_execution
+from vllm_rlt.worker.parallel_graph import check_graph_fallback
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -314,10 +315,72 @@ class SingleLogitInputBuilder:
         )
 
 
+def _gather_base_batch_req_state(
+    runner: LoopModelRunner, scheduler_output: SchedulerOutput, dummy_run: bool
+) -> tuple[BatchReqState | None, int | None]:
+    if hasattr(runner, "_base_gather_batch_req_state"):
+        return runner._base_gather_batch_req_state(scheduler_output, dummy_run)
+    return GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+
+
+def _prepare_base_inputs(
+    runner: LoopModelRunner,
+    scheduler_output: SchedulerOutput,
+    batch_req_state: BatchReqState,
+    batch_desc: BatchExecutionDescriptor,
+    num_active_loras: int,
+) -> InputBatch:
+    if hasattr(runner, "_base_prepare_inputs"):
+        return runner._base_prepare_inputs(
+            scheduler_output, batch_req_state, batch_desc, num_active_loras
+        )
+    return GPUModelRunner.prepare_inputs(
+        runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
+    )
+
+
+def _prepare_base_attn(
+    runner: LoopModelRunner, input_batch: InputBatch
+) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+    if hasattr(runner, "_base_prepare_attn"):
+        return runner._base_prepare_attn(input_batch)
+    return GPUModelRunner.prepare_attn(runner, input_batch)
+
+
+def _direct_group(step: LoopExecution) -> bool:
+    """One MRv2 row per request. CORE execution groups share a pass."""
+    # Async prefill can submit the next chunk before the previous receipt.
+    # update_requests() has installed its start position. The graph needs
+    # one contiguous query per request, regardless of the cursor source.
+    if step.explicit_positions and (
+        not any(s.prefill for s in step.spans)
+        or len({s.request_id for s in step.spans}) != len(step.spans)
+    ):
+        return False
+    return not (
+        step.compact_core
+        or step.packed_core
+        or step.merged_core
+        or any(
+            s.input_token is not None
+            or s.check_exit
+            or s.block_start is not None
+            or s.propose_draft
+            or s.draft_coda
+            or (
+                step.op is LoopOp.CORE
+                and (s.depth != step.spans[0].depth or s.last_core != step.spans[0].last_core)
+            )
+            for s in step.spans
+        )
+    )
+
+
 class LoopInputBuilder:
     """Own loop input views until MRv2 reuses their backing buffers."""
 
     def __init__(self) -> None:
+        self.tp_graph_padding = False
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
 
@@ -333,7 +396,7 @@ class LoopInputBuilder:
     ) -> tuple[BatchReqState | None, int | None]:
         step = loop_execution.get()
         if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
-            return GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+            return _gather_base_batch_req_state(runner, scheduler_output, dummy_run)
 
         model_state = getattr(runner, "model_state", None)
         can_pack = getattr(model_state, "can_pack_core", None)
@@ -341,7 +404,7 @@ class LoopInputBuilder:
         if step.packed_core and len(step.spans) == len(scheduler_output.num_scheduled_tokens):
             # update_requests has already published each request's query start.
             step.core_row_positions = None
-            batch, _ = GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+            batch, _ = _gather_base_batch_req_state(runner, scheduler_output, dummy_run)
             assert batch is not None
             by_id = {span.request_id: span for span in step.spans}
             step.ordered_spans = tuple(by_id[req_id] for req_id in batch.req_ids)
@@ -439,12 +502,7 @@ class LoopInputBuilder:
             for span in step.spans  # type: ignore[union-attr]
         )
         input_row_keys = row_keys
-        if (
-            row_keys is not None
-            and runner._loop_cudagraph_manager is not None
-            and runner.parallel_config.tensor_parallel_size == 1
-        ):
-            assert step is not None
+        if step is not None and runner._loop_cudagraph_manager is not None:
             batch_desc = self._pad_graph_inputs(runner, step, batch_req_state, batch_desc, row_keys)
         if draft_batch:
             row_keys = None
@@ -509,7 +567,7 @@ class LoopInputBuilder:
                 ),
             )
         else:
-            batch = GPUModelRunner.prepare_inputs(
+            batch = _prepare_base_inputs(
                 runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             if step is not None and step.num_tokens_after_padding is not None:
@@ -660,16 +718,32 @@ class LoopInputBuilder:
         step: LoopExecution,
         batch_req_state: BatchReqState,
         batch_desc: BatchExecutionDescriptor,
-        rows: tuple[InputRowKey, ...],
+        rows: tuple[InputRowKey, ...] | None,
     ) -> BatchExecutionDescriptor:
-        real_tokens = batch_req_state.num_tokens
-        uniform_decode = real_tokens == len(rows) and not any(span.prefill for span in step.spans)
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
+        # Native dispatch has already synchronized DP counts at this point.
+        if runner.dp_size > 1:
+            return batch_desc
+        tp = runner.parallel_config.tensor_parallel_size > 1
+        if tp:
+            if not self.tp_graph_padding or not _direct_group(step):
+                return batch_desc
+        elif rows is None:
+            return batch_desc
+
+        # The scheduler plan is shared. A rank-local row map can validate this
+        # decision but must never change the execution path or physical width.
+        uniform_decode = all(not s.prefill and s.token_count == 1 for s in step.spans)
+        real_tokens = len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
         verify_requests = None
-        if all(
-            span.verifies_block and span.token_count == graphs.verify_query_len
-            for span in step.spans
+        if (
+            not tp
+            and rows is not None
+            and all(
+                span.verifies_block and span.token_count == graphs.verify_query_len
+                for span in step.spans
+            )
         ):
             verify_requests = graphs.get_padded_verify_num_reqs(len(rows))
             uniform_decode = verify_requests is not None
@@ -677,21 +751,35 @@ class LoopInputBuilder:
         mode = graphs.mode.decode_mode() if uniform_decode else graphs.mode.mixed_mode()
         if verify_requests is not None:
             tokens = verify_requests * graphs.verify_query_len
-        elif mode is CUDAGraphMode.FULL and uniform_decode and not batch_req_state.has_prefill:
+        elif mode is CUDAGraphMode.FULL and uniform_decode:
+            if not tp and batch_req_state.has_prefill:
+                return batch_desc
             tokens = graphs.padded_decode_size(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
             # Packed Ouro decode only replays FULL graphs.
             tokens = graphs.padded_piecewise_size(real_tokens)
         else:
             tokens = None
-        if tokens is not None and (
-            tokens > real_tokens
+        if tokens is None:
+            if tp:
+                step.cudagraph_mode_override = CUDAGraphMode.NONE
+            return batch_desc
+        if (
+            tp
+            or tokens > real_tokens
             or verify_requests is not None
             or (mode is CUDAGraphMode.FULL and batch_desc.cg_mode is not CUDAGraphMode.FULL)
         ):
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
+            if tp and (
+                rows is None
+                or len(rows) != len(step.spans)
+                or batch_req_state.num_tokens != real_tokens
+                or (uniform_decode and batch_req_state.has_prefill)
+            ):
+                check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
             query_width = graphs.verify_query_len if verify_requests is not None else 1
             batch_desc = replace(
                 batch_desc,
@@ -838,7 +926,7 @@ class LoopInputBuilder:
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
         prepared = self.prepared_batch
         if prepared is None or prepared.input_batch is not input_batch:
-            return GPUModelRunner.prepare_attn(runner, input_batch)
+            return _prepare_base_attn(runner, input_batch)
         if prepared.attn_inputs is None:
             if prepared.decode_slots_prepared:
                 tables = runner.block_tables
@@ -851,7 +939,7 @@ class LoopInputBuilder:
                     tables.slot_mappings[:, : input_batch.num_tokens_after_padding],
                 )
             else:
-                prepared.attn_inputs = GPUModelRunner.prepare_attn(runner, input_batch)
+                prepared.attn_inputs = _prepare_base_attn(runner, input_batch)
         return prepared.attn_inputs
 
     def clear_prepared_batch(self) -> None:

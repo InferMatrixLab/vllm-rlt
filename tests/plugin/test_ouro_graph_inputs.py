@@ -23,7 +23,9 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
     runner = _make_runner()
     runner.model = SimpleNamespace(rlt_core_samples=True, rlt_core_fast_path=True)
     runner.req_states = SimpleNamespace(num_computed_tokens_np=np.array([8, 10, 12]))
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1, world_size=1)
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, world_size=1, data_parallel_size=1
+    )
     runner.model_state = object.__new__(_OuroModelState)
     runner._decode_pipeline = False
     runner._early_uva_release = False
@@ -44,11 +46,27 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
             positions=torch.ones(descriptor.num_tokens),
         )
 
-    def native_metadata(model_state, batch, mode):
+    def native_metadata(
+        model_state,
+        batch,
+        mode,
+        block_tables,
+        slot_mappings,
+        attn_groups,
+        kv_cache_config,
+        for_capture=False,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+    ):
         metadata_modes.append(mode)
         return {}
 
     monkeypatch.setattr(GPUModelRunner, "prepare_inputs", native_inputs)
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "prepare_attn",
+        lambda self, batch: (("tables",), batch.positions),
+    )
     monkeypatch.setattr(DefaultModelState, "prepare_attn", native_metadata)
     state = _ordinary_state(slots=(0, 1, 2), counts=(1, 1, 1), req_ids=("a", "b", "c"))
     state.num_draft_tokens_np = None
@@ -62,7 +80,8 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
         try:
             batch = runner.prepare_inputs(None, state, desc, 0)
             assert batch.positions.tolist() == [1, 1, 1, 0]
-            runner.model_state.prepare_attn(batch, desc.cg_mode)
+            tables, slots = runner.prepare_attn(batch)
+            runner.model_state.prepare_attn(batch, desc.cg_mode, tables, slots, (), None)
         finally:
             loop_execution.reset(context)
 

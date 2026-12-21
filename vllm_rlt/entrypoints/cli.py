@@ -10,10 +10,11 @@ def main() -> None:
     if allowlist is not None and "rlt" not in allowlist.split(","):
         os.environ["VLLM_PLUGINS"] = ",".join(filter(None, (allowlist, "rlt")))
 
-    from vllm.config.compilation import CUDAGraphMode
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
     from vllm.entrypoints.cli.serve import ServeSubcommand
     from vllm.entrypoints.common.startup import cli_env_setup
     from vllm.logger import configure_logging_from_args
+    from vllm.platforms import current_platform
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
     cli_env_setup()
@@ -27,7 +28,19 @@ def main() -> None:
 
     args = parser.parse_args()
     if args.enforce_eager is None:
-        args.enforce_eager = args.compilation_config.cudagraph_mode in (None, CUDAGraphMode.NONE)
+        if (
+            getattr(current_platform, "device_type", None) == "npu"
+            and args.compilation_config.cudagraph_mode is None
+        ):
+            args.enforce_eager = False
+            args.compilation_config.cudagraph_mode = CUDAGraphMode.FULL_DECODE_ONLY
+            if args.compilation_config.mode is None:
+                args.compilation_config.mode = CompilationMode.NONE
+        else:
+            args.enforce_eager = args.compilation_config.cudagraph_mode in (
+                None,
+                CUDAGraphMode.NONE,
+            )
     try:
         apply_runtime_args(args)
     except ValueError as exc:

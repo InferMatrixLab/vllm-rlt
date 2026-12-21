@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
+import inspect
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
+import vllm.v1.core.kv_cache_utils as _kv_cache_utils
+import vllm.v1.core.sched.output as _sched_output
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.outputs import RequestError
-from vllm.v1.core.kv_cache_utils import is_mamba_group
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
-    IterationDetails,
     NewRequestData,
     SchedulerOutput,
 )
@@ -62,6 +64,30 @@ if TYPE_CHECKING:
     from vllm.v1.structured_output import StructuredOutputManager
 
 logger = init_logger("vllm.rlt.loop_scheduler")
+_IterationDetails = getattr(_sched_output, "IterationDetails", None)
+_is_mamba_group = getattr(_kv_cache_utils, "is_mamba_group", None)
+_SCHEDULER_STATS_PARAMS = inspect.signature(SchedulerStats.__init__).parameters
+_ENGINE_CORE_OUTPUT_PARAMS = inspect.signature(EngineCoreOutput.__init__).parameters
+_ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS = "prefill_stats" in _ENGINE_CORE_OUTPUT_PARAMS or any(
+    p.kind == inspect.Parameter.VAR_KEYWORD for p in _ENGINE_CORE_OUTPUT_PARAMS.values()
+)
+
+
+def _get_num_cacheable_tokens(coordinator: Any, num_computed_tokens: int) -> int:
+    try:
+        return int(coordinator.get_num_cacheable_tokens(num_computed_tokens))
+    except TypeError:
+        # vLLM 0.34 requires (num_computed_tokens, kv_cache_group_id).
+        managers = getattr(coordinator, "single_type_managers", ())
+        group_ids = [
+            idx for idx, mgr in enumerate(managers) if getattr(mgr, "enable_caching", True)
+        ]
+        if not group_ids:
+            return int(coordinator.get_num_cacheable_tokens(num_computed_tokens, 0))
+        return min(
+            int(coordinator.get_num_cacheable_tokens(num_computed_tokens, idx)) for idx in group_ids
+        )
+
 
 _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
 
@@ -78,10 +104,12 @@ class LoopScheduler(SchedulerInterface):
         kv_cache_config: KVCacheConfig,
         structured_output_manager: StructuredOutputManager,
         block_size: int,
-        hash_block_size: int | None,
+        hash_block_size: int | None = None,
         mm_registry: MultiModalRegistry = MULTIMODAL_REGISTRY,
         include_finished_set: bool = False,
         collect_stats: bool = False,
+        *,
+        log_stats: bool | None = None,
     ) -> None:
         config = vllm_config.scheduler_config
         model_config = vllm_config.model_config
@@ -95,8 +123,8 @@ class LoopScheduler(SchedulerInterface):
             getattr(config, "max_num_scheduled_tokens", None) or self.max_num_batched_tokens,
             self.max_num_batched_tokens,
         )
-        self._reserve_full_input = (
-            self.layout.full_input_admission and config.scheduler_reserve_full_isl
+        self._reserve_full_input = self.layout.full_input_admission and getattr(
+            config, "scheduler_reserve_full_isl", False
         )
         self.options = options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
@@ -157,6 +185,8 @@ class LoopScheduler(SchedulerInterface):
             or getattr(model_config.hf_text_config, "loop_share_cache", False)
         ):
             raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
+        if log_stats is not None:
+            collect_stats = log_stats
         self.collect_stats = collect_stats
         self._num_preempted_reqs = 0
         self._kv_cache_manager: KVCacheManager = LoopKVCacheManager(
@@ -169,8 +199,9 @@ class LoopScheduler(SchedulerInterface):
         )
         self._needs_kv_cache_zeroing = kv_cache_config.needs_kv_cache_zeroing
         # Mamba publishes from its cursor on free and tracks one pending range per request.
-        self._publish_generated_prefix = not any(
-            is_mamba_group(group) for group in kv_cache_config.kv_cache_groups
+        self._publish_generated_prefix = not (
+            _is_mamba_group is not None
+            and any(_is_mamba_group(group) for group in kv_cache_config.kv_cache_groups)
         )
         self._request_states: dict[str, _RequestState] = {}
         # Count queued and in-flight prefill spans until commit, rollback or release.
@@ -274,9 +305,11 @@ class LoopScheduler(SchedulerInterface):
                     # On dispatch, the reservation has succeeded and advanced only by
                     # the cache hit. The response's prefill stats use the first admission.
                     hit = request.num_computed_tokens
-                    self._kv_cache_manager.record_prefix_cache_stats(request, hit)
-                    if request.prefill_stats is not None and request.num_preemptions == 0:
-                        request.prefill_stats.set(
+                    if hasattr(self._kv_cache_manager, "record_prefix_cache_stats"):
+                        self._kv_cache_manager.record_prefix_cache_stats(request, hit)
+                    req_prefill_stats = getattr(request, "prefill_stats", None)
+                    if req_prefill_stats is not None and request.num_preemptions == 0:
+                        req_prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
                             num_local_cached_tokens=hit,
                             num_external_cached_tokens=0,
@@ -328,12 +361,17 @@ class LoopScheduler(SchedulerInterface):
                 self._kv_cache_manager.block_pool.free_blocks(cow_retained_blocks)
         output.spans = tuple(spans)
         output.total_num_scheduled_tokens = sum(counts.values())
-        output.iteration_details = IterationDetails(
-            num_prefill_requests=context_requests,
-            num_prefill_tokens=context_tokens,
-            num_decode_requests=len(selected) - context_requests,
-            num_decode_tokens=output.total_num_scheduled_tokens - context_tokens,
-        )
+        if _IterationDetails is not None:
+            setattr(
+                output,
+                "iteration_details",
+                _IterationDetails(
+                    num_prefill_requests=context_requests,
+                    num_prefill_tokens=context_tokens,
+                    num_decode_requests=len(selected) - context_requests,
+                    num_decode_tokens=output.total_num_scheduled_tokens - context_tokens,
+                ),
+            )
         return output
 
     def _select_and_reserve_batch(
@@ -1395,12 +1433,15 @@ class LoopScheduler(SchedulerInterface):
                 else:
                     # The last sampled token has no KV, and a stop may trim verification.
                     cache_end = min(request.num_computed_tokens, request.num_tokens - 1)
-                    cacheable = self._kv_cache_manager.coordinator.get_num_cacheable_tokens
+                    coordinator = self._kv_cache_manager.coordinator
                     hash_block_size = self._kv_cache_manager.block_pool.hash_block_size
                     # A single-group coordinator returns the position unaligned,
                     # so publish only once a new hash block is finalized.
-                    start_block = cacheable(span.token_start) // hash_block_size
-                    if cacheable(cache_end) // hash_block_size > start_block:
+                    start_block = (
+                        _get_num_cacheable_tokens(coordinator, span.token_start) // hash_block_size
+                    )
+                    end_block = _get_num_cacheable_tokens(coordinator, cache_end) // hash_block_size
+                    if end_block > start_block:
                         self._kv_cache_manager.cache_blocks(request, cache_end)
             lookahead = state.spans.get(span.token_end)
             if (
@@ -1428,7 +1469,12 @@ class LoopScheduler(SchedulerInterface):
             # Report stats through one front-end, even when no request has output.
             if (first := next(iter(results.values()), None)) is None:
                 results[0] = first = EngineCoreOutputs()
-            stats.iteration_records = model_runner_output.iteration_records
+            if hasattr(stats, "iteration_records"):
+                setattr(
+                    stats,
+                    "iteration_records",
+                    getattr(model_runner_output, "iteration_records", None),
+                )
             first.scheduler_stats = stats
         return results
 
@@ -1447,9 +1493,13 @@ class LoopScheduler(SchedulerInterface):
             accepted.append(token)
             if check_stop(request, self.max_model_len):
                 break
-        prefill_stats = request.take_prefill_stats()
+        take_prefill_stats = getattr(request, "take_prefill_stats", None)
+        prefill_stats = take_prefill_stats() if take_prefill_stats is not None else None
         if prefill_stats is not None and self._kv_cache_manager.enable_caching:
             prefill_stats.finalize(self._kv_cache_manager.estimate_cached_tokens(request))
+        output_kwargs: dict[str, Any] = {}
+        if _ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS:
+            output_kwargs["prefill_stats"] = prefill_stats
         grouped[request.client_index].append(
             EngineCoreOutput(
                 request.request_id,
@@ -1460,7 +1510,7 @@ class LoopScheduler(SchedulerInterface):
                 finish_reason=request.get_finished_reason(),
                 stop_reason=request.stop_reason,
                 events=request.take_events(),
-                prefill_stats=prefill_stats,
+                **output_kwargs,
             )
         )
 
@@ -1549,16 +1599,20 @@ class LoopScheduler(SchedulerInterface):
     def make_stats(self) -> SchedulerStats | None:
         if not self.collect_stats:
             return None
-        prefix_cache_stats = self._kv_cache_manager.make_prefix_cache_stats()
-        assert prefix_cache_stats is not None
         running, waiting = self.get_request_counts()
         num_preempted_reqs, self._num_preempted_reqs = self._num_preempted_reqs, 0
+        stats_kwargs: dict[str, Any] = {}
+        if "num_preempted_reqs" in _SCHEDULER_STATS_PARAMS:
+            stats_kwargs["num_preempted_reqs"] = num_preempted_reqs
+        if "prefix_cache_stats" in _SCHEDULER_STATS_PARAMS and hasattr(
+            self._kv_cache_manager, "make_prefix_cache_stats"
+        ):
+            stats_kwargs["prefix_cache_stats"] = self._kv_cache_manager.make_prefix_cache_stats()
         return SchedulerStats(
             num_running_reqs=running,
             num_waiting_reqs=waiting,
-            num_preempted_reqs=num_preempted_reqs,
             kv_cache_usage=self._kv_cache_manager.usage,
-            prefix_cache_stats=prefix_cache_stats,
+            **stats_kwargs,
         )
 
     def get_grammar_bitmask(self, scheduler_output: SchedulerOutput) -> None:

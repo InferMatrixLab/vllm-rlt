@@ -92,5 +92,6 @@ vllm-rlt serve ./inkling-varloop --served-model-name inkling --language-model-on
 ```
 
 These bucket sizes are an example, with prefill measured in tokens and
-decode measured in requests. The runtime can use eager execution for
-incompatible shapes. [Graph modes and fallback](cuda-graphs.md)
+decode measured in requests. With `--tensor-parallel-size 2`, eligible
+Inkling execution groups automatically reuse compatible buckets across
+both ranks. Shapes outside the captured range can run eagerly. [Graph modes and fallback](cuda-graphs.md)
