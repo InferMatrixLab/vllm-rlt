@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
+from importlib.metadata import entry_points
 from itertools import chain
 from typing import TYPE_CHECKING, cast
 
+from vllm import envs
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
@@ -144,19 +146,31 @@ class LoopScheduler(SchedulerInterface):
             )
         if self.self_speculation and not (self.layout.has_coda and self.layout.self_speculation):
             raise ValueError("This model does not support RLT self-speculation.")
-        if self.speculative_tokens > 1 and (
-            vllm_config.parallel_config.tensor_parallel_size != 1
-            or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
-            or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
-            or vllm_config.kv_transfer_config is not None
-            or vllm_config.lora_config is not None
-            or vllm_config.speculative_config is not None
-            or getattr(model_config, "logits_processors", None)
-            or getattr(model_config.hf_text_config, "loop_share_cache", False)
-        ):
-            raise ValueError("rlt block speculation requires single-GPU Inkling with per-pass KV")
+        if getattr(model_config, "return_sampling_mask", False):
+            raise ValueError("rlt scheduler does not yet support --return-sampling-mask")
+        if self.speculative_tokens > 1:
+            if (
+                vllm_config.parallel_config.tensor_parallel_size != 1
+                or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
+                or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
+                or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
+                or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
+                or vllm_config.kv_transfer_config is not None
+                or vllm_config.lora_config is not None
+                or vllm_config.speculative_config is not None
+                or getattr(model_config, "logits_processors", None)
+                or getattr(model_config.hf_text_config, "loop_share_cache", False)
+            ):
+                raise ValueError(
+                    "rlt block speculation requires single-GPU Inkling with per-pass KV"
+                )
+            if plugins := tuple(entry_points(group="vllm.logits_processors")):
+                names = ", ".join(plugin.name for plugin in plugins)
+                raise ValueError(
+                    "rlt block speculation does not support custom logits processor plugins: "
+                    f"{names}"
+                )
+        self._allow_block_sampling = not envs.VLLM_COMPUTE_NANS_IN_LOGITS
         self.collect_stats = collect_stats
         self._num_preempted_reqs = 0
         self._kv_cache_manager: KVCacheManager = LoopKVCacheManager(
@@ -237,7 +251,7 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("the checkpoint has no adaptive exit gate")
         if request.use_structured_output:
             raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
-        if self.self_speculation and request.sampling_params.temperature != 0:
+        if self.self_speculation and self.speculative_tokens == 1 and sampling.temperature != 0:
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
@@ -1062,13 +1076,16 @@ class LoopScheduler(SchedulerInterface):
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
+        produces = produces_token or start + count == request.num_tokens
         depth_limit, adaptive = (
             (self.layout.num_loops, False) if prefill else self._decode_limits(request)
         )
         block = None
         if (
             self.speculative_tokens > 1
+            and self._allow_block_sampling
             and not prefill
+            and produces
             and not adaptive
             and depth_limit > 1
             and count == 1
@@ -1078,7 +1095,7 @@ class LoopScheduler(SchedulerInterface):
                 self.speculative_tokens + 1,
                 self.max_num_scheduled_tokens,
                 request.max_tokens - request.num_output_tokens,
-                self.max_model_len - start,
+                self.max_model_len - start - 1,
             )
             if width > 1:
                 block = _SpeculativeBlock(start, width)
@@ -1087,7 +1104,7 @@ class LoopScheduler(SchedulerInterface):
             count,
             depth_limit,
             prefill,
-            produces_token or start + count == request.num_tokens,
+            produces,
             adaptive,
             self.layout.first_op,
             input_token=input_token,
@@ -1165,22 +1182,19 @@ class LoopScheduler(SchedulerInterface):
     @staticmethod
     def _can_sample_block(request: LoopRequest) -> bool:
         params = request.sampling_params
+        assert params is not None
         return (
-            params is not None
-            and params.temperature == 0
-            and params.presence_penalty == params.frequency_penalty == 0
+            params.presence_penalty == params.frequency_penalty == 0
             and params.repetition_penalty == 1
-            and params.logprobs is None
-            and params.prompt_logprobs is None
-            and params.structured_outputs is None
-            and getattr(params, "thinking_token_budget", None) is None
+            and params.num_logprobs is None
+            and params.thinking_token_budget is None
+            and request.num_output_tokens >= params.min_tokens
             and not (
-                params.min_tokens
+                params.watermarking
                 or params.allowed_token_ids
                 or params.bad_words
                 or params.logit_bias
-                or params.logprob_token_ids
-                or getattr(params, "trace_decode_token_ids", None)
+                or params.trace_decode_token_ids
             )
         )
 

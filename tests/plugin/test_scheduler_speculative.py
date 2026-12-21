@@ -77,10 +77,12 @@ def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate
 
 @pytest.mark.parametrize("target_tokens", ([43], [7, 43], [7, 8, 43]))
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("temperature", [0.0, 0.65])
 def test_block_speculation_commits_only_verified_positions(
     scheduler_factory,
     target_tokens,
     async_scheduling,
+    temperature,
 ):
     from vllm_rlt.core.output import LoopModelRunnerOutput
 
@@ -90,6 +92,7 @@ def test_block_speculation_commits_only_verified_positions(
         additional_config={"rlt_speculative_tokens": 2},
     )
     decoder = request("a", max_tokens=8)
+    decoder.sampling_params.temperature = temperature
     scheduler.add_request(decoder)
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
@@ -168,3 +171,39 @@ def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(
     (span,) = decode.spans
     assert span.token_count == 1
     assert span.block_start is None
+
+
+def test_block_speculation_entry_boundaries(scheduler_factory):
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(
+        speculate=True, max_model_len=12, additional_config={"rlt_speculative_tokens": 4}
+    )
+    req = request("recompute", prompt=[1, 2], max_tokens=16)
+    req.sampling_params.temperature = 0.75
+    req.append_output_token_ids([10, 11, 12, 13, 14, 15, 16])
+    scheduler.add_request(req)
+    state = scheduler._request_states[req.request_id]
+    req.status = RequestStatus.RUNNING
+
+    # Mid-history recompute capped to one token must not open a speculative block.
+    mid = scheduler._plan_entry_span(state, budget=1, start=4, pending=None)
+    assert mid is not None and not mid.produces_token and mid.speculative_block is None
+    # At the recompute tail (start=8, max_model_len=12), width is capped at max_model_len-start-1=3.
+    tail = scheduler._plan_entry_span(state, budget=1, start=8, pending=None)
+    assert tail is not None and tail.produces_token and tail.speculative_block.token_count == 3
+    # Ineligible sampling controls suppress Block until cleared; one slot left caps width to 1.
+    req.sampling_params.min_tokens = req.num_output_tokens + 1
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=8, pending=None).speculative_block is None
+    )
+    req.sampling_params.min_tokens, req.sampling_params.watermarking = 0, True
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=8, pending=None).speculative_block is None
+    )
+    req.sampling_params.watermarking = False
+    req.append_output_token_ids([17, 18])
+    assert (
+        scheduler._plan_entry_span(state, budget=1, start=10, pending=None).speculative_block
+        is None
+    )

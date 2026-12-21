@@ -27,18 +27,24 @@ cannot be reserved or the request's shape or sampling options do not fit
 block execution.
 
 The service needs Inkling with per-pass KV, one GPU, the parallel sizes
-and exclusions in [Compatibility](compatibility.md#feature-gates), and
-greedy sampling. In block mode, requests with sampling features such
-as generated logprobs, penalties, or constrained token lists may use
-the ordinary path. Larger blocks also require more verification rows and
-temporary cache capacity.
+and exclusions in [Compatibility](compatibility.md#feature-gates).
+Block mode supports greedy sampling and stochastic sampling with temperature,
+top-k, top-p, and min-p. Requests with features such as generated logprobs,
+penalties, watermarking, or constrained token lists use the ordinary path.
+Larger blocks require more verification rows and temporary cache capacity.
+Block mode reserves FP32 draft logits before vLLM sizes the KV cache. The
+reservation scales with the request slots, draft width, and vocabulary.
 
 ## Acceptance and Rejection
 
-The verifier takes the longest contiguous prefix of equal draft and
-target tokens. It returns that prefix plus the target token at the first
-mismatch, or the bonus token if every draft matches. The worker reports
-sampled and rejected counts. The scheduler commits the valid length and
+Greedy verification takes the longest matching prefix, then returns the
+target token at the first mismatch or the bonus token if every draft
+matches. Stochastic verification uses the filtered draft and target
+probabilities with MRv2's rejection sampler. At the first rejection it samples
+the positive part of the target probability minus the draft probability.
+When every draft is accepted it samples the bonus token from the target.
+
+The worker reports sampled and rejected counts. The scheduler commits the valid length and
 uses it as the boundary for subsequent attention. Rejected suffix slots
 can be overwritten while the physical pages remain allocated as needed.
 [Worker verification](../vllm_rlt/worker/speculative.py) · [KV lifetime](kv-cache.md#speculative-writes-and-release)

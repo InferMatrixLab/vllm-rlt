@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -44,12 +45,16 @@ def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypa
     from vllm_rlt.worker import speculative
 
     runner = _make_runner()
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.array([0, 0.7, 0])))
+    )
     batch = SimpleNamespace(
         req_ids=["short", "long"],
         num_reqs=2,
         num_tokens=6,
         num_scheduled_tokens=torch.tensor([2, 4]),
         idx_mapping=torch.tensor([2, 0], dtype=torch.int32),
+        idx_mapping_np=np.array([2, 0], dtype=np.int32),
         query_start_loc=torch.tensor([0, 2, 6], dtype=torch.int32),
     )
     runner.execute_model_state = SimpleNamespace(
