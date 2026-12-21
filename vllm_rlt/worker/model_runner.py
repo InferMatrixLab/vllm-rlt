@@ -41,6 +41,7 @@ from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
+from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
     store_block_drafts,
@@ -254,6 +255,9 @@ class LoopModelRunner(GPUModelRunner):
                     # vLLM releases the temporary KV cache and graph pool next.
                     self._loop_cudagraph_manager.discard_profile_captures()
         if not profile_only:
+            self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
+                self, self._loop_cudagraph_manager, layout
+            )
             lock_workspace()
         return memory
 
@@ -677,6 +681,10 @@ class LoopModelRunner(GPUModelRunner):
         context = loop_execution.set(step)
         try:
             return self._submit_forward(output, *args, **kwargs)
+        except Exception as error:
+            # Covers exceptions while staging local inputs or launching the graph.
+            check_graph_fallback(self.vllm_config, step, str(error))
+            raise
         finally:
             loop_execution.reset(context)
 

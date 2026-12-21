@@ -1,6 +1,7 @@
 """Capture and replay loop operations with vLLM CUDA Graph wrappers."""
 
 from bisect import bisect_left
+from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
@@ -22,6 +23,7 @@ from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+from vllm_rlt.worker.parallel_graph import check_graph_fallback
 
 logger = init_logger("vllm.rlt.loop_graph")
 _capturing_full_graph: ContextVar[bool] = ContextVar("rlt_capturing_full_graph", default=False)
@@ -592,6 +594,28 @@ class LoopCudaGraphManager:
             self.warming_up = False
             self._capture_stacks.clear()
 
+    def capture_inventory(self, layout: LoopLayout) -> dict:
+        """Identify complete direct buckets without sharing rank-local addresses."""
+        if not self.warmed_up:
+            return {}
+        expected = {(LoopOp.CORE, i) for i in range(layout.num_loops)}
+        if layout.has_prelude:
+            expected.add((LoopOp.PRELUDE, 0))
+        if layout.has_coda:
+            expected.add((LoopOp.CODA, 0))
+        buckets = defaultdict(set)
+        for (mode, variant, width, inputs, _, padding), entry in self.entries.items():
+            sizes = self.full_decode_sizes if mode is CUDAGraphMode.FULL else self.piecewise_sizes
+            if width in sizes:
+                buckets[mode, width].add(
+                    (entry.operation, variant, inputs, padding, entry.metadata_layout)
+                )
+        return {
+            key: signatures
+            for key, signatures in buckets.items()
+            if {op for op, *_ in signatures} == expected
+        }
+
     def discard_profile_captures(self) -> None:
         self.entries.clear()
         self._full_layout_ids.clear()
@@ -783,6 +807,8 @@ class LoopCudaGraphManager:
         return True
 
     def mode_for(self, step):
+        if step.cudagraph_mode_override is not None:
+            return step.cudagraph_mode_override
         uniform_decode = step.is_uniform_decode
         if uniform_decode is None:
             uniform_decode = all(
@@ -852,6 +878,10 @@ class LoopCudaGraphManager:
         entry.batch_descriptor = BatchDescriptor(num_tokens=tokens)
         return entry
 
+    def _fallback(self, step, reason, function, inputs):
+        check_graph_fallback(self.config, step, reason)
+        return function(*inputs), False
+
     def run(
         self,
         variant,
@@ -872,7 +902,7 @@ class LoopCudaGraphManager:
             else sum(span.token_count for span in step.ordered_spans)
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
-            return function(*inputs), False
+            return self._fallback(step, "incompatible dispatch", function, inputs)
 
         padding = context.is_padding
         cache = entry = None
@@ -889,18 +919,18 @@ class LoopCudaGraphManager:
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:
-                    return function(*inputs), False
+                    return self._fallback(step, "missing graph entry", function, inputs)
                 is_new = True
                 entry = self._new_entry(
                     mode, function, inputs, padding, tokens, stack_input_blocks, positions_index
                 )
             if not entry.matches_borrowed_inputs(inputs, padding):
-                return function(*inputs), False
+                return self._fallback(step, "borrowed input mismatch", function, inputs)
         # Even a cached entry can share metadata buffers with an intervening forward.
         # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
-            return function(*inputs), False
+            return self._fallback(step, "incompatible metadata", function, inputs)
         if cache_miss and cache is not None:
             cache.remember(variant_key, entry, inputs, padding)
         entry.stage_inputs(inputs)
@@ -920,8 +950,14 @@ class LoopCudaGraphManager:
                 entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 output = entry.forward(*entry.inputs)
-                self.entries[key] = entry
                 span = step.ordered_spans[0]
+                entry.operation = step.op, span.depth
+                entry.metadata_layout = (
+                    None
+                    if isinstance(entry.metadata, _LiveGraphMetadata)
+                    else _metadata_layout(metadata)
+                )
+                self.entries[key] = entry
                 logger.debug(
                     "rlt captured %s %s for %d tokens (depth=%d, terminal=%s)",
                     mode.name,

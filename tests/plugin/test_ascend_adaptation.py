@@ -351,7 +351,9 @@ def test_unified_input_builder_reuses_prepared_batch_and_pads_full_graph_on_npu(
     runner.device = SimpleNamespace(type="npu")
     runner._decode_pipeline = False
     runner._early_uva_release = False
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1, world_size=1)
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, world_size=1, data_parallel_size=1
+    )
     runner.pcp_manager = None
     runner.dcp_size = 1
     runner.ubatch_runner = None

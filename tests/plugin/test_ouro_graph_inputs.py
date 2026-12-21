@@ -23,7 +23,9 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
     runner = _make_runner()
     runner.model = SimpleNamespace(rlt_core_samples=True, rlt_core_fast_path=True)
     runner.req_states = SimpleNamespace(num_computed_tokens_np=np.array([8, 10, 12]))
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=1, world_size=1)
+    runner.parallel_config = SimpleNamespace(
+        tensor_parallel_size=1, world_size=1, data_parallel_size=1
+    )
     runner.model_state = object.__new__(_OuroModelState)
     runner._decode_pipeline = False
     runner._early_uva_release = False
