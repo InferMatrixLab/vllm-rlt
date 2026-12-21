@@ -87,17 +87,27 @@ def test_cli_selects_worker_cls_for_platform(monkeypatch, device_type, expected_
 
 
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
-def test_serve_accepts_vllm_scheduling_policy(monkeypatch, policy):
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_serve_accepts_vllm_scheduling_policy(monkeypatch, policy, async_scheduling):
     pytest.importorskip("vllm")
     from vllm.engine.arg_utils import AsyncEngineArgs
     from vllm.entrypoints.cli.serve import ServeSubcommand
 
+    expected = (
+        "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
+        if async_scheduling
+        else "vllm_rlt.core.scheduler.LoopScheduler"
+    )
+
     def check_policy(args):
         assert AsyncEngineArgs.from_cli_args(args).scheduling_policy == policy
         assert args.additional_config == {}
-        assert args.scheduler_cls == "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
+        assert args.scheduler_cls == expected
 
-    monkeypatch.setattr(sys, "argv", ["vllm-rlt", "serve", "model", "--scheduling-policy", policy])
+    argv = ["vllm-rlt", "serve", "model", "--scheduling-policy", policy]
+    if async_scheduling:
+        argv.append("--async-scheduling")
+    monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(ServeSubcommand, "cmd", staticmethod(check_policy))
     main()
 
@@ -115,7 +125,6 @@ def test_serve_accepts_vllm_scheduling_policy(monkeypatch, policy):
         "mixed-core",
         "packed-prefill",
         "prefill-chunk-size",
-        "prefill-window",
         "scheduler-aging-steps",
         "scheduler-enable-coda-for-prelude-merge",
         "scheduler-enable-cross-depth",
@@ -138,3 +147,11 @@ def test_internal_execution_options_are_rejected(option):
     key = "rlt_" + option.replace("-", "_")
     with pytest.raises(ValueError, match=f"Unknown RLT runtime option '{key}'"):
         LoopRuntimeConfig.from_additional_config({key: True})
+
+
+def test_prefill_window_is_a_supported_additional_config_option():
+    config = LoopRuntimeConfig.from_additional_config({"rlt_prefill_window": 16384})
+    assert config.prefill_window == 16384
+
+    with pytest.raises(ValueError, match="rlt_prefill_window must be a positive integer"):
+        LoopRuntimeConfig.from_additional_config({"rlt_prefill_window": 0})

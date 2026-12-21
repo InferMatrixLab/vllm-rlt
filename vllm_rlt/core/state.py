@@ -1,9 +1,15 @@
 """Authoritative request progress and in-flight submission records."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.core.request import LoopRequest
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 
 
 @dataclass(slots=True)
@@ -44,6 +50,11 @@ class _RequestState:
     next_chunk_id: int = 0
     ready_since_dispatch: int | None = None
     has_shallow_decode: bool = False
+    early_pinned_blocks: KVCacheBlocks | None = None
+    is_salted: bool = False
+    entry_prefix_hits: int = 0
+    prompt_hash: int | None = None
+    dedup_defers: int = 0
 
 
 @dataclass(slots=True)

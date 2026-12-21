@@ -189,6 +189,7 @@ def reserve_slots(
     *,
     full_sequence_must_fit: bool = False,
     reserved_blocks: int = 0,
+    num_lookahead_tokens: int = 0,
 ) -> KVCacheBlocks | None:
     if full_sequence_must_fit and reserved_blocks > 0:
         needed = blocks_for_full_request(
@@ -207,6 +208,7 @@ def reserve_slots(
         num_tokens,
         num_new_computed_tokens=hit_count,
         new_computed_blocks=hit_blocks,
+        num_lookahead_tokens=num_lookahead_tokens,
         delay_cache_blocks=True,
         full_sequence_must_fit=full_sequence_must_fit and not reserved_blocks,
         reserved_blocks=reserved_blocks,

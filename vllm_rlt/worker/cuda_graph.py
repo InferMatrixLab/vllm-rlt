@@ -1,5 +1,6 @@
 """Capture and replay loop operations with vLLM CUDA Graph wrappers."""
 
+import os
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable
@@ -31,6 +32,23 @@ from vllm_rlt.worker.parallel_graph import check_graph_fallback
 
 logger = init_logger("vllm.rlt.loop_graph")
 _capturing_full_graph: ContextVar[bool] = ContextVar("rlt_capturing_full_graph", default=False)
+
+_GT_LOG = os.environ.get("VLLM_RLT_GRAPHTRACE", "")
+_GT_F = (
+    open(  # noqa: SIM115 — trace handle held for the process lifetime
+        _GT_LOG, "a", buffering=1
+    )
+    if _GT_LOG
+    else None
+)
+
+
+def _gt(reason, tokens, mode, variant):
+    if _GT_F is not None:
+        _GT_F.write(f"{reason} tok={tokens} mode={mode} variant={variant}\n")
+
+
+_POSITIONS_INPUT = 3
 
 
 class GraphMetadata(Protocol):
@@ -947,6 +965,7 @@ class LoopCudaGraphManager:
             else sum(span.token_count for span in step.ordered_spans)
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
+            _gt("sizes-or-mode", tokens, mode, variant)
             return self._fallback(step, "incompatible dispatch", function, inputs)
         query_len = (
             (step.ordered_spans or step.spans)[0].token_count
@@ -971,17 +990,20 @@ class LoopCudaGraphManager:
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:
+                    _gt("entry-miss", tokens, mode, variant)
                     return self._fallback(step, "missing graph entry", function, inputs)
                 is_new = True
                 entry = self._new_entry(
                     mode, function, inputs, padding, tokens, stack_input_blocks, positions_index
                 )
             if not entry.matches_borrowed_inputs(inputs, padding):
+                _gt("borrowed", tokens, mode, variant)
                 return self._fallback(step, "borrowed input mismatch", function, inputs)
         # Even a cached entry can share metadata buffers with an intervening forward.
         # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)
         if staged_metadata is None:
+            _gt("stage", tokens, mode, variant)
             return self._fallback(step, "incompatible metadata", function, inputs)
         if cache_miss and cache is not None:
             cache.remember(variant_key, entry, inputs, padding)
@@ -1021,6 +1043,7 @@ class LoopCudaGraphManager:
             else:
                 # Never replay a freshly captured graph before graph_capture() exits
                 # and registers CustomAllReduce IPC graph buffers.
+                _gt("replay", tokens, mode, variant)
                 context.cudagraph_runtime_mode = CUDAGraphMode.NONE if self.warming_up else mode
                 output = entry.forward(*entry.inputs)
             if stack_output_blocks:

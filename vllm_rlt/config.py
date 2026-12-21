@@ -29,6 +29,7 @@ class LoopRuntimeConfig:
     async_prefill_lookahead: bool = True
     unified_coda: bool = True
     cross_depth_decode: bool = True
+    fused_core: bool = False
     split_prefill_coda: bool = False
     scheduler_policy_order: str = "policy_a"
     scheduler_enable_merge: bool = True
@@ -46,6 +47,8 @@ class LoopRuntimeConfig:
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
         trace_steps = self_speculation = piggyback_draft_coda = False
         speculative_tokens = 1
+        prefill_window = None
+        fused_core = False
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
                 continue
@@ -53,6 +56,14 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
+            elif key == "rlt_prefill_window":
+                if type(value) is not int or value < 1:
+                    raise ValueError(f"{key} must be a positive integer")
+                prefill_window = value
+            elif key == "rlt_fused_core":
+                if type(value) is not bool:
+                    raise ValueError(f"{key} must be a boolean")
+                fused_core = value
             elif key in ("rlt_trace_steps", "rlt_self_speculation", "rlt_piggyback_draft_coda"):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
@@ -75,6 +86,8 @@ class LoopRuntimeConfig:
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
             piggyback_draft_coda=piggyback_draft_coda,
+            prefill_window=prefill_window,
+            fused_core=fused_core,
             async_prefill_lookahead=not self_speculation or speculative_tokens > 1,
             scheduler_aging_steps=4 if self_speculation else 16,
         )
@@ -109,7 +122,7 @@ def supports_prefill_pipeline(config, options):
     text = model.hf_text_config
     parallel = config.parallel_config
     return (
-        hasattr(text, "num_loop_passes")
+        (hasattr(text, "num_loop_passes") or getattr(text, "model_type", "") == "nanbeige")
         and not getattr(text, "loop_share_cache", False)
         and not options.decode_pipeline
         and (not options.self_speculation or options.block_speculation)

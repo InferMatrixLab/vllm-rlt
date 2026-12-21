@@ -1,5 +1,6 @@
 """Operation priority, dispatch metrics, and layout-filtered policy order."""
 
+import os
 from enum import StrEnum
 
 from vllm_rlt.config import LoopRuntimeConfig
@@ -75,4 +76,12 @@ def policy_order(
         op.CORE_BEST_EFFORT,
         *((op.PRELUDE_SUBMIT,) if has_prelude else ()),
     )
-    return (op.AGING_SUBMIT, *middle, *fallback)
+    order = (op.AGING_SUBMIT, *middle, *fallback)
+    if os.environ.get("VLLM_RLT_EMIT_FIRST", "") == "1":
+        # Emit-first: run a completed span's CODA before scheduling more CORE
+        # work so first tokens leave at each prefill's own completion instead
+        # of after the whole CORE drain (and avoid giant deferred CODA packs).
+        front = [o for o in order if o in (op.CODA_SUBMIT, op.CODA_FOR_PRELUDE_MERGE)]
+        rest = [o for o in order if o not in front]
+        order = (order[0], *front, *rest[1:])
+    return order

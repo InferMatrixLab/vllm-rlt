@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -57,6 +60,22 @@ from vllm_rlt.worker.speculative import (
 )
 
 logger = init_logger("vllm.rlt.loop_model_runner")
+
+_SKIP_UNNEEDED_POS_RESYNC = os.environ.get("VLLM_RLT_SKIP_POS_RESYNC", "0") == "1"
+
+_RUNNER_STATS = {"dispatches": 0, "mixed_dispatches": 0, "mixed_spans": 0, "groups": 0}
+
+
+def _record_runner_dispatch(spans, num_groups):
+    if os.environ.get("VLLM_RLT_NANBEIGE_STATS") != "1":
+        return
+    _RUNNER_STATS["dispatches"] += 1
+    _RUNNER_STATS["groups"] += num_groups
+    if len({span.depth for span in spans}) > 1:
+        _RUNNER_STATS["mixed_dispatches"] += 1
+        _RUNNER_STATS["mixed_spans"] += len(spans)
+    if _RUNNER_STATS["dispatches"] % 100 == 0:
+        print(f"[runner-stats] {_RUNNER_STATS}", file=sys.stderr, flush=True)
 
 
 ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
@@ -126,6 +145,22 @@ def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> 
     graph_config = copy(worker_config.compilation_config)
     graph_mode = graph_config.cudagraph_mode
     graph_config.cudagraph_mode = CUDAGraphMode.NONE
+    # Mixed prefill/decode rounds leave decode steps at unpadded row
+    # counts; a size the manager never captured falls back to the eager
+    # per-layer path and costs ~2x per token. Default to capturing every
+    # decode size up to 32 so those steps still replay. Disable with
+    # VLLM_RLT_LOOP_DECODE_SIZES=0.
+    if (
+        graph_mode is not CUDAGraphMode.NONE
+        and not getattr(graph_config, "decode_cudagraph_capture_request_sizes", None)
+        and os.environ.get("VLLM_RLT_LOOP_DECODE_SIZES", "1") == "1"
+    ):
+        scheduler = getattr(worker_config, "scheduler_config", None)
+        if scheduler is not None:
+            cap = min(32, scheduler.max_num_seqs, scheduler.max_num_batched_tokens)
+        else:
+            cap = 32
+        graph_config.decode_cudagraph_capture_request_sizes = list(range(1, cap + 1))
     worker_config.compilation_config = graph_config
     worker.vllm_config = worker_config
     worker.compilation_config = graph_config
@@ -332,8 +367,24 @@ class LoopModelRunner(GPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().update_requests(scheduler_output)
         step = loop_execution.get()
-        if step is None or not (step.explicit_positions or self._decode_pipeline):
+        if step is None or not step.spans or not hasattr(self, "_loop_position_slots"):
             return
+        if (
+            _SKIP_UNNEEDED_POS_RESYNC
+            and len(step.spans) == 1
+            and not any(
+                span.explicit_position or span.block_start is not None for span in step.spans
+            )
+        ):
+            return
+        # Every non-explicit row reads its start position from the worker
+        # num_computed state, and post_update skips pending (uncommitted)
+        # rows, so a loop pass that rewinds or splits a prefill leaves the
+        # GPU value stale. Resync each scheduled request to its span start
+        # before the group runs; ordinary decode steps already agree. The
+        # resync pools exist exactly for the pipeline and speculative
+        # configs where such rows appear; plain layouts advance num_computed
+        # through post_update deltas alone.
         req_states = self.req_states
         starts: dict[str, int] = {}
         for span in step.spans:
@@ -444,9 +495,35 @@ class LoopModelRunner(GPUModelRunner):
             ):
                 # The Inkling model state signals after enqueuing the input readers.
                 step.release_uva_inputs = self._record_uva_completion
-        return super().execute_model(scheduler_output, *args, **kwargs)
+        _pt = os.environ.get("VLLM_RLT_PHASETIME") == "1"
+        _t0 = _pt and time.monotonic()
+        try:
+            return super().execute_model(scheduler_output, *args, **kwargs)
+        finally:
+            if _pt:
+                print(
+                    f"[phase] submit_ms={(time.monotonic() - _t0) * 1e3:.3f}",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
     def execute_model(
+        self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
+    ) -> ForwardResult:
+        _pt = os.environ.get("VLLM_RLT_PHASETIME") == "1"
+        _t0 = _pt and time.monotonic()
+        try:
+            return self._execute_model_impl(scheduler_output, *args, **kwargs)
+        finally:
+            if _pt:
+                print(
+                    f"[phase] exec_ms={(time.monotonic() - _t0) * 1e3:.3f}"
+                    f" op={getattr(scheduler_output, 'op', None)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _execute_model_impl(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
         is_dummy = bool(kwargs.get("dummy_run") or (len(args) >= 2 and args[1] is True))
@@ -470,7 +547,10 @@ class LoopModelRunner(GPUModelRunner):
         if self._pending_loop_output is not None:
             raise RuntimeError("a loop completion is still waiting to be collected")
 
-        core_samples = op is LoopOp.CORE and getattr(self.model, "rlt_core_samples", False)
+        core_samples = op is LoopOp.CORE and (
+            getattr(self.model, "rlt_core_samples", False)
+            or any(span.sample for span in scheduler_output.spans)
+        )
         manual_coda = op is LoopOp.CODA and any(
             span.draft_coda or span.verifies_block for span in scheduler_output.spans
         )
@@ -692,11 +772,17 @@ class LoopModelRunner(GPUModelRunner):
                         self.execute_model_state = state._replace(input_batch=batch)
                 context = loop_execution.set(step)
                 try:
-                    sample_result = (
-                        verify_speculative_block(self)
-                        if key == "block_verify"
-                        else super().sample_tokens(None)
-                    )
+                    if key == "block_verify":
+                        sample_result = verify_speculative_block(self)
+                    else:
+                        _t1 = time.monotonic()
+                        sample_result = super().sample_tokens(None)
+                        if os.environ.get("VLLM_RLT_PHASETIME") == "1":
+                            print(
+                                f"[phase] sample_ms={(time.monotonic() - _t1) * 1e3:.3f}",
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 finally:
                     loop_execution.reset(context)
                 # Fixed-depth CORE adapters have one terminal group even when
@@ -789,6 +875,16 @@ class LoopModelRunner(GPUModelRunner):
         # Learned-gate decode reads a host receipt and keeps its own batch.
         separate_prefill = core_samples and any(span.check_exit for span in spans)
         key: ExecutionGroupKey
+        # Fixed-loop core-sampling models advance every span in lockstep, so a
+        # step whose spans share (depth, last_core, propose_draft) can execute
+        # as a single batched forward instead of one group per request. Learned
+        # gate decodes still need their own batch (separate_prefill).
+        uniform_core_samples = (
+            core_samples
+            and not separate_prefill
+            and len({(span.depth, span.last_core, span.propose_draft) for span in spans}) == 1
+        )
+        mixed_core_samples = getattr(getattr(self, "model", None), "rlt_mixed_core_samples", False)
         for span in spans:
             if op is LoopOp.PRELUDE:
                 key = 0
@@ -796,8 +892,17 @@ class LoopModelRunner(GPUModelRunner):
                 key = "block_draft"
             elif core_samples and span.last_core and span.verifies_block:
                 key = "block_verify"
+            elif core_samples and uniform_core_samples:
+                key = 0
             elif core_samples:
-                key = span.depth, separate_prefill and span.prefill, False
+                if mixed_core_samples:
+                    # Fixed-loop core-sampling models share weights across
+                    # depths, so keep mixed-depth spans in one execution group
+                    # and let the model slice rows per depth inside a single
+                    # forward pass instead of paying one dispatch per request.
+                    key = 0
+                else:
+                    key = span.depth, separate_prefill and span.prefill, False
             elif merge_core_same_depth:
                 key = span.depth, False, False
             elif merge_block_l1 and span in block_l1:
@@ -818,6 +923,8 @@ class LoopModelRunner(GPUModelRunner):
                 request_lanes[span.request_id] += 1
             groups[key].append(span)
 
+        if op is LoopOp.CORE and core_samples:
+            _record_runner_dispatch(spans, len(groups))
         return groups
 
     @staticmethod
@@ -882,7 +989,14 @@ class LoopModelRunner(GPUModelRunner):
             # result omits draft rows because they are uncommitted.
             raw_sampled_ids = result.sampled_token_ids
         if isinstance(result, AsyncModelRunnerOutput):
+            _t2 = time.monotonic()
             result = result.get_output()
+            if os.environ.get("VLLM_RLT_PHASETIME") == "1":
+                print(
+                    f"[phase] getout_ms={(time.monotonic() - _t2) * 1e3:.3f}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         if result is not None:
             if raw_sampled_ids is not None:
                 drafts.update(
