@@ -366,6 +366,54 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     assert yielded_packs == [["w_full"]]
 
 
+def test_ouro_packed_decode_running_prefill_blocks_waiter_preemption(batch_scheduler_factory):
+    # 1. Under FCFS, an aged waiter must not interrupt an already-running mid-pass prefill via
+    #    AGING_SUBMIT; once the running prefill finishes, the aged waiter is promoted normally.
+    s = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
+    seed(s, "d0", CORE, 1, depth=0, decode=True, loops=2)
+    seed(s, "d1", CORE, 1, depth=1, decode=True, loops=3)
+    seed(s, "p_run", CORE, 4, depth=2, decode=False, loops=4)
+    s.add_request(request("w_aged", prompt=[1, 2, 3, 4], max_tokens=4))
+    s._request_states["w_aged"].ready_since_dispatch = (
+        s._num_dispatches - s.options.scheduler_aging_steps
+    )
+    out2 = s.schedule()
+    assert s.last_selected_op is Op.CORE_BEST_EFFORT
+    assert "p_run" in {sp.request_id for sp in out2.spans}
+    assert "w_aged" not in {sp.request_id for sp in out2.spans}
+    complete(s, out2)
+    out3 = s.schedule()
+    assert "p_run" in {sp.request_id for sp in out3.spans}
+    assert "w_aged" not in {sp.request_id for sp in out3.spans}
+    complete(s, out3)
+    out_w = s.schedule()
+    assert s.last_selected_op is Op.AGING_SUBMIT
+    assert "w_aged" in {sp.request_id for sp in out_w.spans}
+
+    # 2. When a running prefill cannot fit in the remaining token budget at its depth, FCFS
+    #    prefill fallback must not hand priority to a fresh waiter instead of packed decodes.
+    s_fb = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=8))
+    seed(s_fb, "d0", CORE, 1, depth=1, decode=True, loops=2)
+    seed(s_fb, "d1", CORE, 1, depth=1, decode=True, loops=3)
+    seed(s_fb, "d2", CORE, 1, depth=3, decode=True, loops=4)
+    seed(s_fb, "p_big", CORE, 7, depth=1, decode=False, loops=4)
+    s_fb.add_request(request("w_new", prompt=[1, 2], max_tokens=4))
+    out_fb = s_fb.schedule()
+    assert s_fb.last_selected_op is Op.CORE_BEST_EFFORT
+    assert {sp.request_id for sp in out_fb.spans} == {"d0", "d1", "d2"}
+
+    # 3. Priority mode keeps existing preemption behavior (higher-priority waiter still wins).
+    s_prio = _enable_packed(
+        batch_scheduler_factory(ouro=True, slots=8, tokens=16, policy="priority")
+    )
+    seed(s_prio, "d0", CORE, 1, depth=0, decode=True, loops=2, priority=10)
+    seed(s_prio, "d2", CORE, 1, depth=2, decode=True, loops=4, priority=10)
+    seed(s_prio, "p_low", CORE, 4, depth=2, decode=False, loops=4, priority=10)
+    s_prio.add_request(request("w_hi", prompt=[1, 2], max_tokens=4, priority=-10))
+    out_prio = s_prio.schedule()
+    assert "w_hi" in {sp.request_id for sp in out_prio.spans}
+
+
 @pytest.mark.parametrize(
     ("mode", "packed", "expected"),
     [("PIECEWISE", True, 2), ("PIECEWISE", False, 64), ("FULL_AND_PIECEWISE", True, 4)],
