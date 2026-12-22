@@ -379,7 +379,8 @@ def _direct_group(step: LoopExecution) -> bool:
 class LoopInputBuilder:
     """Own loop input views until MRv2 reuses their backing buffers."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, self_speculation: bool = False) -> None:
+        self.self_speculation = self_speculation
         self.tp_graph_padding = False
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
@@ -467,82 +468,78 @@ class LoopInputBuilder:
             )
         if step is not None and step.compact_core:
             batch_req_state = self._order_core_variants(step, batch_req_state)
-        # Draft batches use the ordinary tensor layout for graph padding.
-        # Their Coda consumes draft state, so they cannot borrow a target frame.
-        # A shallow Coda reads draft state. Between Prelude and L1, and
-        # across target verification steps, the same prepared row geometry
-        # can safely retain the model state for that execution path.
-        block_state = step is not None and all(
-            span.verifies_block
-            or (
-                span.block_start is not None
-                and span.depth == 0
-                and step.op in (LoopOp.PRELUDE, LoopOp.CORE)
-            )
-            for span in step.spans
-        )
-        keep_model_state = not explicit_positions or block_state
-        draft_batch = (
-            step is not None
-            and not block_state
-            and any(
-                span.propose_draft or span.draft_coda or span.block_start is not None
-                for span in step.spans
-            )
-        )
-        row_keys = self.get_input_row_keys(
+        if self.self_speculation:
+            spans = step.spans if step is not None else ()
+            all_block = bool(spans) and all(span.block_start is not None for span in spans)
+            # Block batches have one query width and a separate draft CODA group.
+            block_draft_coda = all_block and spans[0].draft_coda
+            keep_model_state = not explicit_positions or (all_block and not block_draft_coda)
+        else:
+            spans = ()
+            all_block = block_draft_coda = False
+            keep_model_state = not explicit_positions
+        row_keys, ordered_spans = self._resolve_input_rows(
             runner,
             step,
             batch_req_state,
             num_active_loras,
             allow_drafts=True,
         )
-        block_rows = row_keys is not None and all(
-            span.block_start is not None and span.token_count == 1
-            for span in step.spans  # type: ignore[union-attr]
-        )
-        input_row_keys = row_keys
         if step is not None and runner._loop_cudagraph_manager is not None:
             batch_desc = self._pad_graph_inputs(runner, step, batch_req_state, batch_desc, row_keys)
-        if draft_batch:
+        # Single-candidate drafts can use graph padding but cannot borrow a target frame.
+        if (
+            self.self_speculation
+            and not all_block
+            and any(
+                span.propose_draft or span.draft_coda or span.block_start is not None
+                for span in spans
+            )
+        ):
             row_keys = None
         prepared = self.prepared_batch
         if (
-            row_keys is not None
+            step is not None
+            and row_keys is not None
             and prepared is not None
-            and (prepared.row_keys == row_keys and prepared.descriptor == batch_desc)
-            and prepared.keep_model_state == keep_model_state
-            and (not block_state or step.op is not LoopOp.PRELUDE)  # type: ignore[union-attr]
+            and prepared.row_keys == row_keys
+            and prepared.descriptor == batch_desc
+            and (block_draft_coda or prepared.keep_model_state == keep_model_state)
+            and (not all_block or step.op is not LoopOp.PRELUDE)
         ):
-            assert step is not None
-            order = {req_id: index for index, req_id in enumerate(prepared.input_batch.req_ids)}
-            step.ordered_spans = tuple(sorted(step.spans, key=lambda span: order[span.request_id]))
+            if block_draft_coda:
+                # Publish the target continuation before reading the shallow state.
+                prepared.unpack_state()
+            assert ordered_spans is not None
+            step.ordered_spans = ordered_spans
             step.prepared_batch = prepared
             return prepared.input_batch
 
+        is_single_token_block = all_block and spans[0].token_count == 1
+        should_cache_batch = row_keys is not None and not block_draft_coda
         self.clear_prepared_batch()
         prepare_decode_slots = False
         built_draft_inputs = None
         if (
-            (row_keys is not None or block_rows)
-            and (not explicit_positions or block_rows)
+            row_keys is not None
+            and (not explicit_positions or is_single_token_block)
             and getattr(runner, "_early_uva_release", False)
             and runner.parallel_config.world_size == 1
             and runner.fast_prefill is None
             and runner.model_config.rswa_window is None
             and runner.model_state.num_new_sampled_tokens_per_step == 1
-            and self._can_build_single_logit_inputs(input_row_keys, batch_req_state)  # type: ignore[arg-type]
+            and self._can_build_single_logit_inputs(row_keys, batch_req_state)
         ):
             assert step is not None
             prepare_decode_slots = (
-                row_keys is not None
+                should_cache_batch
                 and step.is_uniform_decode is True
                 and not batch_req_state.has_prefill
                 and runner.pcp_manager is None
                 and runner.block_tables.cp_size == 1
                 and runner.block_tables.num_kv_cache_groups > 0
             )
-            if block_rows and step.op is LoopOp.PRELUDE:
+            if is_single_token_block and step.op is LoopOp.PRELUDE:
                 drafted = {
                     span.request_id: span.token_start - span.block_start - 1  # type: ignore[operator]
                     for span in step.spans
@@ -583,12 +580,14 @@ class LoopInputBuilder:
                 # borrowing inputs only for an identical physical batch.
                 keep_model_state=keep_model_state,
             )
-            if row_keys is not None
+            if should_cache_batch and row_keys is not None
             else None
         )
         if step is not None:
             step.prepared_batch = self.prepared_batch
-            self._order_spans_and_apply_drafts(runner, step, batch, built_draft_inputs)
+            self._order_spans_and_apply_drafts(
+                runner, step, batch, built_draft_inputs, ordered_spans
+            )
         return batch
 
     def _prepare_explicit_core(
@@ -735,26 +734,30 @@ class LoopInputBuilder:
         # The scheduler plan is shared. A rank-local row map can validate this
         # decision but must never change the execution path or physical width.
         uniform_decode = all(not s.prefill and s.token_count == 1 for s in step.spans)
-        real_tokens = len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
+        if tp:
+            real_tokens = (
+                len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
+            )
+        else:
+            real_tokens = batch_req_state.num_tokens
         verify_requests = None
+        width = step.spans[0].token_count
         if (
             not tp
             and rows is not None
-            and all(
-                span.verifies_block and span.token_count == graphs.verify_query_len
-                for span in step.spans
-            )
+            and width > 1
+            and all(span.verifies_block and span.token_count == width for span in step.spans)
         ):
-            verify_requests = graphs.get_padded_verify_num_reqs(len(rows))
+            verify_requests = graphs.get_padded_num_reqs(len(rows), width)
             uniform_decode = verify_requests is not None
         step.is_uniform_decode = uniform_decode
         mode = graphs.mode.decode_mode() if uniform_decode else graphs.mode.mixed_mode()
         if verify_requests is not None:
-            tokens = verify_requests * graphs.verify_query_len
+            tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode:
             if not tp and batch_req_state.has_prefill:
                 return batch_desc
-            tokens = graphs.padded_decode_size(real_tokens)
+            tokens = graphs.get_padded_num_reqs(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
             # Packed Ouro decode only replays FULL graphs.
             tokens = graphs.padded_piecewise_size(real_tokens)
@@ -764,6 +767,8 @@ class LoopInputBuilder:
             if tp:
                 step.cudagraph_mode_override = CUDAGraphMode.NONE
             return batch_desc
+        if mode is CUDAGraphMode.FULL:
+            step.cudagraph_mode_override = mode
         if (
             tp
             or tokens > real_tokens
@@ -780,7 +785,7 @@ class LoopInputBuilder:
                 or (uniform_decode and batch_req_state.has_prefill)
             ):
                 check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
-            query_width = graphs.verify_query_len if verify_requests is not None else 1
+            query_width = width if verify_requests is not None else 1
             batch_desc = replace(
                 batch_desc,
                 cg_mode=mode,
@@ -797,13 +802,17 @@ class LoopInputBuilder:
         step: LoopExecution,
         batch: InputBatch,
         built_draft_inputs: tuple[torch.Tensor, list[int]] | None,
+        ordered_spans: tuple[LoopSpan, ...] | None = None,
     ) -> None:
-        by_id = defaultdict(list)
-        for span in step.spans:
-            by_id[span.request_id].append(span)
-        step.ordered_spans = tuple(
-            span for request_id in batch.req_ids for span in by_id[request_id]
-        )
+        if ordered_spans is not None:
+            step.ordered_spans = ordered_spans
+        else:
+            by_id = defaultdict(list)
+            for span in step.spans:
+                by_id[span.request_id].append(span)
+            step.ordered_spans = tuple(
+                span for request_id in batch.req_ids for span in by_id[request_id]
+            )
         draft_inputs = []
         offset = 0
         for span in step.ordered_spans:
@@ -861,7 +870,7 @@ class LoopInputBuilder:
             )
         )
 
-    def get_input_row_keys(
+    def _resolve_input_rows(
         self,
         runner: LoopModelRunner,
         step: LoopExecution | None,
@@ -869,7 +878,7 @@ class LoopInputBuilder:
         num_active_loras: int,
         *,
         allow_drafts: bool = False,
-    ) -> tuple[InputRowKey, ...] | None:
+    ) -> tuple[tuple[InputRowKey, ...] | None, tuple[LoopSpan, ...] | None]:
         if (
             step is None
             or step.compact_core
@@ -884,24 +893,29 @@ class LoopInputBuilder:
                 and len({(span.depth, span.last_core) for span in step.spans}) > 1
             )
         ):
-            return None
+            return None, None
         # MRv2 uses one input row for a contiguous prelude, when the
         # scheduler prepares several independently scheduled chunks.
         prelude = step.explicit_positions and step.op is LoopOp.PRELUDE
         by_id: dict[str, LoopSpan] = {}
+        grouped: dict[str, list[LoopSpan]] | None = None
         for span in step.spans:
             previous = by_id.get(span.request_id)
             if previous is not None:
                 if not (prelude and previous.prefill and span.prefill):
-                    return None
+                    return None, None
                 if previous.token_end != span.token_start:
-                    return None
+                    return None, None
+                if grouped is None:
+                    grouped = {}
+                grouped.setdefault(span.request_id, [previous]).append(span)
                 span = replace(previous, token_count=previous.token_count + span.token_count)
             by_id[span.request_id] = span
         if len(by_id) != len(batch_req_state.req_ids):
-            return None
+            return None, None
         computed_tokens = runner.req_states.num_computed_tokens_np
         rows = []
+        ordered_spans: list[LoopSpan] = []
         for req_id, slot, count, prefilling in zip(
             batch_req_state.req_ids,
             batch_req_state.idx_mapping_np,
@@ -915,11 +929,28 @@ class LoopInputBuilder:
                 or matched.token_start != computed_tokens[slot]
                 or matched.token_count != count
             ):
-                return None
+                return None, None
             rows.append(
                 (req_id, int(slot), matched.token_start, matched.token_count, bool(prefilling))
             )
-        return tuple(rows)
+            if grouped is not None and req_id in grouped:
+                ordered_spans.extend(grouped[req_id])
+            else:
+                ordered_spans.append(matched)
+        return tuple(rows), tuple(ordered_spans)
+
+    def get_input_row_keys(
+        self,
+        runner: LoopModelRunner,
+        step: LoopExecution | None,
+        batch_req_state: BatchReqState,
+        num_active_loras: int,
+        *,
+        allow_drafts: bool = False,
+    ) -> tuple[InputRowKey, ...] | None:
+        return self._resolve_input_rows(
+            runner, step, batch_req_state, num_active_loras, allow_drafts=allow_drafts
+        )[0]
 
     def prepare_attn(
         self, runner: LoopModelRunner, input_batch: InputBatch

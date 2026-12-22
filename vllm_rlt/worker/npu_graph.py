@@ -135,8 +135,6 @@ class _AscendGraphEntry:
 class LoopAscendGraphManager:
     """Capture and replay per-depth and KV backfill ACLGraphs for Ouro decode."""
 
-    verify_query_len = 1
-
     def __init__(self, config: VllmConfig, mode: CUDAGraphMode, update_stream: Any) -> None:
         self.config = config
         self.mode = mode
@@ -158,12 +156,10 @@ class LoopAscendGraphManager:
         self.warming_up = False
         self.warmed_up = False
 
-    def padded_decode_size(self, tokens: int) -> int | None:
-        return get_padded_size(self.full_decode_sizes, tokens)
-
-    def get_padded_verify_num_reqs(self, requests: int) -> int | None:
-        del requests
-        return None
+    def get_padded_num_reqs(self, num_reqs: int, query_len: int = 1) -> int | None:
+        if query_len != 1:
+            return None
+        return get_padded_size(self.full_decode_sizes, num_reqs)
 
     def padded_piecewise_size(self, tokens: int) -> int | None:
         del tokens

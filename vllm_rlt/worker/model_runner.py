@@ -140,17 +140,17 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
         with _loop_uva_defaults(self._uva_capacity):
             super().__init__(vllm_config, device)
+        options = LoopRuntimeConfig.from_additional_config(
+            cast(Mapping[str, object], vllm_config.additional_config)
+        )
         self._loop_cudagraph_manager = self._make_loop_graph_manager(vllm_config, graph_mode)
         self._loop_states: LoopStateStore = {}
         self._draft_states: LoopStateStore = {}
         self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
-        self._loop_input_builder = LoopInputBuilder()
+        self._loop_input_builder = LoopInputBuilder(self_speculation=options.self_speculation)
         self._uva_pending_events: deque[Any] = deque()
         self._uva_current_event: Any | None = None
         self._uva_current_event_recorded = False
-        options = LoopRuntimeConfig.from_additional_config(
-            cast(Mapping[str, object], vllm_config.additional_config)
-        )
         self._early_uva_release = self._use_early_uva_release(vllm_config, options)
         self._coda_tail_moe = (
             envs.VLLM_MOE_SKIP_PADDING
