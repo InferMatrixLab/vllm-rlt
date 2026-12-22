@@ -1099,6 +1099,10 @@ def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config
     ):
         other, _ = scheduler_config_factory(async_scheduling=True, **kwargs)
         assert not supports_grouped_core(other, options)
+        del other.scheduler_config.async_scheduling
+        assert not supports_grouped_core(other, options)
+    del config.scheduler_config.async_scheduling
+    assert not supports_grouped_core(config, options)
     config.scheduler_config.async_scheduling = False
     assert not supports_grouped_core(config, options)
     config.scheduler_config.async_scheduling = True
