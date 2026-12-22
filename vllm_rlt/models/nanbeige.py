@@ -361,6 +361,7 @@ class _NanbeigeGraphCapture:
     piecewise stager declines and no packed prefill core graph exists.
     """
 
+    supports_piecewise = True
     full_packed_decode = None
 
     def __init__(self, runner, model):

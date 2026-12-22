@@ -63,6 +63,14 @@ def test_adapter_exports_loop_contract():
     assert LoopNanbeigeForCausalLM.rlt_core_samples is True
 
 
+def test_nanbeige_graph_capture_protocol_defaults():
+    from vllm_rlt.models.nanbeige import _NanbeigeGraphCapture
+
+    capture = _NanbeigeGraphCapture(None, None)
+    assert capture.supports_piecewise is True
+    assert capture.full_packed_decode is None
+
+
 def test_adapter_import_preserves_host_sigterm_handler():
     import subprocess
     import sys

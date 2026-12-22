@@ -367,7 +367,7 @@ class LoopModelRunner(GPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().update_requests(scheduler_output)
         step = loop_execution.get()
-        if step is None or not step.spans or not hasattr(self, "_loop_position_slots"):
+        if step is None or not (step.explicit_positions or self._decode_pipeline):
             return
         if (
             _SKIP_UNNEEDED_POS_RESYNC
@@ -704,7 +704,7 @@ class LoopModelRunner(GPUModelRunner):
         force_eager = scheduler_output.force_eager or (
             graphs is not None
             and len(groups) != 1
-            and isinstance(self.kv_connector, TransferOnlyKVConnector)
+            and isinstance(getattr(self, "kv_connector", None), TransferOnlyKVConnector)
         )
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (

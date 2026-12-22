@@ -1173,6 +1173,7 @@ class LoopScheduler(SchedulerInterface):
             self.layout.first_op is not LoopOp.CORE
             or self.self_speculation
             or self.split_prefill_coda
+            or getattr(self._kv_cache_manager, "enable_caching", False)
             or item.op is not LoopOp.CORE
             or not item.prefill
             or item.progress is not None

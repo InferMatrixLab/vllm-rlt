@@ -40,7 +40,7 @@ def test_starvation_valve_respects_hard_token_budget_pack_in_order(
     seed(s, "decode", CORE, decode=True)
     ready = s._collect_ready_work(False, s._prefill_capacity())
     builder = LoopBatchBuilder(s, ReadyQueueView(s, ready), s._prefill_capacity())
-    packed, _ = builder._pack_in_order(ready)
+    packed = builder._pack_in_order(ready).work
     assert sum(item.token_count for item in packed) <= 64
 
 
