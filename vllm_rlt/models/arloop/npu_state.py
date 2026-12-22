@@ -59,7 +59,6 @@ class LoopARLoopAscendModelState(AscendModelState):
             and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None
-            and not config.scheduler_config.async_scheduling
             and config.kv_transfer_config is None
             and config.speculative_config is None
             and config.lora_config is None

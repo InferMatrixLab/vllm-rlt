@@ -18,7 +18,7 @@ case "$variant" in
       memory=0.20
     fi
     exec vllm-rlt serve "$checkpoint" --host 127.0.0.1 --port 18341 \
-      --dtype bfloat16 "${mode[@]}" --no-async-scheduling --no-enable-prefix-caching \
+      --dtype bfloat16 "${mode[@]}" --async-scheduling --no-enable-prefix-caching \
       --max-model-len 512 --max-num-batched-tokens 512 --max-num-seqs 2 \
       --gpu-memory-utilization "$memory" --shutdown-timeout 30 --seed 0 "$@"
     ;;

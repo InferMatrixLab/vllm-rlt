@@ -1,8 +1,9 @@
 # ARLoop on Ascend A5
 
 Use the Ascend MRv2 worker with a local ARLoop checkpoint on one Ascend
-950DT. This recipe covers synchronous BF16 eager inference and ACLGraph
-decode. The model has three fixed passes in both prefill and decode.
+950DT. This recipe uses asynchronous scheduling for both BF16 eager
+inference and ACLGraph decode. The model has three fixed passes in both
+prefill and decode.
 Leave per-request loop overrides and early exit unset.
 
 | Model | Snapshot | Blocks | Head dimension | KV layers |
@@ -48,8 +49,8 @@ bash "$REPO/examples/serve.sh" arloop-ascend "$MODELS/ARLoop-$SIZE" \
 
 The example binds to loopback port 18341. It uses a 512-token model limit,
 512 scheduled tokens per batch, at most two sequences, memory utilization
-0.25, seed 0, and a 30-second shutdown timeout. It disables async
-scheduling, graph capture and prefix caching. The RLT server reads the local
+0.25, seed 0, and a 30-second shutdown timeout. It sets `--async-scheduling`
+and disables graph capture and prefix caching. The RLT server reads the local
 checkpoint using its registered adapter without executing model repository
 code. Stop the foreground process with Ctrl+C.
 
@@ -73,19 +74,23 @@ one NPU graph per depth and exact batch size. The outer scheduler, sampling,
 prefill and batches containing any prefill work stay eager. The original
 `arloop-ascend` variant sets `--enforce-eager` to disable graph execution.
 
-With only one request in the scheduler, a decode token starting at depth 0
-uses one CORE dispatch. The worker replays the three graphs in order,
-sharing the captured slots and value embeddings until the final pass.
-It samples and commits once. If a graph is unavailable, the worker runs
-all three passes eagerly. Queued or concurrent requests keep the per-depth
-schedule, which can group work from different depths. This also applies
-to a token already partway through its passes when another request leaves.
+Both variants use the same `LoopAsyncScheduler`, `LoopNPUWorker` and
+`LoopNPUModelRunner` as Ouro on Ascend. Each token takes three CORE steps.
+The scheduler can submit a known successor while a previous result is still
+in flight. The device executes depths 0, 1 and 2 in order. Only depth 2
+samples. When the output budget permits, the scheduler can also queue
+depth 0 of the next token while waiting for the sample.
+
+ARLoop keeps the slots and value embeddings of each token between steps.
+The scheduler groups compatible work at the same depth. For a decode
+batch to use ACLGraph, its exact size must have a capture at every depth.
+Missing captures leave the batch on the eager path.
 
 After running the checks below, inspect the trace in the run directory.
 
 ```bash
 grep 'rlt arloop aclgraph capture .*profile=False' service.log
-grep -m 3 'rlt step core .*fused_loops=3' service.log
+grep -m 3 'rlt step core .*prefill=False' service.log
 grep 'rlt arloop aclgraph replay ' service.log | \
   sed -E 's/^.*replay //; s/ request_ids=.*//' | sort | uniq -c
 grep -m 3 'rlt arloop aclgraph eager .*reason=prefill' service.log
@@ -160,13 +165,13 @@ PY
 
 ```mermaid
 flowchart TD
-    A[OpenAI completions] --> S[LoopScheduler]
+    A[OpenAI completions] --> S[LoopAsyncScheduler]
     S --> W[LoopNPUWorker and LoopNPUModelRunner]
     W --> N[LoopARLoopAscendModelState]
     N -->|Ascend attention metadata| M[LoopARLoopForCausalLM]
     M --> P0[Depth 0]
-    P0 -->|slots and value embeddings| P1[Depth 1]
-    P1 -->|slots and value embeddings| P2[Depth 2]
+    P0 -->|next CORE step| P1[Depth 1]
+    P1 -->|next CORE step| P2[Depth 2]
     P0 --> K0[KV pass0]
     P1 --> K1[KV pass1]
     P2 --> K2[KV pass2]
@@ -193,15 +198,15 @@ and one prefill chunk, expect 32 commits at depth 3 in either mode.
 | Mode | Prefill spans | Decode spans | Graph replays |
 | --- | ---: | ---: | ---: |
 | Eager | 3 | 93 | 0 |
-| ACLGraph, one request and all captures available | 3 | 31 | 93 |
+| ACLGraph, one request and all captures available | 3 | 93 | 93 |
 
-Prefill emits the first token. With separate spans, only depth 2 has
-`sample=True`. In single-request ACLGraph decode, each span reports
-`depth=0`, `fused_loops=3`, `last_core=True` and `sample=True`. Check for
-replays at depths 0, 1 and 2 before each decode commit. A mixed batch
-can contain multiple spans on one trace line.
+Prefill emits the first token. For each subsequent token, check that its
+`token_start` appears at depths 0, 1 and 2 with `prefill=False`. Only
+the final depth has `last_core=True` and `sample=True`. With async
+scheduling, trace lines for the next token can precede the commit line
+for the current one. Use the request ID and token position to group them.
 
 This recipe covers the two listed checkpoints on a single device.
-Async scheduling, speculative decoding, LoRA, prefix reuse, distributed
-inference and other checkpoint revisions are outside its scope. Disable
-step tracing for timing measurements.
+Speculative decoding, LoRA, prefix reuse, distributed inference and other
+checkpoint revisions are outside its scope. Disable step tracing for
+timing measurements.

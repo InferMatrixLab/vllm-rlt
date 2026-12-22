@@ -1,4 +1,4 @@
-"""Per-depth Ascend ACLGraphs for synchronous, fixed-depth ARLoop decoding."""
+"""Per-depth Ascend ACLGraphs for fixed-depth ARLoop decoding."""
 
 from __future__ import annotations
 
@@ -151,7 +151,7 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
             and step.op is LoopOp.CORE
             and not step.explicit_positions
             and self.get_padded_num_reqs(len(spans)) is not None
-            and depth + spans[0].fused_loops <= self._num_loops
+            and depth < self._num_loops
             and all(
                 span.depth == depth
                 and not span.prefill
@@ -185,7 +185,7 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
         positions: torch.Tensor,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, None]:
-        """Replay every core pass scheduled for this dispatch, in depth order."""
+        """Replay the single CORE depth chosen by the loop scheduler."""
         metadata = get_forward_context().attn_metadata
         if isinstance(metadata, list):
             raise ValueError("ARLoop ACLGraph replay does not support microbatched attention")
@@ -202,22 +202,18 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
                 buffers.slots.copy_(slots)
             if ve is not buffers.ve:
                 buffers.ve.copy_(ve)
-        # All depths of a size capture the same slots and value embeddings.
-        # Within one dispatch, replay them in order without a state round trip.
-        end = depth + step.ordered_spans[0].fused_loops
-        for d in range(depth, end):
-            entry = self.graphs[(d, size)]
-            self._replay_updatable(entry, metadata)
-            if self._trace:
-                logger.info(
-                    "rlt arloop aclgraph replay depth=%d batch=%d request_ids=%s",
-                    d,
-                    size,
-                    [s.request_id for s in step.ordered_spans],
-                )
+        entry = self.graphs[(depth, size)]
+        self._replay_updatable(entry, metadata)
+        if self._trace:
+            logger.info(
+                "rlt arloop aclgraph replay depth=%d batch=%d request_ids=%s",
+                depth,
+                size,
+                [s.request_id for s in step.ordered_spans],
+            )
         # The shared adapter clones graph-backed views on unpack or when storing
         # per-request state. A live PreparedBatch can reuse the captured buffers.
-        if end < self._num_loops:
+        if depth + 1 < self._num_loops:
             step.graph_stack = buffers.slots
             return entry.output, None
         return entry.output.clone(), None

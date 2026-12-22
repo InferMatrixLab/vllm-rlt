@@ -31,7 +31,6 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 
-from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.arloop.attnres import attnres_route
 from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
 from vllm_rlt.models.arloop.model_state import (
@@ -49,26 +48,6 @@ if TYPE_CHECKING:
 _FUSED_QKNORM_ROPE_DIMS = (64, 128, 256)
 _QK_NORM_EPS = float(torch.finfo(torch.float32).eps)
 __all__ = ["ARLoopConfig", "LoopARLoopForCausalLM", "LoopARLoopModelState"]
-
-
-def _single_step_decode(spans: tuple[LoopSpan, ...]) -> bool:
-    if len(spans) != 1 or getattr(current_platform, "device_type", None) != "npu":
-        return False
-    span = spans[0]
-    return (
-        span.fused_loops == 3
-        and span.depth == 0
-        and span.last_core
-        and span.sample
-        and not span.prefill
-        and span.token_count == 1
-        and not span.check_exit
-        and not span.explicit_position
-        and span.block_start is None
-        and span.input_token is None
-        and not span.draft_coda
-        and not span.propose_draft
-    )
 
 
 def _build_attnres_schedule(
@@ -677,18 +656,7 @@ class LoopARLoopForCausalLM(nn.Module):
 
         spans = step.ordered_spans
         depth = spans[0].depth
-        loops = spans[0].fused_loops
-        if any(span.depth != depth or span.fused_loops != loops for span in spans[1:]):
-            raise ValueError("ARLoop requires a separate forward for each CORE depth")
-        if loops > 1 and (
-            step.op is not LoopOp.CORE
-            or step.explicit_positions
-            or positions.shape[0] != 1
-            or loops != self.config.loop_count
-            or not _single_step_decode(spans)
-        ):
-            raise ValueError("ARLoop multi-pass spans require one fixed-depth decode token")
-        is_last = depth + loops == self.config.loop_count
+        is_last = depth + 1 == self.config.loop_count
         tokens = positions.shape[0]
         prepared = step.prepared_batch
         if prepared is not None and not prepared.keep_model_state:
@@ -738,9 +706,7 @@ class LoopARLoopForCausalLM(nn.Module):
                 return slots[:, -1, :]
 
             slots, ve = self._init_entry_state(input_ids)
-            # Complete every scheduled pass even when capture was unavailable.
-            for pass_depth in range(loops):
-                slots = self._run_pass(pass_depth, slots, ve, positions)
+            slots = self._run_pass(0, slots, ve, positions)
             if is_last:
                 return self._finalize(slots)
             self._stash_nonterminal_state(step, prepared, slots, ve, from_graph=False)
