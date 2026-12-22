@@ -16,6 +16,8 @@ logger = init_logger("vllm.rlt.arloop")
 class LoopARLoopAscendModelState(AscendModelState):
     """Keep Ascend's attention metadata, including its host sequence lengths."""
 
+    # Fixed-depth CORE groups can sample only in the final pass.
+    rlt_single_terminal_group = True
     _kv_layout_logged = False
 
     def initialize_kv_cache(

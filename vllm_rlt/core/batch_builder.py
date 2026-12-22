@@ -216,7 +216,10 @@ class LoopBatchBuilder:
         self.prefill_capacity = prefill_capacity
         self.packed_decode = self._plan_packed_decode()
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
-            scheduler._mixed_prefill_core or scheduler.decode_pipeline or self.packed_decode.enabled
+            scheduler._grouped_core
+            or scheduler._mixed_prefill_core
+            or scheduler.decode_pipeline
+            or self.packed_decode.enabled
         )
         self.allow_cross_depth_best_effort = (
             self.allow_cross_depth and self.config.scheduler_enable_full_core
@@ -512,7 +515,10 @@ class LoopBatchBuilder:
                     self._block_key(i) == self._block_key(first)
                     and (
                         i.depth == first.depth
-                        or (self.config.scheduler_enable_cross_depth and s._mixed_prefill_core)
+                        or (
+                            self.config.scheduler_enable_cross_depth
+                            and (s._mixed_prefill_core or s._grouped_core)
+                        )
                     )
                 )
             )
@@ -678,7 +684,9 @@ class LoopBatchBuilder:
                             and item.token_count == 1
                         ):
                             pass
-                        elif (
+                        # Grouped execution can admit a new depth-0 entry alongside
+                        # running rows. It still permits just one row per owner.
+                        elif not s._grouped_core and (
                             not s._mixed_prefill_core
                             or item.progress is None
                             or item.progress.draft_coda
@@ -692,7 +700,7 @@ class LoopBatchBuilder:
                         continue
                     if (
                         (different or mixed_depth)
-                        and not s.decode_pipeline
+                        and not (s.decode_pipeline or s._grouped_core)
                         and not (
                             contains_prefill
                             or item.prefill
@@ -862,7 +870,9 @@ class LoopBatchBuilder:
                     )
                 ),
             ]
-            if self.packed_decode.enabled and self.scheduler._priority_policy:
+            if (
+                self.packed_decode.enabled or self.scheduler._grouped_core
+            ) and self.scheduler._priority_policy:
                 ordered.sort(key=lambda i: i.priority_key)
         if preferred:
             ordered = sorted(ordered, key=lambda i: id(i) not in preferred)

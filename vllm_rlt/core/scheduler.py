@@ -32,6 +32,7 @@ from vllm_rlt.config import (
     block_speculation_plugins,
     coalesce_adaptive_batches,
     supports_block_speculation,
+    supports_grouped_core,
     supports_packed_cross_depth_decode,
     supports_prefill_pipeline,
 )
@@ -165,6 +166,7 @@ class LoopScheduler(SchedulerInterface):
         self.split_prefill_coda = (
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
+        self._grouped_core = supports_grouped_core(vllm_config, options)
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda

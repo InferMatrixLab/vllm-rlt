@@ -691,6 +691,15 @@ class LoopModelRunner(GPUModelRunner):
                     # Forward the async receipt when no group or early-exit rows need merging.
                     self._pending_loop_output = sample_result
                     return None
+                if core_samples and getattr(
+                    getattr(self, "model_state", None), "rlt_single_terminal_group", False
+                ):
+                    # One terminal group owns all sampled rows. Submit any remaining
+                    # groups without forcing the asynchronous receipt onto the host.
+                    assert self._pending_loop_output is None and not step.exit_depths
+                    assert all(span.last_core for span in spans)
+                    self._pending_loop_output = sample_result
+                    continue
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs
                 )
@@ -698,6 +707,8 @@ class LoopModelRunner(GPUModelRunner):
             elif op is LoopOp.CORE or op is LoopOp.PRELUDE:
                 self.execute_model_state = None
 
+        if self._pending_loop_output is not None:
+            return None
         if op is not LoopOp.CODA or manual_coda:
             req_ids = list(scheduler_output.num_scheduled_tokens)
             self._pending_loop_output = LoopModelRunnerOutput(

@@ -1015,6 +1015,100 @@ def test_arloop_npu_async_dispatches_one_depth_per_step(scheduler_factory, sizes
     assert not scheduler.has_request("arloop")
 
 
+@pytest.mark.parametrize("slots", [3, 8], ids=["full", "best-effort"])
+def test_arloop_staggered_dispatches_keep_async_lookahead(scheduler_factory, slots):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    from tests.plugin._scheduler_helpers import request
+    from vllm_rlt.core.scheduling_policy import ScheduleOp
+
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        prefill_lookahead=True,
+        max_num_seqs=slots,
+        long_prefill_token_threshold=2,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+    )
+    requests = {
+        0: request("a", prompt=[1, 2], max_tokens=7),
+        4: request("b", prompt=[3, 4], max_tokens=5),
+        5: request("c", prompt=[5, 6, 7], max_tokens=4),
+    }
+    tokens = {"a": 41, "b": 42, "c": 43}
+    seen = []
+    pending = None
+    for tick in range(40):
+        if tick in requests:
+            scheduler.add_request(requests[tick])
+        # Submit the next plan while the previous receipt is still in flight.
+        plan = scheduler.schedule()
+        if pending is not None:
+            terminal = [s for s in pending.spans if s.last_core]
+            scheduler.update_from_output(
+                pending,
+                ModelRunnerOutput(
+                    req_ids=[s.request_id for s in terminal],
+                    sampled_token_ids=[
+                        [tokens[s.request_id]] if s.sample else [] for s in terminal
+                    ],
+                ),
+            )
+        if not plan.spans:
+            pending = None
+            if not scheduler.has_requests():
+                break
+            continue
+        assert len(plan.spans) == len(plan.num_scheduled_tokens)
+        for span in plan.spans:
+            assert span.last_core == (span.depth == 2)
+            assert not span.sample or span.last_core
+        if len(plan.spans) == 3 and all(not span.prefill for span in plan.spans):
+            assert scheduler.last_selected_op is (
+                ScheduleOp.CROSS_DEPTH_CORE_FULL if slots == 3 else ScheduleOp.CORE_BEST_EFFORT
+            )
+            seen.append({s.request_id: s.depth for s in plan.spans})
+        pending = plan
+    else:
+        pytest.fail("staggered requests did not drain")
+    assert {"a": 2, "b": 1, "c": 0} in seen
+    assert {"a": 0, "b": 2, "c": 1} in seen
+    for req in requests.values():
+        assert list(req.output_token_ids) == [tokens[req.request_id]] * req.max_tokens
+        assert req.num_output_placeholders == 0
+
+
+def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config_factory):
+    from dataclasses import replace
+
+    from vllm.platforms import current_platform
+
+    from vllm_rlt.config import LoopRuntimeConfig, supports_grouped_core
+
+    options = LoopRuntimeConfig()
+    config, _ = scheduler_config_factory(
+        async_scheduling=True,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+    )
+    assert supports_grouped_core(config, options)
+    for flag in ("scheduler_enable_cross_depth", "cross_depth_decode"):
+        assert not supports_grouped_core(config, replace(options, **{flag: False}))
+    for kwargs in (
+        {},
+        {"ouro": True},
+        {"text_config": SimpleNamespace(model_type="arloop", loop_count=2)},
+    ):
+        other, _ = scheduler_config_factory(async_scheduling=True, **kwargs)
+        assert not supports_grouped_core(other, options)
+    config.scheduler_config.async_scheduling = False
+    assert not supports_grouped_core(config, options)
+    config.scheduler_config.async_scheduling = True
+    config.parallel_config.use_ubatching = True
+    assert not supports_grouped_core(config, options)
+    config.parallel_config.use_ubatching = False
+    monkeypatch.setattr(current_platform, "device_type", "cuda")
+    assert not supports_grouped_core(config, options)
+
+
 @pytest.fixture
 def arloop_ascend_state(monkeypatch):
     pytest.importorskip("vllm")
@@ -1038,6 +1132,70 @@ def arloop_ascend_state(monkeypatch):
     monkeypatch.setattr(arloop, "npu_state", None, raising=False)
     monkeypatch.setitem(sys.modules, state_module, None)
     return events, state_module, AscendState
+
+
+@pytest.mark.parametrize("terminal_first", [True, False])
+def test_arloop_grouped_forward_preserves_async_sample(
+    monkeypatch, arloop_ascend_state, terminal_first
+):
+    from unittest.mock import MagicMock
+
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.outputs import AsyncModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from tests.plugin._runner_helpers import _make_runner
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.models.arloop.npu_graph import ARLoopAscendGraphManager
+
+    del sys.modules[arloop_ascend_state[1]]
+    from vllm_rlt.models.arloop.npu_state import LoopARLoopAscendModelState
+
+    runner = _make_runner()
+    runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_core_samples=True)
+    runner.model_state = LoopARLoopAscendModelState()
+    runner._loop_states, runner._draft_states = {}, {}
+    runner._trace_steps = runner._prefill_pipeline = False
+    runner._pending_loop_output = None
+    manager = object.__new__(ARLoopAscendGraphManager)
+    manager._num_loops = 3
+    manager._trace = False
+    manager.full_decode_sizes = (1,)
+    manager.graphs = {(depth, 1): object() for depth in range(3)}
+    runner._loop_cudagraph_manager = manager
+    receipt = MagicMock(spec=AsyncModelRunnerOutput)
+    spans = [
+        LoopSpan("end", 7, 1, 2, last_core=True, sample=True),
+        LoopSpan("mid", 8, 1, 1),
+        LoopSpan("new", 0, 2, 0, prefill=True),
+    ]
+    if not terminal_first:
+        spans.reverse()
+    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
+    plan.finished_req_ids = {"done"}
+    seen = []
+
+    def execute(step, group, *args):
+        (span,) = step.spans
+        assert not step.packed_core and not step.compact_core
+        assert group.num_scheduled_tokens == {span.request_id: span.token_count}
+        assert group.finished_req_ids == (set() if seen else {"done"})
+        step.ordered_spans = step.spans
+        step.cudagraph_mode_override = CUDAGraphMode.FULL
+        assert manager.mode_for(step) is (
+            CUDAGraphMode.NONE if span.prefill else CUDAGraphMode.FULL
+        )
+        seen.append(span)
+
+    sample = MagicMock(return_value=receipt)
+    monkeypatch.setattr(runner, "_execute_loop_group", execute)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample)
+    runner.execute_model(plan)
+    assert seen == spans
+    sample.assert_called_once()
+    assert runner.sample_tokens(None) is receipt
+    receipt.get_output.assert_not_called()
 
 
 def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(

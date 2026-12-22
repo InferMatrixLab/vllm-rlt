@@ -124,6 +124,22 @@ def supports_prefill_pipeline(config, options):
     )
 
 
+def supports_grouped_core(config, options: LoopRuntimeConfig) -> bool:
+    """Allow independent CORE rows at different depths, with one forward per depth."""
+    if (
+        not options.cross_depth_decode
+        or not options.scheduler_enable_cross_depth
+        or options.self_speculation
+        or options.decode_pipeline
+        or not config.scheduler_config.async_scheduling
+        or getattr(config.model_config.hf_text_config, "model_type", None) != "arloop"
+    ):
+        return False
+    from vllm_rlt.models.arloop.config import supports_grouped_core as arloop_grouped_core
+
+    return arloop_grouped_core(config)
+
+
 def kv_layout_supports_packed_view(cache_config) -> bool:
     """Return whether per-pass KV blocks can share a single whole-page view."""
     get_layout = getattr(cache_config, "get_resolved_kv_cache_layout", None)

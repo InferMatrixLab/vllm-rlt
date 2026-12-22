@@ -71,7 +71,7 @@ This variant uses memory utilization 0.20 and passes
 `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}'`.
 The CLI uses vLLM's CUDA-named options on Ascend. The RLT worker captures
 one NPU graph per depth and exact batch size. The outer scheduler, sampling,
-prefill and batches containing any prefill work stay eager. The original
+prefill and execution groups containing any prefill work stay eager. The original
 `arloop-ascend` variant sets `--enforce-eager` to disable graph execution.
 
 Both variants use the same `LoopAsyncScheduler`, `LoopNPUWorker` and
@@ -81,10 +81,26 @@ in flight. The device executes depths 0, 1 and 2 in order. Only depth 2
 samples. When the output budget permits, the scheduler can also queue
 depth 0 of the next token while waiting for the sample.
 
-ARLoop keeps the slots and value embeddings of each token between steps.
-The scheduler groups compatible work at the same depth. For a decode
-batch to use ACLGraph, its exact size must have a capture at every depth.
-Missing captures leave the batch on the eager path.
+On one NPU, the scheduler can admit an independent prompt at depth 0
+alongside work at depth 1 or 2. Requests arriving at different times can
+then share a CORE dispatch while decoding at different depths. The ready
+queues and scheduling policy still prefer a full same-depth batch. Each
+request contributes at most one span to a dispatch. Requests that start
+together may stay at the same depth throughout generation.
+
+Ouro's packed decode uses adaptive or different loop limits and a shared
+Triton attention view of KV pages. Both ARLoop checkpoints have a fixed
+limit of three. The runner splits each dispatch by current depth, preserving
+the Ascend backend's host sequence lengths and per-pass KV layers. Each
+group runs its own forward. Only the terminal group returns a native
+sampling receipt, so the worker can submit the remaining groups without
+waiting for sample IDs on the host.
+
+ARLoop keeps residual slots and value embeddings by request and token
+position when a batch changes. For a decode group to use ACLGraph, its
+exact size must have a capture at every depth. Missing captures leave the
+group on the eager path. Synchronous and multi-device configurations
+retain their existing scheduling behavior.
 
 After running the checks below, inspect the trace in the run directory.
 
@@ -97,9 +113,12 @@ grep -m 3 'rlt arloop aclgraph eager .*reason=prefill' service.log
 ```
 
 Expect six captures for depths 0, 1 and 2 at batch sizes 1 and 2.
-Replay counts depend on request scheduling. A pair of prompts can run
-separately. To exercise a batch of two, submit a second request while
-the first is decoding and check for both IDs in a replay. Match the ID in
+Replay counts depend on request scheduling. To exercise cross-depth
+decode, stagger several requests during a long generation. Look for a
+single `rlt step core` record containing distinct request IDs, different
+`depth` values and only `prefill=False` spans. Check the replay records for
+each depth separately. A size-two replay requires two requests at the
+same depth within a group. Match the ID in
 each saved completion to the prefixes in `request_ids` and `rlt step core`.
 Check the returned token IDs against the eager run and a local reference.
 Capture alone cannot establish that a request used the graph. A warning
