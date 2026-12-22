@@ -25,7 +25,7 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_rlt.core.loop_types import LoopOp
-from vllm_rlt.models.looped_qwen_layers import (
+from vllm_rlt.models.looped_qwen4.layers import (
     HCPreFoldedCrossPassMixer,
     HCPreFoldedWorkspaceEntry,
     LoopedCoreState,

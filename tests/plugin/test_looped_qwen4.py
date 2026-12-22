@@ -16,8 +16,10 @@ import safetensors.torch as st_torch
 import torch
 from torch import nn
 
+from vllm_rlt.core import loop_types
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.models.looped_qwen_layers import (
+from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
+from vllm_rlt.models.looped_qwen4.layers import (
     HCPreFoldedCrossPassMixer,
     HCPreFoldedWorkspaceEntry,
     SlicedLoRALinear,
@@ -191,24 +193,20 @@ def test_real_vllm_qwen4_exp_registration_and_class_hierarchy(monkeypatch: pytes
         reason="vllm is not installed locally; run in the vllm==0.35.0rc0 CPU test environment",
     )
     _stub_missing_torchvision(monkeypatch)
-    sys.modules.pop("vllm_rlt.models.looped_qwen4", None)
+    sys.modules.pop("vllm_rlt.models.looped_qwen4.model", None)
     sys.modules.pop("vllm_rlt.compat.request_patch", None)
     from vllm.model_executor.models import ModelRegistry
     from vllm.models.qwen4_exp import Qwen4ExpForCausalLM, Qwen4ExpForConditionalGeneration
 
     from vllm_rlt import plugin
-    from vllm_rlt.models.looped_qwen4 import (
+    from vllm_rlt.models.looped_qwen4.model import (
         LoopedQwen4ExpForCausalLM,
         LoopedQwen4ExpForConditionalGeneration,
     )
 
     plugin.register()
-    for arch in (
-        "LoopedQwen4ExpForCausalLM",
-        "LoopedQwen4ExpForConditionalGeneration",
-        "LoopedQwen4MoeForCausalLM",
-        "LoopedQwen4MoeForConditionalGeneration",
-    ):
+    assert loop_types.LOOPED_QWEN4_MODELS is LOOPED_QWEN4_MODELS
+    for arch in LOOPED_QWEN4_MODELS:
         assert arch in ModelRegistry.get_supported_archs()
     assert issubclass(LoopedQwen4ExpForCausalLM, Qwen4ExpForCausalLM)
     assert issubclass(LoopedQwen4ExpForConditionalGeneration, Qwen4ExpForConditionalGeneration)
@@ -220,14 +218,11 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     from types import ModuleType
 
     from vllm_rlt import plugin
+    from vllm_rlt.models import looped_qwen4
 
     registered_models: dict[str, str] = {}
     config_calls: list[tuple[str, object]] = []
     qwen4_cfg_cls = type("Qwen4ExpForConditionalGenerationConfig", (), {})
-    models_config_map: dict[str, object] = {
-        "Qwen4ExpForCausalLM": qwen4_cfg_cls,
-        "Qwen4ExpForConditionalGeneration": qwen4_cfg_cls,
-    }
     ngram_fields: dict[str, str] = {
         "Qwen4ExpForCausalLM": "ple_layer_ids",
         "Qwen4ExpForConditionalGeneration": "ple_layer_ids",
@@ -240,7 +235,6 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
 
     def _register_model_config(arch: str, cfg_cls: object) -> None:
         config_calls.append((arch, cfg_cls))
-        models_config_map[arch] = cfg_cls
 
     vllm_mod = ModuleType("vllm")
     vllm_me = ModuleType("vllm.model_executor")
@@ -251,7 +245,7 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     compat_patch = ModuleType("vllm_rlt.compat.request_patch")
 
     vllm_models.ModelRegistry = _FakeModelRegistry
-    vllm_models_cfg.MODELS_CONFIG_MAP = models_config_map
+    vllm_models_cfg.Qwen4ExpForConditionalGenerationConfig = qwen4_cfg_cls
     vllm_models_cfg.register_model_config = _register_model_config
     vllm_engram._NGRAM_LAYER_FIELDS = ngram_fields
     compat_patch.replace_request_class = lambda: None
@@ -273,20 +267,24 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 
+    calls: list[str] = []
+    orig_register = looped_qwen4.register_looped_qwen4
+
+    def _wrapped_register() -> None:
+        calls.append("register_looped_qwen4")
+        orig_register()
+
+    monkeypatch.setattr(looped_qwen4, "register_looped_qwen4", _wrapped_register)
+
     plugin.register()
     plugin.register()
 
-    expected_archs = (
-        "LoopedQwen4ExpForCausalLM",
-        "LoopedQwen4ExpForConditionalGeneration",
-        "LoopedQwen4MoeForCausalLM",
-        "LoopedQwen4MoeForConditionalGeneration",
-    )
-    for arch in expected_archs:
-        assert arch in registered_models
-        assert models_config_map[arch] is qwen4_cfg_cls
+    assert calls == ["register_looped_qwen4", "register_looped_qwen4"]
+    assert loop_types.LOOPED_QWEN4_MODELS is LOOPED_QWEN4_MODELS
+    for arch, target in LOOPED_QWEN4_MODELS.items():
+        assert registered_models[arch] == target
         assert ngram_fields[arch] == "ple_layer_ids"
-    assert len(config_calls) == len(expected_archs) * 2
+    assert config_calls == [(arch, qwen4_cfg_cls) for arch in LOOPED_QWEN4_MODELS] * 2
 
 
 @pytest.mark.parametrize(
@@ -369,7 +367,7 @@ def test_real_vllm_qwen4_engram_and_cache_config_contract(arch):
 def make_model(monkeypatch):
     pytest.importorskip("vllm", reason="requires the vllm==0.35.0rc0 CPU environment")
     _stub_missing_torchvision(monkeypatch)
-    sys.modules.pop("vllm_rlt.models.looped_qwen4", None)
+    sys.modules.pop("vllm_rlt.models.looped_qwen4.model", None)
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CompilationConfig, DeviceConfig, VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state
@@ -377,7 +375,7 @@ def make_model(monkeypatch):
     from vllm.models.qwen4_exp.nvidia import hyperconnection as q4_hc
     from vllm.models.qwen4_exp.nvidia import model as q4_nv
 
-    from vllm_rlt.models.looped_qwen4 import LoopedQwen4ExpForCausalLM
+    from vllm_rlt.models.looped_qwen4.model import LoopedQwen4ExpForCausalLM
 
     monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(
@@ -693,7 +691,7 @@ def test_multimodal_weight_loader_delegates_to_looped_backbone(make_model, tmp_p
     ckpt = tmp_path / "adapter.safetensors"
     _write_qwen4_test_adapter_ckpt(ckpt)
     lm = make_model(ckpt_path=str(ckpt))
-    from vllm_rlt.models.looped_qwen4 import LoopedQwen4ExpForConditionalGeneration
+    from vllm_rlt.models.looped_qwen4.model import LoopedQwen4ExpForConditionalGeneration
 
     # Exercise the inherited loader without allocating an unrelated vision tower.
     wrapper = LoopedQwen4ExpForConditionalGeneration.__new__(LoopedQwen4ExpForConditionalGeneration)

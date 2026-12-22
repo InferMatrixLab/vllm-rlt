@@ -4,13 +4,9 @@ from dataclasses import dataclass
 from enum import StrEnum
 from types import SimpleNamespace
 
+from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
+
 _LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
-_LOOPED_QWEN4_ARCHS = (
-    "LoopedQwen4ExpForCausalLM",
-    "LoopedQwen4ExpForConditionalGeneration",
-    "LoopedQwen4MoeForCausalLM",
-    "LoopedQwen4MoeForConditionalGeneration",
-)
 
 
 class LoopOp(StrEnum):
@@ -95,13 +91,13 @@ class LoopLayout:
                     or getattr(text, "architectures", None)
                     or ()
                 )
-                if arch in _LOOPED_QWEN4_ARCHS or any(
-                    item in _LOOPED_QWEN4_ARCHS for item in archs
+                if arch in LOOPED_QWEN4_MODELS or any(
+                    item in LOOPED_QWEN4_MODELS for item in archs
                 ):
                     looped = {}
             if looped is not None:
                 # Resolve exactly the same overrides as the model, including CONTROL_T1.
-                from vllm_rlt.models.looped_qwen_layers import resolve_looped_qwen_config
+                from vllm_rlt.models.looped_qwen4.layers import resolve_looped_qwen_config
 
                 cfg = resolve_looped_qwen_config(SimpleNamespace(model_config=model_config))
                 return cls(cfg.num_passes, True, True, False)
