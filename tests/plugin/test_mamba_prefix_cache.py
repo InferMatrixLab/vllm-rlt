@@ -33,6 +33,7 @@ def make_mamba_scheduler(
                 model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True}
             ),
             max_model_len=256,
+            return_sampling_mask=False,
         ),
         cache_config=SimpleNamespace(enable_prefix_caching=True),
         parallel_config=SimpleNamespace(

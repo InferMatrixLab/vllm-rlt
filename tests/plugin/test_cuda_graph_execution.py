@@ -4,6 +4,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -50,12 +51,17 @@ def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypa
     from vllm_rlt.worker import speculative
 
     runner = _make_runner()
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(np=np.array([0, 0.7, 0]))),
+        compute_nans=False,
+    )
     batch = SimpleNamespace(
         req_ids=["short", "long"],
         num_reqs=2,
         num_tokens=6,
         num_scheduled_tokens=torch.tensor([2, 4]),
         idx_mapping=torch.tensor([2, 0], dtype=torch.int32),
+        idx_mapping_np=np.array([2, 0], dtype=np.int32),
         query_start_loc=torch.tensor([0, 2, 6], dtype=torch.int32),
     )
     runner.execute_model_state = SimpleNamespace(
@@ -64,7 +70,11 @@ def test_block_verification_reads_device_slots_and_masks_short_requests(monkeypa
         cudagraph_stats=None,
     )
     runner._block_draft_token_ids = torch.tensor([[11, 99, 42], [0, 0, 0], [7, 8, 11]])
-    monkeypatch.setattr(speculative, "_greedy_block_tokens", lambda runner, hidden: hidden)
+    monkeypatch.setattr(
+        speculative,
+        "_block_logits",
+        lambda runner, hidden: torch.nn.functional.one_hot(hidden, 16).float(),
+    )
     runner.main_stream = runner.output_copy_stream = None
     runner.check_ep_fault = False
     updates = []

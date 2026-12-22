@@ -17,6 +17,7 @@ from vllm import envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -30,10 +31,12 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.workspace import lock_workspace
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
+    supports_block_speculation,
     supports_prefill_pipeline,
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
@@ -44,6 +47,7 @@ from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_e
 from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
+    profile_block_verification,
     store_block_drafts,
     verify_speculative_block,
 )
@@ -158,17 +162,31 @@ class LoopModelRunner(GPUModelRunner):
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
-        if options.speculative_tokens > 1:
+        self._block_draft_slots = 0
+        self._block_draft_logits: DraftLogitsCache | None = None
+        if (
+            layout.has_coda
+            and layout.self_speculation
+            and supports_block_speculation(vllm_config, options)
+        ):
+            sched_config = vllm_config.scheduler_config
+            token_limit = min(
+                getattr(sched_config, "max_num_scheduled_tokens", None)
+                or sched_config.max_num_batched_tokens,
+                sched_config.max_num_batched_tokens,
+            )
             draft_slots = min(
                 options.speculative_tokens,
                 self.max_model_len - 1,
-                vllm_config.scheduler_config.max_num_batched_tokens - 1,
+                token_limit - 1,
             )
-            # Slots are overwritten in order on the model stream. Each live
-            # slot belongs to one MRv2 request and one block at a time.
-            self._block_draft_token_ids = torch.empty(
-                (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
-            )
+            if draft_slots > 0:
+                self._block_draft_slots = draft_slots
+                # Slots are overwritten in order on the model stream. Each live
+                # slot belongs to one MRv2 request and one block at a time.
+                self._block_draft_token_ids = torch.empty(
+                    (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
+                )
         prefill_lookahead = (
             layout.has_coda
             and options.async_prefill_lookahead
@@ -178,7 +196,7 @@ class LoopModelRunner(GPUModelRunner):
             self._prefill_pipeline
             or self._decode_pipeline
             or prefill_lookahead
-            or options.speculative_tokens > 1
+            or self._block_draft_slots > 0
         ):
             # MRv2 already uses its own write pool when admitting requests.
             # These pools rotate at most once per physical forward, matching
@@ -216,6 +234,25 @@ class LoopModelRunner(GPUModelRunner):
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
             return super().load_model(*args, **kwargs)
+
+    def profile_run(self, randomize_inputs: bool = False) -> None:
+        if self._block_draft_logits is None and self._block_draft_slots:
+            # Account for the probability cache before vLLM sizes the KV cache.
+            self._block_draft_logits = DraftLogitsCache(
+                self.max_num_reqs,
+                self._block_draft_slots,
+                self.vocab_size,
+                dtype=torch.float32,
+                fill=float("-inf"),
+                device=self.device,
+            )
+        super().profile_run(randomize_inputs=randomize_inputs)
+
+    @torch.inference_mode()
+    def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+        super()._dummy_sampler_run(hidden_states)
+        if not current_platform.is_cpu():
+            profile_block_verification(self, hidden_states)
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):

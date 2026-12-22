@@ -250,7 +250,7 @@ class ReadyQueueView:
                 if packed_summary is not None:
                     packed_summary.add(item, scheduler, prio_policy=prio_policy)
                 if work is not None:
-                    draft = scheduler._proposes_draft(work)
+                    draft = scheduler._proposes_draft(item.state.request, work)
                     known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
                     if known_exit:
                         key = coda_key(item, draft, unified=scheduler._unified_coda)

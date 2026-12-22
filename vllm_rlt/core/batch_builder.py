@@ -141,7 +141,7 @@ class LoopBatchBuilder:
     @cached_property
     def core_groups(self) -> list[list[ReadyWork]]:
         groups: Iterable[list[ReadyWork]]
-        if self.scheduler.speculative_tokens == 1:
+        if not self.scheduler._block_verification_enabled:
             groups = [d.ordered_work for d in self.queues.nonempty_core_queues]
         else:
             by_key: defaultdict[tuple[int, tuple[int, bool] | None], list[ReadyWork]] = defaultdict(
@@ -338,7 +338,7 @@ class LoopBatchBuilder:
         keys = set()
         anchor = items[0]
         stage = anchor.op
-        blockwise = s.speculative_tokens > 1
+        blockwise = s._block_verification_enabled
         block = block_batch_key(anchor) if blockwise else None
         coda = None
         if stage is LoopOp.CODA:
@@ -583,7 +583,7 @@ class LoopBatchBuilder:
                     ScheduleOp.PRELUDE_SUBMIT,
                     ScheduleOp.CORE_BEST_EFFORT,
                 )
-        elif self.scheduler.speculative_tokens > 1:
+        elif self.scheduler._block_verification_enabled:
             if (
                 not q.coda.ordered_work
                 and q.prelude.prefill
@@ -658,7 +658,7 @@ class LoopBatchBuilder:
         work = item.progress
         if work is None or next(iter(item.state.spans.values())) is not work:
             return False  # An earlier chunk owns the next commit position.
-        draft = self.scheduler._proposes_draft(work)
+        draft = self.scheduler._proposes_draft(item.state.request, work)
         if step_limit == 1:
             exits = draft or (not work.adaptive and item.depth + 1 == work.depth_limit)
         else:
@@ -952,7 +952,7 @@ class LoopBatchBuilder:
                 return
             groups = (
                 (core0.ordered_work,)
-                if self.scheduler.speculative_tokens == 1
+                if not self.scheduler._block_verification_enabled
                 else (g for g in self.core_groups if g[0].depth == 0)
             )
             for group in groups:
