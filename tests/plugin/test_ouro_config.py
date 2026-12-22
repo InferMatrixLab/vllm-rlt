@@ -54,3 +54,22 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
     )
     with pytest.raises(ValueError, match="total_ut_steps"):
         OuroConfig(total_ut_steps=0)
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"rope_parameters": {"rope_type": "linear", "factor": 2.0, "rope_theta": 500000.0}},
+        {"rope_scaling": {"type": "linear", "factor": 2.0}, "rope_theta": 500000.0},
+    ],
+    ids=["rope_parameters", "legacy_rope_scaling"],
+)
+def test_ouro_config_preserves_rope_scaling_on_round_trip(tmp_path, params):
+    from vllm_rlt.models.ouro_config import OuroConfig
+
+    config = OuroConfig(**params)
+    config.save_pretrained(tmp_path)
+    for cfg in (config, OuroConfig.from_pretrained(tmp_path)):
+        assert cfg.rope_parameters["rope_type"] == "linear"
+        assert cfg.rope_parameters["factor"] == 2.0
+        assert cfg.rope_parameters["rope_theta"] == cfg.rope_theta == 500000.0

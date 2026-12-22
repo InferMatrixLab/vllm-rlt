@@ -59,11 +59,10 @@ class OuroConfig(PretrainedConfig):
         self.initializer_range = initializer_range
         self.rms_norm_eps = rms_norm_eps
         self.use_cache = use_cache
+        self.rope_parameters = getattr(self, "rope_parameters", None) or rope_scaling or {}
         if rope_theta is None:
-            rope_params = getattr(self, "rope_parameters", None)
-            rope_theta = rope_params.get("rope_theta", 10000.0) if rope_params else 10000.0
+            rope_theta = self.rope_parameters.get("rope_theta", 10000.0)
         self.rope_theta = rope_theta
-        self.rope_scaling = rope_scaling
         self.use_sliding_window = use_sliding_window
         self.sliding_window = sliding_window if use_sliding_window else None
         self.max_window_layers = max_window_layers
