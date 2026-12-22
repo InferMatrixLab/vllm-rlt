@@ -11,7 +11,7 @@ vLLM-RLT supports. The evidence column lists the checks run for each setup.
 | Python | Python 3.11 through 3.14 in package metadata. CI and the published installation example use 3.12. |
 | PyTorch | Use the build compatible with the vLLM tag. Its CUDA requirements pin PyTorch 2.14.0, and CPU CI uses the 2.14.0 CPU wheel. [Pinned CUDA requirements](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/requirements/cuda.txt) |
 | CUDA | A CUDA-enabled vLLM build and a compatible driver are required for serving. Building from source also needs a CUDA toolkit and compiler. The single-GPU B300 checks used CUDA 13-compatible PyTorch. [Pinned vLLM build instructions](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/docs/getting_started/installation/gpu.cuda.inc.md) |
-| Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. The checkpoint recipes record Inkling on B300, Ouro on H20e, and Dory single-GPU eager parity; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`); ARLoop (0.6B / 1.2B) is validated on NVIDIA H100 80GB on pinned `vllm==0.35.0rc0`. Nanbeige4.2-3B has single-GPU checks on an RTX 5090 (strict paired RFC #236 run: 70/70 gates; see [recipe](recipes/nanbeige-4.2-3b.md) and [scorecard](recipes/nanbeige-5090-rfc-native-70-strict.md)). |
+| Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. The checkpoint recipes record Inkling on B300, Ouro on H20e, and Dory single-GPU eager parity; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`); ARLoop (0.6B / 1.2B) is validated on NVIDIA H100 80GB on pinned `vllm==0.35.0rc0`. Nanbeige4.2-3B passed 70/70 RFC #236 checks on one RTX 5090. [Nanbeige performance results](recipes/nanbeige-4.2-3b.md#rfc-236-performance) |
 | Parallelism | The loop worker requires DP=1 and PP=1. TP is subject to the model backend and the feature restrictions below. Single-GPU is the documented recipe. |
 
 ## Model and Feature Matrix
@@ -90,9 +90,8 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   request-level depth overrides and RLT self-speculation do not apply. The
   documented single-GPU recipe enables decode and prefill loop CUDA Graphs
   (PIECEWISE segments) and disables cross-depth Core packing
-  (`VLLM_RLT_NO_CROSS_DEPTH=1`). The strict paired single-GPU RTX 5090
-  qualification passes 70/70 RFC #236 gates; see the
-  [current scorecard](recipes/nanbeige-5090-rfc-native-70-strict.md).
+  (`VLLM_RLT_NO_CROSS_DEPTH=1`). The paired RTX 5090 run passed 70/70
+  RFC #236 checks. [Nanbeige performance results](recipes/nanbeige-4.2-3b.md#rfc-236-performance)
 
 The complete request validation rules are in [Serving](serving.md).
 [Runtime configuration](../vllm_rlt/config.py) ·

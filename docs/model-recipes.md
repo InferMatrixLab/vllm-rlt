@@ -251,9 +251,8 @@ depth, or learned exit — the adapter runs a fixed budget only (an optional
 self-speculation). Because the checkpoint keeps Llama naming, the adapter
 inherits vLLM's Llama weight loading unchanged. For a first run, use eager
 serving and validate greedy token ids against the checkpoint's reference
-semantics; for throughput under load, switch to PIECEWISE loop CUDA graphs
-(the strict paired single-GPU RFC #236 qualification passes 70/70 gates on an
-RTX 5090 — see the recipe and scorecard).
+semantics. Use the measured graph configuration in the recipe for the paired
+RFC #236 benchmark, which passed 70/70 checks on one RTX 5090.
 
 ```bash
 vllm-rlt serve ./Nanbeige4.2-3B --served-model-name nanbeige \
@@ -261,7 +260,7 @@ vllm-rlt serve ./Nanbeige4.2-3B --served-model-name nanbeige \
 ```
 
 [Nanbeige4.2-3B recipe](recipes/nanbeige-4.2-3b.md) ·
-[Current single-GPU RFC #236 scorecard](recipes/nanbeige-5090-rfc-native-70-strict.md)
+[RFC #236 performance results](recipes/nanbeige-4.2-3b.md#rfc-236-performance)
 
 ## Choosing a Runtime Configuration
 

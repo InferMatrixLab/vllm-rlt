@@ -9,9 +9,12 @@ across both passes, so RLT executes 44 layer visits while loading 22 layers of
 weights.
 
 This recipe covers single-GPU text serving in BF16, fixed two-pass inference,
-greedy-parity validation, and strict paired RFC #236 evaluation on an NVIDIA
+greedy-parity validation, and paired RFC #236 evaluation on an NVIDIA
 RTX 5090 (CUDA 13 stack). For installation, see
 [Getting Started](../getting-started.md).
+
+Nanbeige passed **70/70 RFC #236 performance checks** on one RTX 5090.
+[Per-workload results](#rfc-236-performance) · [GPU parity](#gpu-parity)
 
 ## Model Overview
 
@@ -84,109 +87,50 @@ The fixed loop is a drop-in replacement for the checkpoint's reference
 semantics. Compare greedy token ids against the same checkpoint running through
 the transformers remote code, or against the plugin model with the loop
 scheduler disabled (plain full-pass path). The repository test
-`tests/plugin/test_nanbeige.py` drives this comparison through two `vllm-rlt
-serve` endpoints:
+`tests/plugin/test_nanbeige.py` compares the plugin endpoint with a plain
+full-pass reference endpoint.
 
 ```bash
 RLT_NANBEIGE_PLUGIN_URL=http://localhost:8001 \
 RLT_NANBEIGE_PLAIN_URL=http://localhost:8002 \
-RLT_NANBEIGE_REFERENCE_TOKENS=<comma-separated ids> \
 pytest tests/plugin/test_nanbeige.py -k reference
 ```
 
-Validation completed for this port: 48/48 greedy tokens for the prompt
-“请用一句话介绍你自己。” identical across four independent paths — vLLM 0.32
-GPU with the `num_attn_module` patch, vLLM 0.35.0rc0 CPU, vLLM 0.34 GPU
-fallback, and the plugin fixed-loop scheduler on GPU. The strict
-qualification configuration was additionally rechecked on GPU against the
-plain full-pass reference for sequential prompts of 7/32/128/600/881 tokens
-and a four-request concurrent wave of 64/160/384/768-token prompts
-(all exact greedy token matches; parity job 3251 on rebased head
-`a688859`; see the scorecard).
+## RFC #236 performance
 
-## Performance notes
-
-Fixed two-pass decode visits 44 layers per token, roughly doubling per-token
-layer compute versus the 22-layer weight footprint, while attention reuses two
-per-pass KV caches. The current strict paired single-GPU RFC #236 run (14
-cases × 5 metrics, plugin vs native `vllm serve`, same job and physical GPU)
-scores **70 / 70** checks passing. The full scorecard, per-case medians,
-ratios, environment, and protocol are in
-[nanbeige-5090-rfc-native-70-strict.md](nanbeige-5090-rfc-native-70-strict.md).
-
-Highlights from the strict paired run (`A` = native vLLM, `B` = plugin):
-
-- Throughput gate B/A ≥ 0.95 passes in all 14 cases, including W4 295.3 vs
-  297.3 tok/s and W3d 279.0 vs 282.6 tok/s under KV pressure.
-- TTFT p50/p95 gates A/B ≥ 0.95 pass in every case; long-prompt concurrent
-  cases remain ahead of native (W3d p50 1920.3 vs 2015.1 ms, W5a 352.7 vs
-  496.7 ms, W5b 346.4 vs 533.4 ms), and ShareGPT W6/W7 stay ahead on TTFT p95.
-- TPOT p50/p95 gates A/B ≥ 0.95 pass in every case; the closest cells are W2
-  TTFT p50 (275.9 vs 265.0 ms, ratio 0.961), W4 TPOT p95 (69.4 vs 66.7 ms,
-  ratio 0.962), and W5b TPOT p50 (12.7 vs 12.3 ms, ratio 0.973).
-- High-variance online cases W1a/W1b, W2, W6a/W6b, and W7a/W7b use 6 paired
-  reps per arm; the other 7 cases use 3/3.
-
-## Strict RFC #236 qualification (RTX 5090, 70/70)
-
-The canonical qualification pairs native vLLM (`vllm serve`,
-`VLLM_PLUGINS=""`) and the plugin (`vllm-rlt serve`) in the same Slurm job on
-the same physical GPU with identical server arguments, compilation/CUDA Graph
-configuration, KV budget, and client workload.
+Native vLLM (A, `vllm serve` with `VLLM_PLUGINS=""`) and the plugin
+(B, `vllm-rlt serve`) ran sequentially on the same physical GPU with
+matching model settings, CUDA Graph configuration, KV budget, and client
+workloads. The performance and GPU parity runs used a clean checkout of
+`a68885938866cab4fcabc4b9d7c7ec2b09b78cc7` based on upstream `7a4070d`,
+which includes PR #263.
 
 | Item | Value |
 | --- | --- |
 | GPU / driver | 1 × NVIDIA GeForce RTX 5090 (32 GB) / 595.99.02 |
-| Stack | Python 3.12.16, `torch 2.14.0+cu130`, CUDA toolkit 13.2, `vllm 0.35.0rc0`, `transformers 5.24.1`, `flashinfer-python 0.7.6`, `triton 3.8.0` |
+| Stack | Python 3.12.16, `torch 2.14.0+cu130`, CUDA toolkit 13.2, `vllm 0.35.0rc0`, `vllm-rlt 0.2.0`, `transformers 5.24.1`, `flashinfer-python 0.7.6`, `triton 3.8.0` |
 | Model | `Nanbeige/Nanbeige4.2-3B`, BF16, TP=1, block size 64, FlashAttention 2 |
 | KV cache | `--kv-cache-memory-bytes 17179869184` (16 GiB); both arms report 95,296 tokens |
 | Common args | `--trust-remote-code --dtype bfloat16 --max-model-len 32768 --async-scheduling --generation-config vllm --seed 0 --no-enable-prefix-caching --gpu-memory-utilization 0.95 --max-num-batched-tokens 8256` |
 | Compilation | shared `FULL_AND_PIECEWISE`, decode request sizes `[1..32]`, prefill token sizes `[1,2,4,8,...,512]`, `max_prefill_cudagraph_capture_tokens=512` |
-| Client | 14 RFC #236 cases, `vllm bench serve`, 8 warmups, seed 0, temperature 0, `request-rate inf`, P50/P95/P99; W1–W5 `--ignore-eos`, W6/W7 ShareGPT with EOS |
-| Aggregation | per-metric median over all reps per arm; gate 0.95 per cell |
-| Reps | W1a/W1b, W2, W6a/W6b, W7a/W7b: 6 paired reps per arm; W3a/W3b/W3c/W3d/W4/W5a/W5b: 3/3 |
-| Scheduling / results | Slurm job `3252`, `--gres=gpu:1`, native then plugin on one RTX 5090; `/data/wym/bench-results/strict-paired-3252/` |
-| Code head | `a688859` (`vllm-rlt-plugin2`, rebased onto upstream `7a4070d` / PR #263) |
+| Client | `vllm bench serve`, 8 warmups, seed 0, temperature 0, `request-rate inf`, TTFT/TPOT/ITL P50/P95/P99. W1–W5 use `--ignore-eos` and W6/W7 allow EOS. |
+| ShareGPT corpus | `sharegpt.json` (94,145 conversations), SHA-256 `014bcc3352fd62df5bbb7fb8af9b4fd12f87bb8a2b48a147789f245176ac8e4f` |
 
-Plugin runtime environment:
+The benchmark used vLLM `0.35.0rc0` built from its source tag with
+CUDA 13.2 and `TORCH_CUDA_ARCH_LIST=12.0` for the RTX 5090.
 
-```bash
-export VLLM_RLT_NANBEIGE_COMPILE=1
-export VLLM_RLT_NANBEIGE_CODA=1
-export VLLM_RLT_NANBEIGE_PREFILL_GRAPHS=1
-export VLLM_RLT_FUSED_CORE=1
-export VLLM_RLT_FUSED_CORE_CODA=1
-export VLLM_RLT_FUSED_PREFILL=1
-export VLLM_RLT_FUSED_CORE_AWAIT=1
-export VLLM_RLT_EMIT_FIRST=1
-export VLLM_RLT_EARLY_PIN=1
-export VLLM_RLT_CACHE_FIRST=1
-export VLLM_RLT_SMALL_PREFILL_PACK_CAP=256
-export VLLM_RLT_ENTRY_LOOKAHEAD=-1
-export VLLM_RLT_NO_CROSS_DEPTH=1
-export VLLM_RLT_LATE_HOLD=0
-export VLLM_RLT_DEFER_NEW_PREFILL=1
-export VLLM_RLT_DEFER_NEW_PREFILL_STEPS=2
-export VLLM_RLT_DEFER_NEW_PREFILL_STEPS_PRESSURE=1
-export VLLM_RLT_DEFER_NEW_PREFILL_STEPS_PRESSURE_MIN_STATES=24
-export VLLM_RLT_PACK_TOKEN_CAP=5120
-export VLLM_RLT_PACK_TOKEN_CAP_MAX_PROMPT=1024
-export VLLM_RLT_PACK_TOKEN_CAP_LONG=4224
-export VLLM_RLT_PACK_TOKEN_CAP_LONG_MIN_STATES=8
-export VLLM_RLT_PACK_TOKEN_CAP_PRESSURE=0
-export VLLM_RLT_PACK_TOKEN_CAP_PRESSURE_FULL=1
-export VLLM_RLT_SHORT_PREFILL_PACK_CAP=640
-export VLLM_RLT_PREFILL_TAIL_HOLD=3
-export VLLM_RLT_PREFILL_TAIL_HOLD_MIN_STATES=16
-export VLLM_RLT_SKIP_POS_RESYNC=1
-export VLLM_RLT_NANBEIGE_COMPILE_LOWER=1
-```
+The 14 workloads passed **70/70 checks**. The scorer uses the median of
+each per-run metric for each arm, then applies a threshold of 0.95 to
+throughput (B/A) and to TTFT and TPOT P50/P95 (A/B). Ratios use unrounded
+medians. The closest ratios were W2 TTFT P50 (0.9607) and W4 TPOT P95
+(0.9616). Latency cells show A/B in milliseconds followed by the ratio.
 
-Result: **70 / 70 checks PASS**. W1a, W1b, W2, W6a, W6b, W7a, and W7b use
-6 paired reps per arm; the other 7 cases use 3 paired reps per arm. All 14
-cases verified identical `input_lens` across both arms and all repetitions.
+All 126 repetitions completed the expected request count with zero failures.
+Within each workload, the `input_lens` sequence matched across arms and
+repetitions. The scorer requires at least three valid repetitions per arm
+and fails a workload if any of its repetition files is invalid.
 
-| Case | reps A/B | A tok/s | B tok/s | B/A | TTFT p50 A/B (A/B) | TTFT p95 | TPOT p50 | TPOT p95 | pass |
+| Case | Reps A/B | A tok/s | B tok/s | B/A | TTFT P50 | TTFT P95 | TPOT P50 | TPOT P95 | Checks |
 |---|---|---|---|---|---|---|---|---|---|
 | W1a | 6/6 | 103.4 | 103.8 | 1.00 | 18.5/19.0 (0.98) | 19.6/19.7 (1.00) | 9.6/9.6 (1.00) | 9.6/9.6 (1.00) | 5/5 |
 | W1b | 6/6 | 103.4 | 103.9 | 1.00 | 18.5/18.2 (1.02) | 19.3/19.0 (1.02) | 9.6/9.6 (1.00) | 9.6/9.6 (1.00) | 5/5 |
@@ -203,77 +147,46 @@ cases verified identical `input_lens` across both arms and all repetitions.
 | W7a | 6/6 | 2305.1 | 2317.1 | 1.01 | 501.0/406.0 (1.23) | 660.8/579.9 (1.14) | 12.7/12.8 (0.99) | 13.6/13.4 (1.02) | 5/5 |
 | W7b | 6/6 | 2324.1 | 2338.1 | 1.01 | 305.8/226.9 (1.35) | 575.3/501.1 (1.15) | 12.8/12.8 (1.00) | 13.7/13.7 (1.00) | 5/5 |
 
-## Deployment and troubleshooting notes
+The native arm ended with W1b/W1a and the plugin arm began with W1a/W1b
+to keep the short serial measurements close together. The measured plugin
+configuration uses KV-pressure-aware prefill deferral for W4, a dedicated
+pack cap for long prompts such as W3d, and short-prefill packing and tail
+holding for variable-length bursts such as W6/W7.
+[Reproduce the benchmarks](#reproduce-the-benchmarks)
 
-Notes from running this port in the current canonical environment (x86_64,
-single RTX 5090 / sm_120, driver 595.99.02, CUDA toolkit 13.2,
-`torch 2.14.0+cu130`, `vllm 0.35.0rc0`, Python 3.12.16, `transformers 5.24.1`,
-`flashinfer-python 0.7.6`, `triton 3.8.0`).
+## GPU parity
 
-### EngineCore exits 255 with no output
+At the measured revision, the qualified plugin configuration matched the
+plain full-pass adapter's greedy token IDs exactly across the following
+real-checkpoint requests.
 
-vLLM 0.35 spawns the EngineCore child through `vllm/utils/numa_wrapper.sh`
-*inside the installed package* (the spawn executable is swapped via
-`_VLLM_INTERNAL_NUMACTL_ARGS` / `_VLLM_INTERNAL_NUMACTL_PYTHON_EXECUTABLE`).
-A wheel built from source can drop this shell data file; the child then
-exec-fails instantly and exits 255 with zero output, which looks like a fork
-problem but is not. Check that
-`<venv>/lib/python3.12/site-packages/vllm/utils/numa_wrapper.sh` exists and is
-executable, and copy it from the vLLM source tree if missing.
+| Requests | Input lengths (tokens) | Output tokens per request |
+| --- | --- | --- |
+| Five sequential requests | 7, 32, 128, 600, 881 | 48 |
+| Four concurrent requests | 64, 160, 384, 768 | 96 |
 
-### Token-id prompts over HTTP
+A reference request after the concurrent wave also matched in the
+[endpoint test](../../tests/plugin/test_nanbeige.py). The optimized server
+logged 297 per-op graphs covering FULL decode sizes 1–32 and PIECEWISE
+prefill sizes up to 512.
 
-`/v1/completions` on vLLM 0.35 rejects a `prompt_token_ids` field with HTTP
-400. Pass token ids as a JSON array in the standard `prompt` field instead.
-The server prepends the tokenizer BOS, so strip the leading ids (166100,
-152343 for this checkpoint) before comparing against a reference sequence.
-
-### Newline escaping in the old engine's HTTP output
-
-The vllm-rlt main standalone engine emits the literal six-character string
-`<0x0A>` wherever a newline token appears in `/v1/completions` text, while
-the plugin arm emits a real `\n`. When diffing outputs across engines,
-normalize `'<0x0A>'` → newline first.
-
-### Greedy parity gate
-
-BF16 serving shows late-token argmax jitter on near-tied logits relative to
-the transformers reference — stock vLLM matches only 42/48 tokens on the
-validation prompt. Qualify the port as: **first 40 tokens exact and at least
-42/48 total**. Both stock and plugin arms show the same jitter, so it is not
-loop-specific. Always compare token ids numerically.
-
-### Pinned CUDA 13 / sm_120 build note
-
-The canonical environment uses `torch 2.14.0+cu130` with the CUDA 13.2
-toolkit (`/usr/local/cuda-13.2`) and builds `vllm 0.35.0rc0` from its source
-tag with `TORCH_CUDA_ARCH_LIST=12.0`. The earlier cu129 / driver 575.x
-workaround is historical and is not used for qualification.
-
-### Sizing max_num_seqs
-
-vllm-rlt main's engine defaults to 8 concurrent sequences; vLLM 0.35 raises
-the default to 256. Set the arm's concurrency budget explicitly when comparing
-engines, or throughput numbers measure the cap rather than the engine.
-
-### Shared hosts and small `/tmp`
-
-Pin `TMPDIR`, `XDG_CACHE_HOME`, `TRITON_CACHE_DIR`, and
-`TORCHINDUCTOR_CACHE_DIR` to a large workspace path. Under Slurm, let the
-scheduler assign `CUDA_VISIBLE_DEVICES`; do not hardcode a GPU index in the
-script.
+Set `VLLM_RLT_NANBEIGE_STATS=1` to record execution-path counts or
+set `VLLM_RLT_GRAPHTRACE` to a log file path to trace replay and fallback.
+A separate diagnostic run recorded FULL decode and PIECEWISE prefill replays
+as well as eager fallback for prefill spans above the 512-token capture cap.
 
 ## Reproduce the benchmarks
 
-Set up the two servers sequentially on one GPU with identical common
-arguments:
+Run the servers sequentially on one GPU. Set these variables in the server
+and client shells, then define the common arguments in the server shell.
 
 ```bash
-MODEL=/path/to/Nanbeige4.2-3B
-VENV=/path/to/venv                 # e.g. /home/wym/venvs/nanbeige-rlt
-export NANBEIGE_MODEL="$MODEL"
-export RLT_BENCH_VENV="$VENV"
+export NANBEIGE_MODEL=/path/to/Nanbeige4.2-3B
+export RLT_BENCH_VENV=/path/to/venv
 export RLT_SHAREGPT_PATH=/path/to/sharegpt.json
+```
+
+```bash
 CFG='{"cudagraph_mode":"FULL_AND_PIECEWISE","decode_cudagraph_capture_request_sizes":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32],"prefill_cudagraph_capture_token_sizes":[1,2,4,8,16,24,32,40,48,56,64,72,80,88,96,104,112,120,128,136,144,152,160,168,176,184,192,200,208,216,224,232,240,248,256,264,272,280,288,296,304,312,320,328,336,344,352,360,368,376,384,392,400,408,416,424,432,440,448,456,464,472,480,488,496,504,512],"max_prefill_cudagraph_capture_tokens":512}'
 COMMON_ARGS=(
   --served-model-name nanbeige --trust-remote-code --dtype bfloat16
@@ -283,10 +196,14 @@ COMMON_ARGS=(
   --compilation-config "$CFG"
 )
 
-# Arm A: native vLLM
-VLLM_PLUGINS="" "$VENV/bin/vllm" serve "$MODEL" "${COMMON_ARGS[@]}" --port 8022
+VLLM_PLUGINS="" "$RLT_BENCH_VENV/bin/vllm" serve "$NANBEIGE_MODEL" \
+  "${COMMON_ARGS[@]}" --port 8022
+```
 
-# Arm B: plugin (final strict qualification environment)
+After the native benchmark finishes, stop the native server and start the
+plugin server using the same common arguments.
+
+```bash
 export VLLM_RLT_NANBEIGE_COMPILE=1 VLLM_RLT_NANBEIGE_CODA=1 \
   VLLM_RLT_NANBEIGE_PREFILL_GRAPHS=1 VLLM_RLT_FUSED_CORE=1 \
   VLLM_RLT_FUSED_CORE_CODA=1 VLLM_RLT_FUSED_PREFILL=1 \
@@ -306,20 +223,34 @@ export VLLM_RLT_NANBEIGE_COMPILE=1 VLLM_RLT_NANBEIGE_CODA=1 \
   VLLM_RLT_PREFILL_TAIL_HOLD=3 VLLM_RLT_PREFILL_TAIL_HOLD_MIN_STATES=16 \
   VLLM_RLT_NANBEIGE_COMPILE_LOWER=1
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-  "$VENV/bin/vllm-rlt" serve "$MODEL" "${COMMON_ARGS[@]}" --port 8021
+  "$RLT_BENCH_VENV/bin/vllm-rlt" serve "$NANBEIGE_MODEL" \
+    "${COMMON_ARGS[@]}" --port 8021
 ```
 
-Run each case against the corresponding server and score the result directory:
+In the client shell, use the same fresh result directory for both arms.
+Run each command while its corresponding server is live. The commands use
+the measured case order and repetition counts.
 
 ```bash
-RLT_BENCH_OUTPUT=<out-dir> bash scripts/run_serving_nanbeige.sh W2 main http://127.0.0.1:8022 3
-RLT_BENCH_OUTPUT=<out-dir> bash scripts/run_serving_nanbeige.sh W2 plugin http://127.0.0.1:8021 3
-"$VENV/bin/python" scripts/score70_rfc.py <out-dir>
+export RLT_BENCH_OUTPUT=/path/to/new/nanbeige-results
+
+run_arm() {
+  local arm=$1 url=$2 case_id reps
+  shift 2
+  for case_id in "$@"; do
+    case "$case_id" in
+      W1a|W1b|W2|W6a|W6b|W7a|W7b) reps=6 ;;
+      *) reps=3 ;;
+    esac
+    bash scripts/run_serving_nanbeige.sh "$case_id" "$arm" "$url" "$reps" || return
+  done
+}
+
+# Native server on port 8022.
+run_arm main http://127.0.0.1:8022 W2 W3a W3b W3c W3d W4 W5a W5b W6a W6b W7a W7b W1b W1a
+
+# After switching to the plugin server on port 8021.
+run_arm plugin http://127.0.0.1:8021 W1a W1b W2 W3a W3b W3c W3d W4 W5a W5b W6a W6b W7a W7b
+
+"$RLT_BENCH_VENV/bin/python" scripts/score70_rfc.py "$RLT_BENCH_OUTPUT"
 ```
-
-Gate aggregation: median per metric across repetitions; throughput B/A ≥ 0.95;
-TTFT A/B ≥ 0.95; TPOT A/B ≥ 0.95.
-
-The current strict paired single-GPU result is **70/70** under the
-configuration above; full details are in
-[nanbeige-5090-rfc-native-70-strict.md](nanbeige-5090-rfc-native-70-strict.md).
