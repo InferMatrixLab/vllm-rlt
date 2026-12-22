@@ -50,6 +50,7 @@ class PackedDecodePlan:
     enabled: bool = False
     prefer_prefill: bool = False
     guard_waiter_window: bool = False
+    running_prefill_only: bool = False
     aged_waiter: ReadyWork | None = None
     max_decode_priority: tuple[int, int] | None = None
     min_priority: tuple[int, int] | None = None
@@ -92,7 +93,10 @@ class LoopBatchBuilder:
         has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
         is_hetero = summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
         packed_decode = len(summary.eligible_decode_depths) >= 2 and is_hetero
-        aged_waiter = self.queues.aged_waiting_prefill if is_hetero else None
+        running_prefill_only = self.scheduler._core_fcfs and summary.has_running_prefill
+        aged_waiter = (
+            self.queues.aged_waiting_prefill if is_hetero and not running_prefill_only else None
+        )
         full_target = (
             self.max_num_tokens
             if has_inflight_prefill
@@ -129,6 +133,7 @@ class LoopBatchBuilder:
         return PackedDecodePlan(
             enabled=True,
             prefer_prefill=prefer_prefill,
+            running_prefill_only=running_prefill_only,
             aged_waiter=aged_waiter,
             max_decode_priority=highest_prefill_priority,
             min_priority=highest_core_priority,
@@ -862,6 +867,10 @@ class LoopBatchBuilder:
                 ):
                     if any(
                         item.prefill
+                        and (
+                            not packed.running_prefill_only
+                            or item.state.request.status == RequestStatus.RUNNING
+                        )
                         and (
                             packed.min_priority is None
                             or item.priority_key <= packed.min_priority
