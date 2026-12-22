@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -14,6 +15,7 @@ from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 _KVCACHE_MANAGER_PARAMS = inspect.signature(KVCacheManager.__init__).parameters
@@ -151,6 +153,33 @@ class EntryCheckpoint:
         state.new_block_ids = self.new_block_ids
 
 
+def blocks_for_full_request(
+    kv_cache_manager: KVCacheManager,
+    request: LoopRequest,
+    total_computed: int,
+    new_computed_blocks: tuple[Sequence[KVCacheBlock], ...] | None = None,
+) -> int:
+    """Return unallocated KV blocks needed to finish `request` from `total_computed`."""
+    full_num_tokens = min(request.num_tokens, kv_cache_manager.max_model_len)
+    if total_computed >= full_num_tokens:
+        return 0
+    return kv_cache_manager.coordinator.get_num_blocks_to_allocate(
+        request_id=request.request_id,
+        num_tokens=full_num_tokens,
+        new_computed_blocks=(
+            kv_cache_manager.empty_kv_cache_blocks.blocks
+            if new_computed_blocks is None
+            else new_computed_blocks
+        ),
+        num_encoder_tokens=0,
+        total_computed_tokens=total_computed,
+        num_local_computed_tokens=total_computed,
+        num_tokens_main_model=full_num_tokens,
+        apply_admission_cap=True,
+        prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
+    )
+
+
 def reserve_slots(
     kv_cache_manager: KVCacheManager,
     request: LoopRequest,
@@ -159,7 +188,19 @@ def reserve_slots(
     hit_count: int,
     *,
     full_sequence_must_fit: bool = False,
+    reserved_blocks: int = 0,
 ) -> KVCacheBlocks | None:
+    if full_sequence_must_fit and reserved_blocks > 0:
+        needed = blocks_for_full_request(
+            kv_cache_manager, request, request.num_computed_tokens + hit_count, hit_blocks.blocks
+        )
+        watermark = (
+            kv_cache_manager.watermark_blocks
+            if request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            else 0
+        )
+        if needed + watermark + reserved_blocks > kv_cache_manager.block_pool.get_num_free_blocks():
+            return None
     # Publish prefix blocks only after the terminal operation completes.
     return kv_cache_manager.allocate_slots(
         request,
@@ -167,7 +208,8 @@ def reserve_slots(
         num_new_computed_tokens=hit_count,
         new_computed_blocks=hit_blocks,
         delay_cache_blocks=True,
-        full_sequence_must_fit=full_sequence_must_fit,
+        full_sequence_must_fit=full_sequence_must_fit and not reserved_blocks,
+        reserved_blocks=reserved_blocks,
     )
 
 
