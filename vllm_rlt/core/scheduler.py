@@ -1144,7 +1144,12 @@ class LoopScheduler(SchedulerInterface):
     def _speculative_block_width(
         self, request: LoopRequest, *, start: int, depth_limit: int, adaptive: bool
     ) -> int:
-        if not self._block_verification_enabled or adaptive or depth_limit <= 1:
+        if (
+            not self._block_verification_enabled
+            or self.piggyback_draft_coda
+            or adaptive
+            or depth_limit <= 1
+        ):
             return 0
         stochastic = (
             request.sampling_params is not None and request.sampling_params.temperature != 0

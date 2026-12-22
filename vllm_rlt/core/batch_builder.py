@@ -796,6 +796,21 @@ class LoopBatchBuilder:
                     ScheduleOp.PRELUDE_SUBMIT,
                     ScheduleOp.CORE_BEST_EFFORT,
                 )
+        elif self.scheduler.piggyback_draft_coda:
+            packs = (self.coda_pack, self.best_core_pack, self.prelude_pack)
+            non_empty = [(op, work) for op, work in zip(FALLBACK_OPS, packs, strict=True) if work]
+            if len(non_empty) > 1:
+                min_prio = min(work[0].priority_key for _, work in non_empty)
+                ordered = sorted(
+                    non_empty,
+                    key=lambda pair: (
+                        pair[1][0].priority_key > min_prio,
+                        *self._piggyback_defer_rank(pair[1]),
+                    ),
+                )
+                return tuple(op for op, _ in ordered) + tuple(
+                    op for op in FALLBACK_OPS if all(op is not o for o, _ in ordered)
+                )
         elif self.scheduler._block_verification_enabled:
             if (
                 not q.coda.ordered_work
@@ -830,21 +845,6 @@ class LoopBatchBuilder:
                 ):
                     winner, _ = max(peers, key=lambda p: len(p[1]))
                     return (winner, *(op for op in FALLBACK_OPS if op is not winner))
-        elif self.scheduler.piggyback_draft_coda:
-            packs = (self.coda_pack, self.best_core_pack, self.prelude_pack)
-            non_empty = [(op, work) for op, work in zip(FALLBACK_OPS, packs, strict=True) if work]
-            if len(non_empty) > 1:
-                min_prio = min(work[0].priority_key for _, work in non_empty)
-                ordered = sorted(
-                    non_empty,
-                    key=lambda pair: (
-                        pair[1][0].priority_key > min_prio,
-                        *self._piggyback_defer_rank(pair[1]),
-                    ),
-                )
-                return tuple(op for op, _ in ordered) + tuple(
-                    op for op in FALLBACK_OPS if all(op is not o for o, _ in ordered)
-                )
         return FALLBACK_OPS
 
     def _get_or_plan_span_progress(self, item: ReadyWork) -> _SpanProgress | None:

@@ -116,6 +116,25 @@ def test_piggyback_boundaries(scheduler_factory):
     mid.num_computed_tokens, mid.status = mid.num_prompt_tokens, RequestStatus.RUNNING
     assert s_k4._plan_entry_span(s_k4._request_states["mid"], 1, 4, None).speculative_block is None
 
+    # Equal-size Verify CORE beats Target CODA under piggyback fallback ordering,
+    # and stochastic requests fall back to ordinary decode without standalone blocks.
+    from vllm_rlt.core.state import _SpeculativeBlock
+
+    s3 = scheduler_factory(async_scheduling=True, max_model_len=32, additional_config=PB_CFG)
+    seed(s3, "t0", CODA, decode=True, loops=1, prompt=[1, 2, 3], max_tokens=16)
+    st_v = seed(s3, "v1", CORE, depth=2, decode=True, loops=3, prompt=[1, 2, 3], max_tokens=16)
+    wv = next(iter(st_v.spans.values()))
+    wv.token_count = 2
+    wv.speculative_block = _SpeculativeBlock(wv.token_start, 2)
+    assert [sp.request_id for sp in s3.schedule().spans] == ["v1"]
+
+    stoch = request("stoch", loops=3, prompt=[1, 2, 3], max_tokens=16)
+    stoch.sampling_params.temperature = 0.7
+    s3.add_request(stoch)
+    stoch.append_output_token_ids([11])
+    stoch.num_computed_tokens, stoch.status = stoch.num_prompt_tokens, RequestStatus.RUNNING
+    assert s3._plan_entry_span(s3._request_states["stoch"], 1, 3, None).speculative_block is None
+
 
 def test_piggyback_worker_and_snapshots():
     from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
