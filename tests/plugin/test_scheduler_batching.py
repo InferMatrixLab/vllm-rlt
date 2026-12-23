@@ -178,21 +178,21 @@ def test_c14_ouro_adaptive_receipt_controls_exit(batch_scheduler_factory):
     state = s._request_states["adaptive"]
     work = s._reserve_span(state, 1, [])
     work.next_depth = work.depth_limit - 1
-    assert view(s).core_stats.num_known_exit_spans == 0
+    assert not view(s).exits_by_coda
 
 
 def test_c17_async_submit_and_receipt_do_not_duplicate_work(batch_scheduler_factory):
     s = batch_scheduler_factory(async_scheduling=True)
     req = seed(s, "one", PRE, 3).request
     pre = s.schedule()
-    assert view(s).core_stats == QueueStats(3, 1, 0, 0, 1)
+    assert view(s).core_stats == QueueStats(3, 1, 1)
     first = s.schedule()
     before = view(s).core_by_depth[1].stats
-    assert before == QueueStats(3, 1, 0, 0, 2)
+    assert before == QueueStats(3, 1, 2)
     complete(s, pre)
     assert view(s).core_by_depth[1].stats == before
     second, third = s.schedule(), s.schedule()
-    assert view(s).coda.stats == QueueStats(3, 1, 0, 0, 4)
+    assert view(s).coda.stats == QueueStats(3, 1, 4)
     coda = s.schedule()
     assert not s.schedule().spans
     for plan in (first, second, third, coda):

@@ -152,16 +152,17 @@ determine which other spans share the dispatch.
 | --- | --- | --- |
 | `num_ready_tokens` | $T$ | Token demand and capacity screening |
 | `num_ready_spans` | $S$ | Span demand and capacity screening |
-| `num_known_exit_tokens` | $E_T$ | Potential terminal/draft transition workload |
-| `num_known_exit_spans` | $E_S$ | Potential successor span count |
 | `oldest_ready_dispatch` | $D_{old}$ | Dispatch-based aging |
 
 The view aggregates these counts while organizing current ready work.
 Token and span totals let the scheduler reject obviously underfilled groups
-and screen merge opportunities before packing. Exit counts identify possible
-successors, and the oldest dispatch identifies overdue work. This uses
-information available to the scheduler without timing the GPU or forecasting
-a gate outcome.
+and screen merge opportunities before packing. For layouts with a Coda stage
+and merging enabled, the view also indexes known Core exits by compatible
+Coda key (`exits_by_coda`) so `CORE_FOR_CODA_MERGE` can identify possible
+successors directly, while layouts without Coda or runs with merging disabled
+skip that per-span exit indexing; the oldest dispatch identifies overdue work.
+This uses information available to the scheduler without timing the GPU or
+forecasting a gate outcome.
 
 Core work counts as a known exit when it will produce a draft or when a
 non-adaptive span is at its terminal depth. The merge rule further checks the successor
