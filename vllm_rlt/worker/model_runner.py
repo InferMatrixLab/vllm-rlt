@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool, set_default_max_concurrency
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -278,6 +279,19 @@ class LoopModelRunner(GPUModelRunner):
                 self.vllm_config, getattr(self, "kv_cache_config", None)
             )
         )
+        self._transfer = NO_OP_KV_CONNECTOR
+        if self.kv_connector is not NO_OP_KV_CONNECTOR:
+            scheduler = self.vllm_config.scheduler_config.get_scheduler_cls()
+            if getattr(scheduler, "isolated_kv_transfer", False):
+                validate = getattr(self.model_state, "validate_kv_transfer", None)
+                if validate is None:
+                    raise ValueError("this model adapter does not support isolated KV transfer")
+                validate(self)
+                # A logical step can invoke MRv2 more than once. Transfer metadata
+                # is consumed exactly once on the scheduler's control dispatch.
+                self._transfer, self.kv_connector = self.kv_connector, NO_OP_KV_CONNECTOR
+                if self._loop_cudagraph_manager is not None:
+                    self._loop_cudagraph_manager.isolated_transfer = True
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -444,6 +458,15 @@ class LoopModelRunner(GPUModelRunner):
             self._loop_input_builder.clear_prepared_batch()
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
+        if scheduler_output.kv_connector_metadata is not None:
+            if (
+                self._transfer is NO_OP_KV_CONNECTOR
+                or scheduler_output.op is not None
+                or scheduler_output.spans
+                or scheduler_output.total_num_scheduled_tokens
+            ):
+                raise RuntimeError("KV transfer requires an isolated control step")
+            return self._transfer.no_forward(scheduler_output)
         self._update_loop_requests(scheduler_output)
         op = scheduler_output.op
         if op is None:
@@ -606,6 +629,11 @@ class LoopModelRunner(GPUModelRunner):
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
+        graphs = self._loop_cudagraph_manager
+        if graphs is not None and graphs.isolated_transfer:
+            # A graph decision covers the complete plan, never one local subset.
+            if len(groups) != 1 or not graphs.can_replay_transfer(scheduler_output):
+                graphs = None
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
@@ -617,7 +645,7 @@ class LoopModelRunner(GPUModelRunner):
                 tuple(spans),
                 self._loop_states,
                 self._draft_states,
-                self._loop_cudagraph_manager,
+                graphs,
             )
             step.explicit_positions = (
                 mixed_prefill

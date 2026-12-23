@@ -26,18 +26,27 @@ logger = init_logger("vllm.rlt.parallel_graph")
 def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
     from vllm.v1.executor.abstract import Executor
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
     config = runner.vllm_config
     parallel = config.parallel_config
     supports = getattr(runner.model_state, "supports_tp_graph_padding", None)
-    # One scheduled row per request, one TP group and no external state owner.
+    # One row per request, one TP group, no connector in a model forward.
     # A worker exit must be observed even when only rank zero returns the RPC.
     return (
         supports is not None
         and parallel.world_size == parallel.tensor_parallel_size
         and parallel.data_parallel_size == 1
         and not parallel.enable_expert_parallel
-        and config.kv_transfer_config is None
+        and (
+            config.kv_transfer_config is None
+            or (
+                getattr(runner, "_transfer", NO_OP_KV_CONNECTOR) is not NO_OP_KV_CONNECTOR
+                and runner.kv_connector is NO_OP_KV_CONNECTOR
+                and runner._loop_cudagraph_manager is not None
+                and runner._loop_cudagraph_manager.isolated_transfer
+            )
+        )
         and config.lora_config is None
         and config.speculative_config is None
         and not LoopRuntimeConfig.from_additional_config(
@@ -98,3 +107,5 @@ def check_graph_fallback(config: VllmConfig, step: LoopExecution, reason: str) -
         # response. SystemExit reaches the executor's worker monitor instead.
         width = step.num_tokens_after_padding or sum(s.token_count for s in step.spans)
         raise SystemExit(f"TP graph replay failed for {step.op.value} at width {width}: {reason}")
+    if step.cudagraph_manager is not None and step.cudagraph_manager.isolated_transfer:
+        raise RuntimeError(f"Required transfer graph replay failed: {reason}")

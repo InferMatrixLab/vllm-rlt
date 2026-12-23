@@ -764,7 +764,16 @@ class LoopInputBuilder:
         if runner.dp_size > 1:
             return batch_desc
         tp = runner.parallel_config.tensor_parallel_size > 1
-        if tp:
+        isolated = getattr(graphs, "isolated_transfer", False)
+        if isolated:
+            if (
+                step.cudagraph_manager is None
+                or (tp and not self.tp_graph_padding)
+                or not _direct_group(step)
+            ):
+                step.cudagraph_manager = None
+                return batch_desc
+        elif tp:
             if not self.tp_graph_padding or not _direct_group(step):
                 return batch_desc
         elif rows is None:
@@ -772,8 +781,10 @@ class LoopInputBuilder:
 
         # The scheduler plan is shared. A rank-local row map can validate this
         # decision but must never change the execution path or physical width.
-        uniform_decode = all(not s.prefill and s.token_count == 1 for s in step.spans)
-        if tp:
+        # D's post-READ suffix still owns prompt positions. MRv2 must confirm
+        # that it can use one-token decode geometry over an existing prefix.
+        uniform_decode = isolated or all(not s.prefill and s.token_count == 1 for s in step.spans)
+        if tp or isolated:
             real_tokens = (
                 len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
             )
@@ -794,7 +805,7 @@ class LoopInputBuilder:
         if verify_requests is not None:
             tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode:
-            if not tp and batch_req_state.has_prefill:
+            if not tp and not isolated and batch_req_state.has_prefill:
                 return batch_desc
             tokens = graphs.get_padded_num_reqs(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
@@ -810,6 +821,7 @@ class LoopInputBuilder:
             step.cudagraph_mode_override = mode
         if (
             tp
+            or isolated
             or tokens > real_tokens
             or verify_requests is not None
             or (mode is CUDAGraphMode.FULL and batch_desc.cg_mode is not CUDAGraphMode.FULL)
@@ -817,11 +829,12 @@ class LoopInputBuilder:
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
-            if tp and (
+            if (tp or isolated) and (
                 rows is None
                 or len(rows) != len(step.spans)
                 or batch_req_state.num_tokens != real_tokens
-                or (uniform_decode and batch_req_state.has_prefill)
+                or (isolated and not batch_req_state.decode_graph_eligible)
+                or (not isolated and uniform_decode and batch_req_state.has_prefill)
             ):
                 check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
             query_width = width if verify_requests is not None else 1

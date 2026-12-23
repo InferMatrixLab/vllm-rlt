@@ -447,6 +447,21 @@ class _PreparedGraphCache:
 
 
 class LoopCudaGraphManager:
+    # Set only after cache validation and detaching the connector from MRv2.
+    isolated_transfer = False
+
+    def can_replay_transfer(self, output) -> bool:
+        if not output.transfer_replay:
+            return False
+        if (
+            output.kv_connector_metadata is not None
+            or output.scheduled_new_reqs
+            or not output.spans
+            or output.total_num_scheduled_tokens != len(output.spans)
+        ):
+            raise RuntimeError("Invalid transfer replay plan")
+        return len(output.spans) in self.full_decode_sizes
+
     def __init__(self, config, mode):
         self.config = config
         self._configure_mode(mode)

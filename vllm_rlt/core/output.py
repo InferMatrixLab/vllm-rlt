@@ -14,6 +14,8 @@ from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 class LoopSchedulerOutput(SchedulerOutput):
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
+    # An isolated connector has committed the required prefix on every rank.
+    transfer_replay: bool = False
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     if TYPE_CHECKING:

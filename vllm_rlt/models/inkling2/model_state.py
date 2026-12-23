@@ -66,6 +66,22 @@ class LoopInklingModelState(DefaultModelState):
         super().initialize_kv_cache(kv_cache_config, block_tables)
         self._packed_loop_cache = None
 
+    def validate_kv_transfer(self, runner: LoopModelRunner) -> None:
+        from vllm_rlt.models.inkling2.pd import validate_inkling_pages
+
+        model = self.vllm_config.model_config
+        if runner._loop_cudagraph_manager is not None and not self.supports_tp_graph_padding(
+            runner
+        ):
+            raise ValueError("Inkling transfer graphs require compatible attention and Short Conv")
+        validate_inkling_pages(
+            model.hf_text_config,
+            LoopLayout.from_model_config(model),
+            runner.kv_cache_config,
+            runner.kv_caches_by_layer,
+            runner.device,
+        )
+
     def _splits_kv_storage_after_capture(self, runner: LoopModelRunner) -> bool:
         if runner.extensible_kv_cache is None:
             return False
