@@ -19,33 +19,25 @@ class LoopAsyncScheduler(LoopScheduler):
         work = next(iter(state.spans.values()))
         if work.next_op is not None:
             return None
-        can_lookahead_prefill = (
-            work.prefill
-            and self.async_prefill_lookahead
-            and not work.produces_token
-            and not request.num_output_tokens
-            and work.token_start + work.token_count < request.num_prompt_tokens
-        )
-        if layout.async_core_lookahead:
-            # The compute stream writes this chunk's Core KV before the next reads it.
-            if can_lookahead_prefill:
+        if work.prefill:
+            if (
+                self.async_prefill_lookahead
+                and not self.decode_pipeline
+                and not work.produces_token
+                and not request.num_output_tokens
+                and work.token_start + work.token_count < request.num_prompt_tokens
+            ):
                 return work
-            _, adaptive = self._decode_limits(request)
-            if not adaptive and self._can_lookahead_decode(request, work):
-                return work
+            if not layout.async_core_lookahead:
+                return None
+        if not self._can_lookahead_decode(request, work):
             return None
-        if (
-            self.self_speculation
-            and not work.prefill
-            and (self.speculative_tokens == 1 or work.depth_limit > 1)
+        depth_limit, adaptive = self._decode_limits(request)
+        if adaptive or (
+            self.self_speculation and (self.speculative_tokens == 1 or depth_limit > 1)
         ):
             return None
-        if work.prefill:
-            if can_lookahead_prefill and not self.decode_pipeline:
-                return work
-        elif self._can_lookahead_decode(request, work):
-            return work
-        return None
+        return work
 
     def _can_lookahead_decode(self, request: LoopRequest, work: _SpanProgress) -> bool:
         return (
@@ -63,7 +55,7 @@ class LoopAsyncScheduler(LoopScheduler):
         if self.decode_pipeline:
             return super()._update_span_after_schedule(state, work, op, span)
         if span.block_start is not None:
-            if op is LoopOp.CODA and not span.draft_coda:
+            if span.sample:
                 return super()._update_span_after_schedule(state, work, op, span)
             self._advance_span_progress(state, work, op, span, exited=False)
             return True

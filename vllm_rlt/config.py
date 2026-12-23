@@ -59,7 +59,7 @@ class LoopRuntimeConfig:
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
-            async_prefill_lookahead=not self_speculation,
+            async_prefill_lookahead=not self_speculation or speculative_tokens > 1,
             scheduler_aging_steps=4 if self_speculation else 16,
         )
 

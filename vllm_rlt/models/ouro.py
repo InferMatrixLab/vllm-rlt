@@ -253,14 +253,23 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 else self.model.embed_input_ids(input_ids)
             )
         else:
-            states = [
-                step.states_by_request[span.request_id].pop(span.token_start) for span in spans
-            ]
+            if depth == 1 and spans[0].verifies_block:
+                # Pass 0 saved each position separately. Each uniform block keeps its first state.
+                packed_states = [
+                    step.states_by_request[span.request_id].pop(pos)
+                    for span in spans
+                    for pos in range(span.token_start, span.token_end)
+                ]
+                states = packed_states[:: spans[0].token_count]
+            else:
+                states = packed_states = [
+                    step.states_by_request[span.request_id].pop(span.token_start) for span in spans
+                ]
             hidden_list = [
                 self.packed_decode.slot_hidden_row(state.slot)
                 if state.slot is not None
                 else state.hidden_states
-                for state in states
+                for state in packed_states
             ]
             hidden_states = self._pack_hidden_states(hidden_list, batch_size)
         (hidden_states, kv), used_graph, gate_out = self._execute_pass(

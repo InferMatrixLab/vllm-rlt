@@ -186,6 +186,11 @@ class LoopBatchBuilder:
         if summary is None or summary.has_multi_token_decode:
             return PackedDecodePlan()
         highest_prefill_priority = summary.highest_prefill_priority
+        max_decode_priority = highest_prefill_priority
+        if summary.highest_block_priority is not None and (
+            max_decode_priority is None or summary.highest_block_priority < max_decode_priority
+        ):
+            max_decode_priority = summary.highest_block_priority
         core = self.queues.ready_core_work
         highest_core_priority = (
             core[0].priority_key if self.scheduler._priority_policy and core else None
@@ -204,7 +209,7 @@ class LoopBatchBuilder:
         )
 
         if not packed_decode:
-            if highest_prefill_priority is None:
+            if max_decode_priority is None:
                 return PackedDecodePlan(
                     guard_waiter_window=(
                         self.scheduler._core_fcfs
@@ -235,7 +240,7 @@ class LoopBatchBuilder:
             prefer_prefill=prefer_prefill,
             running_prefill_only=running_prefill_only,
             aged_waiter=aged_waiter,
-            max_decode_priority=highest_prefill_priority,
+            max_decode_priority=max_decode_priority,
             min_priority=highest_core_priority,
             eligible_decode_count=summary.eligible_decode_count,
         )
@@ -504,7 +509,7 @@ class LoopBatchBuilder:
                             continue
                     if (
                         self.packed_decode.enabled
-                        and (different or mixed_depth)
+                        and (cross or different or mixed_depth)
                         and not self._eligible_packed_decode(item)
                     ):
                         continue
@@ -559,7 +564,12 @@ class LoopBatchBuilder:
 
     def _eligible_packed_decode(self, item: ReadyWork) -> bool:
         max_prio = self.packed_decode.max_decode_priority
-        return not item.prefill and (max_prio is None or item.priority_key <= max_prio)
+        return (
+            not item.prefill
+            and item.token_count == 1
+            and not self.scheduler._is_speculative_block_work(item)
+            and (max_prio is None or item.priority_key <= max_prio)
+        )
 
     def _core_packs(
         self,
@@ -626,7 +636,7 @@ class LoopBatchBuilder:
             if preferred and not any(id(i) in preferred for i in group):
                 continue
             ordered = group
-            if needs_filter and required_work is None:
+            if needs_filter:
                 ordered = [i for i in group if self._eligible_packed_decode(i)]
                 if not ordered:
                     continue
@@ -915,7 +925,7 @@ class LoopBatchBuilder:
             for aged in q.aging_candidates(promote_waiter=packed.aged_waiter is not None):
                 if aged.op is LoopOp.CORE:
                     cross = self.allow_cross_depth_best_effort and not (
-                        packed.enabled and aged.prefill
+                        packed.enabled and (aged.prefill or not self._eligible_packed_decode(aged))
                     )
                     for work in self._core_packs(cross=cross, required_work=aged):
                         yield BatchCandidate(work, required_work=aged)

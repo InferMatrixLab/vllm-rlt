@@ -130,6 +130,7 @@ class PackedCoreSummary:
     """Single-pass CORE summary for packed cross-depth decode planning."""
 
     highest_prefill_priority: tuple[int, int] | None = None
+    highest_block_priority: tuple[int, int] | None = None
     highest_decode_priority: tuple[int, int] | None = None
     has_running_prefill: bool = False
     waiting_prefill_tokens: int = 0
@@ -158,6 +159,10 @@ class PackedCoreSummary:
             else:
                 self.waiting_prefill_tokens += item.token_count
             return
+        if scheduler._is_speculative_block_work(item):
+            if prio_policy and self.highest_block_priority is None:
+                self.highest_block_priority = item.priority_key
+            return
         if item.token_count != 1:
             self.has_multi_token_decode = True
             return
@@ -173,10 +178,12 @@ class PackedCoreSummary:
             self.all_decode_depths.add(item.depth)
             self.all_decode_limits.add(limit)
             self.all_decode_adaptive |= adaptive
-            if (
-                self.highest_prefill_priority is not None
-                and item.priority_key > self.highest_prefill_priority
+            max_prio = self.highest_prefill_priority
+            if self.highest_block_priority is not None and (
+                max_prio is None or self.highest_block_priority < max_prio
             ):
+                max_prio = self.highest_block_priority
+            if max_prio is not None and item.priority_key > max_prio:
                 return
         self.eligible_decode_count += 1
         self.eligible_decode_depths.add(item.depth)

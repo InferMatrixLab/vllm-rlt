@@ -166,13 +166,29 @@ def _persistent_metadata_storage(runner, capture):
     } | capture.persistent_metadata_storage()
 
 
-def _supports_full_graph_metadata(metadata) -> bool:
-    # Native FlashInfer FIDecode holds a non-graph wrapper whose plan()
-    # replaces internal page-offset/page-length buffers outside top-level fields.
-    return all(
-        getattr(getattr(value, "decode", None), "wrapper", None) is None
-        for value in metadata.values()
-    )
+def _nested_sub_metadata(value):
+    for attr in ("decode", "prefill"):
+        sub = getattr(value, attr, None)
+        if sub is not None:
+            yield attr, sub
+
+
+def _supports_full_graph_metadata(metadata, persistent_storage=None) -> bool:
+    # Native FlashInfer decode/prefill hold non-graph wrappers whose plan()
+    # replaces internal buffers, and FP8 TRTLLM prefill dequant allocates a
+    # context-dependent block_tables tensor outside persistent storage.
+    for value in metadata.values():
+        for _, sub in _nested_sub_metadata(value):
+            if getattr(sub, "wrapper", None) is not None:
+                return False
+            tables = getattr(sub, "block_tables", None)
+            if (
+                persistent_storage
+                and isinstance(tables, torch.Tensor)
+                and tables.untyped_storage().data_ptr() not in persistent_storage
+            ):
+                return False
+    return True
 
 
 def _configure_full_graph_builders(runner, config, max_tokens: int) -> None:
@@ -273,7 +289,14 @@ class _FullGraphMetadata:
                     else:
                         buffers[name] = tensor.clone()
                 by_source[id(value)] = layer, replace(value, **buffers) if buffers else value
-                self.bindings.append((layer, tuple(buffers.items()), tuple(borrowed.items())))
+                nested = tuple(
+                    (attr, tables)
+                    for attr, sub in _nested_sub_metadata(value)
+                    if isinstance(tables := getattr(sub, "block_tables", None), torch.Tensor)
+                )
+                self.bindings.append(
+                    (layer, tuple(buffers.items()), tuple(borrowed.items()), nested)
+                )
             original_layer, self.metadata[layer] = by_source[id(value)]
             if layer != original_layer:
                 self.aliases.append((layer, original_layer))
@@ -283,24 +306,25 @@ class _FullGraphMetadata:
     def stage(self, metadata):
         if metadata is not self.source:
             self.source = metadata
-            valid = (
-                _supports_full_graph_metadata(metadata)
+            valid = all(
+                metadata.get(layer) is metadata.get(original) for layer, original in self.aliases
+            ) and all(
+                type(value := metadata.get(layer)) is type(self.metadata[layer])
                 and all(
-                    metadata.get(layer) is metadata.get(original)
-                    for layer, original in self.aliases
+                    getattr(sub, "wrapper", None) is None for _, sub in _nested_sub_metadata(value)
                 )
+                and all(same_tensor_view(target, getattr(value, name)) for name, target in borrowed)
                 and all(
-                    type(metadata.get(layer)) is type(self.metadata[layer])
-                    and all(
-                        same_tensor_view(target, getattr(metadata[layer], name))
-                        for name, target in borrowed
+                    same_tensor_view(
+                        target, getattr(getattr(value, attr, None), "block_tables", None)
                     )
-                    for layer, _, borrowed in self.bindings
+                    for attr, target in nested
                 )
+                for layer, _, borrowed, nested in self.bindings
             )
             self.staged = self.metadata if valid else None
             if valid:
-                for layer, fields, _ in self.bindings:
+                for layer, fields, _, _ in self.bindings:
                     value = metadata[layer]
                     for name, target in fields:
                         target.copy_(getattr(value, name))
@@ -548,7 +572,9 @@ class LoopCudaGraphManager:
                     captured_verify_sizes: dict[int, tuple[int, ...]] = {}
                     if self.verify_sizes and depth > 1:
                         verify_targets = (
-                            (depth, *range(2, depth)) if layout.variable_depth else (depth,)
+                            (depth, *range(2, depth))
+                            if layout.variable_depth and layout.has_coda
+                            else (depth,)
                         )
                         verify_steps = depth - 1 + layout.has_coda + len(verify_targets) - 1
                         for width, sizes in self.verify_sizes.items():
@@ -746,13 +772,14 @@ class LoopCudaGraphManager:
             CUDAGraphMode.FULL,
             CUDAGraphMode.PIECEWISE,
         ):
-            if mode is CUDAGraphMode.FULL and not _supports_full_graph_metadata(attn.attn_metadata):
-                return False
             storage = set()
             if runner.pcp_manager is None and runner.dcp_size == 1 and runner.ubatch_runner is None:
                 self._capture_inputs = inputs
                 storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
+                if not _supports_full_graph_metadata(attn.attn_metadata, storage):
+                    self._capture_inputs = None
+                    return False
                 self._capture_metadata = _FullGraphMetadata(attn.attn_metadata, storage)
             else:
                 self._capture_metadata = capture.piecewise_metadata(
