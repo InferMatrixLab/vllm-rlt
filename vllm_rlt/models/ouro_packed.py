@@ -1,6 +1,6 @@
 """Packed cross-depth decode execution and CUDA graph capture for Ouro."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import numpy as np
@@ -29,9 +29,9 @@ class _MetaRing:
         self.capacity = rows
         self.device = device
         self.no_exit_thresholds = torch.full((rows,), 2.0, dtype=torch.float32, device=device)
-        self._meta_cpu = torch.empty((ring_slots, 2 * rows), dtype=torch.long, pin_memory=pin)
+        self._meta_cpu = torch.empty((ring_slots, 3 * rows), dtype=torch.long, pin_memory=pin)
         self._meta_np: np.ndarray = self._meta_cpu.numpy()
-        self._meta_gpu = torch.empty((2 * rows,), dtype=torch.long, device=device)
+        self._meta_gpu = torch.empty((3 * rows,), dtype=torch.long, device=device)
         self._thresh_cpu = torch.empty((ring_slots, rows), dtype=torch.float32, pin_memory=pin)
         self._thresh_np: np.ndarray = self._thresh_cpu.numpy()
         self._thresh_gpu = torch.empty((rows,), dtype=torch.float32, device=device)
@@ -42,6 +42,7 @@ class _MetaRing:
         self,
         slot_ids: list[int],
         depths: list[int],
+        planned_last: list[int],
         row_thresholds: list[float] | None,
         padded: int,
         pad_slot: int,
@@ -52,13 +53,15 @@ class _MetaRing:
         event = self._events[ring]
         if event is not None:
             event.synchronize()
-        meta_np = self._meta_np[ring, : 2 * padded].reshape(2, padded)
+        meta_np = self._meta_np[ring, : 3 * padded].reshape(3, padded)
         meta_np[0, :num_reqs] = slot_ids
         meta_np[0, num_reqs:] = pad_slot
         meta_np[1, :num_reqs] = depths
         meta_np[1, num_reqs:] = 0
-        meta_gpu = self._meta_gpu[: 2 * padded]
-        meta_gpu.copy_(self._meta_cpu[ring, : 2 * padded], non_blocking=True)
+        meta_np[2, :num_reqs] = planned_last
+        meta_np[2, num_reqs:] = 0
+        meta_gpu = self._meta_gpu[: 3 * padded]
+        meta_gpu.copy_(self._meta_cpu[ring, : 3 * padded], non_blocking=True)
         if row_thresholds is not None:
             thresh_np = self._thresh_np[ring, :padded]
             thresh_np[:num_reqs] = row_thresholds
@@ -69,7 +72,7 @@ class _MetaRing:
             thresholds = self.no_exit_thresholds[:padded]
         if event is not None:
             event.record()
-        return meta_gpu.view(2, padded), thresholds
+        return meta_gpu.view(3, padded), thresholds
 
 
 class _OuroGraphCapture(LoopGraphCapture):
@@ -144,6 +147,7 @@ class OuroPackedDecode:
         self._ready_cache: tuple[object, object, bool] | None = None
         self._slot_hidden: torch.Tensor | None = None
         self._slot_survival: torch.Tensor | None = None
+        self._slot_exited: torch.Tensor | None = None
         self._ring: _MetaRing | None = None
 
     def slot_hidden_row(self, slot: int) -> torch.Tensor:
@@ -166,6 +170,8 @@ class OuroPackedDecode:
             )
         if self._slot_survival is None or self._slot_survival.device != device:
             self._slot_survival = torch.ones((rows,), dtype=torch.float32, device=device)
+        if self._slot_exited is None or self._slot_exited.device != device:
+            self._slot_exited = torch.zeros((rows,), dtype=torch.bool, device=device)
         ring_rows = max(rows, min_rows)
         if self._ring is None or self._ring.device != device or self._ring.capacity < ring_rows:
             self._ring = _MetaRing(ring_rows, device)
@@ -276,6 +282,7 @@ class OuroPackedDecode:
                     max=self._max_num_reqs
                 ),
                 torch.zeros(tokens, dtype=torch.long, device=device),
+                torch.zeros(tokens, dtype=torch.long, device=device),
             )
         )
         self._execute(
@@ -297,6 +304,7 @@ class OuroPackedDecode:
         assert (
             self._slot_hidden is not None
             and self._slot_survival is not None
+            and self._slot_exited is not None
             and self._ring is not None
             and step.prepared_batch is not None
         )
@@ -307,30 +315,39 @@ class OuroPackedDecode:
         hidden_slots, hidden_rows = [], []
         surv_slots, surv_rows = [], []
         depths: list[int] = []
+        planned_last: list[int] = []
         row_thresholds: list[float] = []
         needs_exit_check = False
         for i, span in enumerate(spans):
             depth = span.depth
             depths.append(depth)
+            planned_last.append(1 if span.last_core else 0)
             if span.check_exit and not span.last_core and depth + 1 >= span.min_loops:
                 assert span.exit_threshold is not None
                 row_thresholds.append(span.exit_threshold)
                 needs_exit_check = True
             else:
                 row_thresholds.append(2.0)
-            if depth > 0:
-                state = step.states_by_request[span.request_id].pop(span.token_start)
-                if state.hidden_states is not None:
-                    hidden_slots.append(slot_ids[i])
-                    hidden_rows.append(state.hidden_states)
-                if span.check_exit and state.survival_probability is not None:
-                    surv_slots.append(slot_ids[i])
-                    surv_rows.append(state.survival_probability.reshape(1))
+            if depth == 0:
+                # Reclaim any stale state left by an earlier async early exit on this request.
+                req_states = step.states_by_request.get(span.request_id)
+                if req_states:
+                    for pos in [p for p in req_states if p < span.token_start]:
+                        del req_states[pos]
+                continue
+            state = step.states_by_request[span.request_id].pop(span.token_start)
+            if state.hidden_states is not None:
+                hidden_slots.append(slot_ids[i])
+                hidden_rows.append(state.hidden_states)
+            if span.check_exit and state.survival_probability is not None:
+                surv_slots.append(slot_ids[i])
+                surv_rows.append(state.survival_probability.reshape(1))
         hidden_idx = None
         if hidden_slots:
             hidden_idx = async_tensor_h2d(hidden_slots, dtype=torch.long, device=device)
             src = hidden_rows[0] if len(hidden_rows) == 1 else torch.cat(hidden_rows)
             self._slot_hidden.index_copy_(0, hidden_idx, src)
+            self._slot_exited.index_fill_(0, hidden_idx, False)
         if surv_slots:
             surv_idx = (
                 hidden_idx
@@ -343,14 +360,24 @@ class OuroPackedDecode:
         int_meta, thresholds = self._ring.copy(
             slot_ids,
             depths,
+            planned_last,
             row_thresholds if needs_exit_check else None,
             padded,
             self._max_num_reqs,
         )
         layers, layer_ptrs = self._get_layers()
-        hidden_states, exited_gpu = self._execute(
+        hidden_states, exited_gpu, terminal_gpu = self._execute(
             step, input_ids, positions, int_meta, thresholds, layers, layer_ptrs
         )
+
+        if step.async_adaptive_gate:
+            step.terminal_mask_gpu = terminal_gpu[:num_reqs]
+            for i, span in enumerate(spans):
+                if not span.last_core:
+                    step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
+                        _OuroState(hidden_states=None, slot=slot_ids[i])
+                    )
+            return hidden_states
 
         exited = exited_gpu[:num_reqs].tolist() if needs_exit_check else None
         for i, span in enumerate(spans):
@@ -383,17 +410,24 @@ class OuroPackedDecode:
             input_ids,
             thresholds,
             mode=CUDAGraphMode.FULL,
-            stack_input_blocks=2,
+            stack_input_blocks=3,
             stack_output_blocks=0,
             positions_index=1,
         )
         return output
 
     def _run_pass(self, input_ids, positions, int_meta, thresholds, layers, layer_ptrs):
-        assert self._slot_hidden is not None and self._slot_survival is not None
+        assert (
+            self._slot_hidden is not None
+            and self._slot_survival is not None
+            and self._slot_exited is not None
+        )
         model = self._owner.model
-        slots, depths = int_meta[0], int_meta[1]
+        slots, depths, planned_last = int_meta[0], int_meta[1], int_meta[2]
         first_pass = depths.eq(0)
+        already_exited = ~first_pass & self._slot_exited.index_select(0, slots)
+        active = ~already_exited
+        safe_positions = torch.where(already_exited, 0, positions)
         embedded = model.embed_input_ids(input_ids)
         previous = self._slot_hidden.index_select(0, slots)
         hidden_states = torch.where(first_pass.unsqueeze(-1), embedded, previous)
@@ -410,22 +444,37 @@ class OuroPackedDecode:
             1,
             padded=True,
         )
+        # Superseded optimistic rows must neither write KV nor read unallocated blocks.
+        layer_metadata = replace(
+            layer_metadata,
+            slot_mapping=torch.where(already_exited, -1, layer_metadata.slot_mapping),
+            seq_lens=torch.where(already_exited, 1, layer_metadata.seq_lens),
+        )
         residual = None
         for layer, (view, _) in zip(model.layers, layers, strict=True):
             hidden_states, residual = layer(
-                positions, hidden_states, residual, None, packed=(view, layer_metadata)
+                safe_positions, hidden_states, residual, None, packed=(view, layer_metadata)
             )
         hidden_states, _ = model.norm(hidden_states, residual)
-        self._slot_hidden.index_copy_(0, slots, hidden_states)
+        new_hidden = torch.where(active.unsqueeze(-1), hidden_states, previous)
+        self._slot_hidden.index_copy_(0, slots, new_hidden)
 
         hazards = model.early_exit_gate(hidden_states).float().sigmoid().squeeze(-1)
         prev_surv = self._slot_survival.index_select(0, slots)
         prev_surv.masked_fill_(first_pass, 1.0)
         survival = prev_surv * (1.0 - hazards)
-        self._slot_survival.index_copy_(0, slots, survival)
-        exited = ((1.0 - survival) >= thresholds) & (depths < self._owner.config.total_ut_steps - 1)
+        new_surv = torch.where(active, survival, prev_surv)
+        self._slot_survival.index_copy_(0, slots, new_surv)
+        exited = (
+            active
+            & ((1.0 - survival) >= thresholds)
+            & (depths < self._owner.config.total_ut_steps - 1)
+        )
+        new_exited = already_exited | exited
+        self._slot_exited.index_copy_(0, slots, new_exited)
         if layer_ptrs is not None:
             base_slots = _shared_triton_slot_mapping(layers, metadata)
             assert base_slots is not None, "Ouro packed decode requires one shared Triton KV group"
             backfill_kv_pages(layer_ptrs, first_view, base_slots, depths, exited)
-        return hidden_states, exited
+        terminal = (active & planned_last.bool()) | exited
+        return hidden_states, exited, terminal

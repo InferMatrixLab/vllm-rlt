@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.plugin._scheduler_helpers import CORE, request, seed
+from tests.plugin._scheduler_helpers import CORE, aborted, request, seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
@@ -99,6 +99,8 @@ def test_ouro_async_scheduler_holds_peer_adaptive_but_runs_independent_work(
 
     s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
     s._coalesce_adaptive_batches = True
+    # Hold filter applies when optimistic adaptive advance is disabled (e.g. trace_steps=True).
+    s.trace_steps = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     seed(s, "a1", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert s.should_schedule() is True
@@ -130,6 +132,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     # 1. Continuing a running adaptive request's prefill chunk (work is not None) is not held.
     s = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
     s._coalesce_adaptive_batches = True
+    s.trace_steps = True
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     out = s.schedule()
     assert [sp.request_id for sp in out.spans] == ["a0"]
@@ -142,6 +145,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     #    WAITING/PREEMPTED requests are not checked a second time after _iter_schedulable_requests.
     s2 = batch_scheduler_factory(ouro=True, slots=2, tokens=16, async_scheduling=True)
     s2._coalesce_adaptive_batches = True
+    s2.trace_steps = True
     seed(s2, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert [sp.request_id for sp in s2.schedule().spans] == ["a0"]
     b_req = request("b_held", prompt=[1, 2], max_tokens=4, threshold=0.5)
@@ -171,6 +175,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
     # Running adaptive request starting a fresh decode entry (work is None) is still filtered.
     s_run = batch_scheduler_factory(ouro=True, slots=4, tokens=16, async_scheduling=True)
     s_run._coalesce_adaptive_batches = True
+    s_run.trace_steps = True
     seed(s_run, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=4, threshold=0.5)
     assert [sp.request_id for sp in s_run.schedule().spans] == ["a0"]
     run_dec = request("a_run_dec", prompt=[1, 2], max_tokens=4, threshold=0.5)
@@ -185,6 +190,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
         ouro=True, slots=4, tokens=16, async_scheduling=True, policy="priority"
     )
     sp._coalesce_adaptive_batches = True
+    sp.trace_steps = True
     seed(
         sp,
         "p5",
@@ -466,3 +472,79 @@ def test_backfill_kv_pages_supports_scalar_and_tensor_depths(monkeypatch):
     assert packed.try_same_depth_backfill(2, [True, False], [1, 1]) is True
     assert seen_depths == [(2, [True, False, False])]
     assert isinstance(seen_depths[0][0], int)
+
+
+def test_ouro_async_optimistic_adaptive_advance_supersede_and_lookahead(batch_scheduler_factory):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s._packed_cross_depth_decode = True
+    total_blocks = s._kv_cache_manager.block_pool.num_gpu_blocks - 1
+
+    # 1. Pure 1-token adaptive decode advances optimistically (d=0 -> d=1); d=0 exit supersedes
+    #    d=1 and defers KV/state release until d=1 drains.
+    seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=2, threshold=0.5)
+    out0, out1 = s.schedule(), s.schedule()
+    assert [(sp.request_id, sp.depth) for sp in out1.spans] == [("a0", 1)]
+    res0 = s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[99]]))
+    assert res0[0].outputs[0].new_token_ids == [99] and "a0" in s._request_states
+    assert s._submissions_by_output_id[id(out1)][0].superseded is True
+    s.update_from_output(out1, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
+    assert "a0" not in s._request_states
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
+
+    # 2. Early exit at d=2 with d=3 (last_core=True) in flight blocks lookahead while unconfirmed,
+    #    resolves output placeholders (1 -> 0), and supersedes d=3.
+    seed(s, "b0", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    b_d2, b_d3 = s.schedule(), s.schedule()
+    assert s._request_states["b0"].request.num_output_placeholders == 1
+    assert s._get_pending_span_for_lookahead(s._request_states["b0"]) is None
+    s.update_from_output(b_d2, ModelRunnerOutput(req_ids=["b0"], sampled_token_ids=[[77]]))
+    assert s._request_states["b0"].request.num_output_placeholders == 0
+    assert s._submissions_by_output_id[id(b_d3)][0].superseded is True
+    s.update_from_output(b_d3, ModelRunnerOutput(req_ids=["b0"], sampled_token_ids=[[]]))
+    s.finish_requests(["b0"], aborted())
+
+    # 3. Confirmed non-exit at d=2 unlocks cross-token lookahead while d=3 is in flight.
+    seed(s, "c0", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    c_d2, c_d3 = s.schedule(), s.schedule()
+    s.update_from_output(c_d2, ModelRunnerOutput(req_ids=["c0"], sampled_token_ids=[[]]))
+    c_next = s.schedule()
+    assert [(sp.request_id, sp.token_start, sp.depth) for sp in c_next.spans] == [("c0", 3, 0)]
+    s.finish_requests(["c0"], aborted())
+    s.update_from_output(c_d3, ModelRunnerOutput(req_ids=["c0"], sampled_token_ids=[[55]]))
+    s.update_from_output(c_next, ModelRunnerOutput(req_ids=["c0"], sampled_token_ids=[[]]))
+    assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
+
+
+def test_ouro_optimistic_adaptive_decode_isolated_from_prefill(batch_scheduler_factory):
+    from vllm.v1.outputs import ModelRunnerOutput
+
+    from vllm_rlt.core.scheduling_policy import ScheduleOp
+
+    # 1. Unconfirmed optimistic decode (d=1) stays out of same-depth prefill until confirmed.
+    s = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s._packed_cross_depth_decode = True
+    seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    out0 = s.schedule()
+    seed(s, "pf", CORE, 2, depth=1, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
+    out1 = s.schedule()
+    assert [sp.request_id for sp in out1.spans] == ["pf"]
+    s.finish_requests(["pf"], aborted())
+    s.update_from_output(out1, ModelRunnerOutput(req_ids=["pf"], sampled_token_ids=[[]]))
+    s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
+    seed(s, "pf2", CORE, 2, depth=1, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
+    assert set(s.schedule().num_scheduled_tokens) == {"a0", "pf2"}
+
+    # 2. AGING_SUBMIT on an aged unconfirmed optimistic decode strips same-depth prefill.
+    s_age = batch_scheduler_factory(ouro=True, slots=8, tokens=16, async_scheduling=True)
+    s_age._packed_cross_depth_decode = True
+    seed(s_age, "a_aged", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    s_age.schedule()
+    s_age._num_dispatches = s_age.options.scheduler_aging_steps + 20
+    next(iter(s_age._request_states["a_aged"].spans.values())).ready_since_dispatch = 1
+    seed(s_age, "pf_d1", CORE, 2, depth=1, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
+    seed(s_age, "d_other", CORE, 1, depth=2, decode=True, max_tokens=5, threshold=0.5)
+    out_age = s_age.schedule()
+    assert s_age.last_selected_op is ScheduleOp.AGING_SUBMIT
+    assert all(not sp.prefill for sp in out_age.spans) and "a_aged" in out_age.num_scheduled_tokens

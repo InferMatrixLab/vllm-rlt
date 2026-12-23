@@ -539,9 +539,7 @@ class LoopCudaGraphManager:
                             break
                         if full_decode:
                             captured = len(self.entries) - before
-                            expected = graphs_per_size + (
-                                tokens > 1 and capture.full_packed_decode is not None
-                            )
+                            expected = graphs_per_size + (capture.full_packed_decode is not None)
                             if captured == expected:
                                 captured_decode_sizes.append(tokens)
                             else:
@@ -834,7 +832,6 @@ class LoopCudaGraphManager:
                 if (
                     not prefill
                     and tokens == requests
-                    and requests > 1
                     and mode is CUDAGraphMode.FULL
                     and capture.full_packed_decode is not None
                 ):

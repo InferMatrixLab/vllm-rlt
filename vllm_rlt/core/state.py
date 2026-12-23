@@ -52,6 +52,7 @@ class _Submission:
     work: _SpanProgress
     span: LoopSpan
     advanced_after_schedule: bool
+    superseded: bool = False
 
 
 ScheduledSpans = list[tuple[_RequestState, LoopSpan]]

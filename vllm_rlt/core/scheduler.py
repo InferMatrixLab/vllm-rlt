@@ -340,6 +340,13 @@ class LoopScheduler(SchedulerInterface):
         submissions = []
         spans = []
         counts = output.num_scheduled_tokens
+        allow_optimistic_adaptive = (
+            self._optimistic_adaptive_enabled
+            and selected_op is LoopOp.CORE
+            and not any(span.prefill for _, span in selected)
+            and all(span.token_count == 1 for _, span in selected)
+            and len({span.request_id for _, span in selected}) == len(selected)
+        )
         for state, span in selected:
             request = state.request
             work = state.spans[span.token_start]
@@ -388,7 +395,11 @@ class LoopScheduler(SchedulerInterface):
             assert selected_op is not None
             work.ready_since_dispatch = None
             advanced_after_schedule = self._update_span_after_schedule(
-                state, work, selected_op, span
+                state,
+                work,
+                selected_op,
+                span,
+                allow_optimistic_adaptive=allow_optimistic_adaptive,
             )
             spans.append(span)
             submissions.append(_Submission(state, work, span, advanced_after_schedule))
@@ -1446,8 +1457,18 @@ class LoopScheduler(SchedulerInterface):
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED)
 
+    @property
+    def _optimistic_adaptive_enabled(self) -> bool:
+        return False
+
     def _update_span_after_schedule(
-        self, state: _RequestState, work: _SpanProgress, op: LoopOp, span: LoopSpan
+        self,
+        state: _RequestState,
+        work: _SpanProgress,
+        op: LoopOp,
+        span: LoopSpan,
+        *,
+        allow_optimistic_adaptive: bool = False,
     ) -> bool:
         """Update a scheduled span and report whether its loop state advanced."""
         work.draft_eligible = False
@@ -1530,6 +1551,10 @@ class LoopScheduler(SchedulerInterface):
             if self._request_states.get(span.request_id) is not state:
                 continue
             state.num_in_flight_spans -= 1
+            if submission.superseded:
+                if request.is_finished():
+                    self._release_finished_request(state, was_admitted=True)
+                continue
             if request.is_finished():
                 if span.sample:
                     self._resolve_output_placeholder(request)
@@ -1539,7 +1564,17 @@ class LoopScheduler(SchedulerInterface):
             assert op is not None
             if op is LoopOp.CORE:
                 work.completed_depth = span.depth
-            exited = bool(exit_depths) and exit_depths[index] is not None
+            if exit_depths:
+                exited = exit_depths[index] is not None
+            elif (
+                op is LoopOp.CORE
+                and span.check_exit
+                and not span.last_core
+                and not self.layout.has_coda
+            ):
+                exited = bool(token_rows.get(span.request_id))
+            else:
+                exited = False
             if span.draft_coda and span.block_start is None:
                 work.draft_token = draft_tokens.get(span.request_id)
                 if work.draft_token is None:
@@ -1551,6 +1586,11 @@ class LoopScheduler(SchedulerInterface):
                 self._advance_span_progress(state, work, op, span, exited)
             if not terminal:
                 continue
+            if exited and submission.advanced_after_schedule:
+                for pending_subs in self._submissions_by_output_id.values():
+                    for pending in pending_subs:
+                        if pending.work is work:
+                            pending.superseded = True
             if request.num_computed_tokens != span.token_start:
                 raise RuntimeError("rlt completed a token span ahead of its committed prefix")
             if span.verifies_block:

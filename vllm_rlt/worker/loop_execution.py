@@ -122,6 +122,8 @@ class LoopExecution:
     ordered_spans: tuple[LoopSpan, ...] = field(init=False, default=())
     exit_depths: dict[str, int] = field(init=False, default_factory=dict)
     uncommitted_row_ids: torch.Tensor | None = field(init=False, default=None)
+    async_adaptive_gate: bool = field(init=False, default=False)
+    terminal_mask_gpu: torch.Tensor | None = field(init=False, default=None)
 
 
 loop_execution: ContextVar[LoopExecution | None] = ContextVar("loop_execution", default=None)
