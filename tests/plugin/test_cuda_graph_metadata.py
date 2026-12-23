@@ -500,15 +500,32 @@ def test_prepared_decode_slots_reuse_native_block_tables(monkeypatch):
     assert len(calls) == 1
 
 
+def _inkling_attn_builder(**overrides):
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
+
+    builder = object.__new__(Inkling2AttentionMetadataBuilder)
+    builder.__dict__.update(
+        {
+            "aot_schedule": True,
+            "dcp_world_size": 1,
+            "rswa_window": None,
+            "reorder_batch_threshold": 1,
+            "use_full_cuda_graph": False,
+            "max_num_splits": 0,
+            "max_cudagraph_size": None,
+            **overrides,
+        }
+    )
+    return builder
+
+
 def test_inkling_metadata_disables_only_its_unused_flash_attention_schedule(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadataBuilder
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
     from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
 
-    relative = object.__new__(Inkling2AttentionMetadataBuilder)
-    relative.aot_schedule = True
+    relative = _inkling_attn_builder()
     other = SimpleNamespace(aot_schedule=True)
     groups = [[SimpleNamespace(metadata_builders=[relative, other])]]
     seen = []
@@ -534,7 +551,7 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
 
     from vllm_rlt.models.inkling2.metadata import (
         _share_sconv_sequence_metadata,
-        sconv_sequence_metadata,
+        step_metadata_cache,
     )
 
     calls = []
@@ -567,13 +584,13 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     first_group, next_group = make_batch(offsets, 2), make_batch(offsets, 3)
     other_layout = make_batch(torch.tensor([0, 3, 6]), 4)
 
-    handle = sconv_sequence_metadata.set({})
+    handle = step_metadata_cache.set({})
     try:
         native = first.build(0, first_group)
         shared = second.build(0, next_group)
         separate = second.build(0, other_layout)
     finally:
-        sconv_sequence_metadata.reset(handle)
+        step_metadata_cache.reset(handle)
 
     assert calls == [first_group, other_layout]
     assert shared.seq_idx is native.seq_idx
@@ -582,6 +599,46 @@ def test_sconv_shares_query_layout_and_preserves_group_kv_metadata():
     assert shared.block_table is next_group.block_table_tensor
     assert separate.seq_idx is not shared.seq_idx
     assert second.build(0, next_group).seq_idx is not shared.seq_idx
+
+
+def test_inkling_attn_metadata_shares_geometry_via_update_block_table():
+    pytest.importorskip("vllm")
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
+
+    from vllm_rlt.models.inkling2.metadata import _share_inkling_attn_metadata, step_metadata_cache
+
+    calls, qsl, seqs = [], torch.tensor([0, 1, 2], dtype=torch.int32), torch.tensor([12, 16])
+    builder = _inkling_attn_builder(use_full_cuda_graph=True, max_cudagraph_size=64)
+
+    def native_build(_, c, fast=False):
+        calls.append(c)
+        return Inkling2AttentionMetadata(2, 1, qsl, 16, seqs, c.block_table_tensor, c.slot_mapping)
+
+    def make(rows, slots):
+        return SimpleNamespace(
+            query_start_loc=qsl,
+            num_reqs=2,
+            num_actual_tokens=2,
+            max_query_len=1,
+            max_seq_len=16,
+            causal=True,
+            mm_req_doc_ranges=None,
+            block_table_tensor=rows,
+            slot_mapping=slots,
+        )
+
+    builder.build = native_build
+    _share_inkling_attn_metadata(builder)
+    c1 = make(torch.tensor([[1, 2]]), torch.tensor([10, 11]))
+    c2 = make(torch.tensor([[3, 4]]), torch.tensor([20, 21]))
+    tok = step_metadata_cache.set({})
+    try:
+        m1, m2 = builder.build(0, c1), builder.build(0, c2)
+    finally:
+        step_metadata_cache.reset(tok)
+    assert len(calls) == 1 and m2.block_table is c2.block_table_tensor
+    assert m2.slot_mapping is c2.slot_mapping and m2.query_start_loc is m1.query_start_loc
+    assert m2.seq_lens is m1.seq_lens
 
 
 def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
