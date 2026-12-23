@@ -903,16 +903,44 @@ class LoopScheduler(SchedulerInterface):
                     state.request.arrival_time,
                 )
             )
+        spec_prio = (
+            self._min_active_speculative_block_priority()
+            if self.piggyback_draft_coda and num_running > 0
+            else None
+        )
         admitted = 0
+        deferred: list[_RequestState] = []
         for state in waiting:
             if is_held_waiting is not None and is_held_waiting(state):
                 continue
             if admitted < available:
                 admitted += 1
-                yield state
+                if spec_prio is not None and (
+                    not self._priority_policy or state.request.priority >= spec_prio
+                ):
+                    deferred.append(state)
+                else:
+                    yield state
             elif update_ready_since:
                 # A capacity-blocked admission is no longer ready.
                 state.ready_since_dispatch = None
+        if not deferred:
+            return
+        dispatch = self._num_dispatches
+        if update_ready_since:
+            for state in deferred:
+                if state.ready_since_dispatch is None:
+                    state.ready_since_dispatch = dispatch
+        # Hold fresh arrivals across one speculative verify burst (~num_loops + 3 dispatches)
+        # so they do not fragment active verification, but always release overdue waiters so
+        # prolonged or staggered speculative bursts cannot starve waiting prefills.
+        max_defer = max(self.options.scheduler_aging_steps, self.layout.num_loops + 4)
+        for state in deferred:
+            ready_since = (
+                dispatch if state.ready_since_dispatch is None else state.ready_since_dispatch
+            )
+            if dispatch - ready_since >= max_defer:
+                yield state
 
     def _prefill_window_open(self, state: _RequestState) -> bool:
         if len(state.spans) >= self.layout.num_loops:
@@ -1009,10 +1037,26 @@ class LoopScheduler(SchedulerInterface):
             state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
         )
 
-    def _has_active_speculative_block(self, exclude: _RequestState | None = None) -> bool:
+    def _min_active_speculative_block_priority(self) -> int | None:
+        return min(
+            (
+                state.request.priority
+                for state in self._request_states.values()
+                if any(span.speculative_block is not None for span in state.spans.values())
+            ),
+            default=None,
+        )
+
+    def _has_active_speculative_block(self) -> bool:
         return any(
-            state is not exclude
-            and any(span.speculative_block is not None for span in state.spans.values())
+            any(span.speculative_block is not None for span in state.spans.values())
+            for state in self._request_states.values()
+        )
+
+    def _has_piggyback_bus(self) -> bool:
+        return any(
+            state.request.status == RequestStatus.RUNNING
+            and self._decode_limits(state.request)[0] == 1
             for state in self._request_states.values()
         )
 
@@ -1115,6 +1159,7 @@ class LoopScheduler(SchedulerInterface):
             and request.max_tokens - request.num_output_tokens >= 2
             and self.max_model_len - (work.token_start + 1) >= 2
             and 2 <= self._num_running_requests() <= self.options.piggyback_max_active_seqs
+            and self._has_piggyback_bus()
         )
 
     @staticmethod
