@@ -995,7 +995,7 @@ class LoopBatchBuilder:
             if not q.coda.ordered_work or not q.ready_core_work:
                 return
             scheduler = self.scheduler
-            known_exits = q.core_stats.num_known_exit_spans
+            known_exits = bool(q.exits_by_coda)
             # Keep refill and first-token delivery eligible without another CORE round.
             can_wait = scheduler._unified_coda and not (q.prelude.ordered_work or q.coda.prefill)
             if not (known_exits or can_wait):

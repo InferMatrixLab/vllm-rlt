@@ -122,7 +122,7 @@ def test_c15_draft_coda_saving_and_sampler_isolation(batch_scheduler_factory, sp
     if wt.speculative_block:
         wt.token_count = wt.speculative_block.token_count
     q = view(s)
-    assert q.core_by_depth[0].decode_stats.num_known_exit_spans == 1
+    assert [i.request_id for items in q.exits_by_coda.values() for i in items] == ["proposal"]
     assert len(q.coda_by_key) == 2
     plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
     assert plan.spans[0].propose_draft and plan.spans[0].request_id == source.request.request_id
@@ -187,7 +187,9 @@ def test_spec4_verdict_only_commits_verified_prefix(
         ops = (PRE, CORE, CODA) if offset < 4 else (PRE, CORE)
         for op in ops:
             if op is CORE:
-                assert view(s).core_stats.num_known_exit_spans == int(offset < 4)
+                assert sum(len(items) for items in view(s).exits_by_coda.values()) == int(
+                    offset < 4
+                )
             plan = s.schedule()
             assert plan.op is op
             (span,) = plan.spans

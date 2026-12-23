@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.plugin._scheduler_helpers import CODA, CORE, PRE, dispatch, seed
+from tests.plugin._scheduler_helpers import CODA, CORE, PRE, dispatch, seed, view
 from vllm_rlt.config import POLICY_ORDERS, LoopRuntimeConfig
 from vllm_rlt.core.batch_builder import LoopBatchBuilder
 from vllm_rlt.core.loop_types import LoopLayout
@@ -120,3 +120,35 @@ def test_block_spec_decode_fast_path_uses_block_aging_cutoff(batch_scheduler_fac
     monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_build)
     plan = dispatch(s, Op.CORE_BEST_EFFORT)
     assert plan.op is CORE and plan.num_scheduled_tokens == {"blk": 1}
+
+
+@pytest.mark.parametrize("ouro", [True, False], ids=["no-coda-layout", "merge-disabled"])
+def test_ready_queue_skips_coda_exit_work_when_merge_cannot_use_it(
+    batch_scheduler_factory, monkeypatch, ouro
+):
+    s = batch_scheduler_factory(
+        tokens=64,
+        slots=8,
+        ouro=ouro,
+        speculate=not ouro,
+        runtime_overrides=None if ouro else {"scheduler_enable_merge": False},
+    )
+    depth = s.layout.num_loops - 1
+    for idx in range(4):
+        seed(s, f"core-{idx}", CORE, 1, depth=depth, decode=True)
+    if not ouro:
+        seed(s, "ready-coda", CODA, 1, depth=depth, decode=True)
+
+    def unexpected_draft_check(*args, **kwargs):
+        pytest.fail("_proposes_draft should be skipped when CODA exit indexing is disabled")
+
+    monkeypatch.setattr(s, "_proposes_draft", unexpected_draft_check)
+    q = view(s)
+    assert not q.exits_by_coda
+    assert q.core_stats.num_ready_spans == 4
+    if ouro:
+        assert not q.coda_by_key
+    else:
+        assert len(q.coda_by_key) == 1
+        plan = dispatch(s, Op.CODA_SUBMIT)
+        assert plan.op is CODA and plan.num_scheduled_tokens == {"ready-coda": 1}

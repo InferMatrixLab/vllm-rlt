@@ -75,8 +75,6 @@ def is_ordinary_decode(item: ReadyWork) -> bool:
 class QueueStats:
     num_ready_tokens: int = 0
     num_ready_spans: int = 0
-    num_known_exit_tokens: int = 0
-    num_known_exit_spans: int = 0
     oldest_ready_dispatch: int | None = None
 
     def combined(self, other: QueueStats) -> QueueStats:
@@ -87,8 +85,6 @@ class QueueStats:
         return QueueStats(
             self.num_ready_tokens + other.num_ready_tokens,
             self.num_ready_spans + other.num_ready_spans,
-            self.num_known_exit_tokens + other.num_known_exit_tokens,
-            self.num_known_exit_spans + other.num_known_exit_spans,
             # Nonempty queues have a recorded dispatch age.
             min(self.oldest_ready_dispatch, other.oldest_ready_dispatch),  # type: ignore[type-var]
         )
@@ -106,7 +102,7 @@ class PrefillDecodeQueue:
     def stats(self) -> QueueStats:
         return self.prefill_stats.combined(self.decode_stats)
 
-    def add(self, item: ReadyWork, known_exit: bool) -> None:
+    def add(self, item: ReadyWork) -> None:
         if item.prefill:
             self.prefill.append(item)
             stats = self.prefill_stats
@@ -116,9 +112,6 @@ class PrefillDecodeQueue:
         self.ordered_work.append(item)
         stats.num_ready_tokens += item.token_count
         stats.num_ready_spans += 1
-        if known_exit:
-            stats.num_known_exit_tokens += item.token_count
-            stats.num_known_exit_spans += 1
         if (
             stats.oldest_ready_dispatch is None
             or item.ready_since_dispatch < stats.oldest_ready_dispatch
@@ -232,7 +225,6 @@ class ReadyQueueView:
             ready = sorted(ready, key=ReadyWork.request_sort_key)
         for item in ready:
             work = item.progress
-            known_exit = False
             if item.op is LoopOp.CORE:
                 queue = self.core_by_depth[item.depth]
                 if not queue.ordered_work:
@@ -240,10 +232,9 @@ class ReadyQueueView:
                 self.ready_core_work.append(item)
                 if packed_summary is not None:
                     packed_summary.add(item, scheduler, prio_policy=prio_policy)
-                if work is not None:
+                if build_coda_exits and work is not None:
                     draft = self_speculation and scheduler._proposes_draft(item.state.request, work)
-                    known_exit = draft or (item.depth + 1 == work.depth_limit and not work.adaptive)
-                    if build_coda_exits and known_exit:
+                    if draft or (item.depth + 1 == work.depth_limit and not work.adaptive):
                         key = coda_key(item, draft, unified=scheduler._unified_coda)
                         self.exits_by_coda.setdefault(key, []).append(item)
             elif item.op is LoopOp.CODA:
@@ -255,7 +246,7 @@ class ReadyQueueView:
                     self.coda_may_continue = True
             else:
                 queue = self.prelude
-            queue.add(item, known_exit)
+            queue.add(item)
             cutoff = base_cutoff if item.prefill else block_cutoff
             if item.ready_since_dispatch <= cutoff:
                 # Ouro FCFS ages only work already admitted to KV.
