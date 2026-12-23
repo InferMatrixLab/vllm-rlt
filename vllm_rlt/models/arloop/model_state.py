@@ -40,12 +40,16 @@ def store_arloop_states(
     ve: torch.Tensor,
     *,
     clone: bool,
+    terminal_depth: int | None = None,
 ) -> None:
-    """Slice and store per-request ARLoop states, cloning reusable graph or multi-span views."""
+    """Store nonterminal rows, cloning reusable graph or multi-span views."""
     single_exact = not clone and len(spans) == 1 and slots.shape[0] == spans[0].token_count
     offset = 0
     for span in spans:
         end = offset + span.token_count
+        if span.depth == terminal_depth:
+            offset = end
+            continue
         part_slots = slots if single_exact else slots[offset:end].clone()
         part_ve = ve if single_exact else ve[offset:end].clone()
         states_by_request.setdefault(span.request_id, {})[span.token_start] = _ARLoopState(

@@ -32,13 +32,14 @@ from vllm.model_executor.models.utils import (
 from vllm.platforms import current_platform
 
 from vllm_rlt.models.arloop.attnres import attnres_route
-from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
+from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig, supports_grouped_core
 from vllm_rlt.models.arloop.model_state import (
     LoopARLoopModelState,
     _ARLoopBatchState,
     _ARLoopState,
     store_arloop_states,
 )
+from vllm_rlt.models.arloop.packed import ARLoopPackedDecode
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
 if TYPE_CHECKING:
@@ -112,6 +113,7 @@ class ARLoopAttention(nn.Module):
         prefix: str,
     ) -> None:
         super().__init__()
+        self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
         self.total_num_heads = config.num_attention_heads
         self.total_num_kv_heads = config.num_key_value_heads
@@ -174,8 +176,11 @@ class ARLoopAttention(nn.Module):
         positions_i64: torch.Tensor,
         cos_sin_cache: torch.Tensor,
         value_embedding: torch.Tensor,
-        depth: int,
+        depth: int | None,
         qk_norm_weight: torch.Tensor | None = None,
+        *,
+        packed_route: Callable[[int, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+        | None = None,
     ) -> torch.Tensor:
         num_tokens = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
@@ -248,7 +253,11 @@ class ARLoopAttention(nn.Module):
             gate = 2.0 * torch.sigmoid(self.ve_gate(hidden_states[..., :_VE_GATE_CHANNELS]))
             v_2d = (v_3d + gate.unsqueeze(-1) * ve.to(v_3d.dtype)).reshape(num_tokens, self.kv_size)
 
-        attn_output = self.pass_attns[depth](q_2d, k_2d, v_2d)
+        if packed_route is None:
+            assert depth is not None
+            attn_output = self.pass_attns[depth](q_2d, k_2d, v_2d)
+        else:
+            attn_output = packed_route(self.layer_idx, q_2d, k_2d, v_2d)
         output, _ = self.c_proj(attn_output)
         return output
 
@@ -427,6 +436,12 @@ class LoopARLoopForCausalLM(nn.Module):
         self._core_graph_fns: tuple[Callable[..., torch.Tensor], ...] = tuple(
             self._make_core_graph_fn(depth) for depth in range(config.loop_count)
         )
+        self.packed_decode: ARLoopPackedDecode | None = None
+        if supports_grouped_core(vllm_config):
+            self.packed_decode = ARLoopPackedDecode(self)
+
+    def can_pack_decode(self, attn_groups: Any = None) -> bool:
+        return self.packed_decode is not None and self.packed_decode.kv.ready(attn_groups)
 
     def _make_core_graph_fn(self, depth: int) -> Callable[..., torch.Tensor]:
         if depth == 0 and self.config.loop_count == 1:
@@ -654,6 +669,10 @@ class LoopARLoopForCausalLM(nn.Module):
                 slots = self._run_pass(depth, slots, ve, positions)
             return self._finalize(slots)
 
+        if step.packed_core:
+            assert self.packed_decode is not None
+            return self.packed_decode.run(step, input_ids, positions)
+
         spans = step.ordered_spans
         depth = spans[0].depth
         is_last = depth + 1 == self.config.loop_count
@@ -754,9 +773,14 @@ class LoopARLoopForCausalLM(nn.Module):
     def _pop_core_states(
         step: LoopExecution,
         total_rows: int,
+        *,
+        entry: _ARLoopState | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         states: list[_ARLoopState] = []
         for span in step.ordered_spans:
+            if entry is not None and span.depth == 0:
+                states.append(entry)
+                continue
             saved = step.states_by_request[span.request_id].pop(span.token_start)
             assert isinstance(saved, _ARLoopState)
             states.append(saved)
