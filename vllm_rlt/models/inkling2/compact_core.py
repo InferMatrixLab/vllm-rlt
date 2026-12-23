@@ -484,6 +484,16 @@ def _execute_packed_core(
         rows[len(later_rows) :],
     )
     _run_compact_core_layers(adapter.model, step, positions, execution)
+    if any(span.propose_draft for span in step.ordered_spans):
+        assert execution.coda_inputs is not None
+        adapter._store_propose_drafts(
+            step,
+            execution.stack,
+            torch.cat([state.prelude for state in states], dim=0),
+            execution.coda_inputs,
+            first.prelude_blocks,
+            execution.num_blocks,
+        )
     if pool is not None:
         adapter._store_packed_decode(step, pool, states, execution)
         return stack[execution.num_blocks]

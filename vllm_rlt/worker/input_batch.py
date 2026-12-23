@@ -399,9 +399,7 @@ class LoopInputBuilder:
         if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
             return _gather_base_batch_req_state(runner, scheduler_output, dummy_run)
 
-        model_state = getattr(runner, "model_state", None)
-        can_pack = getattr(model_state, "can_pack_core", None)
-        step.packed_core = can_pack is not None and can_pack()
+        step.packed_core = runner._can_pack_core()
         if step.packed_core and len(step.spans) == len(scheduler_output.num_scheduled_tokens):
             # update_requests has already published each request's query start.
             step.core_row_positions = None
@@ -473,10 +471,21 @@ class LoopInputBuilder:
             all_block = bool(spans) and all(span.block_start is not None for span in spans)
             # Block batches have one query width and a separate draft CODA group.
             block_draft_coda = all_block and spans[0].draft_coda
-            keep_model_state = not explicit_positions or (all_block and not block_draft_coda)
+            piggyback_entry = (
+                bool(spans)
+                and runner._piggyback_draft_coda
+                and step is not None
+                and step.op in (LoopOp.PRELUDE, LoopOp.CORE)
+                and all(
+                    not span.prefill and span.token_count == 1 and span.depth == 0 for span in spans
+                )
+            )
+            keep_model_state = (
+                not explicit_positions or (all_block and not block_draft_coda) or piggyback_entry
+            )
         else:
             spans = ()
-            all_block = block_draft_coda = False
+            all_block = block_draft_coda = piggyback_entry = False
             keep_model_state = not explicit_positions
         row_keys, ordered_spans = self._resolve_input_rows(
             runner,
@@ -491,6 +500,7 @@ class LoopInputBuilder:
         if (
             self.self_speculation
             and not all_block
+            and not piggyback_entry
             and any(
                 span.propose_draft or span.draft_coda or span.block_start is not None
                 for span in spans
@@ -505,7 +515,7 @@ class LoopInputBuilder:
             and prepared.row_keys == row_keys
             and prepared.descriptor == batch_desc
             and (block_draft_coda or prepared.keep_model_state == keep_model_state)
-            and (not all_block or step.op is not LoopOp.PRELUDE)
+            and (not (all_block or piggyback_entry) or step.op is not LoopOp.PRELUDE)
         ):
             if block_draft_coda:
                 # Publish the target continuation before reading the shallow state.
@@ -515,7 +525,9 @@ class LoopInputBuilder:
             step.prepared_batch = prepared
             return prepared.input_batch
 
-        is_single_token_block = all_block and spans[0].token_count == 1
+        is_single_token_block = (all_block and spans[0].token_count == 1) or (
+            piggyback_entry and any(span.block_start is not None for span in spans)
+        )
         should_cache_batch = row_keys is not None and not block_draft_coda
         self.clear_prepared_batch()
         prepare_decode_slots = False
@@ -541,10 +553,11 @@ class LoopInputBuilder:
             )
             if is_single_token_block and self._reads_block_input_ids(runner, step):
                 drafted = {
-                    span.request_id: span.token_start - span.block_start - 1  # type: ignore[operator]
+                    span.request_id: span.token_start - span.block_start - 1
                     for span in step.spans
+                    if span.block_start is not None
                 }
-                columns = [drafted[req] for req in batch_req_state.req_ids]
+                columns = [drafted.get(req, -1) for req in batch_req_state.req_ids]
                 if any(column >= 0 for column in columns):
                     built_draft_inputs = (runner._block_draft_token_ids, columns)
             batch = self._get_single_logit_builder(runner).prepare(
