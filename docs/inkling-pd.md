@@ -79,20 +79,20 @@ Prefix reuse and speculative decoding would change the imported frontier.
 Adapters would require matching adapter identities across the two engines.
 
 The scheduler uses synchronous dispatch so the publication and release
-decisions see committed step receipts. P requires eager execution. D can run
-eagerly or replay exact decode graphs. Connector actions stay outside graph
-capture and replay in both cases. Async lookahead,
+decisions see committed step receipts. Each engine starts eagerly by default. The producer
+supports PIECEWISE graphs and the consumer supports FULL_DECODE_ONLY.
+Connector actions stay outside capture and replay. Async lookahead,
 shared pass caches, bidirectional transfer, host buffering and mixed
 parallel topologies are unsupported. Configure a separate network endpoint
 for each service and side channel. A configurable network endpoint alone
 does not establish multi-host transport qualification.
 
-### Optional exact-width decode graphs
+### Decode graphs
 
 On D, replace `--enforce-eager` with a native
 `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8]}'`.
-Choose widths appropriate to the service concurrency. A missing width takes
-the eager path before a graph is selected. No dummy request is introduced.
+Choose widths appropriate to the service concurrency. In exact mode a missing
+width takes the eager path before a graph is selected.
 
 The receive runs on a separate control step. The first Prelude installs
 worker state eagerly. After its receipt, the imported one-token suffix can
@@ -108,3 +108,21 @@ when graphs are requested. With sizes 1, 2, 4 and 8, three live rows can
 use the four-row graph. Only three rows get positions, KV slots and logits.
 Requests wider than the largest shared capture run eagerly. The scheduler
 sends the policy with the plan, so a worker cannot widen a batch locally.
+
+
+### Prefill graphs
+
+On P, replace `--enforce-eager` with
+`--compilation-config '{"mode":0,"cudagraph_mode":"PIECEWISE","use_breakable_cudagraph":true,"prefill_cudagraph_capture_token_sizes":[128,512]}'`.
+Choose token capacities within the scheduler budget. The same connector
+option, `"rlt_graph_padding": true`, enables padding on P independently of D.
+With a 512-token chunk limit, a 513-token prompt uses 512 and 1 real tokens.
+The last token can borrow capacity 128 but remains a prefill token. Only the
+real spans update attention, convolution state and sampling positions.
+
+The scheduler authorizes a pure remote-decode prefill at one depth with
+committed start positions. Local generation, mixed batches and recomputed
+prefills run eagerly. No transfer sees partial chunks. P exports the actual
+prompt length and samples once after the last Coda. The connector retains
+source pages until completion and D uses its own page IDs. Extra graph
+capacity never enters the transfer descriptor list.

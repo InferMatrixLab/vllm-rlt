@@ -337,3 +337,123 @@ def test_padding_skips_transfer_and_worker_install_then_covers_committed_suffix(
     finally:
         d.shutdown()
         p.shutdown()
+
+
+@pytest.mark.parametrize("padding", [False, True])
+@pytest.mark.parametrize("length", [1, 15, 16, 17, 33])
+def test_producer_replays_only_owned_chunks_and_publishes_after_last_coda(
+    scheduler_config_factory, padding, length
+):
+    cfg, kv = config_for(scheduler_config_factory, "kv_producer", max_num_batched_tokens=16)
+    cfg.model_config.enforce_eager = False
+    cfg.compilation_config.cudagraph_mode = Mode.PIECEWISE
+    cfg.kv_transfer_config.kv_connector_extra_config["rlt_graph_padding"] = padding
+    p = InklingNixlScheduler(cfg, kv, None, 4, 4)
+    try:
+        req = request("source", prompt=list(range(length)), max_tokens=1)
+        req.kv_transfer_params = {"do_remote_decode": True}
+        p.add_request(req)
+        for start in range(0, length, 16):
+            for op in (LoopOp.PRELUDE, *[LoopOp.CORE] * p.layout.num_loops, LoopOp.CODA):
+                plan = p.schedule()
+                if plan.kv_connector_metadata is not None:
+                    # The connector announces the allocation before the first Core.
+                    assert not plan.spans and not plan.transfer_replay
+                    assert not plan.kv_connector_metadata.reqs_to_send
+                    complete(p, plan)
+                    plan = p.schedule()
+                assert plan.op is op and not p._sending
+                assert plan.transfer_replay == ("padded" if padding else "exact")
+                assert plan.kv_connector_metadata is None
+                (span,) = plan.spans
+                assert span.prefill and span.token_start == start
+                assert span.token_end == min(start + 16, length)
+                result = complete(p, plan, 42)
+                if not req.is_finished():
+                    assert not result and not p._sending
+        assert req.is_finished() and list(req.output_token_ids) == [42]
+        assert result[0].outputs[0].kv_transfer_params["remote_num_tokens"] == length
+        send = p.schedule()
+        assert send.kv_connector_metadata.reqs_to_send and not send.transfer_replay
+        assert p.has_request(req.request_id)
+        acknowledge(p, finished_sending={req.request_id})
+        assert not p.has_request(req.request_id)
+        local = request("local", prompt=[11, 12, 13], max_tokens=1)
+        p.add_request(local)
+        for _ in range(p.layout.num_loops + 2):
+            plan = p.schedule()
+            assert not plan.transfer_replay
+            complete(p, plan, 43)
+        assert list(local.output_token_ids) == [43]
+    finally:
+        p.shutdown()
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize(
+    "lengths,physical", [((1,), 8), ((3, 2), 8), ((8,), 8), ((4, 5), 16), ((13, 4), None)]
+)
+def test_padded_prefill_uses_total_tokens_and_preserves_logical_spans(
+    graph_config, tp, lengths, physical
+):
+    cfg, _ = graph_config
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.compilation_config.cudagraph_mode = Mode.PIECEWISE
+    mgr = LoopCudaGraphManager(cfg, Mode.PIECEWISE)
+    mgr.isolated_transfer = True
+    mgr.piecewise_sizes = (8, 16)
+    runner = NS(
+        dp_size=1, parallel_config=cfg.parallel_config, vllm_config=cfg, _loop_cudagraph_manager=mgr
+    )
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = tp > 1
+    spans = tuple(LoopSpan(str(i), 16, n, 0, prefill=True) for i, n in enumerate(lengths))
+    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
+    plan.transfer_replay = "exact"
+    live = sum(lengths)
+    assert mgr.can_replay_transfer(plan) == (live in mgr.piecewise_sizes)
+    plan.transfer_replay = "padded"
+    rows = tuple((s.request_id, i, s.token_start, s.token_count, True) for i, s in enumerate(spans))
+    batch = NS(num_tokens=live, has_prefill=True, decode_graph_eligible=live == 1)
+    desc = BatchExecutionDescriptor(Mode.NONE, live, len(spans))
+    selected = mgr if mgr.can_replay_transfer(plan) else None
+    step = LoopExecution(plan.op, spans, {}, {}, selected)
+    actual = builder._pad_graph_inputs(runner, step, batch, desc, rows)
+    if physical is None:
+        assert actual is desc and step.cudagraph_manager is None
+    else:
+        assert actual.cg_mode is Mode.PIECEWISE and not step.is_uniform_decode
+        assert actual.num_tokens == physical and actual.num_reqs is None
+    assert plan.total_num_scheduled_tokens == live
+    assert plan.num_scheduled_tokens == {str(i): n for i, n in enumerate(lengths)}
+    assert step.spans == spans
+
+
+def test_prefill_rejects_inconsistent_plan_and_local_rows(graph_config):
+    cfg, _ = graph_config
+    cfg.compilation_config.cudagraph_mode = Mode.PIECEWISE
+    mgr = LoopCudaGraphManager(cfg, Mode.PIECEWISE)
+    mgr.isolated_transfer = True
+    mgr.piecewise_sizes = (8,)
+    span = LoopSpan("a", 0, 3, 0, prefill=True)
+    mixed = LoopSchedulerOutput.for_step(LoopOp.CORE, (span, LoopSpan("b", 3, 1, 0)))
+    mixed.transfer_replay = "padded"
+    with pytest.raises(RuntimeError, match="prefill geometry"):
+        mgr.can_replay_transfer(mixed)
+    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, (span,))
+    plan.transfer_replay = "padded"
+    plan.total_num_scheduled_tokens += 1
+    with pytest.raises(RuntimeError, match="prefill geometry"):
+        mgr.can_replay_transfer(plan)
+    runner = NS(
+        dp_size=1, parallel_config=cfg.parallel_config, vllm_config=cfg, _loop_cudagraph_manager=mgr
+    )
+    step = LoopExecution(LoopOp.CORE, (span,), {}, {}, mgr)
+    with pytest.raises(RuntimeError, match="incompatible local rows"):
+        LoopInputBuilder()._pad_graph_inputs(
+            runner,
+            step,
+            NS(num_tokens=3),
+            BatchExecutionDescriptor(Mode.NONE, 3, 1),
+            (("a", 0, 0, 3, False),),
+        )

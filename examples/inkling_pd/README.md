@@ -28,6 +28,25 @@ when the default (HTTP port + 100) is unavailable. Choose the UCX transport
 and interface through `UCX_TLS` and `UCX_NET_DEVICES` for your deployment.
 Protect all endpoints from untrusted clients.
 
+### Optional graph modes
+
+Leave `RLT_GRAPH_SIZES` unset on either role to keep that instance eager.
+Set it before the corresponding launch for exact replay. On P the values
+count **tokens** in PIECEWISE graphs. On D they count **requests** in
+FULL_DECODE_ONLY graphs. To also allow padding to the next captured size,
+set `RLT_GRAPH_PADDING=true` on that role. For example, in separate shells:
+
+```bash
+# P
+export RLT_GRAPH_SIZES=128,512 RLT_GRAPH_PADDING=true
+# D
+export RLT_GRAPH_SIZES=1,2,4,8 RLT_GRAPH_PADDING=true
+```
+
+P and D can use different policies. Sizes above the largest shared bucket
+stay eager. Review the [replay constraints](../../docs/inkling-pd.md#decode-graphs)
+before enabling graphs.
+
 ## Run the trusted router
 
 ```bash

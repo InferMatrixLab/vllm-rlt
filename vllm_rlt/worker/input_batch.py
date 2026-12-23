@@ -783,7 +783,11 @@ class LoopInputBuilder:
         # decision but must never change the execution path or physical width.
         # D's post-READ suffix still owns prompt positions. MRv2 must confirm
         # that it can use one-token decode geometry over an existing prefix.
-        uniform_decode = isolated or all(not s.prefill and s.token_count == 1 for s in step.spans)
+        uniform_decode = (
+            graphs.mode is CUDAGraphMode.FULL_DECODE_ONLY
+            if isolated
+            else all(not s.prefill and s.token_count == 1 for s in step.spans)
+        )
         if tp or isolated:
             real_tokens = (
                 len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
@@ -833,7 +837,8 @@ class LoopInputBuilder:
                 rows is None
                 or len(rows) != len(step.spans)
                 or batch_req_state.num_tokens != real_tokens
-                or (isolated and not batch_req_state.decode_graph_eligible)
+                or (isolated and uniform_decode and not batch_req_state.decode_graph_eligible)
+                or (isolated and not uniform_decode and not all(row[4] for row in rows))
                 or (not isolated and uniform_decode and batch_req_state.has_prefill)
             ):
                 check_graph_fallback(runner.vllm_config, step, "incompatible local rows")

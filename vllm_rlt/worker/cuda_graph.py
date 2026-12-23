@@ -453,19 +453,26 @@ class LoopCudaGraphManager:
     def can_replay_transfer(self, output) -> bool:
         if not output.transfer_replay:
             return False
-        if (
-            output.kv_connector_metadata is not None
-            or output.scheduled_new_reqs
-            or not output.spans
-            or output.total_num_scheduled_tokens != len(output.spans)
-        ):
-            raise RuntimeError("Invalid transfer replay plan")
-        width = len(output.spans)
         # Only the physical input descriptor may grow. The scheduler's spans,
         # imported prefix, slot ownership and sampling rows remain live-sized.
+        width = output.total_num_scheduled_tokens
+        if output.kv_connector_metadata is not None or not output.spans:
+            raise RuntimeError("Invalid transfer replay plan")
+        if self.mode is CUDAGraphMode.PIECEWISE:
+            if not all(s.prefill and not s.explicit_position for s in output.spans) or (
+                sum(s.token_count for s in output.spans) != width
+            ):
+                raise RuntimeError("Invalid transfer prefill geometry")
+            sizes = self.piecewise_sizes
+        elif self.mode is CUDAGraphMode.FULL_DECODE_ONLY:
+            if output.scheduled_new_reqs or width != len(output.spans):
+                raise RuntimeError("Invalid transfer decode geometry")
+            sizes = self.full_decode_sizes
+        else:
+            return False
         if output.transfer_replay == "padded":
-            return self.get_padded_num_reqs(width) is not None
-        return output.transfer_replay == "exact" and width in self.full_decode_sizes
+            return get_padded_size(sizes, width) is not None
+        return output.transfer_replay == "exact" and width in sizes
 
     def __init__(self, config, mode):
         self.config = config

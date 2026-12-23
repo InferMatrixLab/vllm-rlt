@@ -14,10 +14,33 @@ export VLLM_PLUGINS=rlt
 export VLLM_NIXL_SIDE_CHANNEL_HOST=${VLLM_NIXL_SIDE_CHANNEL_HOST:-127.0.0.1}
 export VLLM_NIXL_SIDE_CHANNEL_PORT=${VLLM_NIXL_SIDE_CHANNEL_PORT:-$((port + 100))}
 export VLLM_KV_CACHE_LAYOUT=${VLLM_KV_CACHE_LAYOUT:-LBNHC}
-config='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"ROLE","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":["UCX"]}}'
+# Configure each role independently. Keep the native eager launch by default.
+execution=(--enforce-eager)
+padding=${RLT_GRAPH_PADDING:-false}
+if [[ $padding != true && $padding != false ]]; then
+  echo "RLT_GRAPH_PADDING must be true or false" >&2
+  exit 2
+fi
+if [[ -n ${RLT_GRAPH_SIZES:-} ]]; then
+  if ! [[ $RLT_GRAPH_SIZES =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]]; then
+    echo "RLT_GRAPH_SIZES expects comma-separated positive integers" >&2
+    exit 2
+  fi
+  if [[ $role == prefill ]]; then
+    graph='{"mode":0,"cudagraph_mode":"PIECEWISE","use_breakable_cudagraph":true,"prefill_cudagraph_capture_token_sizes":[SIZES]}'
+  else
+    graph='{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[SIZES]}'
+  fi
+  execution=(--compilation-config "${graph/SIZES/$RLT_GRAPH_SIZES}")
+elif [[ $padding == true ]]; then
+  echo "RLT_GRAPH_PADDING requires RLT_GRAPH_SIZES" >&2
+  exit 2
+fi
+config='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"ROLE","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":["UCX"],"rlt_graph_padding":PADDING}}'
+config=${config/PADDING/$padding}
 exec vllm-rlt serve "$MODEL_DIR" --host "${HTTP_HOST:-127.0.0.1}" --port "$port" \
   --language-model-only --served-model-name inkling --tensor-parallel-size "${TP_SIZE:-1}" \
-  --dtype bfloat16 --enforce-eager --no-async-scheduling \
+  --dtype bfloat16 "${execution[@]}" --no-async-scheduling \
   --no-enable-prefix-caching --no-enable-extensible-kv-cache \
   --max-model-len "${MAX_MODEL_LEN:-4608}" --max-num-seqs "${MAX_NUM_SEQS:-12}" \
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-512}" \

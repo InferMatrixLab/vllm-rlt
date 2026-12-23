@@ -183,16 +183,15 @@ class InklingNixlScheduler(LoopScheduler):
             raise ValueError("Inkling PD requires TP-only execution and static uncached KV storage")
         if vllm_config.scheduler_config.async_scheduling:
             raise ValueError("Inkling PD requires synchronous scheduling")
-        self._decode_graphs = not model.enforce_eager
-        if self._decode_graphs and (
-            self._producer
-            or vllm_config.compilation_config.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
-        ):
-            raise ValueError("Inkling PD supports eager execution or FULL_DECODE_ONLY on D")
+        self._graphs = not model.enforce_eager
+        if self._graphs:
+            mode = vllm_config.compilation_config.cudagraph_mode
+            if self._producer and mode is not CUDAGraphMode.PIECEWISE:
+                raise ValueError("Inkling P supports eager execution or PIECEWISE")
+            if not self._producer and mode is not CUDAGraphMode.FULL_DECODE_ONLY:
+                raise ValueError("Inkling D supports eager execution or FULL_DECODE_ONLY")
         self._graph_padding = cfg.get_from_extra_config("rlt_graph_padding", False)
-        if not isinstance(self._graph_padding, bool) or (
-            self._graph_padding and not self._decode_graphs
-        ):
+        if not isinstance(self._graph_padding, bool) or (self._graph_padding and not self._graphs):
             raise ValueError("rlt_graph_padding requires a boolean and an enabled PD graph mode")
         self._timeout = float(cfg.get_from_extra_config("rlt_receive_timeout_s", 90))
         if not math.isfinite(self._timeout) or self._timeout <= 0:
@@ -393,9 +392,35 @@ class InklingNixlScheduler(LoopScheduler):
                 self._dirty = True
             elif not self._producer and req.prefill_stats is not None and not req.num_preemptions:
                 req.prefill_stats.set(req.num_prompt_tokens, 0, req.num_computed_tokens)
-        if self._decode_graphs and output.spans and self._can_replay_decode(output):
-            output.transfer_replay = "padded" if self._graph_padding else "exact"
+        if self._graphs and output.spans:
+            can_replay = self._can_replay_prefill if self._producer else self._can_replay_decode
+            if can_replay(output):
+                output.transfer_replay = "padded" if self._graph_padding else "exact"
         return output
+
+    def _can_replay_prefill(self, output):
+        # The producer also accepts local requests. Never route them, a mixed
+        # step or an overlapping chunk through the PD prefill graph.
+        if (
+            output.kv_connector_metadata is not None
+            or output.scheduled_spec_decode_tokens
+            or len(output.num_scheduled_tokens) != len(output.spans)
+        ):
+            return False
+        for span in output.spans:
+            req = self._request_states[span.request_id].request
+            if (
+                not span.prefill
+                or span.explicit_position
+                or span.depth != output.spans[0].depth
+                or req.kv_transfer_params is None
+                or req.status != RequestStatus.RUNNING
+                or req.num_preemptions
+                or span.token_start != req.num_computed_tokens
+                or span.token_end > req.num_prompt_tokens
+            ):
+                return False
+        return True
 
     def _can_replay_decode(self, output):
         # The first Prelude installs worker state. After its synchronous
