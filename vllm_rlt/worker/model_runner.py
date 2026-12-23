@@ -440,6 +440,10 @@ class LoopModelRunner(GPUModelRunner):
             core_samples
             and mixed_depth
             and not contains_prefill
+            and not any(
+                span.block_start is not None or span.propose_draft
+                for span in scheduler_output.spans
+            )
             and (
                 scheduler_output.total_num_scheduled_tokens
                 == len(scheduler_output.spans)

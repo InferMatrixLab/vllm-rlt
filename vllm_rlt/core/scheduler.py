@@ -1037,6 +1037,42 @@ class LoopScheduler(SchedulerInterface):
     def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         return None
 
+    def _speculative_block_width(
+        self, request: LoopRequest, *, start: int, depth_limit: int, adaptive: bool
+    ) -> int:
+        if not self._block_verification_enabled or adaptive or depth_limit <= 1:
+            return 0
+        stochastic = (
+            request.sampling_params is not None and request.sampling_params.temperature != 0
+        )
+        if not (self.speculative_tokens > 1 or stochastic) or not self._can_sample_block(request):
+            return 0
+        width = min(
+            self.speculative_tokens + 1,
+            self.max_num_scheduled_tokens,
+            request.max_tokens - request.num_output_tokens,
+            self.max_model_len - start - 1,
+        )
+        return width if width > 1 else 0
+
+    def _is_speculative_block_work(self, item: ReadyWork) -> bool:
+        if not self._block_verification_enabled or item.prefill:
+            return False
+        if item.progress is not None:
+            return item.progress.speculative_block is not None
+        if item.token_count != 1:
+            return False
+        request = item.state.request
+        last = next(reversed(item.state.spans.values())) if item.state.spans else None
+        start = request.num_computed_tokens if last is None else last.token_start + last.token_count
+        depth_limit, adaptive = self._decode_limits(request)
+        return (
+            self._speculative_block_width(
+                request, start=start, depth_limit=depth_limit, adaptive=adaptive
+            )
+            > 1
+        )
+
     def _plan_entry_span(
         self, state: _RequestState, budget: int, start: int, pending: _SpanProgress | None
     ) -> _SpanProgress | None:
@@ -1059,24 +1095,9 @@ class LoopScheduler(SchedulerInterface):
             (self.layout.num_loops, False) if prefill else self._decode_limits(request)
         )
         block = None
-        stochastic = (
-            request.sampling_params is not None and request.sampling_params.temperature != 0
-        )
-        if (
-            self._block_verification_enabled
-            and (self.speculative_tokens > 1 or stochastic)
-            and not prefill
-            and produces
-            and not adaptive
-            and depth_limit > 1
-            and count == 1
-            and self._can_sample_block(request)
-        ):
-            width = min(
-                self.speculative_tokens + 1,
-                self.max_num_scheduled_tokens,
-                request.max_tokens - request.num_output_tokens,
-                self.max_model_len - start - 1,
+        if not prefill and produces and count == 1:
+            width = self._speculative_block_width(
+                request, start=start, depth_limit=depth_limit, adaptive=adaptive
             )
             if width > 1:
                 block = _SpeculativeBlock(start, width)

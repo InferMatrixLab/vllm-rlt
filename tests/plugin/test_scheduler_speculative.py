@@ -327,3 +327,142 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(scheduler_fa
         )
     commits = [r.getMessage() for r in caplog.records if "rlt commit" in r.getMessage()]
     assert commits == [f"rlt commit request=a position={start + i} depth=4" for i in (1, 2)]
+
+
+def test_ouro_block_keeps_non_final_chunked_prefill_lookahead_and_holds_decode(scheduler_factory):
+    from vllm_rlt.config import LoopRuntimeConfig
+
+    additional = {"rlt_self_speculation": True, "rlt_speculative_tokens": 4}
+    cli_options = LoopRuntimeConfig.from_additional_config(additional)
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        ouro=True,
+        speculate=True,
+        prefill_lookahead=cli_options.async_prefill_lookahead,
+        max_num_batched_tokens=4,
+        additional_config=additional,
+    )
+    req = request("p12", prompt=list(range(12)), max_tokens=16)
+    scheduler.add_request(req)
+
+    chunk0 = [scheduler.schedule() for _ in range(4)]
+    assert [(p.spans[0].token_start, p.spans[0].depth) for p in chunk0] == [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+    ]
+    # Fifth dispatch immediately pipelines chunk 1 at position 4 while chunk 0 receipt is pending.
+    chunk1_d0 = scheduler.schedule()
+    assert len(chunk1_d0.spans) == 1
+    assert (chunk1_d0.spans[0].token_start, chunk1_d0.spans[0].token_count) == (4, 4)
+    assert chunk1_d0.spans[0].prefill and chunk1_d0.spans[0].depth == 0
+    for plan in chunk0:
+        complete(scheduler, plan)
+
+    chunk1_rest = [scheduler.schedule() for _ in range(3)]
+    chunk2_d0 = scheduler.schedule()
+    assert (chunk2_d0.spans[0].token_start, chunk2_d0.spans[0].token_count) == (8, 4)
+    for plan in (chunk1_d0, *chunk1_rest):
+        complete(scheduler, plan)
+
+    chunk2_rest = [scheduler.schedule() for _ in range(3)]
+    assert chunk2_rest[-1].spans[0].sample
+    # Final prefill chunk waits before starting decode speculation.
+    assert not scheduler.schedule().spans
+    for plan in (chunk2_d0, *chunk2_rest):
+        complete(scheduler, plan)
+
+    # max_num_batched_tokens=4 caps block width to 4 (3 drafts + 1 bonus + 3 verify passes).
+    pending = [scheduler.schedule() for _ in range(6)]
+    verify = scheduler.schedule()
+    assert verify.spans[0].verifies_block and verify.spans[0].sample
+    assert verify.spans[0].token_count == 4
+    # Cross-token decode lookahead still waits for block verification.
+    assert not scheduler.schedule().spans
+    for plan in pending:
+        complete(scheduler, plan)
+
+
+def test_ouro_block_keeps_packed_cross_depth_decode_and_excludes_spec_work(
+    batch_scheduler_factory,
+):
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from tests.plugin._scheduler_helpers import CORE, seed
+    from vllm_rlt.config import supports_packed_cross_depth_decode
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4)
+        ),
+        parallel_config=SimpleNamespace(
+            world_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            use_ubatching=False,
+        ),
+        attention_config=SimpleNamespace(
+            backend=AttentionBackendEnum.TRITON_ATTN, backend_per_kind={}
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto"),
+        kv_transfer_config=None,
+        lora_config=None,
+        speculative_config=None,
+        additional_config={"rlt_self_speculation": True, "rlt_speculative_tokens": 4},
+    )
+    assert supports_packed_cross_depth_decode(cfg)
+
+    scheduler = batch_scheduler_factory(
+        async_scheduling=True,
+        ouro=True,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 4},
+        tokens=32,
+        slots=8,
+    )
+    scheduler._packed_cross_depth_decode = True
+
+    for idx in range(3):
+        seed(scheduler, f"adapt-{idx}", CORE, depth=idx, decode=True, threshold=0.5)
+
+    packed = scheduler.schedule()
+    assert {(s.request_id, s.depth) for s in packed.spans} == {
+        ("adapt-0", 0),
+        ("adapt-1", 1),
+        ("adapt-2", 2),
+    }
+
+    # Re-create with active Block draft entry (unplanned fixed-4 decode) and Block verify span.
+    scheduler2 = batch_scheduler_factory(
+        async_scheduling=True,
+        ouro=True,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 4},
+        tokens=32,
+        slots=8,
+    )
+    scheduler2._packed_cross_depth_decode = True
+    for idx in range(3):
+        seed(scheduler2, f"adapt-{idx}", CORE, depth=idx, decode=True, threshold=0.5)
+    # Unplanned fixed-4 decode entry that will start a speculative block at depth 0.
+    draft_req = request("spec-entry", loops=4, max_tokens=16)
+    draft_req.num_computed_tokens = draft_req.num_prompt_tokens
+    draft_req.append_output_token_ids(42)
+    draft_req.status = scheduler2._request_states["adapt-0"].request.status
+    scheduler2.add_request(draft_req)
+    # Active multi-token Block verification span at depth 1.
+    verify_state = seed(scheduler2, "spec-verify", CORE, 1, depth=1, decode=True, loops=4)
+    verify_work = next(iter(verify_state.spans.values()))
+    assert verify_work.speculative_block is not None
+    verify_work.token_count = verify_work.speculative_block.token_count
+
+    packed2 = scheduler2.schedule()
+    assert {(s.request_id, s.depth) for s in packed2.spans} == {
+        ("adapt-0", 0),
+        ("adapt-1", 1),
+        ("adapt-2", 2),
+    }
+    assert all(s.block_start is None and not s.propose_draft for s in packed2.spans)
