@@ -156,6 +156,7 @@ class LoopScheduler(SchedulerInterface):
         self.self_speculation = options.self_speculation
         self.speculative_tokens = options.speculative_tokens
         self.piggyback_draft_coda = options.piggyback_draft_coda
+        self._cached_num_running: int | None = None
         self.block_speculation = options.block_speculation
         self.trace_steps = options.trace_steps
         self.decode_pipeline = options.decode_pipeline
@@ -309,12 +310,23 @@ class LoopScheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
-        capacity = self._prefill_capacity()
-        ready = self._collect_ready_work(throttle_prefills, capacity)
-        selected, selected_op, admitted_ids = self._select_and_reserve_batch(
-            ready, capacity, throttle_prefills
-        )
+        self._refresh_num_running()
+        try:
+            capacity = self._prefill_capacity()
+            ready = self._collect_ready_work(throttle_prefills, capacity)
+            selected, selected_op, admitted_ids = self._select_and_reserve_batch(
+                ready, capacity, throttle_prefills
+            )
+            return self._finalize_schedule_output(selected, selected_op, admitted_ids)
+        finally:
+            self._cached_num_running = None
 
+    def _finalize_schedule_output(
+        self,
+        selected: ScheduledSpans,
+        selected_op: LoopOp | None,
+        admitted_ids: set[str],
+    ) -> LoopSchedulerOutput:
         output = LoopSchedulerOutput.make_empty()
         output.op = selected_op
         output.finished_req_ids, self._req_ids_to_remove_from_worker = (
@@ -642,6 +654,8 @@ class LoopScheduler(SchedulerInterface):
             for checkpoint, work in reversed(undo):
                 checkpoint.rollback(self._kv_cache_manager, work)
                 self._num_active_prefill_spans -= work.prefill
+            if undo and self._cached_num_running is not None:
+                self._refresh_num_running()
             return [], set()
         selected_spans = self._make_reserved_spans(selected_work)
         if selected_work[0].op is LoopOp.PRELUDE:
@@ -981,7 +995,16 @@ class LoopScheduler(SchedulerInterface):
             block_start=block.token_start if block is not None else None,
         )
 
+    def _refresh_num_running(self) -> int:
+        count = sum(
+            state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
+        )
+        self._cached_num_running = count
+        return count
+
     def _num_running_requests(self) -> int:
+        if self._cached_num_running is not None:
+            return self._cached_num_running
         return sum(
             state.request.status == RequestStatus.RUNNING for state in self._request_states.values()
         )
@@ -1309,7 +1332,10 @@ class LoopScheduler(SchedulerInterface):
         if blocks is None:
             return None
 
+        was_running = request.status == RequestStatus.RUNNING
         commit_reservation(kv, state, work, blocks, hit_count)
+        if not was_running and self._cached_num_running is not None:
+            self._cached_num_running += 1
         self._num_active_prefill_spans += work.prefill
         return work
 
@@ -1363,10 +1389,13 @@ class LoopScheduler(SchedulerInterface):
 
     def _preempt_request(self, state: _RequestState) -> None:
         request = state.request
+        was_running = request.status == RequestStatus.RUNNING
         self._kv_cache_manager.free(request)
         self._req_ids_to_remove_from_worker.add(request.request_id)
         self._num_active_prefill_spans -= sum(work.prefill for work in state.spans.values())
         reset_preempted_request(state)
+        if was_running and self._cached_num_running is not None:
+            self._cached_num_running -= 1
         if self.collect_stats:
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED)

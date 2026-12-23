@@ -182,7 +182,9 @@ def _sample_block_targets(
 
 @torch.inference_mode()
 def profile_block_verification(runner: LoopModelRunner, hidden_states: torch.Tensor) -> None:
-    if runner._block_draft_logits is None or runner.sampler is None:
+    if (
+        runner._block_draft_logits is None and not getattr(runner, "_block_draft_slots", 0)
+    ) or runner.sampler is None:
         return
     sched_config = runner.vllm_config.scheduler_config
     scheduled = getattr(sched_config, "max_num_scheduled_tokens", None)
@@ -201,12 +203,18 @@ def profile_block_verification(runner: LoopModelRunner, hidden_states: torch.Ten
     # Upstream _dummy_sampler_run already registered warmup sampling states across slots.
     batch = InputBatch.make_dummy(num_reqs, rows, runner.input_buffers)
     offsets = batch.query_start_loc[: num_reqs + 1]
+    lengths = offsets.diff()
     runner._block_draft_token_ids[:num_reqs, : width - 1].zero_()
+    if runner._block_draft_logits is None:
+        logits = _block_logits(runner, hidden_states[:1].expand(rows, -1))
+        _block_num_nans(runner, logits, offsets, lengths, width)
+        _verify_greedy_block(runner, batch, logits, offsets, width, lengths)
+        return
     cache_anchor = runner._block_draft_logits.values[:num_reqs, : width - 1, 0]
     cache_anchor.zero_()
     try:
         logits = _block_logits(runner, hidden_states[:1].expand(rows, -1))
-        _block_num_nans(runner, logits, offsets, offsets.diff(), width)
+        _block_num_nans(runner, logits, offsets, lengths, width)
         _sample_block_targets(runner, batch, logits, offsets, width)
     finally:
         cache_anchor.fill_(float("-inf"))

@@ -19,6 +19,35 @@ back to ordinary target sampling and honor their requested temperature. A
 request at depth one has no deeper target work to verify.
 [Serving flags](serving.md#launch-flags)
 
+### Piggyback Draft Coda
+
+Pass `--rlt-self-speculation --rlt-piggyback-draft-coda` (or set
+`rlt_self_speculation=true` and `rlt_piggyback_draft_coda=true` in
+`--additional-config`) to eliminate standalone draft Coda dispatches for
+Inkling in single-candidate mode (`--rlt-speculative-tokens 1`, `K=1`).
+
+- **Requirements and active window:** Applies only to greedy (`temperature=0`),
+  non-adaptive Inkling decode requests with `depth_limit > 1` and
+  Block-compatible sampling options when **2 to 8** running requests are active
+  (`2 <= running <= 8`). Stochastic requests (`temperature > 0`) stay on
+  ordinary target decode in this mode, so `profile_run()` keeps the device
+  draft token IDs and skips reserving the FP32 draft logits cache.
+- **Fallback when no Target Coda batch has room:** After CORE pass 0, an
+  eligible request retains its shallow draft state and advances to CORE pass 1.
+  If a ready single-token target Coda batch has remaining slot/token capacity
+  and the request can reserve KV slots for its 2-token speculative block, the
+  scheduler attaches the draft Coda row to that target Coda batch and then
+  verifies the 2-token block through the deeper target passes. If no eligible
+  target Coda batch arrives with room (or KV/slot capacity or the active-request
+  window prevents attachment), the request simply continues ordinary CORE passes
+  and drops the unused draft state without emitting a standalone draft Coda
+  dispatch.
+- **Latency trade-off:** Piggybacking improves committed throughput on
+  heterogeneous depth workloads in the 2–8 active-request regime, but increases
+  streaming inter-chunk p95 latency (and can add modest TTFT overhead when
+  arrivals overlap active verification) because verified tokens commit in
+  2-token bursts after target verification rather than one token per step.
+
 ## Block Mode
 
 Set `--rlt-speculative-tokens N` along with self-speculation, where

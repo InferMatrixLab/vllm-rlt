@@ -241,7 +241,11 @@ class LoopModelRunner(GPUModelRunner):
             return super().load_model(*args, **kwargs)
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
-        if self._block_draft_logits is None and self._block_draft_slots:
+        if (
+            self._block_draft_logits is None
+            and self._block_draft_slots
+            and not self._piggyback_draft_coda
+        ):
             # Account for the probability cache before vLLM sizes the KV cache.
             self._block_draft_logits = DraftLogitsCache(
                 self.max_num_reqs,
