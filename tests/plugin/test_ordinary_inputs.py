@@ -15,6 +15,7 @@ def core_sampling_runner():
     pytest.importorskip("vllm")
 
     runner = _make_runner()
+    runner._first_op = LoopOp.CORE
     runner.model = SimpleNamespace(
         rlt_loop_ops=True, rlt_core_samples=True, rlt_core_fast_path=True
     )
@@ -139,6 +140,102 @@ def test_core_sampling_collects_group_receipts(monkeypatch, core_sampling_runner
     assert output.req_ids == ["a", "b"]
     assert output.sampled_token_ids == [[41], [42]]
     assert output.exit_depths == (0 if learned_exit else None, None)
+
+
+@pytest.mark.parametrize("target_depth", [2, 4])
+def test_ouro_block_worker_lifecycle(monkeypatch, core_sampling_runner, target_depth):
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.worker import speculative
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    model = LoopOuroForCausalLM.__new__(LoopOuroForCausalLM)
+    torch.nn.Module.__init__(model)
+    model.config = SimpleNamespace(total_ut_steps=4)
+    model.model = SimpleNamespace(
+        embed_input_ids=lambda ids: ids.float().unsqueeze(-1).expand(-1, 4).clone()
+    )
+    seen_d1, draft_calls, verify_calls, postprocessed = [], [], [], []
+
+    def run_pass(pos, h, d, *, capture_kv):
+        if d == 1:
+            seen_d1.append(h.clone())
+        return h + float(d + 1), []
+
+    monkeypatch.setattr(model, "_run_pass", run_pass)
+    runner = core_sampling_runner
+    runner.model, runner._block_draft_token_ids = model, torch.zeros((2, 2), dtype=torch.long)
+    runner.model_state = SimpleNamespace(compute_sample_logits=lambda hidden: hidden)
+    runner.masked_token_ids = None
+    runner.main_stream = runner.output_copy_stream = None
+    runner.check_ep_fault = False
+    runner.req_states = SimpleNamespace(req_id_to_index={"a": 0, "b": 1})
+    temp = SimpleNamespace(np=np.array([0.0, 0.75]))
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=temp), compute_nans=False
+    )
+    runner.postprocess_sampled = lambda *args: postprocessed.append(args)
+
+    def sample_drafts(r, batch, hidden, cols):
+        draft_calls.append((batch.idx_mapping.tolist(), cols.tolist()))
+        return 11 + 10 * batch.idx_mapping.long() + cols
+
+    def sample_targets(r, batch, hidden, offsets, width):
+        verify_calls.append((batch.req_ids, tuple(hidden.shape), offsets.tolist(), width))
+        return torch.zeros((2, 3), dtype=torch.int32), torch.tensor([2, 1], dtype=torch.int32)
+
+    monkeypatch.setattr(speculative, "_sample_block_drafts", sample_drafts)
+    monkeypatch.setattr(speculative, "_sample_block_targets", sample_targets)
+    monkeypatch.setattr(speculative, "AsyncOutput", lambda res, *args: res)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", lambda *a, **kw: pytest.fail("native ran"))
+
+    def execute_group(step, *_):
+        w = step.spans[0].token_count
+        batch = _ordinary_state(slots=(1, 0), counts=(w, w), req_ids=("b", "a"))
+        batch.num_reqs, batch.idx_mapping = 2, torch.from_numpy(batch.idx_mapping_np)
+        batch.query_start_loc = torch.tensor([0, w, 2 * w], dtype=torch.int32)
+        batch.positions = torch.zeros(2 * w + (2 if w > 1 else 0), dtype=torch.long)
+        batch.input_ids = torch.tensor([1, 2]) if w == 1 else torch.zeros_like(batch.positions)
+        runner._loop_input_builder._order_spans_and_apply_drafts(runner, step, batch, None)
+        ctx = loop_execution.set(step)
+        try:
+            hidden = model(batch.input_ids, batch.positions)
+        finally:
+            loop_execution.reset(ctx)
+        runner.execute_model_state = SimpleNamespace(
+            input_batch=batch, hidden_states=hidden, cudagraph_stats=None
+        )
+
+    monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
+    pairs = (("a", 10), ("b", 20))
+    steps = [
+        [LoopSpan(r, s + o, 1, 0, block_start=s, propose_draft=o < 2) for r, s in pairs]
+        for o in range(3)
+    ] + [
+        [
+            LoopSpan(
+                r,
+                s,
+                3,
+                d,
+                block_start=s,
+                last_core=d + 1 == target_depth,
+                sample=d + 1 == target_depth,
+            )
+            for r, s in pairs
+        ]
+        for d in range(1, target_depth)
+    ]
+    for spans in steps:
+        runner.execute_model(LoopSchedulerOutput.for_step(LoopOp.CORE, spans))
+        receipt = runner.sample_tokens(None)
+        assert runner.execute_model_state is None and receipt is not None
+    assert receipt.req_ids == ["b", "a"] and draft_calls == [([1, 0], [0, 0]), ([1, 0], [1, 1])]
+    assert runner._block_draft_token_ids.tolist() == [[11, 12], [21, 22]]
+    assert len(seen_d1) == 1 and seen_d1[0][:, 0].tolist() == [2, 22, 23, 3, 12, 13, 0, 0]
+    assert verify_calls == [(["b", "a"], (6, 4), [0, 3, 6], 3)] and len(postprocessed) == 1
 
 
 @pytest.fixture
@@ -370,6 +467,12 @@ def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(
     assert launches[2][2].tolist() == [15, 16, 17, 18]
     assert first.idx_mapping.tolist() == [3, 1]
     assert first.query_start_loc_np.tolist() == [0, 1, 2]
+    wide2 = SimpleNamespace(num_tokens=4, num_reqs=2)
+    v1 = builder.prepare(output, _ordinary_state(counts=(2, 2)), wide2)
+    v2 = builder.prepare(output, _ordinary_state(counts=(2, 2)), wide2)
+    v_back = builder.prepare(output, _ordinary_state(counts=(1, 1)), narrow)
+    assert v2.idx_mapping.data_ptr() == v1.idx_mapping.data_ptr() != v_back.idx_mapping.data_ptr()
+    assert launches[4][1].tolist() == [0, 2, 4, 4, 4] and launches[6][1].tolist() == [0, 1, 2, 2, 2]
 
 
 @pytest.mark.parametrize("interleave", ["prefill", "positions", "draft", "multiple_tokens"])

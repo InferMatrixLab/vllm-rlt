@@ -101,6 +101,9 @@ class _OuroGraphCapture(LoopGraphCapture):
     def persistent_metadata_storage(self) -> set[int]:
         return self._persistent_storage
 
+    def supports_verify(self, requests: int, query_len: int) -> bool:
+        return True
+
 
 def _has_single_shared_attn_group(layers, attn_groups) -> bool:
     if attn_groups is None:

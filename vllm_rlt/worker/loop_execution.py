@@ -109,6 +109,7 @@ class LoopExecution:
     coda_tail_moe: bool = field(init=False, default=False)
     merged_core: bool = field(init=False, default=False)
     merged_block_l1: bool = field(init=False, default=False)
+    mixed_block_coda: bool = field(init=False, default=False)
     compact_core: bool = field(init=False, default=False)
     packed_core: bool = field(init=False, default=False)
     explicit_positions: bool = field(init=False, default=False)

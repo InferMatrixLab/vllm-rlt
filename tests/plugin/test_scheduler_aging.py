@@ -297,11 +297,12 @@ def test_pd_queues_stats_request_order_and_aging_are_independent(batch_scheduler
     next(iter(b.spans.values())).ready_since_dispatch = 0
     next(iter(c.spans.values())).ready_since_dispatch = 2
     q = view(s)
-    assert q.stats == QueueStats(10, 4, 6, 3, 0)
-    assert q.core_stats == QueueStats(6, 3, 6, 3, 0)
-    assert q.core_by_depth[2].prefill_stats == QueueStats(5, 2, 5, 2, 0)
-    assert q.core_by_depth[1].decode_stats == QueueStats(1, 1, 1, 1, 2)
-    assert q.prelude.stats == QueueStats(4, 1, 0, 0, 9)
+    assert q.stats == QueueStats(10, 4, 0)
+    assert q.core_stats == QueueStats(6, 3, 0)
+    assert q.core_by_depth[2].prefill_stats == QueueStats(5, 2, 0)
+    assert q.core_by_depth[1].decode_stats == QueueStats(1, 1, 2)
+    assert q.prelude.stats == QueueStats(4, 1, 9)
+    assert sum(len(items) for items in q.exits_by_coda.values()) == 3
     names = [i.request_id for i in q.core_by_depth[2].prefill]
     assert names == (
         ["higher-priority", "older"] if policy == "priority" else ["older", "higher-priority"]
