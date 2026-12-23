@@ -37,6 +37,74 @@ def test_core_decisions(batch_scheduler_factory, a, b, expected, count):
     assert {i.depth for i in plan.spans} == ({0, 1} if 0 < a < 64 else {0})
 
 
+def test_same_depth_full_skips_impossible_shared_prefill_pack(
+    batch_scheduler_factory, monkeypatch
+):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    scheduler = batch_scheduler_factory(ouro=True, tokens=32, slots=8)
+    scheduler._packed_cross_depth_decode = True
+    seed(scheduler, "decode-2", CORE, decode=True, loops=2)
+    seed(scheduler, "decode-4", CORE, decode=True, loops=4)
+    scheduler.add_request(request("P", prompt=list(range(128)), max_tokens=1))
+    scheduler.add_request(request("Q", prompt=list(range(8)), max_tokens=1))
+
+    ready = scheduler._collect_ready_work(False, 24)
+    queue = ReadyQueueView(scheduler, ready)
+    builder = LoopBatchBuilder(scheduler, queue, 24)
+
+    assert queue.core_stats.num_ready_tokens == 34
+    assert queue.packed_core_summary is not None
+    assert queue.packed_core_summary.waiting_prefill_tokens == 32
+
+    def unexpected_pack(*args, **kwargs):
+        raise AssertionError("an impossible full batch must be rejected before packing")
+
+    monkeypatch.setattr(LoopBatchBuilder, "_pack_core_group", unexpected_pack)
+    assert list(builder._core_packs(cross=False, full_only=True)) == []
+
+
+def test_shared_prefill_capacity_allows_a_true_full_token_batch(batch_scheduler_factory):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    scheduler = batch_scheduler_factory(ouro=True, tokens=32, slots=16)
+    scheduler._packed_cross_depth_decode = True
+    for index in range(8):
+        seed(scheduler, f"decode-{index}", CORE, decode=True, loops=2 + index % 3)
+    scheduler.add_request(request("prefill", prompt=list(range(24)), max_tokens=1))
+
+    queue = ReadyQueueView(scheduler, scheduler._collect_ready_work(False, 24))
+    builder = LoopBatchBuilder(scheduler, queue, 24)
+    packs = list(builder._core_packs(cross=False, full_only=True))
+
+    assert len(packs) == 1
+    assert sum(item.token_count for item in packs[0]) == 32
+    assert {item.request_id for item in packs[0]} == {
+        *(f"decode-{index}" for index in range(8)),
+        "prefill",
+    }
+
+
+def test_same_depth_full_can_be_satisfied_by_request_slots(batch_scheduler_factory):
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    scheduler = batch_scheduler_factory(ouro=True, tokens=32, slots=4)
+    scheduler._packed_cross_depth_decode = True
+    for index in range(4):
+        seed(scheduler, f"decode-{index}", CORE, decode=True, loops=2 + index % 2)
+
+    queue = ReadyQueueView(scheduler, scheduler._collect_ready_work(False, 0))
+    builder = LoopBatchBuilder(scheduler, queue, 0)
+    packs = list(builder._core_packs(cross=False, full_only=True))
+
+    assert len(packs) == 1
+    assert len(packs[0]) == 4
+    assert sum(item.token_count for item in packs[0]) == 4
+
+
 def test_c7_indivisible_exits_cannot_save_a_dispatch(batch_scheduler_factory):
     s = batch_scheduler_factory()
     seed(s, "core", CORE, 40, depth=2)
