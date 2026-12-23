@@ -23,8 +23,13 @@ def test_arloop_packed_reads_and_writes_use_the_same_pass(page_dtype):
 
 
 @pytest.mark.parametrize("interleaved", [False, True])
-@torch.inference_mode()
-def test_arloop_packed_pages_preserve_native_cache_references(interleaved):
+@pytest.mark.parametrize("inference", [False, True])
+def test_arloop_packed_pages_preserve_native_cache_references(interleaved, inference):
+    with torch.inference_mode(inference):
+        _check_pass_storage(interleaved, inference)
+
+
+def _check_pass_storage(interleaved, inference):
     passes = []
     for depth in range(3):
         storage = torch.full((4, 2, 8, 2, 4), depth)
@@ -33,7 +38,9 @@ def test_arloop_packed_pages_preserve_native_cache_references(interleaved):
             cache = tuple(t.contiguous() for t in cache)
         passes.append(SimpleNamespace(kv_cache=cache, impl=SimpleNamespace()))
     references = [layer.kv_cache for layer in passes]
-    keys, values = _bind_pages(tuple(passes))
+    with torch.inference_mode(False):
+        keys, values = _bind_pages(tuple(passes))
+    assert keys.is_inference() == values.is_inference() == inference
     for depth, layer in enumerate(passes):
         old_k, old_v = references[depth]
         assert layer.impl.key_cache is old_k and layer.impl.value_cache is old_v

@@ -39,13 +39,16 @@ def _bind_pages(passes: tuple[Any, ...]) -> tuple[torch.Tensor, torch.Tensor]:
     # the runner, ordinary attention and cache clearing all see the same pages.
     # Do this only at cache initialization, one physical layer at a time.
     keys, values = zip(*(layer.kv_cache for layer in passes), strict=True)
-    key = torch.cat(keys)
-    value = torch.cat(values)
-    blocks = keys[0].shape[0]
-    for depth, layer in enumerate(passes):
-        keys[depth].set_(key.narrow(0, depth * blocks, blocks))
-        values[depth].set_(value.narrow(0, depth * blocks, blocks))
-        layer.impl.key_cache, layer.impl.value_cache = layer.kv_cache
+    # Match the allocator's mutability contract. Inference tensors require
+    # inference mode for set_(), while ordinary caches must stay writable.
+    with torch.inference_mode(keys[0].is_inference()):
+        key = torch.cat(keys)
+        value = torch.cat(values)
+        blocks = keys[0].shape[0]
+        for depth, layer in enumerate(passes):
+            keys[depth].set_(key.narrow(0, depth * blocks, blocks))
+            values[depth].set_(value.narrow(0, depth * blocks, blocks))
+            layer.impl.key_cache, layer.impl.value_cache = layer.kv_cache
     return key, value
 
 
@@ -106,7 +109,6 @@ class AscendPackedKV:
                         return False
         return True
 
-    @torch.inference_mode()
     def bind(self, config: Any) -> None:
         from vllm.logger import init_logger
 
