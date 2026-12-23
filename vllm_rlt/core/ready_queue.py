@@ -104,6 +104,10 @@ class PrefillDecodeQueue:
     ordered_work: list[ReadyWork] = field(default_factory=list)
 
     @property
+    def num_ready_tokens(self) -> int:
+        return self.prefill_stats.num_ready_tokens + self.decode_stats.num_ready_tokens
+
+    @property
     def stats(self) -> QueueStats:
         return self.prefill_stats.combined(self.decode_stats)
 

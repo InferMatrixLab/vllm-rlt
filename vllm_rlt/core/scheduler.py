@@ -477,8 +477,6 @@ class LoopScheduler(SchedulerInterface):
             while True:
                 before = len(failed)
                 for candidate in builder.candidates(op):
-                    if not builder.is_candidate_valid(op, candidate, candidate.batch_work):
-                        continue
                     selected, admitted_ids = self._reserve_batch(builder, op, candidate, failed)
                     if selected:
                         self._last_selected_op = op
@@ -566,6 +564,7 @@ class LoopScheduler(SchedulerInterface):
             ScheduleOp.PRELUDE_FOR_CORE_REFILL,
         )
         undo = []
+        mutated = False
         selected_work: list[ReadyWork] = []
         admitted_ids: set[str] = set()
         prefill_reserved = 0
@@ -631,6 +630,8 @@ class LoopScheduler(SchedulerInterface):
                 reserved_blocks += self._remaining_kv_blocks(state) - prior
             if checkpoint is not None:
                 undo.append((checkpoint, work))
+                if work.token_count != item.token_count or op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
+                    mutated = True
             if not running:
                 admitted_ids.add(item.request_id)
             if work.prefill:
@@ -647,7 +648,7 @@ class LoopScheduler(SchedulerInterface):
                     item.ready_since_dispatch,
                 )
             )
-        changed = undo or len(selected_work) != len(candidate.batch_work)
+        changed = mutated or len(selected_work) != len(candidate.batch_work)
         if not selected_work or (
             changed and not builder.is_candidate_valid(op, candidate, selected_work)
         ):

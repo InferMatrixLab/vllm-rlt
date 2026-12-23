@@ -474,7 +474,7 @@ builder = build_candidate_view(ready, capacity)
 failed = {}
 fallback = None
 
-for rule in policy_order(options):
+for rule in policy_order(options, layout):
     if rule == CODA_SUBMIT and speculative_fallback_enabled:
         fallback = iter(builder.fallback_order())
     if fallback is not None:
@@ -482,8 +482,7 @@ for rule in policy_order(options):
     while True:
         previous_failures = len(failed)
         for candidate in builder.candidates(rule):
-            if not builder.is_valid(rule, candidate):
-                continue
+            # candidates() yields only pre-reservation valid batches.
             batch = reserve_and_revalidate(rule, candidate, failed)
             if batch:
                 return make_dispatch(batch)
@@ -492,17 +491,21 @@ for rule in policy_order(options):
         if len(failed) == previous_failures:
             break
         builder = rebuild_view_excluding_failed_entries(capacity, failed)
-        if rule not in (PRELUDE_SUBMIT, CORE_BEST_EFFORT):
+        if rule not in (AGING_SUBMIT, PRELUDE_SUBMIT, CORE_BEST_EFFORT):
             break
 
 return try_minimum_prefill_then_eligible_preemption(failed)
 ```
 
-When admission fails, rebuilding the view can expose another waiter
-for the unused slot. `PRELUDE_SUBMIT` and `CORE_BEST_EFFORT` can retry
-after rebuilding. Other rules move on when they lose the candidate's
-admission. If a candidate fails revalidation without a new failed entry,
-the scheduler can try the next candidate from the current view.
+`builder.candidates(rule)` validates each candidate against the current queue
+and budget before yielding it. `reserve_and_revalidate` acquires KV entries
+and calls `builder.is_candidate_valid` only when reservation drops or shortens
+entries (or changes a refill candidate's reserved execution class). When
+admission fails, rebuilding the view can expose another waiter for the unused
+slot. `AGING_SUBMIT`, `PRELUDE_SUBMIT` and `CORE_BEST_EFFORT` can retry after
+rebuilding. Other rules move on when they lose the candidate's admission. If a
+candidate fails post-reservation revalidation without a new failed entry, the
+scheduler can try the next candidate from the current view.
 
 After exhausting the ordinary choices, the scheduler tries a one-token
 entry for a blocked larger prefill. It then considers eligible running
