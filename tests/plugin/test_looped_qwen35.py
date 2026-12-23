@@ -1099,6 +1099,7 @@ def test_eager_coda_skips_loopcd_below_min_passes_while_full_graph_keeps_mask(mo
     # 4. Captured FULL graph size retains bool mask input layout:
     #    - on eager fallback (not capturing), LoopCD is still skipped;
     #    - during graph capture, the bool mask reaches apply_loopcd_hidden.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     fake_mgr = _FakeGraphMgr(sizes=(2,))
     for op, sp in (
         (LoopOp.PRELUDE, pre_spans),

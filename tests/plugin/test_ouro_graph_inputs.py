@@ -193,7 +193,7 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
             (layer_name, context_holder["ctx"].slot_mapping["attn"].tolist())
         ),
     )
-    monkeypatch.setattr(model, "_adaptive_exits", lambda *args: {"gated-b"})
+    monkeypatch.setattr(model, "_adaptive_exits", lambda *args, gate_out=None: {"gated-b"})
     context = ouro.loop_execution.set(step)
     try:
         model(torch.zeros(4, dtype=torch.long), torch.zeros(4, dtype=torch.long))
