@@ -260,7 +260,7 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
     from vllm.config import get_current_vllm_config
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_rlt.worker import model_runner as loop_model_runner
+    from vllm_rlt.worker import gpu_worker
     from vllm_rlt.worker.gpu_worker import LoopWorker
 
     selected_mode = CUDAGraphMode.FULL_AND_PIECEWISE
@@ -277,7 +277,7 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
         assert mode is selected_mode
         return worker_config
 
-    monkeypatch.setattr(loop_model_runner, "LoopModelRunner", runner)
+    monkeypatch.setattr(gpu_worker, "LoopModelRunner", runner)
     worker = object.__new__(LoopWorker)
     worker.vllm_config = config
     worker.compilation_config = config.compilation_config

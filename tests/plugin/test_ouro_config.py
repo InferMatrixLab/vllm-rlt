@@ -47,6 +47,7 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
         prefer_running_core=True,
         full_input_admission=True,
         async_core_lookahead=True,
+        self_speculation=True,
     )
     assert (
         OuroConfig(rope_parameters={"rope_type": "default", "rope_theta": 500000.0}).rope_theta
