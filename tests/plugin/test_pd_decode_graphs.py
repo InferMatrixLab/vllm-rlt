@@ -61,7 +61,9 @@ def test_decode_replay_starts_after_admission(engines):
         for op in (LoopOp.PRELUDE, *[LoopOp.CORE] * d.layout.num_loops, LoopOp.CODA):
             out = d.schedule()
             assert out.op is op
-            assert out.transfer_replay == (token != 13 or op is not LoopOp.PRELUDE)
+            assert out.transfer_replay == (
+                None if token == 13 and op is LoopOp.PRELUDE else "exact"
+            )
             assert out.spans[0].prefill == (token == 13)
             complete(d, out, token)
     assert list(req.output_token_ids) == [13, 14, 15]
@@ -123,7 +125,7 @@ def test_exact_width_or_eager_and_no_local_fallback(graph_config):
         spans = tuple(LoopSpan(str(j), 7, 1, 0) for j in range(rows))
         out = LoopSchedulerOutput.for_step(LoopOp.PRELUDE, spans)
         assert not mgr.can_replay_transfer(out)
-        out.transfer_replay = True
+        out.transfer_replay = "exact"
         assert mgr.can_replay_transfer(out) == (rows != 3)
     out.kv_connector_metadata = object()
     with pytest.raises(RuntimeError, match="transfer"):
@@ -205,7 +207,7 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
     )
     spans = (LoopSpan("extension", 6, 1, 0, prefill=True), LoopSpan("active", 26, 1, 0))
     out = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
-    out.transfer_replay = True
+    out.transfer_replay = "exact"
     step = LoopExecution(LoopOp.CORE, spans, {}, {}, mgr)
     token = loop_execution.set(step)
     builder = LoopInputBuilder()
@@ -255,3 +257,83 @@ def test_imported_token_replay_requires_first_exact_suffix(engines, change):
     assert step.transfer_replay and step.op is LoopOp.CORE
     trial = LoopSchedulerOutput.for_step(step.op, (replace(step.spans[0], **change),))
     assert not d._can_replay_decode(trial)
+
+
+@pytest.mark.parametrize("bad", ["true", 1, None, [], {}])
+def test_padding_requires_explicit_boolean(graph_config, bad):
+    cfg, kv = graph_config
+    cfg.kv_transfer_config.kv_connector_extra_config["rlt_graph_padding"] = bad
+    with pytest.raises(ValueError, match="rlt_graph_padding"):
+        InklingNixlScheduler(cfg, kv, None, 4, 4)
+
+
+def test_eager_does_not_silently_accept_padding(graph_config):
+    cfg, kv = graph_config
+    cfg.model_config.enforce_eager = True
+    cfg.kv_transfer_config.kv_connector_extra_config["rlt_graph_padding"] = True
+    with pytest.raises(ValueError, match="rlt_graph_padding"):
+        InklingNixlScheduler(cfg, kv, None, 4, 4)
+
+
+@pytest.mark.parametrize("tp", [1, 2, 4])
+@pytest.mark.parametrize("live,padded", [(1, 1), (3, 4), (5, 8), (9, None)])
+def test_decode_padding_uses_only_captured_width_and_live_slots(graph_config, tp, live, padded):
+    cfg, _ = graph_config
+    cfg.parallel_config.tensor_parallel_size = tp
+    mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
+    mgr.isolated_transfer = True
+    mgr.full_decode_sizes = (1, 2, 4, 8)
+    runner = NS(
+        dp_size=1, parallel_config=cfg.parallel_config, vllm_config=cfg, _loop_cudagraph_manager=mgr
+    )
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = tp > 1
+    spans = tuple(LoopSpan(str(i), 64 + i, 1, 0, prefill=i == 0) for i in range(live))
+    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
+    plan.transfer_replay = "padded"
+    rows = tuple((s.request_id, i, s.token_start, 1, s.prefill) for i, s in enumerate(spans))
+    batch = NS(num_tokens=live, has_prefill=True, decode_graph_eligible=True)
+    desc = BatchExecutionDescriptor(Mode.NONE, live, live)
+    selected = mgr if mgr.can_replay_transfer(plan) else None
+    step = LoopExecution(LoopOp.CORE, spans, {}, {}, selected)
+    actual = builder._pad_graph_inputs(runner, step, batch, desc, rows)
+    if padded is None:
+        assert actual is desc and step.cudagraph_manager is None
+    else:
+        assert actual.cg_mode is Mode.FULL
+        assert actual.num_tokens == actual.num_reqs == padded
+        assert step.is_uniform_decode and step.spans[0].prefill
+    assert plan.total_num_scheduled_tokens == len(plan.spans) == len(rows) == live
+    assert plan.num_scheduled_tokens == {s.request_id: 1 for s in spans}
+
+
+def test_padding_skips_transfer_and_worker_install_then_covers_committed_suffix(
+    graph_config,
+    scheduler_config_factory,
+):
+    cfg, kv = graph_config
+    cfg.kv_transfer_config.kv_connector_extra_config["rlt_graph_padding"] = True
+    producer, p_kv = config_for(scheduler_config_factory, "kv_producer", tp=1)
+    p = InklingNixlScheduler(producer, p_kv, None, 4, 4)
+    d = InklingNixlScheduler(cfg, kv, None, 4, 4)
+    try:
+        req = prepare((p, d), length=16)
+        plan = d.schedule()
+        assert plan.transfer_replay is None
+        source = plan.kv_connector_metadata.reqs_to_recv["dest"]
+        assert len(source.local_block_ids[0]) == 4
+        acknowledge(d, finished_recving={"dest"})
+        acknowledge(p, finished_sending={"source"})
+        for i in range(2):
+            for j in range(d.layout.num_loops + 2):
+                plan = d.schedule()
+                assert plan.transfer_replay == (None if i == j == 0 else "padded")
+                assert plan.total_num_scheduled_tokens == 1
+                assert plan.spans[0].token_start == 16 + i
+                assert plan.spans[0].prefill == (i == 0)
+                assert len(d._kv_cache_manager.get_block_ids("dest")[0]) == 5
+                complete(d, plan, 17 + i)
+        assert list(req.output_token_ids) == [17, 18]
+    finally:
+        d.shutdown()
+        p.shutdown()

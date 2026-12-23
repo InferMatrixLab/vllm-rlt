@@ -189,6 +189,11 @@ class InklingNixlScheduler(LoopScheduler):
             or vllm_config.compilation_config.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
         ):
             raise ValueError("Inkling PD supports eager execution or FULL_DECODE_ONLY on D")
+        self._graph_padding = cfg.get_from_extra_config("rlt_graph_padding", False)
+        if not isinstance(self._graph_padding, bool) or (
+            self._graph_padding and not self._decode_graphs
+        ):
+            raise ValueError("rlt_graph_padding requires a boolean and an enabled PD graph mode")
         self._timeout = float(cfg.get_from_extra_config("rlt_receive_timeout_s", 90))
         if not math.isfinite(self._timeout) or self._timeout <= 0:
             raise ValueError("receive timeout must be positive and finite")
@@ -388,8 +393,8 @@ class InklingNixlScheduler(LoopScheduler):
                 self._dirty = True
             elif not self._producer and req.prefill_stats is not None and not req.num_preemptions:
                 req.prefill_stats.set(req.num_prompt_tokens, 0, req.num_computed_tokens)
-        if self._decode_graphs and output.spans:
-            output.transfer_replay = self._can_replay_decode(output)
+        if self._decode_graphs and output.spans and self._can_replay_decode(output):
+            output.transfer_replay = "padded" if self._graph_padding else "exact"
         return output
 
     def _can_replay_decode(self, output):

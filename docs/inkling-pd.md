@@ -101,3 +101,10 @@ It keeps its prompt identity for positions, sampling and cache accounting.
 Ordinary decode can replay from Prelude. The worker checks the captured
 widths across TP ranks at startup. A worker-local miss after a shared replay
 decision stops the engine to avoid mismatched collective execution.
+
+To let D use the next captured size, set `"rlt_graph_padding": true` in
+the consumer's `kv_connector_extra_config`. The default is exact replay
+when graphs are requested. With sizes 1, 2, 4 and 8, three live rows can
+use the four-row graph. Only three rows get positions, KV slots and logits.
+Requests wider than the largest shared capture run eagerly. The scheduler
+sends the policy with the plan, so a worker cannot widen a batch locally.

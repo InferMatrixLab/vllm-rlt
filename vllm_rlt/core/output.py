@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Self
+from typing import TYPE_CHECKING, Literal, Self
 
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
@@ -14,8 +14,8 @@ from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 class LoopSchedulerOutput(SchedulerOutput):
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
-    # An isolated connector has committed the required prefix on every rank.
-    transfer_replay: bool = False
+    # The scheduler makes a single replay authorization for the whole TP group.
+    transfer_replay: Literal["exact", "padded"] | None = None
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     if TYPE_CHECKING:

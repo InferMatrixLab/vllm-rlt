@@ -460,7 +460,12 @@ class LoopCudaGraphManager:
             or output.total_num_scheduled_tokens != len(output.spans)
         ):
             raise RuntimeError("Invalid transfer replay plan")
-        return len(output.spans) in self.full_decode_sizes
+        width = len(output.spans)
+        # Only the physical input descriptor may grow. The scheduler's spans,
+        # imported prefix, slot ownership and sampling rows remain live-sized.
+        if output.transfer_replay == "padded":
+            return self.get_padded_num_reqs(width) is not None
+        return output.transfer_replay == "exact" and width in self.full_decode_sizes
 
     def __init__(self, config, mode):
         self.config = config
