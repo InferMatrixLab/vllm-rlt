@@ -2,6 +2,7 @@
 
 from typing import Any
 
+import torch
 from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -19,6 +20,11 @@ class LoopARLoopAscendModelState(AscendModelState):
     # Fixed-depth CORE groups can sample only in the final pass.
     rlt_single_terminal_group = True
     _kv_layout_logged = False
+    _trace_packed = False
+
+    @property
+    def rlt_inference_kv_views(self) -> bool:
+        return getattr(self.model, "packed_decode", None) is not None
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, *args: Any, **kwargs: Any
@@ -28,10 +34,19 @@ class LoopARLoopAscendModelState(AscendModelState):
         if callable(clear_scratch):
             clear_scratch()
 
-        if self._kv_layout_logged:
-            return
         options = LoopRuntimeConfig.from_additional_config(self.vllm_config.additional_config)
-        if not options.trace_steps:
+        self._trace_packed = options.trace_steps
+        packed = getattr(self.model, "packed_decode", None)
+        if packed is not None:
+            npu = getattr(torch, "npu", None) if self._trace_packed else None
+            allocated = npu.memory_allocated() if npu is not None else 0
+            packed.kv.bind(kv_cache_config)
+            if npu is not None:
+                logger.info(
+                    "rlt arloop packed kv bind allocated_delta_bytes=%d",
+                    npu.memory_allocated() - allocated,
+                )
+        if self._kv_layout_logged or not options.trace_steps:
             return
         # Report logical attention layers, not storage addresses or block counts.
         names = {name for group in kv_cache_config.kv_cache_groups for name in group.layer_names}
@@ -83,4 +98,10 @@ class LoopARLoopAscendModelState(AscendModelState):
         step = loop_execution.get()
         if step is not None and step.cudagraph_mode_override is CUDAGraphMode.FULL:
             cudagraph_mode = CUDAGraphMode.FULL
+        if self._trace_packed and step is not None and step.packed_core:
+            logger.info(
+                "rlt arloop packed forward depths=%s request_ids=%s",
+                [span.depth for span in step.ordered_spans],
+                [span.request_id for span in step.ordered_spans],
+            )
         return super().prepare_attn(input_batch, cudagraph_mode, *args, **kwargs)

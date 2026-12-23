@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
+import torch
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm_ascend.worker.v2.model_runner import NPUModelRunner
@@ -15,10 +18,29 @@ if TYPE_CHECKING:
     from vllm_rlt.config import LoopRuntimeConfig
 
 
+@contextmanager
+def _inference_views(allocation_context: Any) -> Iterator[None]:
+    # Restrict inference tensors to the native cache allocator. Normal views
+    # retain their old storage via _base even after a later Tensor.set_().
+    with allocation_context or nullcontext(), torch.inference_mode():
+        yield
+
+
 class LoopNPUModelRunner(LoopModelRunner, NPUModelRunner):
     """Execute loop operations on Ascend NPUs through vLLM-Ascend's MRv2 runner."""
 
     update_stream: Any
+
+    def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
+        if getattr(self.model_state, "rlt_inference_kv_views", False):
+            # Ascend MRv2 passes its pool context as a keyword. Also accept
+            # the positional form of the two-argument Ascend entry point.
+            if len(args) == 2 and not isinstance(args[1], bool):
+                args = args[0], _inference_views(args[1])
+            else:
+                key = "kv_cache_allocation_context"
+                kwargs[key] = _inference_views(kwargs.get(key))
+        super().initialize_kv_cache(*args, **kwargs)
 
     def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
         del vllm_config, options

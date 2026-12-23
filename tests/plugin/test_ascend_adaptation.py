@@ -169,6 +169,22 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
     from vllm_rlt.worker.npu_worker import LoopNPUWorker
 
     npu_runner = object.__new__(LoopNPUModelRunner)
+
+    def allocate(runner, config, kv_cache_allocation_context):
+        with kv_cache_allocation_context:
+            tensor = torch.zeros(2, 128, dtype=torch.int8).view(128, 2)
+            assert tensor.is_inference() == runner.model_state.rlt_inference_kv_views
+            if tensor.is_inference():
+                assert tensor._base is None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(mr_mod.LoopModelRunner, "initialize_kv_cache", allocate)
+        for enabled in (False, True):
+            npu_runner.model_state = SimpleNamespace(rlt_inference_kv_views=enabled)
+            npu_runner.initialize_kv_cache(None, kv_cache_allocation_context=nullcontext())
+            npu_runner.initialize_kv_cache(None, nullcontext())
+            assert not torch.is_inference_mode_enabled()
+
     npu_runner.device = SimpleNamespace(type="npu")
     npu_runner.update_stream = None
     assert npu_runner._use_early_uva_release(None, None) is False
@@ -1015,6 +1031,24 @@ def test_arloop_npu_async_dispatches_one_depth_per_step(scheduler_factory, sizes
     assert not scheduler.has_request("arloop")
 
 
+def test_arloop_prefill_only_keeps_chunks_at_one_depth(scheduler_factory):
+    from tests.plugin._scheduler_helpers import request
+
+    scheduler = scheduler_factory(
+        async_scheduling=True,
+        max_num_seqs=4,
+        long_prefill_token_threshold=2,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+    )
+    assert scheduler._packed_cross_depth_decode
+    scheduler.add_request(request("first", prompt=[1, 2, 3, 4], max_tokens=5))
+    first = scheduler.schedule()
+    assert [s.depth for s in first.spans] == [0]
+    scheduler.add_request(request("new", prompt=[5, 6, 7, 8], max_tokens=5))
+    second = scheduler.schedule()
+    assert [(s.request_id, s.depth, s.prefill) for s in second.spans] == [("first", 1, True)]
+
+
 @pytest.mark.parametrize("slots", [3, 8], ids=["full", "best-effort"])
 def test_arloop_staggered_dispatches_keep_async_lookahead(scheduler_factory, slots):
     from vllm.v1.outputs import ModelRunnerOutput
@@ -1197,6 +1231,59 @@ def test_arloop_grouped_forward_preserves_async_sample(
     monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample)
     runner.execute_model(plan)
     assert seen == spans
+    sample.assert_called_once()
+    assert runner.sample_tokens(None) is receipt
+    receipt.get_output.assert_not_called()
+
+
+def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(monkeypatch):
+    from collections import namedtuple
+    from unittest.mock import MagicMock
+
+    from vllm.v1.outputs import AsyncModelRunnerOutput
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from tests.plugin._runner_helpers import _make_runner
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.models.arloop.model import LoopARLoopForCausalLM
+
+    runner = _make_runner()
+    runner._loop_states, runner._draft_states = {}, {}
+    runner._trace_steps = runner._prefill_pipeline = False
+    runner._pending_loop_output = runner._loop_cudagraph_manager = None
+    runner.model_state = SimpleNamespace(rlt_single_terminal_group=True)
+    runner.attn_groups = [[object()]]
+    runner.model = object.__new__(LoopARLoopForCausalLM)
+    runner.model.packed_decode = SimpleNamespace(
+        kv=SimpleNamespace(ready=lambda groups: groups is runner.attn_groups)
+    )
+    rows = (
+        LoopSpan("first", 7, 1, 2, last_core=True, sample=True),
+        LoopSpan("entry", 8, 1, 0),
+        LoopSpan("mid", 11, 1, 1),
+        LoopSpan("second", 13, 1, 2, last_core=True, sample=True),
+    )
+    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, rows)
+    submissions = []
+    receipt = MagicMock(spec=AsyncModelRunnerOutput)
+    state = namedtuple("State", ["input_batch"])
+
+    def submit(step, output, *args):
+        assert step.packed_core and not step.compact_core
+        submissions.append(output)
+        step.ordered_spans = rows[1], rows[3], rows[2], rows[0]
+        runner.execute_model_state = state("batch")
+
+    select = MagicMock(return_value="terminal")
+    sample = MagicMock(return_value=receipt)
+    monkeypatch.setattr(runner, "_execute_loop_group", submit)
+    monkeypatch.setattr(runner._loop_input_builder, "packed_decode_sample_rows", select)
+    monkeypatch.setattr(GPUModelRunner, "sample_tokens", sample)
+    runner.execute_model(plan)
+    assert submissions == [plan]
+    select.assert_called_once_with("batch", [1, 3])
+    assert runner.execute_model_state.input_batch == "terminal"
     sample.assert_called_once()
     assert runner.sample_tokens(None) is receipt
     receipt.get_output.assert_not_called()

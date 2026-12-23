@@ -135,7 +135,8 @@ class LoopScheduler(SchedulerInterface):
             cast(Mapping[str, object], vllm_config.additional_config)
         )
         self._coalesce_adaptive_batches = coalesce_adaptive_batches(vllm_config, kv_cache_config)
-        self._packed_cross_depth_decode = (
+        self._fixed_packed_decode = supports_grouped_core(vllm_config, options)
+        self._packed_cross_depth_decode = self._fixed_packed_decode or (
             options.cross_depth_decode
             and supports_packed_cross_depth_decode(vllm_config, kv_cache_config)
         )
@@ -166,7 +167,6 @@ class LoopScheduler(SchedulerInterface):
         self.split_prefill_coda = (
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
-        self._grouped_core = supports_grouped_core(vllm_config, options)
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda

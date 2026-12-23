@@ -214,12 +214,19 @@ class LoopBatchBuilder:
         self.max_num_tokens = scheduler.max_num_scheduled_tokens
         self.max_num_spans = scheduler.max_num_seqs
         self.prefill_capacity = prefill_capacity
+        # Admit a prefill alongside a running decode so arrivals need not
+        # realign at depth zero. Do not split a queue of pure prefills.
+        self._interleave_prefill = (
+            scheduler._fixed_packed_decode
+            and any(q.decode for q in queues.nonempty_core_queues)
+            and any(q.prefill for q in queues.nonempty_core_queues)
+        )
         self.packed_decode = self._plan_packed_decode()
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
-            scheduler._grouped_core
-            or scheduler._mixed_prefill_core
+            scheduler._mixed_prefill_core
             or scheduler.decode_pipeline
             or self.packed_decode.enabled
+            or self._interleave_prefill
         )
         self.allow_cross_depth_best_effort = (
             self.allow_cross_depth and self.config.scheduler_enable_full_core
@@ -227,7 +234,7 @@ class LoopBatchBuilder:
 
     def _plan_packed_decode(self) -> PackedDecodePlan:
         summary = self.queues.packed_core_summary
-        if summary is None or summary.has_multi_token_decode:
+        if self._interleave_prefill or summary is None or summary.has_multi_token_decode:
             return PackedDecodePlan()
         highest_prefill_priority = summary.highest_prefill_priority
         max_decode_priority = highest_prefill_priority
@@ -241,7 +248,11 @@ class LoopBatchBuilder:
         )
         has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
         is_hetero = summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
-        packed_decode = len(summary.eligible_decode_depths) >= 2 and is_hetero
+        # A fixed-pass adapter can also fuse staggered requests even when
+        # every request has the same depth limit. Keep prefill out of this plan.
+        packed_decode = len(summary.eligible_decode_depths) >= 2 and (
+            is_hetero or self.scheduler._fixed_packed_decode
+        )
         running_prefill_only = self.scheduler._core_fcfs and summary.has_running_prefill
         aged_waiter = (
             self.queues.aged_waiting_prefill if is_hetero and not running_prefill_only else None
@@ -515,10 +526,7 @@ class LoopBatchBuilder:
                     self._block_key(i) == self._block_key(first)
                     and (
                         i.depth == first.depth
-                        or (
-                            self.config.scheduler_enable_cross_depth
-                            and (s._mixed_prefill_core or s._grouped_core)
-                        )
+                        or (self.config.scheduler_enable_cross_depth and s._mixed_prefill_core)
                     )
                 )
             )
@@ -684,9 +692,7 @@ class LoopBatchBuilder:
                             and item.token_count == 1
                         ):
                             pass
-                        # Grouped execution can admit a new depth-0 entry alongside
-                        # running rows. It still permits just one row per owner.
-                        elif not s._grouped_core and (
+                        elif not self._interleave_prefill and (
                             not s._mixed_prefill_core
                             or item.progress is None
                             or item.progress.draft_coda
@@ -700,7 +706,7 @@ class LoopBatchBuilder:
                         continue
                     if (
                         (different or mixed_depth)
-                        and not (s.decode_pipeline or s._grouped_core)
+                        and not (s.decode_pipeline or self._interleave_prefill)
                         and not (
                             contains_prefill
                             or item.prefill
@@ -871,7 +877,7 @@ class LoopBatchBuilder:
                 ),
             ]
             if (
-                self.packed_decode.enabled or self.scheduler._grouped_core
+                self.packed_decode.enabled or self._interleave_prefill
             ) and self.scheduler._priority_policy:
                 ordered.sort(key=lambda i: i.priority_key)
         if preferred:

@@ -1,14 +1,15 @@
-"""Per-depth Ascend ACLGraphs for fixed-depth ARLoop decoding."""
+"""Per-depth and packed Ascend ACLGraphs for fixed-depth ARLoop decoding."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, cast
 
 import torch
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
-from vllm.forward_context import get_forward_context, set_forward_context
+from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import build_slot_mappings_by_layer
 
@@ -28,18 +29,31 @@ class _Inputs:
     ve: torch.Tensor
 
 
+@dataclass(slots=True)
+class _PackedGraph:
+    inputs: _Inputs
+    depths: torch.Tensor
+    kv: Any
+    routing: tuple[torch.Tensor, torch.Tensor]
+    entry: acl._AscendGraphEntry
+    slots_out: torch.Tensor
+    ve_out: torch.Tensor
+
+
 class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
     """Capture exact-size decode batches. No Ouro fusion, KV backfill, or padding."""
 
     def __init__(self, config: VllmConfig, mode: CUDAGraphMode, update_stream: Any) -> None:
         super().__init__(config, mode, update_stream)
         self._inputs: dict[int, _Inputs] = {}
+        self._packed: dict[int, _PackedGraph] = {}
         self._trace = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], config.additional_config)
         ).trace_steps
 
     def discard_profile_captures(self) -> None:
         self._inputs.clear()
+        self._packed.clear()
         super().discard_profile_captures()
 
     def get_padded_num_reqs(self, num_reqs: int, query_len: int = 1) -> int | None:
@@ -63,6 +77,7 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
                     self._capture_batch(runner, size, profile_only)
                 except RuntimeError as exc:
                     self._inputs.pop(size, None)
+                    self._packed.pop(size, None)
                     for depth in range(self._num_loops):
                         self.graphs.pop((depth, size), None)
                     if not acl._is_stream_resource_capture_error(exc):
@@ -75,8 +90,9 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
             self.full_decode_sizes = tuple(sorted(self._inputs))
             self.warmed_up = True
             logger.info(
-                "ARLoop Ascend ACLGraph capture complete: %d per-depth graphs, batches=%s",
+                "ARLoop Ascend ACLGraph capture complete: %d per-depth, %d packed, batches=%s",
                 len(self.graphs),
+                len(self._packed),
                 self.full_decode_sizes,
             )
 
@@ -97,15 +113,6 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
             for_capture=True,
         )
 
-        def context(mode: CUDAGraphMode) -> Any:
-            return set_forward_context(
-                metadata,
-                self.config,
-                num_tokens=size,
-                cudagraph_runtime_mode=mode,
-                slot_mapping=by_layer,
-            )
-
         # Persistent graph inputs live outside the shared graph memory pool.
         buffers = _Inputs(
             batch.input_ids.clone(),
@@ -114,26 +121,10 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
             model._get_scratch_ve(size, batch.positions),
         )
         self._inputs[size] = buffers
-        npu = acl._torch_npu()
         for depth in range(self._num_loops):
             fn = model._core_graph_fns[depth]
             args = (buffers.slots, buffers.ve, buffers.input_ids, buffers.positions)
-            with set_current_vllm_config(self.config), context(CUDAGraphMode.NONE):
-                acl._EXTRA_CTX.capturing = False
-                fn(*args)
-            npu.synchronize()
-            graph = acl.UpdatableGraph()
-            with (
-                set_current_vllm_config(self.config),
-                acl.communicator_switch(),
-                context(CUDAGraphMode.FULL),
-                npu.graph(graph, pool=self.graph_pool),
-            ):
-                acl._EXTRA_CTX.capturing = True
-                try:
-                    output = fn(*args)
-                finally:
-                    acl._EXTRA_CTX.capturing = False
+            graph, output = self._capture_graph(partial(fn, *args), size, metadata, by_layer)
             self.graphs[(depth, size)] = acl._AscendGraphEntry(graph=graph, output=output)
             if self._trace:
                 logger.info(
@@ -142,6 +133,92 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
                     size,
                     profile_only,
                 )
+
+        if size > 1 and model.can_pack_decode(runner.attn_groups):
+            try:
+                self._capture_packed(model.packed_decode, buffers, metadata, profile_only)
+            except RuntimeError as exc:
+                if not acl._is_stream_resource_capture_error(exc):
+                    raise
+                # Keep all successful ordinary captures. Mixed rows can still
+                # execute together using the eager tensor body.
+                logger.warning("ARLoop packed ACLGraph resource limit at batch=%d: %s", size, exc)
+
+    def _capture_packed(
+        self, packed: Any, buffers: _Inputs, metadata: dict[str, Any], profile_only: bool
+    ) -> None:
+        size = buffers.positions.shape[0]
+        depths = torch.zeros_like(buffers.positions, dtype=torch.long)
+        routed = packed.kv.routed(metadata, depths)
+        meta = next(iter(routed.values()))
+        routing = (meta.block_tables, meta.slot_mapping)
+        outputs: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+
+        def forward() -> torch.Tensor:
+            nonlocal outputs
+            outputs = packed.compute(
+                buffers.input_ids, buffers.positions, depths, buffers.slots, buffers.ve
+            )
+            return outputs[0]
+
+        graph, hidden = self._capture_graph(
+            forward, size, routed, dict.fromkeys(routed, meta.slot_mapping)
+        )
+        assert outputs is not None
+        self._packed[size] = _PackedGraph(
+            buffers,
+            depths,
+            packed.kv,
+            routing,
+            acl._AscendGraphEntry(graph=graph, output=hidden),
+            outputs[1],
+            outputs[2],
+        )
+        if self._trace:
+            logger.info("rlt arloop packed capture batch=%d profile=%s", size, profile_only)
+
+    def can_replay_packed(self, step: LoopExecution, tokens: int) -> bool:
+        return (
+            step.packed_core
+            and step.op is LoopOp.CORE
+            and not step.explicit_positions
+            and step.cudagraph_mode_override is CUDAGraphMode.FULL
+            and tokens == len(step.ordered_spans)
+            and tokens in self._packed
+        )
+
+    def run_packed(
+        self,
+        step: LoopExecution,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        depths: torch.Tensor,
+        slots: torch.Tensor,
+        ve: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        size = positions.shape[0]
+        graph = self._packed[size]
+        buffers = graph.inputs
+        buffers.input_ids.copy_(input_ids)
+        buffers.positions.copy_(positions)
+        buffers.slots.copy_(slots)
+        buffers.ve.copy_(ve)
+        graph.depths.copy_(depths)
+        metadata = get_forward_context().attn_metadata
+        if not isinstance(metadata, dict):
+            raise ValueError("ARLoop packed replay requires one attention group")
+        # Both the captured cache writer and the updatable attention task must
+        # use the same routed pages, with this step's live sequence lengths.
+        routed = graph.kv.routed(metadata, graph.depths, buffers=graph.routing)
+        self._replay_updatable(graph.entry, routed)
+        if self._trace:
+            logger.info(
+                "rlt arloop packed replay batch=%d depths=%s request_ids=%s",
+                size,
+                [span.depth for span in step.ordered_spans],
+                [span.request_id for span in step.ordered_spans],
+            )
+        return graph.entry.output, graph.slots_out, graph.ve_out
 
     def mode_for(self, step: LoopExecution) -> CUDAGraphMode:
         spans = step.ordered_spans

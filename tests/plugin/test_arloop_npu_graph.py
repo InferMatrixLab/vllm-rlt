@@ -91,8 +91,8 @@ def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
     patch(acl, "_EXTRA_CTX", SimpleNamespace(capturing=False))
     patch(acl, "communicator_switch", nullcontext)
     patch(acl, "AscendInputBatch", SimpleNamespace(make_dummy=_dummy_batch))
-    patch(module, "set_forward_context", lambda *a, **kw: nullcontext())
-    patch(module, "set_current_vllm_config", lambda *_: nullcontext())
+    patch(acl, "set_forward_context", lambda *a, **kw: nullcontext())
+    patch(acl, "set_current_vllm_config", lambda *_: nullcontext())
     patch(module, "build_slot_mappings_by_layer", lambda *_: {})
     patch(module, "get_forward_context", lambda: SimpleNamespace(attn_metadata="live"))
     patch(module.logger, "info", lambda fmt, *args: messages.append(fmt % args))
@@ -108,6 +108,7 @@ def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
     )
     manager = module.ARLoopAscendGraphManager(config, CUDAGraphMode.FULL_DECODE_ONLY, stream)
     model = SimpleNamespace(
+        can_pack_decode=lambda groups: False,
         _get_scratch_slots=lambda size, ref: torch.zeros((size, 4, 8)),
         _get_scratch_ve=lambda size, ref: torch.ones((size, 4)),
         _core_graph_fns=(
@@ -243,3 +244,78 @@ def _dummy_batch(num_reqs, num_tokens, input_buffers, max_query_len):
         input_ids=torch.zeros(num_tokens, dtype=torch.long),
         positions=torch.zeros(num_tokens, dtype=torch.long),
     )
+
+
+def test_arloop_packed_replay_refreshes_depth_and_attention(monkeypatch):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.models.arloop import npu_graph as module
+    from vllm_rlt.models.arloop.npu_kv import AscendPackedKV
+
+    manager = object.__new__(module.ARLoopAscendGraphManager)
+    manager._packed = {}
+    manager._trace = False
+    kv = object.__new__(AscendPackedKV)
+    kv.num_blocks, kv.block_size = 4, 128
+    kv._layers = [(SimpleNamespace(layer_name="a"), None, None)]
+    buffers = module._Inputs(
+        torch.zeros(3, dtype=torch.long),
+        torch.zeros(3, dtype=torch.long),
+        torch.zeros(3, 4, 8),
+        torch.zeros(3, 4),
+    )
+    meta = SimpleNamespace(
+        block_tables=torch.zeros(3, 2, dtype=torch.int32),
+        slot_mapping=torch.zeros(3, dtype=torch.long),
+        seq_lens_list=[1, 1, 1],
+    )
+    ctx = SimpleNamespace(attn_metadata={"a": meta})
+    monkeypatch.setattr(module, "get_forward_context", lambda: ctx)
+    captured = {}
+
+    def capture(forward, size, metadata, by_layer):
+        assert size == 3 and metadata["a"].slot_mapping is by_layer["a"]
+        captured["meta"] = metadata["a"]
+        return object(), forward()
+
+    def compute(ids, positions, depths, slots, ve):
+        captured["depths"] = depths
+        return slots[:, -1], slots, ve
+
+    monkeypatch.setattr(manager, "_capture_graph", capture)
+    packed = SimpleNamespace(kv=kv, compute=compute)
+    manager._capture_packed(packed, buffers, ctx.attn_metadata, False)
+    rows = (LoopSpan("a", 4, 1, 2), LoopSpan("b", 8, 1, 1), LoopSpan("c", 12, 1, 0))
+    step = LoopExecution(LoopOp.CORE, rows, {}, {}, manager)
+    step.ordered_spans = rows
+    step.packed_core = True
+    assert not manager.can_replay_packed(step, 3)
+    step.cudagraph_mode_override = CUDAGraphMode.FULL
+    assert manager.can_replay_packed(step, 3)
+    assert not manager.can_replay_packed(step, 2)
+    seen = []
+
+    def replay(entry, routed):
+        live = routed["a"]
+        assert live.seq_lens_list is meta.seq_lens_list
+        assert live.slot_mapping is captured["meta"].slot_mapping
+        assert live.block_tables is captured["meta"].block_tables
+        seen.append(captured["depths"].clone())
+
+    monkeypatch.setattr(manager, "_replay_updatable", replay)
+    for tick in (0, 1):
+        depths = torch.tensor([2, 1, 0]).roll(tick)
+        ids = torch.arange(3) + tick * 100
+        positions = torch.tensor([4, 8, 12]) + tick
+        meta.seq_lens_list = (positions + 1).tolist()
+        meta.block_tables[:, 0] = torch.arange(3) + tick
+        meta.slot_mapping = meta.block_tables[:, 0] * 128 + positions
+        slots = torch.full_like(buffers.slots, tick + 1)
+        ve = torch.full_like(buffers.ve, tick + 2)
+        hidden, state, values = manager.run_packed(step, ids, positions, depths, slots, ve)
+        assert torch.equal(seen[-1], depths)
+        assert torch.equal(buffers.input_ids, ids) and torch.equal(buffers.positions, positions)
+        assert torch.equal(hidden, slots[:, -1])
+        assert torch.equal(state, slots) and torch.equal(values, ve)
+        assert torch.equal(captured["meta"].slot_mapping, meta.slot_mapping + depths * 512)
+        assert torch.equal(captured["meta"].block_tables, meta.block_tables + depths[:, None] * 4)

@@ -125,21 +125,12 @@ def supports_prefill_pipeline(config, options):
 
 
 def supports_grouped_core(config, options: LoopRuntimeConfig) -> bool:
-    """Allow independent CORE rows at different depths, with one forward per depth."""
+    """Allow packed single-token decode for fixed-depth models."""
     if getattr(config.model_config.hf_text_config, "model_type", None) != "arloop":
-        return False
-    scheduler = getattr(config, "scheduler_config", None)
-    if (
-        not getattr(scheduler, "async_scheduling", False)
-        or not options.cross_depth_decode
-        or not options.scheduler_enable_cross_depth
-        or options.self_speculation
-        or options.decode_pipeline
-    ):
         return False
     from vllm_rlt.models.arloop.config import supports_grouped_core as arloop_grouped_core
 
-    return arloop_grouped_core(config)
+    return arloop_grouped_core(config, options)
 
 
 def kv_layout_supports_packed_view(cache_config) -> bool:

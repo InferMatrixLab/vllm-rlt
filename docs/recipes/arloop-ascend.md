@@ -70,7 +70,8 @@ bash "$REPO/examples/serve.sh" arloop-ascend-graph "$MODELS/ARLoop-$SIZE" \
 This variant uses memory utilization 0.20 and passes
 `--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2]}'`.
 The CLI uses vLLM's CUDA-named options on Ascend. The RLT worker captures
-one NPU graph per depth and exact batch size. The outer scheduler, sampling,
+one NPU graph per depth and exact batch size, plus a packed graph for each
+eligible size of at least two. The outer scheduler, sampling,
 prefill and execution groups containing any prefill work stay eager. The original
 `arloop-ascend` variant sets `--enforce-eager` to disable graph execution.
 
@@ -88,38 +89,56 @@ queues and scheduling policy still prefer a full same-depth batch. Each
 request contributes at most one span to a dispatch. Requests that start
 together may stay at the same depth throughout generation.
 
-Ouro's packed decode uses adaptive or different loop limits and a shared
-Triton attention view of KV pages. Both ARLoop checkpoints have a fixed
-limit of three. The runner splits each dispatch by current depth, preserving
-the Ascend backend's host sequence lengths and per-pass KV layers. Each
-group runs its own forward. Only the terminal group returns a native
-sampling receipt, so the worker can submit the remaining groups without
-waiting for sample IDs on the host.
+### Packed cross-depth decode
 
-ARLoop keeps residual slots and value embeddings by request and token
-position when a batch changes. For a decode group to use ACLGraph, its
-exact size must have a capture at every depth. Missing captures leave the
-group on the eager path. Synchronous and multi-device configurations
-retain their existing scheduling behavior.
+The same ready queues and packed decode plan used by Ouro can combine
+ARLoop requests with the same fixed limit of three. The Worker checks
+`can_pack_decode()` for a mixed-depth batch with one decode token per
+request. `ARLoopPackedDecode` walks the 18 or 24 physical blocks **once**
+for the batch. The depth vector selects each row's AttnRes weights,
+active slots and block transitions. Depth 0 initializes its token embedding.
+Continuing rows resume their own residual slots and value embeddings.
+The Worker selects only depth-2 rows for logits and sampling, even when
+those rows are non-contiguous.
+
+For example, three rows at depths `[2, 0, 1]` share the same layer traversal.
+Only the first row is sampled. The other rows save state at their request ID
+and token position for depths 1 and 2. Each token still needs three passes.
+
+The Ascend backend uses separate K and V tensors. At cache initialization
+each physical layer binds three regions of one K allocation and one V
+allocation. Ordinary per-pass attention and packed attention share these
+pages. For a row at depth `d`, with `B` blocks per pass and block size `S`,
+the read page is `page + d * B` and the write slot is `slot + d * B * S`.
+Padding stays invalid. The adapter retains the original host sequence
+lengths. No cache data moves between passes during decode.
+
+Packed ACLGraph stages fresh depths, positions, token IDs, state, block
+tables and slots before replay. The updatable attention tasks see the
+same routed tables as the cache writer and the current sequence lengths.
+Missing exact-size packed captures use packed eager computation.
+Single-depth groups keep the per-depth path. Prefill and unsupported KV
+layouts use ordinary execution groups. The packed path requires one
+Ascend attention group on one device with async scheduling, a compatible
+unquantized cache and no speculative decoding, LoRA or KV transfer.
 
 After running the checks below, inspect the trace in the run directory.
 
 ```bash
 grep 'rlt arloop aclgraph capture .*profile=False' service.log
+grep -E 'rlt arloop packed (capture|forward|replay)' service.log | head
 grep -m 3 'rlt step core .*prefill=False' service.log
 grep 'rlt arloop aclgraph replay ' service.log | \
   sed -E 's/^.*replay //; s/ request_ids=.*//' | sort | uniq -c
 grep -m 3 'rlt arloop aclgraph eager .*reason=prefill' service.log
 ```
 
-Expect six captures for depths 0, 1 and 2 at batch sizes 1 and 2.
-Replay counts depend on request scheduling. To exercise cross-depth
-decode, stagger several requests during a long generation. Look for a
-single `rlt step core` record containing distinct request IDs, different
-`depth` values and only `prefill=False` spans. Check the replay records for
-each depth separately. A size-two replay requires two requests at the
-same depth within a group. Match the ID in
-each saved completion to the prefixes in `request_ids` and `rlt step core`.
+Expect six per-depth captures for sizes 1 and 2 and one packed capture
+for size 2 when all captures are available. Stagger requests during a long
+generation. Match each mixed `rlt step core` containing only single-token
+`prefill=False` spans to one `rlt arloop packed forward` with the same
+request IDs. In graph mode, also check for one `rlt arloop packed replay`
+per captured mixed batch. Match completion IDs to request ID prefixes.
 Check the returned token IDs against the eager run and a local reference.
 Capture alone cannot establish that a request used the graph. A warning
 about unsupported configuration or a stream resource limit can leave
@@ -201,10 +220,11 @@ flowchart TD
 
 The Ascend and CUDA runners share `LoopARLoopForCausalLM`, including the
 weight loader, AttnRes schedule and per-request state. Each pass runs the
-same block weights. Every block selects `pass_attns[depth]`, which owns
+same block weights. In a single-depth group each block selects
+`pass_attns[depth]`, which owns
 its own logical KV layer. NPU uses the PyTorch AttnRes path and performs
 RoPE in FP32 before casting back to the activation dtype for Q/K RMSNorm.
-`ARLoopAscendGraphManager` captures the adapter's per-depth functions.
+`ARLoopAscendGraphManager` captures per-depth and packed functions.
 vLLM-Ascend supplies attention and paged KV management. Using the GPU
 model state here can fail on missing host sequence lengths during the
 first real request even if server startup succeeds.
