@@ -534,7 +534,8 @@ class LoopModelRunner(GPUModelRunner):
             merge_core = not mixed_depth
         elif contains_prefill:
             merge_core = self._prefill_pipeline and self._supports_input_layout(
-                scheduler_output.spans
+                scheduler_output.spans,
+                allow_drafts=self._piggyback_draft_coda,
             )
         else:
             merge_core = (ordinary_decode and not mixed_depth) or piggyback_merge_core
@@ -609,6 +610,7 @@ class LoopModelRunner(GPUModelRunner):
             step.compact_core = compact_core
             step.packed_core = packed_decode
             step.merged_block_l1 = merge_block_l1 and key == "block_l1"
+            step.mixed_block_coda = mixed_block_coda
             step.merged_core = (
                 not compact_core
                 and (merge_core or core_samples)

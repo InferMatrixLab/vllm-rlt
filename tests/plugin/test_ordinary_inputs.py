@@ -467,6 +467,12 @@ def test_ordinary_decode_pack_survives_replacement_with_an_in_flight_reader(
     assert launches[2][2].tolist() == [15, 16, 17, 18]
     assert first.idx_mapping.tolist() == [3, 1]
     assert first.query_start_loc_np.tolist() == [0, 1, 2]
+    wide2 = SimpleNamespace(num_tokens=4, num_reqs=2)
+    v1 = builder.prepare(output, _ordinary_state(counts=(2, 2)), wide2)
+    v2 = builder.prepare(output, _ordinary_state(counts=(2, 2)), wide2)
+    v_back = builder.prepare(output, _ordinary_state(counts=(1, 1)), narrow)
+    assert v2.idx_mapping.data_ptr() == v1.idx_mapping.data_ptr() != v_back.idx_mapping.data_ptr()
+    assert launches[4][1].tolist() == [0, 2, 4, 4, 4] and launches[6][1].tolist() == [0, 1, 2, 2, 2]
 
 
 @pytest.mark.parametrize("interleave", ["prefill", "positions", "draft", "multiple_tokens"])

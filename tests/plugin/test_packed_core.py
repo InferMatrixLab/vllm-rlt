@@ -129,7 +129,7 @@ def test_cross_depth_core_keeps_one_logical_receipt(
     runner._draft_states = {}
     runner._prefill_pipeline = prefill_pipeline
     runner._decode_pipeline = runner._trace_steps = False
-    monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: supports_layout)
+    monkeypatch.setattr(runner, "_supports_input_layout", lambda spans, **_: supports_layout)
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.fast_prefill = None
     runner.dcp_size = 1
@@ -193,7 +193,7 @@ def test_same_depth_terminal_and_continuing_rows_share_one_core(monkeypatch, pre
     runner._pending_loop_output = runner._loop_cudagraph_manager = runner.fast_prefill = None
     runner._prefill_pipeline = True
     runner._trace_steps = False
-    monkeypatch.setattr(runner, "_supports_input_layout", lambda spans: True)
+    monkeypatch.setattr(runner, "_supports_input_layout", lambda spans, **_: True)
     spans = (
         LoopSpan("decode", 24, 1, 1, last_core=True),
         LoopSpan("continue", 0, 8 if prefill else 1, 1, prefill=prefill),
