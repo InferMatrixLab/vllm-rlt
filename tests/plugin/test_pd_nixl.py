@@ -200,6 +200,25 @@ def test_preallocation_abort_uses_native_cleanup(pair):
     assert not p.has_request("source")
 
 
+def test_control_steps_export_zero_work_to_the_profiler(pair):
+    from vllm.v1.core.sched.output import IterationDetails
+
+    p, d = pair
+    prepare(pair)
+    # export() consumed P's first announcement. Poll the still-leased transfer.
+    p.schedule()
+    for control in (p.schedule(), d.schedule()):
+        assert control.kv_connector_metadata is not None
+        assert not control.spans and not control.total_num_scheduled_tokens
+        assert control.iteration_details == IterationDetails()
+
+    acknowledge(d, finished_recving={"dest"})
+    first = d.schedule()
+    # The producer-sampled token is the only uncached prompt token on D.
+    assert first.iteration_details.num_prefill_requests == 1
+    assert first.iteration_details.num_prefill_tokens == 1
+
+
 def test_abort_before_sample_does_not_export(pair):
     p, _ = pair
     req = request("early", prompt=list(range(20)), max_tokens=1)

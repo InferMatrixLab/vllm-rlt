@@ -20,7 +20,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.output import LoopSchedulerOutput
-from vllm_rlt.core.scheduler import LoopScheduler
+from vllm_rlt.core.scheduler import LoopScheduler, _IterationDetails
 from vllm_rlt.core.state import _RequestState
 
 
@@ -378,6 +378,9 @@ class InklingNixlScheduler(LoopScheduler):
             self._dirty = False
             self._control_last = True
             output = LoopSchedulerOutput.make_empty()
+            # Transfer-only dispatches also enter GPUWorker.annotate_profile().
+            if _IterationDetails is not None:
+                output.iteration_details = _IterationDetails()
             output.has_pending_kv_transfers = bool(self._sending or self._receives)
             output.kv_connector_metadata = self.connector.build_connector_meta(output)
             return output
