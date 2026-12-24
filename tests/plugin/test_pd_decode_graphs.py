@@ -141,11 +141,10 @@ def test_exact_width_or_eager_and_no_local_fallback(graph_config):
 
 
 def test_transfer_tp_intersection_keeps_complete_shared_buckets(graph_config, monkeypatch):
-    from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
-
     from tests.plugin.test_cuda_graph_execution import _tp_runner
     from vllm_rlt.core.loop_types import LoopLayout
     from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
 
     cfg, _ = graph_config
     runner = _tp_runner()
@@ -155,10 +154,9 @@ def test_transfer_tp_intersection_keeps_complete_shared_buckets(graph_config, mo
     mgr.isolated_transfer = True
     mgr.full_decode_sizes = (1, 2, 4)
     runner._loop_cudagraph_manager = mgr
-    runner._transfer = object()
     runner.kv_connector = object()
     assert not parallel_graph._supports_tp_graphs(runner)
-    runner.kv_connector = NO_OP_KV_CONNECTOR
+    runner.kv_connector = TransferOnlyKVConnector(Mock())
     mgr.warmed_up = True
     layout = LoopLayout.from_model_config(cfg.model_config)
     ops = [(LoopOp.PRELUDE, 0), (LoopOp.CODA, 0)]

@@ -12,15 +12,18 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import NixlPullConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import NixlConnectorMetadata
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.engine import EngineCoreOutput, FinishReason
+from vllm.v1.outputs import LogprobsLists
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.output import LoopSchedulerOutput
 from vllm_rlt.core.pd_prelude import valid_decode_installation
+from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler, _IterationDetails
 from vllm_rlt.core.state import _RequestState
 
@@ -217,6 +220,7 @@ class InklingNixlScheduler(LoopScheduler):
         self._layout = layout_key(kv_cache_config, self.layout.num_loops)
         self._receives: dict[str, Receive] = {}
         self._sending: set[str] = set()
+        self._unpublished: set[str] = set()
         self._dirty = False
         self._control_last = False
 
@@ -293,24 +297,39 @@ class InklingNixlScheduler(LoopScheduler):
             error=RequestError(code="kv_transfer_failed", message=message),
         )
 
-    def _commit_tokens(self, request, tokens, grouped, *, logprobs):
-        super()._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+    def _commit_tokens(
+        self,
+        request: LoopRequest,
+        tokens: list[int],
+        grouped: dict[int, list[EngineCoreOutput]],
+        *,
+        logprobs: LogprobsLists | None,
+    ) -> int:
+        committed = super()._commit_tokens(request, tokens, grouped, logprobs=logprobs)
         if not self._producer or request.kv_transfer_params is None:
-            return
+            return committed
         rid = request.request_id
-        held, params = self.connector.request_finished_all_groups(
-            request, self._kv_cache_manager.get_block_ids(rid)
-        )
+        blocks = self._kv_cache_manager.get_block_ids(rid)
+        held, params = self.connector.request_finished_all_groups(request, blocks)
         self._dirty = True
-        if held:
-            self._sending.add(rid)
         request.kv_transfer_params = None
-        if not held or not params or params["remote_num_tokens"] != request.num_prompt_tokens:
+        transfer = dict(params or {}, rlt_layout=self._layout, rlt_num_blocks=self._num_blocks)
+        if (
+            not held
+            or transfer.get("remote_request_id") != rid
+            or not _valid_source(transfer, self._groups, request.num_prompt_tokens, self.tp_size)
+            or transfer["remote_block_ids"]
+            != self._native_scheduler.get_exchange_clipped_blocks(blocks)
+        ):
+            # No route was published. Cancel the queued lease on the next
+            # control step before the worker starts its expiration timer.
+            self._unpublished.add(rid)
             grouped[request.client_index][-1] = self._error(request, "partial native cache export")
-            return
-        transfer = dict(params, rlt_layout=self._layout, rlt_num_blocks=self._num_blocks)
+            return committed
         transfer["rlt_handoff"] = handoff_key(request.all_token_ids, transfer)
+        self._sending.add(rid)
         grouped[request.client_index][-1].kv_transfer_params = transfer
+        return committed
 
     def _reject_receive(self, state, message):
         req = state.request
@@ -388,7 +407,14 @@ class InklingNixlScheduler(LoopScheduler):
             if _IterationDetails is not None:
                 output.iteration_details = _IterationDetails()
             output.has_pending_kv_transfers = bool(self._sending or self._receives)
-            output.kv_connector_metadata = self.connector.build_connector_meta(output)
+            meta = self.connector.build_connector_meta(output)
+            if self._unpublished:
+                if not isinstance(meta, NixlConnectorMetadata):
+                    raise RuntimeError("cannot abort an unpublished NIXL lease")
+                for rid in self._unpublished:
+                    meta.reqs_to_send.pop(rid, None)
+                    meta.reqs_not_processed.add(rid)
+            output.kv_connector_metadata = meta
             return output
         self._control_last = False
         output = super().schedule(throttle_prefills)
@@ -477,7 +503,7 @@ class InklingNixlScheduler(LoopScheduler):
         rid = req.request_id
         if not req.is_finished() or state.num_in_flight_spans:
             return
-        if rid in self._sending:
+        if rid in self._sending or rid in self._unpublished:
             # Release the worker slot once. P's physical KV stays leased.
             if was_admitted:
                 self._req_ids_to_remove_from_worker.add(rid)
@@ -499,6 +525,13 @@ class InklingNixlScheduler(LoopScheduler):
         super()._release_finished_request(state, was_admitted=was_admitted)
 
     def update_from_output(self, scheduler_output, model_runner_output):
+        # A synchronous control receipt confirms all workers discarded the
+        # unpublished requests. Published pages still require finished_sending.
+        meta = scheduler_output.kv_connector_metadata
+        if self._unpublished and isinstance(meta, NixlConnectorMetadata):
+            for rid in self._unpublished.intersection(meta.reqs_not_processed):
+                self._unpublished.remove(rid)
+                self._release_finished_request(self._request_states[rid], was_admitted=False)
         reply = model_runner_output.kv_connector_output
         if reply is not None:
             self.connector.update_connector_output(reply)
@@ -532,7 +565,11 @@ class InklingNixlScheduler(LoopScheduler):
 
     def has_finished_requests(self):
         return bool(
-            self._dirty or self._sending or self._receives or super().has_finished_requests()
+            self._dirty
+            or self._sending
+            or self._unpublished
+            or self._receives
+            or super().has_finished_requests()
         )
 
     def shutdown(self):

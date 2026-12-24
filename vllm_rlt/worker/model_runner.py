@@ -45,6 +45,7 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
+from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
 from vllm_rlt.worker.speculative import (
@@ -279,7 +280,6 @@ class LoopModelRunner(GPUModelRunner):
                 self.vllm_config, getattr(self, "kv_cache_config", None)
             )
         )
-        self._transfer = NO_OP_KV_CONNECTOR
         if self.kv_connector is not NO_OP_KV_CONNECTOR:
             scheduler = self.vllm_config.scheduler_config.get_scheduler_cls()
             if getattr(scheduler, "isolated_kv_transfer", False):
@@ -287,9 +287,7 @@ class LoopModelRunner(GPUModelRunner):
                 if validate is None:
                     raise ValueError("this model adapter does not support isolated KV transfer")
                 validate(self)
-                # A logical step can invoke MRv2 more than once. Transfer metadata
-                # is consumed exactly once on the scheduler's control dispatch.
-                self._transfer, self.kv_connector = self.kv_connector, NO_OP_KV_CONNECTOR
+                self.kv_connector = TransferOnlyKVConnector(self.kv_connector)
                 if self._loop_cudagraph_manager is not None:
                     self._loop_cudagraph_manager.isolated_transfer = True
 
@@ -459,14 +457,9 @@ class LoopModelRunner(GPUModelRunner):
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
         if scheduler_output.kv_connector_metadata is not None:
-            if (
-                self._transfer is NO_OP_KV_CONNECTOR
-                or scheduler_output.op is not None
-                or scheduler_output.spans
-                or scheduler_output.total_num_scheduled_tokens
-            ):
+            if not isinstance(self.kv_connector, TransferOnlyKVConnector):
                 raise RuntimeError("KV transfer requires an isolated control step")
-            return self._transfer.no_forward(scheduler_output)
+            return self.kv_connector.no_forward(scheduler_output)
         self._update_loop_requests(scheduler_output)
         op = scheduler_output.op
         if op is None:

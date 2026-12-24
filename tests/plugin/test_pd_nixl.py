@@ -186,6 +186,59 @@ def test_duplicate_or_wrong_history(pair):
     assert not d.has_request("wrong") and not d.has_request("duplicate")
 
 
+@pytest.mark.parametrize(
+    "fault", ["frontier", "missing", "empty", "wrong_id", "bad_pages", "wrong_page"]
+)
+def test_unpublished_export_is_aborted_before_worker_lease(pair, monkeypatch, fault):
+    p, _ = pair
+    finish = p.connector.request_finished_all_groups
+
+    def broken(req, blocks):
+        held, params = finish(req, blocks)
+        if req.request_id == "bad":
+            assert held and params
+            if fault == "frontier":
+                params["remote_num_tokens"] -= 1
+            elif fault == "missing":
+                del params["remote_host"]
+            elif fault == "wrong_id":
+                params["remote_request_id"] = "other"
+            elif fault == "bad_pages":
+                params["remote_block_ids"] = ()
+            elif fault == "wrong_page":
+                params["remote_block_ids"] = p._kv_cache_manager.get_block_ids("good")
+            else:
+                params = None
+        return held, params
+
+    monkeypatch.setattr(p.connector, "request_finished_all_groups", broken)
+    for rid in ("good", "bad"):
+        req = request(rid, prompt=[1, 2], max_tokens=1)
+        req.kv_transfer_params = {"do_remote_decode": True}
+        p.add_request(req)
+    for _ in range(15):
+        outputs = complete(p, p.schedule(), 42)
+        if outputs:
+            break
+    result = {item.request_id: item for item in outputs[0].outputs}
+    assert result["bad"].error.code == "kv_transfer_failed"
+    assert result["bad"].kv_transfer_params is None and not result["bad"].new_token_ids
+    assert result["good"].kv_transfer_params["remote_request_id"] == "good"
+    assert p._sending == {"good"}
+    control = p.schedule()
+    meta = control.kv_connector_metadata
+    assert meta.reqs_not_processed == {"bad"}
+    assert set(meta.reqs_to_send) == {"good"}
+    assert p.has_request("bad") and any(p._kv_cache_manager.get_block_ids("bad"))
+    complete(p, control)
+    assert not p.has_request("bad") and not any(p._kv_cache_manager.get_block_ids("bad"))
+    assert p.has_request("good") and any(p._kv_cache_manager.get_block_ids("good"))
+    acknowledge(p, finished_sending={"good"})
+    assert not p.has_request("good")
+    assert p.schedule().finished_req_ids == {"bad", "good"}
+    assert not p.has_finished_requests()
+
+
 def test_preallocation_abort_uses_native_cleanup(pair):
     p, d = pair
     req = prepare(pair)
@@ -378,20 +431,153 @@ def test_native_transfer_metrics_reported_by_scheduler(scheduler_config_factory)
         d.shutdown()
 
 
-def test_empty_control_step_runs_connector_once_without_forward():
+@pytest.fixture
+def control_runner(monkeypatch):
     from unittest.mock import Mock
+
+    from vllm.v1.worker.gpu.kv_connector import KVConnector
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
     runner = object.__new__(LoopModelRunner)
-    runner._transfer = Mock()
+    runner._uva_capacity = 1
+    runner._cross_depth_decode = False
+    runner._loop_cudagraph_manager = None
+    runner.vllm_config = Mock()
+    runner.vllm_config.scheduler_config.get_scheduler_cls.return_value = InklingNixlScheduler
+    runner.model_state = Mock()
+    native = Mock(spec=KVConnector)
+    runner.kv_connector = native
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", lambda self: None)
+    runner.initialize_kv_cache()
+    runner.model_state.validate_kv_transfer.assert_called_once_with(runner)
+    return runner, native
+
+
+def test_empty_control_step_runs_connector_once_without_forward(control_runner):
+    runner, native = control_runner
     step = LoopSchedulerOutput.make_empty()
     step.kv_connector_metadata = object()
-    assert runner.execute_model(step) is runner._transfer.no_forward.return_value
-    runner._transfer.no_forward.assert_called_once_with(step)
-    step.total_num_scheduled_tokens = 1
+    step.has_pending_kv_transfers = True
+    assert runner.execute_model(step) is native.no_forward.return_value
+    native.no_forward.assert_called_once_with(step)
+
+
+@pytest.mark.parametrize(
+    ("field", "change"),
+    [
+        ("total_num_scheduled_tokens", 1),
+        ("num_scheduled_tokens", {"a": 1}),
+        ("finished_req_ids", {"a"}),
+        ("scheduled_new_reqs", [object()]),
+        ("preempted_req_ids", {"a"}),
+        ("discarded_states", {"a": (1,)}),
+        ("new_block_ids_to_zero", [1]),
+        ("kv_cache_block_copies", [object()]),
+        ("scheduled_spec_decode_tokens", {"a": [2]}),
+        ("transfer_replay", "exact"),
+        ("scheduled_cached_reqs", None),
+    ],
+)
+def test_control_cannot_swallow_model_updates(control_runner, field, change):
+    runner, native = control_runner
+    step = LoopSchedulerOutput.make_empty()
+    step.kv_connector_metadata = object()
+    if field == "scheduled_cached_reqs":
+        step.scheduled_cached_reqs.new_block_ids.append(([1],))
+    else:
+        setattr(step, field, change)
     with pytest.raises(RuntimeError, match="isolated"):
         runner.execute_model(step)
+    native.no_forward.assert_not_called()
+
+
+def test_worker_polls_without_running_connector_per_pass(control_runner):
+    from vllm.v1.worker.gpu_worker import Worker
+
+    runner, native = control_runner
+    worker = object.__new__(Worker)
+    worker.model_runner = runner
+    connector = runner.kv_connector
+    step = LoopSchedulerOutput.make_empty()
+    connector.pre_forward(step)
+    connector.finish_forward()
+    connector.post_forward(set())
+    connector.no_forward(step)
+    assert connector.transfer_results_taker() is None
+    assert not native.mock_calls
+    native.next_poll_time.return_value = 123.0
+    assert worker.next_kv_transfer_poll_time() == 123.0
+    worker.poll_kv_transfers()
+    native.poll.assert_called_once_with()
+    connector.reset_capture_state()
+    native.reset_capture_state.assert_called_once_with()
+    connector.set_disabled(True)
+    native.set_disabled.assert_called_once_with(True)
+
+
+def test_polled_failure_is_taken_once_by_next_control(control_runner, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
+    from vllm.v1.worker.gpu import kv_connector
+
+    from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
+
+    # Use the pinned MRv2 queue. Only the device connector and CUDA context are fakes.
+    runner, _ = control_runner
+    agent = Mock(supports_transfer_polling=True)
+    agent.get_block_ids_with_load_errors.return_value = set()
+    agent.get_kv_connector_stats.return_value = None
+    agent.get_kv_connector_kv_cache_events.return_value = None
+    agent.build_connector_worker_meta.return_value = None
+    agent.get_transfer_results.side_effect = [
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(finished_recving={"r"}, failed_recving={"r"}),
+        KVConnectorTransferResults(),
+        KVConnectorTransferResults(),
+    ]
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", agent)
+    monkeypatch.setattr(kv_connector, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(kv_connector, "get_forward_context", lambda: None)
+    runner.vllm_config.parallel_config.pipeline_parallel_size = 1
+    active = kv_connector.ActiveKVConnector(runner.vllm_config, {})
+    runner.kv_connector = TransferOnlyKVConnector(active)
+    control = LoopSchedulerOutput.make_empty()
+    control.kv_connector_metadata = object()
+    control.has_pending_kv_transfers = True
+    assert runner.execute_model(control).kv_connector_output is None
+    assert runner.kv_connector.next_poll_time() is not None
+    runner.kv_connector.poll()
+    assert runner.kv_connector.post_forward(set()) is None
+    result = runner.execute_model(control).kv_connector_output
+    assert result.finished_recving == result.failed_recving == {"r"}
+    assert runner.execute_model(control).kv_connector_output is None
+    assert agent.start_load_kv.call_count == 3
+
+
+def test_shutdown_stays_with_native_worker(control_runner, monkeypatch):
+    from unittest.mock import Mock
+
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.v1.worker import gpu_worker
+
+    runner, _ = control_runner
+    agent = Mock()
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", agent)
+    monkeypatch.setattr(gpu_worker, "ensure_ec_transfer_shutdown", None)
+    monkeypatch.setattr(gpu_worker, "gc", Mock())
+    worker = object.__new__(gpu_worker.Worker)
+    worker.model_runner = runner
+    runner.shutdown = Mock()
+    worker.elastic_ep_executor = Mock()
+    worker.profiler = None
+    worker.shutdown()
+    kv_transfer_state.ensure_kv_transfer_shutdown()
+    agent.shutdown.assert_called_once_with()
+    assert not kv_transfer_state.has_kv_transfer_group()
 
 
 @pytest.mark.parametrize(
