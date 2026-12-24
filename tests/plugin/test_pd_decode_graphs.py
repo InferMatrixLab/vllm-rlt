@@ -18,6 +18,7 @@ from vllm_rlt.core.pd_nixl import InklingNixlScheduler
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+from vllm_rlt.worker.model_runner import LoopModelRunner
 
 
 @pytest.fixture
@@ -149,6 +150,50 @@ def test_exact_width_or_eager_and_no_local_fallback(graph_config):
     assert mgr._fallback(step, "key miss", fn, ()) == (7, False)
 
 
+@pytest.mark.parametrize("mode", [Mode.FULL_DECODE_ONLY, Mode.PIECEWISE])
+@pytest.mark.parametrize("failure", ["oom", "assert", "rows", "miss"])
+def test_transfer_graph_preserves_forward_errors(graph_config, mode, failure):
+    cfg, _ = graph_config
+    mgr = LoopCudaGraphManager(cfg, mode)
+    mgr.full_decode_sizes = mgr.piecewise_sizes = (1,)
+    prefill = mode is Mode.PIECEWISE
+    out = LoopSchedulerOutput.for_step(LoopOp.CORE, (LoopSpan("r", 7, 1, 0, prefill=prefill),))
+    out.transfer_replay = "exact"
+    error = torch.OutOfMemoryError("allocation") if failure == "oom" else AssertionError("op")
+    eager = Mock()
+
+    def forward(output):
+        step = loop_execution.get()
+        rows = None if failure == "rows" else (("r", 0, 7, 1, prefill),)
+        step.transfer_graph.bind(
+            cfg,
+            step,
+            NS(num_tokens=1, decode_graph_eligible=True),
+            BatchExecutionDescriptor(Mode.NONE, 1, 1),
+            rows,
+        )
+        if failure == "miss":
+            return mgr._fallback(step, "key miss", eager, ())
+        raise error
+
+    runner = NS(vllm_config=cfg, _submit_forward=forward)
+    if failure in ("rows", "miss"):
+        reason = "incompatible local rows" if failure == "rows" else "key miss"
+        with pytest.raises(
+            RuntimeError, match=f"^Required transfer graph replay failed: {reason}$"
+        ):
+            LoopModelRunner._execute_loop_group(runner, _plan(mgr, out), out, (), {})
+    else:
+        with pytest.raises(type(error)) as caught:
+            LoopModelRunner._execute_loop_group(runner, _plan(mgr, out), out, (), {})
+        assert caught.value is error
+    cfg.parallel_config.tensor_parallel_size = 2
+    with pytest.raises(SystemExit, match="TP graph replay failed"):
+        LoopModelRunner._execute_loop_group(runner, _plan(mgr, out), out, (), {})
+    eager.assert_not_called()
+    assert loop_execution.get() is None
+
+
 def test_transfer_tp_intersection_keeps_complete_shared_buckets(graph_config, monkeypatch):
     from tests.plugin.test_cuda_graph_execution import _tp_runner
     from vllm_rlt.core.loop_types import LoopLayout
@@ -190,7 +235,7 @@ def test_transfer_tp_intersection_keeps_complete_shared_buckets(graph_config, mo
 @pytest.mark.parametrize(
     "computed,pcp,eligible", [(6, False, True), (0, False, False), (6, True, False)]
 )
-@pytest.mark.parametrize("op", [LoopOp.PRELUDE, LoopOp.CORE])
+@pytest.mark.parametrize("op", [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA])
 def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp, eligible, op):
     import numpy as np
 
@@ -246,20 +291,18 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
         ] == ["extension"]
         assert step.is_uniform_decode and mgr.mode_for(step) is Mode.FULL
         assert step.spans[0].prefill
-        if op is LoopOp.PRELUDE:
-            # The request order may differ from the scheduler's. A different
-            # owner of the uncomputed prompt token must stop the replay.
-            step.spans = tuple(reversed(spans))
-            assert builder._resolve_input_rows(runner, step, batch, 0)[0] == rows
-            stale = batch._replace(is_prefilling_np=~batch.is_prefilling_np)
-            bad, _ = builder._resolve_input_rows(runner, step, stale, 0)
-            assert bad is None
-            with pytest.raises(RuntimeError, match="local rows"):
-                builder._pad_graph_inputs(runner, step, stale, desc, bad)
-            cfg.parallel_config.tensor_parallel_size = 2
-            builder.tp_graph_padding = True
-            with pytest.raises(SystemExit, match="local rows"):
-                builder._pad_graph_inputs(runner, step, stale, desc, bad)
+        # Row order may differ, but ownership must agree through the final Coda.
+        step.spans = tuple(reversed(spans))
+        assert builder._resolve_input_rows(runner, step, batch, 0)[0] == rows
+        stale = batch._replace(is_prefilling_np=~batch.is_prefilling_np)
+        bad, _ = builder._resolve_input_rows(runner, step, stale, 0)
+        assert bad is None
+        with pytest.raises(RuntimeError, match="local rows"):
+            builder._pad_graph_inputs(runner, step, stale, desc, bad)
+        cfg.parallel_config.tensor_parallel_size = 2
+        builder.tp_graph_padding = True
+        with pytest.raises(SystemExit, match="local rows"):
+            builder._pad_graph_inputs(runner, step, stale, desc, bad)
     finally:
         loop_execution.reset(token)
 
@@ -291,6 +334,28 @@ def test_imported_token_replay_requires_first_exact_suffix(engines, change):
     trial = LoopSchedulerOutput.for_step(step.op, (replace(step.spans[0], **change),))
     d._graph_policy.authorize(trial, d._request_states, d._receives)
     assert trial.transfer_replay is None
+
+
+@pytest.mark.parametrize("field", ["preempted_req_ids", "finished_req_ids"])
+def test_decode_rejects_a_removed_row_without_new_installs(engines, graph_config, field):
+    _, d = engines
+    prepare(engines)
+    d.schedule()
+    acknowledge(d, finished_recving={"dest"})
+    complete(d, d.schedule())
+    step = d.schedule()
+    assert step.transfer_replay == "exact" and not step.scheduled_new_reqs
+    cfg, _ = graph_config
+    mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
+    mgr.full_decode_sizes = (1,)
+    step.finished_req_ids = {"unrelated"}
+    d._graph_policy.authorize(step, d._request_states, d._receives)
+    assert step.transfer_replay == "exact"
+    setattr(step, field, {"dest"})
+    with pytest.raises(RuntimeError, match="decode geometry"):
+        _plan(mgr, step)
+    d._graph_policy.authorize(step, d._request_states, d._receives)
+    assert step.transfer_replay is None
 
 
 def test_decode_eligibility_rejects_an_inconsistent_token_total(engines):

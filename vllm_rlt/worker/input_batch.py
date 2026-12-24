@@ -977,11 +977,9 @@ class LoopInputBuilder:
             by_id[span.request_id] = span
         if len(by_id) != len(batch_req_state.req_ids):
             return None, None
-        # In a mixed Prelude, check prompt ownership in MRv2's actual row order.
-        decode_prelude = (
-            step.op is LoopOp.PRELUDE
-            and step.transfer_graph is not None
-            and step.transfer_graph.mode is CUDAGraphMode.FULL
+        # The imported suffix remains a prompt row through Core and Coda.
+        transfer_decode = (
+            step.transfer_graph is not None and step.transfer_graph.mode is CUDAGraphMode.FULL
         )
         computed_tokens = runner.req_states.num_computed_tokens_np
         rows = []
@@ -998,7 +996,7 @@ class LoopInputBuilder:
                 matched is None
                 or matched.token_start != computed_tokens[slot]
                 or matched.token_count != count
-                or (decode_prelude and matched.prefill != prefilling)
+                or (transfer_decode and matched.prefill != prefilling)
             ):
                 return None, None
             rows.append(

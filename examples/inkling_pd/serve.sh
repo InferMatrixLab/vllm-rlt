@@ -45,9 +45,13 @@ elif [[ $padding == true ]]; then
   echo "RLT_GRAPH_PADDING requires RLT_GRAPH_SIZES" >&2
   exit 2
 fi
-config='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"ROLE","kv_load_failure_policy":"fail","kv_connector_extra_config":{"backends":["UCX"],"rlt_graph_padding":PADDING,"rlt_first_prelude_graph":FIRST}}'
-config=${config/PADDING/$padding}
-config=${config/FIRST/$first_prelude}
+extra='{"backends":["UCX"],"rlt_graph_padding":'"$padding"
+if [[ $role == decode ]]; then
+  extra+=',"rlt_first_prelude_graph":'"$first_prelude"
+fi
+extra+='}'
+config='{"kv_connector":"NixlConnector","kv_buffer_device":"cuda","kv_role":"ROLE","kv_load_failure_policy":"fail","kv_connector_extra_config":EXTRA}'
+config=${config/EXTRA/$extra}
 exec vllm-rlt serve "$MODEL_DIR" --host "${HTTP_HOST:-127.0.0.1}" --port "$port" \
   --language-model-only --served-model-name "${SERVED_MODEL_NAME:-inkling}" \
   --tensor-parallel-size "${TP_SIZE:-1}" \

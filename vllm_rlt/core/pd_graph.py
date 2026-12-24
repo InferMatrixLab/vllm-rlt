@@ -65,7 +65,8 @@ class TransferGraphPolicy:
             or (
                 not self.producer
                 and (
-                    (installing and not (self.first_prelude and valid_decode_installation(output)))
+                    (installing and not self.first_prelude)
+                    or not valid_decode_installation(output)
                     or output.total_num_scheduled_tokens != len(output.spans)
                 )
             )

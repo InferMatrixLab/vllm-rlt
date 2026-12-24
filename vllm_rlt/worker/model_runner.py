@@ -838,8 +838,10 @@ class LoopModelRunner(GPUModelRunner):
         try:
             return self._submit_forward(output, *args, **kwargs)
         except Exception as error:
-            # Covers exceptions while staging local inputs or launching the graph.
-            check_graph_fallback(self.vllm_config, step, str(error))
+            # Only TP peers may be waiting in a collective. A forward exception
+            # on one GPU already stops execution and must keep its original type.
+            if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+                check_graph_fallback(self.vllm_config, step, str(error))
             raise
         finally:
             loop_execution.reset(context)

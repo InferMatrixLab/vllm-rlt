@@ -102,7 +102,7 @@ class TransferGraphPlan:
             or len(rows) != len(step.spans)
             or batch.num_tokens != self.live
             or (decode and not batch.decode_graph_eligible)
-            or (not decode and not all(row[4] for row in rows))
+            or (not decode and not all(prefill for _, _, _, _, prefill in rows))
         ):
             check_graph_fallback(config, step, "incompatible local rows")
         return replace(
