@@ -33,7 +33,6 @@ from vllm_rlt.worker.prefill import (
     CapacityPrefill,
     CapacityPrefillPlan,
     CapacityVariant,
-    PrefillPolicy,
 )
 
 logger = init_logger("vllm.rlt.loop_graph")
@@ -465,7 +464,6 @@ class _PreparedGraphCache:
 class LoopCudaGraphManager:
     captured_prefill_capacities: tuple[PrefillCapacity, ...] = ()
     prefill_provider: CapacityPrefill | None = None
-    prefill_policy = PrefillPolicy()
 
     def __init__(self, config, mode):
         self.config = config
@@ -767,7 +765,7 @@ class LoopCudaGraphManager:
             return None
         if self.prefill_provider is None or not self.prefill_provider.supports_batch(spans):
             return None
-        return self.prefill_policy.select(
+        return self.prefill_provider.policy.select(
             self.captured_prefill_capacities,
             tokens=tokens,
             requests=len(spans),

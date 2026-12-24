@@ -19,6 +19,7 @@ from vllm_rlt.models.inkling2.attention_adapter import (
     supports_triton_attention,
 )
 from vllm_rlt.worker.cuda_graph import same_tensor_view
+from vllm_rlt.worker.prefill import CapacityPrefill
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -38,7 +39,7 @@ def _supported_queries(shortest: int, longest: int) -> bool:
     return shortest > 1 and longest >= MIN_PREFILL_QUERY
 
 
-class InklingCapacityPrefill:
+class InklingCapacityPrefill(CapacityPrefill):
     """Only Inkling requires equal synthetic queries, fresh prompts and SConv."""
 
     def validate(

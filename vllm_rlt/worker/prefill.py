@@ -50,8 +50,42 @@ class CapacityPrefillPlan(Protocol):
         ...
 
 
+@dataclass(frozen=True, slots=True)
+class PrefillPolicy:
+    """Choose among compatible captures in ascending physical token order."""
+
+    max_padding_ratio: int = 2
+    prefer_smaller_piecewise: bool = True
+
+    def __post_init__(self) -> None:
+        if type(self.max_padding_ratio) is not int or self.max_padding_ratio < 1:
+            raise ValueError("max_padding_ratio must be a positive integer")
+        if type(self.prefer_smaller_piecewise) is not bool:
+            raise ValueError("prefer_smaller_piecewise must be a boolean")
+
+    def select(
+        self,
+        capacities: tuple[PrefillCapacity, ...],
+        *,
+        tokens: int,
+        requests: int,
+        piecewise_size: int | None,
+    ) -> PrefillCapacity | None:
+        limit = self.max_padding_ratio * tokens
+        if self.prefer_smaller_piecewise and piecewise_size is not None:
+            limit = min(limit, piecewise_size)
+        for capacity in capacities:
+            if capacity.tokens > limit:
+                break
+            if capacity.fits(tokens, requests):
+                return capacity
+        return None
+
+
 class CapacityPrefill(Protocol):
-    """Model extension. Only supports_batch is consulted during dispatch."""
+    """Model extension. The policy must be constant for a capture's lifetime."""
+
+    policy: PrefillPolicy = PrefillPolicy()
 
     def validate(
         self, runner: LoopModelRunner, capacities: tuple[PrefillCapacity, ...]
@@ -66,28 +100,3 @@ class CapacityPrefill(Protocol):
     def create_plan(
         self, runner: LoopModelRunner, capacity: PrefillCapacity, metadata: dict[str, Any]
     ) -> CapacityPrefillPlan: ...
-
-
-@dataclass(frozen=True, slots=True)
-class PrefillPolicy:
-    """Choose among compatible captures in ascending physical token order."""
-
-    max_padding_ratio: int = 2
-
-    def select(
-        self,
-        capacities: tuple[PrefillCapacity, ...],
-        *,
-        tokens: int,
-        requests: int,
-        piecewise_size: int | None,
-    ) -> PrefillCapacity | None:
-        limit = self.max_padding_ratio * tokens
-        if piecewise_size is not None:
-            limit = min(limit, piecewise_size)
-        for capacity in capacities:
-            if capacity.tokens > limit:
-                break
-            if capacity.fits(tokens, requests):
-                return capacity
-        return None

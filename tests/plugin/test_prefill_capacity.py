@@ -267,6 +267,7 @@ def test_split_capacity_requires_compatible_fallback(monkeypatch, pieces):
 def test_auto_vote_rejects_different_piecewise_grids(monkeypatch):
     pytest.importorskip("vllm")
     from vllm_rlt.worker import parallel_graph as pg
+    from vllm_rlt.worker.prefill import PrefillPolicy
 
     runner = SimpleNamespace(
         parallel_config=SimpleNamespace(tensor_parallel_size=2),
@@ -282,7 +283,7 @@ def test_auto_vote_rejects_different_piecewise_grids(monkeypatch):
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     with pytest.raises(ValueError, match="Incompatible TP"):
-        provider = SimpleNamespace(validate=lambda *_: ())
+        provider = SimpleNamespace(policy=PrefillPolicy(), validate=lambda *_: ())
         pg.validate_capacity_prefill(
             runner,
             SimpleNamespace(supports_piecewise=True, capacity_prefill=lambda: provider),
@@ -365,6 +366,10 @@ def test_prefill_policy_has_no_model_or_tensor_dependency():
     assert choose(100, 3, 128) == large
     assert choose(100, 3, 112) is None
     assert choose(100, 4) is None
+    with pytest.raises(ValueError, match="max_padding_ratio"):
+        PrefillPolicy(0)
+    with pytest.raises(ValueError, match="prefer_smaller_piecewise"):
+        PrefillPolicy(prefer_smaller_piecewise=1)
 
 
 def _native_prefill_runner(config):
@@ -432,11 +437,12 @@ def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypat
     from vllm_rlt.worker import cuda_graph as cg
     from vllm_rlt.worker import parallel_graph as pg
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+    from vllm_rlt.worker.prefill import PrefillPolicy
 
     calls = []
     bucket = PrefillCapacity(65, 3)
     mode = CUDAGraphMode.FULL
-    config = _split_config((136,))
+    config = _split_config((64, 136))
     config.additional_config = {"rlt_prefill_capacities": [[65, 3]]}
     runner = _native_prefill_runner(config)
 
@@ -457,6 +463,8 @@ def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypat
             return build()
 
     class Provider:
+        policy = PrefillPolicy(max_padding_ratio=3, prefer_smaller_piecewise=False)
+
         def validate(self, runner, capacities):
             assert capacities == (bucket,)
             calls.append("validate")
@@ -483,6 +491,7 @@ def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypat
         calls.append(step.op)
 
     def gather(votes, local, group):
+        assert local.policy == Provider.policy
         votes[:] = [local, local]
 
     monkeypatch.setattr(torch.cuda, "Stream", object)
@@ -505,6 +514,9 @@ def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypat
     assert calls == ["validate", "capture", LoopOp.CORE]
     graphs.captured_prefill_capacities = graphs.requested_prefill_capacities
     graphs.piecewise_sizes = graphs.prefill_sizes
+    # The default policy rejects 65 for 30 tokens and prefers PIECEWISE 64.
+    assert graphs.select_prefill((LoopSpan("a", 7, 30, 0, prefill=True),), 30) == bucket
+    assert graphs.select_prefill((LoopSpan("a", 7, 21, 0, prefill=True),), 21) is None
     builder = runner._loop_input_builder
     builder.tp_graph_padding = True
     # Resumed, uneven queries with a larger live maximum than any dummy row.

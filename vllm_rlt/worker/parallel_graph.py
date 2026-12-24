@@ -12,6 +12,7 @@ from vllm.distributed import get_tp_group
 from vllm.logger import init_logger
 
 from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.worker.prefill import PrefillPolicy
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -67,6 +68,7 @@ def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
 class _PrefillVote:
     capacities: tuple[PrefillCapacity, ...]
     piecewise_sizes: tuple[int, ...]
+    policy: PrefillPolicy | None
     device: tuple[int, int]
     issues: tuple[str, ...]
 
@@ -84,6 +86,7 @@ def validate_capacity_prefill(
     issues: list[str] = []
     device = (0, 0)
     provider = None
+    policy = None
     try:
         if not capture.supports_piecewise:
             issues.append("model does not support the required PIECEWISE fallback")
@@ -94,11 +97,18 @@ def validate_capacity_prefill(
             issues.append("model does not implement capacity prefill")
         else:
             issues.extend(provider.validate(runner, capacities))
+            # A rank-local policy could route the same batch to a different
+            # collective. Exchange only the immutable dispatch settings.
+            candidate = provider.policy
+            if type(candidate) is PrefillPolicy:
+                policy = candidate
+            else:
+                issues.append("model must supply a PrefillPolicy")
         device = torch.cuda.get_device_capability(runner.device)
     except Exception as exc:
         # A local probe failure must not strand peers waiting for this vote.
         issues.append(f"{type(exc).__name__}: {exc}")
-    local = _PrefillVote(capacities, piecewise_sizes, device, tuple(issues))
+    local = _PrefillVote(capacities, piecewise_sizes, policy, device, tuple(issues))
     votes: list[_PrefillVote | None] = [None] * tp
     torch.distributed.all_gather_object(votes, local, group=get_tp_group().cpu_group)
     errors = []

@@ -1478,6 +1478,8 @@ def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
         "remote": "rank 1: unsupported device",
         "sizes": "rank 1 differs",
         "capability": "rank 1 differs",
+        "policy": "rank 1 differs",
+        "bad_policy": "rank 0: .*PrefillPolicy",
         "tp": "tensor_parallel_size",
         "missing": "rank 0: model does not implement",
         "exception": "rank 0: RuntimeError: init",
@@ -1487,11 +1489,13 @@ def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
 def test_capacity_votes_before_new_tp_capture(monkeypatch, veto, error):
     pytest.importorskip("vllm")
     from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker.prefill import PrefillPolicy
 
     runner = _tp_runner(1 if veto == "tp" else 2)
     runner.device = "cuda"
     provider = SimpleNamespace(
-        validate=lambda *_: ("unsupported dtype",) if veto == "local" else ()
+        validate=lambda *_: ("unsupported dtype",) if veto == "local" else (),
+        policy=None if veto == "bad_policy" else PrefillPolicy(),
     )
 
     def make_provider():
@@ -1509,6 +1513,7 @@ def test_capacity_votes_before_new_tp_capture(monkeypatch, veto, error):
         assert group is cpu and veto != "tp"
         changes = {
             "capability": {"device": (8, 6)},
+            "policy": {"policy": PrefillPolicy(max_padding_ratio=3)},
             "sizes": {"capacities": sizes[:1]},
             "remote": {"issues": ("unsupported device",)},
         }
