@@ -1,5 +1,15 @@
 """vLLM general plugin entry point."""
 
+LOOP_MODELS = {
+    "Inkling2LoopForConditionalGeneration": (
+        "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration"
+    ),
+    "OuroForCausalLM": "vllm_rlt.models.ouro:LoopOuroForCausalLM",
+    "DoryForCausalLM": "vllm_rlt.models.dory:LoopDoryForCausalLM",
+    "LoopedQwen3_5ForCausalLM": "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
+    "ARLoopForCausalLM": "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
+}
+
 
 def register() -> None:
     from transformers import AutoConfig
@@ -14,17 +24,5 @@ def register() -> None:
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
-    ModelRegistry.register_model(
-        "Inkling2LoopForConditionalGeneration",
-        "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",
-    )
-    ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
-    ModelRegistry.register_model("DoryForCausalLM", "vllm_rlt.models.dory:LoopDoryForCausalLM")
-    ModelRegistry.register_model(
-        "LoopedQwen3_5ForCausalLM",
-        "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
-    )
-    ModelRegistry.register_model(
-        "ARLoopForCausalLM",
-        "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
-    )
+    for architecture, target in LOOP_MODELS.items():
+        ModelRegistry.register_model(architecture, target)

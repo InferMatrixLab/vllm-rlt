@@ -123,3 +123,16 @@ class LoopSpan:
 
 
 _span_args = attrgetter(*(field.name for field in fields(LoopSpan)))
+
+
+def has_draft_work(spans: tuple[LoopSpan, ...]) -> bool:
+    """Draft work can share a pass with regular rows, including in the last row."""
+    for span in spans:
+        if (
+            span.propose_draft
+            or span.draft_coda
+            or span.block_start is not None
+            or span.input_token is not None
+        ):
+            return True
+    return False

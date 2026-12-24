@@ -16,6 +16,17 @@ class LoopSchedulerOutput(SchedulerOutput):
     spans: tuple[LoopSpan, ...] = ()
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
+    @property
+    def needs_sampling_control(self) -> bool:
+        """Grammar or speculative work can require a separate sampling phase."""
+        return bool(
+            self.has_structured_output_requests
+            or self.has_structured_output_spec_decode
+            or self.pending_structured_output_tokens
+            or self.scheduled_spec_decode_tokens
+            or self.num_spec_tokens_to_schedule
+        )
+
     if TYPE_CHECKING:
         # vLLM constructs using cls even though its return type names the base class.
         @classmethod

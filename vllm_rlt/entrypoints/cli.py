@@ -17,6 +17,8 @@ def main() -> None:
     from vllm.platforms import current_platform
     from vllm.utils.argparse_utils import FlexibleArgumentParser
 
+    from vllm_rlt.entrypoints.auto_executor import executor_selection
+
     cli_env_setup()
     parser = FlexibleArgumentParser(description="vLLM-RLT CLI")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
@@ -47,7 +49,8 @@ def main() -> None:
         serve_parser.error(str(exc))
     configure_logging_from_args(args)
     command.validate(args)
-    command.cmd(args)
+    with executor_selection(args.distributed_executor_backend):
+        command.cmd(args)
 
 
 if __name__ == "__main__":
