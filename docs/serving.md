@@ -98,6 +98,11 @@ decode measured in requests. With `--tensor-parallel-size 2`, eligible
 Inkling execution groups automatically reuse compatible buckets across
 both ranks. Shapes outside the captured range can run eagerly. [Graph modes and fallback](cuda-graphs.md)
 
+Inkling can reuse inputs, attention metadata and slot mappings across
+consecutive FULL decode passes, even on one GPU or with native MP.
+Each pass still uses its own KV. Changes to request order, token
+positions or KV blocks bring back regular input preparation.
+
 ## Async TP execution
 
 When vLLM selects local multiprocessing for async TP on CUDA,

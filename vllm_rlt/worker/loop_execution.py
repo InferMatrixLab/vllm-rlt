@@ -32,6 +32,17 @@ class PackedLoopState(Protocol):
     def unpack(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class CoreReplayFrame:
+    """Immutable layout and borrowed MRv2 views, owned by one PreparedBatch."""
+
+    row_keys: tuple[InputRowKey, ...]
+    width: int
+    input_batch: InputBatch
+    attn_metadata: dict[str, object]
+    slot_mapping: dict[str, torch.Tensor]
+
+
 @dataclass(slots=True)
 class PreparedBatch:
     # All views borrow MRv2's most recently prepared input and backend buffers.
@@ -44,6 +55,7 @@ class PreparedBatch:
     packed_state: PackedLoopState | None = None
     decode_slots_prepared: bool = False
     keep_model_state: bool = True
+    replay_frame: CoreReplayFrame | None = None
 
     def unpack_state(self) -> None:
         if self.packed_state is not None:

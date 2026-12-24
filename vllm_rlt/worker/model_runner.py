@@ -16,6 +16,7 @@ import torch
 from vllm import envs
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -293,9 +294,10 @@ class LoopModelRunner(GPUModelRunner):
 
     @torch.inference_mode()
     def capture_model(self, *, profile_only: bool = False) -> int:
-        self._loop_input_builder.clear_prepared_batch()
         if not self._needs_loop_graph_capture():
+            self._loop_input_builder.clear_prepared_batch()
             return super().capture_model(profile_only=profile_only)
+        self._loop_input_builder.reset_graph_capture()
         memory = 0
         if super().needs_cudagraph_capture():
             memory += super().capture_model(profile_only=profile_only)
@@ -316,6 +318,7 @@ class LoopModelRunner(GPUModelRunner):
             self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
                 self, self._loop_cudagraph_manager, layout
             )
+            self._loop_input_builder.configure_core_replay(self)
             lock_workspace()
         return memory
 
@@ -606,10 +609,11 @@ class LoopModelRunner(GPUModelRunner):
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
+        single_group = len(groups) == 1
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
-                if len(groups) == 1
+                if single_group
                 else self._build_group_scheduler_output(scheduler_output, spans, first=index == 0)
             )
             step = LoopExecution(
@@ -638,7 +642,9 @@ class LoopModelRunner(GPUModelRunner):
             )
             if ordinary_decode:
                 step.decode_slot_capacity = self.max_num_reqs
-            result = self._execute_loop_group(step, group_output, args, kwargs)
+            result = self._execute_loop_group(
+                step, group_output, args, kwargs, single_group=single_group
+            )
             if result is not None:
                 return result
             if key == "block_draft":
@@ -678,7 +684,7 @@ class LoopModelRunner(GPUModelRunner):
                 finally:
                     loop_execution.reset(context)
                 if (
-                    len(groups) == 1
+                    single_group
                     and (core_samples or key == "block_verify" or mixed_block_coda)
                     and (
                         step.terminal_mask_gpu is not None
@@ -710,19 +716,7 @@ class LoopModelRunner(GPUModelRunner):
         return None
 
     def _update_loop_requests(self, scheduler_output: LoopSchedulerOutput) -> None:
-        if (
-            scheduler_output.finished_req_ids
-            or scheduler_output.preempted_req_ids
-            or scheduler_output.scheduled_new_reqs
-            or scheduler_output.discarded_states
-            or scheduler_output.new_block_ids_to_zero
-            or scheduler_output.kv_cache_block_copies
-            or any(
-                block_ids is not None
-                for block_ids in scheduler_output.scheduled_cached_reqs.new_block_ids
-            )
-        ):
-            self._loop_input_builder.clear_prepared_batch()
+        self._loop_input_builder.invalidate_replay_frame_if_needed(scheduler_output)
         for request_id in scheduler_output.finished_req_ids:
             self._loop_states.pop(request_id, None)
             self._draft_states.pop(request_id, None)
@@ -814,16 +808,47 @@ class LoopModelRunner(GPUModelRunner):
         output: LoopSchedulerOutput,
         args: tuple[Any, ...],
         kwargs: dict[str, Any],
+        *,
+        single_group: bool,
     ) -> ForwardResult:
         context = loop_execution.set(step)
+        builder = self._loop_input_builder
+        forward_args = args, kwargs
         try:
-            return self._submit_forward(output, *args, **kwargs)
-        except Exception as error:
-            # Covers exceptions while staging local inputs or launching the graph.
-            check_graph_fallback(self.vllm_config, step, str(error))
+            if builder.try_bind_core_replay(
+                self, step, output, single_group=single_group, forward_args=forward_args
+            ):
+                self._replay_core(step)
+                return None
+            result = self._submit_forward(output, *args, **kwargs)
+            builder.update_replay_frame(
+                self, step, single_group=single_group, forward_args=forward_args
+            )
+            return result
+        except BaseException as error:
+            # Even a fail-stop launch may have overwritten the borrowed buffers.
+            builder.discard_replay_frame()
+            if isinstance(error, Exception):
+                check_graph_fallback(self.vllm_config, step, str(error))
             raise
         finally:
             loop_execution.reset(context)
+
+    @torch.inference_mode()
+    def _replay_core(self, step: LoopExecution) -> None:
+        # Reuse device views on the same stream. No new UVA slot is consumed.
+        prepared = step.prepared_batch
+        assert prepared is not None and prepared.replay_frame is not None
+        frame = prepared.replay_frame
+        batch = frame.input_batch
+        with set_forward_context(
+            frame.attn_metadata,
+            self.vllm_config,
+            num_tokens=batch.num_tokens_after_padding,
+            slot_mapping=frame.slot_mapping,
+            is_padding=batch.is_padding,
+        ):
+            self.model(input_ids=batch.input_ids, positions=batch.positions)
 
     @staticmethod
     def _collect_group_outputs(
