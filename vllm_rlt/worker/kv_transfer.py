@@ -4,7 +4,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.worker.gpu.kv_connector import KVConnector
 
-from vllm_rlt.core.output import LoopSchedulerOutput
+from vllm_rlt.core.output import can_run_transfer_only
 
 
 class TransferOnlyKVConnector(KVConnector):
@@ -21,13 +21,7 @@ class TransferOnlyKVConnector(KVConnector):
         if scheduler_output.kv_connector_metadata is None:
             return super().no_forward(scheduler_output)
 
-        # Only these fields may differ from an empty step. In particular, a
-        # control step bypasses request updates, block copies and slot release.
-        empty = LoopSchedulerOutput.make_empty()
-        empty.kv_connector_metadata = scheduler_output.kv_connector_metadata
-        empty.has_pending_kv_transfers = scheduler_output.has_pending_kv_transfers
-        empty.iteration_details = scheduler_output.iteration_details
-        if scheduler_output != empty:
+        if not can_run_transfer_only(scheduler_output):
             raise RuntimeError("KV transfer requires an isolated control step")
         return self.native.no_forward(scheduler_output)
 

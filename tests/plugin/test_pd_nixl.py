@@ -263,7 +263,7 @@ def test_control_steps_export_zero_work_to_the_profiler(pair):
     p, d = pair
     prepare(pair)
     # export() consumed P's first announcement. Poll the still-leased transfer.
-    p.schedule()
+    assert p.schedule().finished_req_ids == {"source"}
     for control in (p.schedule(), d.schedule()):
         assert control.kv_connector_metadata is not None
         assert not control.spans and not control.total_num_scheduled_tokens
@@ -274,6 +274,47 @@ def test_control_steps_export_zero_work_to_the_profiler(pair):
     # The producer-sampled token is the only uncached prompt token on D.
     assert first.iteration_details.num_prefill_requests == 1
     assert first.iteration_details.num_prefill_tokens == 1
+
+
+def test_idle_polls_collect_completions_without_resubmitting_or_skipping_cleanup(pair):
+    p, d = pair
+    req = prepare(pair)
+    read = d.schedule()
+    assert read.kv_connector_metadata.reqs_to_recv.keys() == {"dest"}
+    complete(d, read)
+    release = p.schedule()
+    assert release.finished_req_ids == {"source"} and release.kv_connector_metadata is None
+    complete(p, release)
+
+    for engine, field, rid in ((p, "finished_sending", "source"), (d, "finished_recving", "dest")):
+        for turn in range(4):
+            poll = engine.schedule()
+            assert poll.has_pending_kv_transfers and not poll.spans
+            meta = poll.kv_connector_metadata
+            assert meta is not None and not meta.reqs_to_recv and not meta.reqs_to_send
+            reply = KVConnectorOutput(**{field: {rid}}) if turn == 3 else None
+            engine.update_from_output(
+                poll, ModelRunnerOutput(req_ids=[], kv_connector_output=reply)
+            )
+    assert not p.has_request("source")
+    assert req.status == RequestStatus.WAITING and req.num_computed_tokens == 13
+    assert d.schedule().scheduled_new_reqs[0].req_id == "dest"
+
+
+def test_timeout_on_idle_poll_reports_once_and_drains(pair):
+    import time
+
+    _, d = pair
+    prepare(pair)
+    complete(d, d.schedule())
+    d._receives["dest"].deadline = time.monotonic() - 0.01
+    poll = d.schedule()
+    assert poll.kv_connector_metadata is not None and not poll.kv_connector_metadata.reqs_to_recv
+    assert complete(d, poll)[0].outputs[0].error.code == "kv_transfer_failed"
+    assert d._kv_cache_manager.get_block_ids("dest")[0]
+    done = acknowledge(d, finished_recving={"dest"})
+    assert not any(v.outputs for v in done.values()) and not d.has_request("dest")
+    assert not any(d._kv_cache_manager.get_block_ids("dest"))
 
 
 def test_abort_before_sample_does_not_export(pair):

@@ -21,7 +21,7 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_rlt.core.output import LoopSchedulerOutput
+from vllm_rlt.core.output import LoopSchedulerOutput, can_run_transfer_only
 from vllm_rlt.core.pd_graph import TransferGraphPolicy
 from vllm_rlt.core.pd_handoff import compatible_pages, handoff_key, layout_key, valid_source
 from vllm_rlt.core.request import LoopRequest
@@ -125,7 +125,7 @@ class LoopNixlScheduler(LoopScheduler):
         self._sending: set[str] = set()
         self._unpublished: set[str] = set()
         self._dirty = False
-        self._control_last = False
+        self._model_turn = False
 
     def get_kv_connector(self) -> NixlPullConnector:
         return self.connector
@@ -256,7 +256,7 @@ class LoopNixlScheduler(LoopScheduler):
         # When a model pass is ready, give it a turn after a control step.
         # Defer allocation itself so a submitted READ is always dispatched
         # immediately. Deadlines and mandatory cleanup still run every turn.
-        defer = self._control_last and busy > 0 and not self._dirty
+        defer = self._model_turn and busy > 0 and not self._dirty
         busy += sum(r.pages is not None for r in self._receives.values())
         for rid, receive in list(self._receives.items()):
             state = self._request_states[rid]
@@ -305,27 +305,35 @@ class LoopNixlScheduler(LoopScheduler):
             self._dirty = True
             busy += 1
 
+    def _control_step(self, output: LoopSchedulerOutput) -> LoopSchedulerOutput:
+        self._dirty = False
+        # Transfer-only dispatches also enter GPUWorker.annotate_profile().
+        if _IterationDetails is not None and output.iteration_details is None:
+            output.iteration_details = _IterationDetails()
+        output.has_pending_kv_transfers = bool(self._sending or self._receives)
+        meta = self.connector.build_connector_meta(output)
+        if self._unpublished:
+            if not isinstance(meta, NixlConnectorMetadata):
+                raise RuntimeError("cannot abort an unpublished NIXL lease")
+            for rid in self._unpublished:
+                meta.reqs_to_send.pop(rid, None)
+                meta.reqs_not_processed.add(rid)
+        output.kv_connector_metadata = meta
+        return output
+
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._admit_transfers()
-        if self._dirty or ((self._sending or self._receives) and not self._control_last):
-            self._dirty = False
-            self._control_last = True
-            output = LoopSchedulerOutput.make_empty()
-            # Transfer-only dispatches also enter GPUWorker.annotate_profile().
-            if _IterationDetails is not None:
-                output.iteration_details = _IterationDetails()
-            output.has_pending_kv_transfers = bool(self._sending or self._receives)
-            meta = self.connector.build_connector_meta(output)
-            if self._unpublished:
-                if not isinstance(meta, NixlConnectorMetadata):
-                    raise RuntimeError("cannot abort an unpublished NIXL lease")
-                for rid in self._unpublished:
-                    meta.reqs_to_send.pop(rid, None)
-                    meta.reqs_not_processed.add(rid)
-            output.kv_connector_metadata = meta
-            return output
-        self._control_last = False
+        pending = bool(self._sending or self._receives)
+        if self._dirty or (pending and not self._model_turn):
+            self._model_turn = True
+            return self._control_step(LoopSchedulerOutput.make_empty())
+
+        self._model_turn = False
         output = super().schedule(throttle_prefills)
+        # An unused model turn can collect a receipt. Even zero-token steps
+        # must reach the runner if they release slots or update block tables.
+        if pending and not output.spans and can_run_transfer_only(output):
+            return self._control_step(output)
         for new in output.scheduled_new_reqs:
             req = self._request_states[new.req_id].request
             if self._producer and req.kv_transfer_params:
@@ -395,6 +403,7 @@ class LoopNixlScheduler(LoopScheduler):
                     req.num_computed_tokens = req.num_prompt_tokens - 1
                     # The first model step must still deliver NewRequestData.
                     req.status = RequestStatus.WAITING
+                    self._model_turn = True
                 self._release_finished_request(state, was_admitted=False)
             for rid in self._sending.intersection(reply.finished_sending or ()):
                 self._sending.remove(rid)

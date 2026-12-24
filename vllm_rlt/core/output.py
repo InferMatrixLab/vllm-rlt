@@ -37,6 +37,15 @@ class LoopSchedulerOutput(SchedulerOutput):
         return output
 
 
+def can_run_transfer_only(output: SchedulerOutput) -> bool:
+    """A transfer-only dispatch bypasses all model and worker state updates."""
+    empty = LoopSchedulerOutput.make_empty()
+    empty.kv_connector_metadata = output.kv_connector_metadata
+    empty.has_pending_kv_transfers = output.has_pending_kv_transfers
+    empty.iteration_details = output.iteration_details
+    return output == empty
+
+
 @dataclass(slots=True)
 class LoopModelRunnerOutput(ModelRunnerOutput):
     # Ordered by span, with None for spans that do not exit on this step.
