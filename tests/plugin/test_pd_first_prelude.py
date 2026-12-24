@@ -12,6 +12,7 @@ from tests.plugin.test_pd_nixl import acknowledge, config_for, export, prepare
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.pd_nixl import InklingNixlScheduler
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+from vllm_rlt.worker.transfer_graph import TransferGraphPlan
 
 
 @pytest.fixture(params=[False, True], ids=["exact", "padded"])
@@ -87,10 +88,20 @@ def test_first_replay_requires_matching_installation_and_history(first_prelude, 
     assert plan.transfer_replay == ("padded" if padding else "exact")
     monkeypatch.setattr(torch.cuda, "Stream", Mock())
     mgr = LoopCudaGraphManager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
+
+    def replay(output):
+        graph = TransferGraphPlan.select(mgr, output, direct=True, coordinated=True)
+        return graph.mode is CUDAGraphMode.FULL
+
+    def allowed(output):
+        trial = replace(output)
+        d._graph_policy.authorize(trial, d._request_states, d._receives)
+        return trial.transfer_replay is not None
+
     mgr.full_decode_sizes = (1, 4)
-    assert mgr.can_replay_transfer(plan) == padding
+    assert replay(plan) == padding
     mgr.full_decode_sizes = (1, 2, 4)
-    assert mgr.can_replay_transfer(plan)
+    assert replay(plan)
     new = plan.scheduled_new_reqs[0]
     for change in (
         dict(num_computed_tokens=0),
@@ -102,9 +113,9 @@ def test_first_replay_requires_matching_installation_and_history(first_prelude, 
         dict(req_id=active.request_id),
     ):
         trial = replace(plan, scheduled_new_reqs=[replace(new, **change)])
-        assert not d._can_replay_decode(trial)
+        assert not allowed(trial)
         with pytest.raises(RuntimeError, match="decode geometry"):
-            mgr.can_replay_transfer(trial)
+            replay(trial)
     for trial in (
         replace(plan, scheduled_new_reqs=[new, new]),
         replace(plan, scheduled_new_reqs=[]),
@@ -114,7 +125,7 @@ def test_first_replay_requires_matching_installation_and_history(first_prelude, 
         replace(plan, scheduled_spec_decode_tokens={"late": [17]}),
         replace(plan, kv_connector_metadata=ctrl.kv_connector_metadata),
     ):
-        assert not d._can_replay_decode(trial)
+        assert not allowed(trial)
     for change in (
         dict(chunk_id=1),
         dict(depth=1),
@@ -123,14 +134,14 @@ def test_first_replay_requires_matching_installation_and_history(first_prelude, 
     ):
         spans = tuple(replace(s, **change) if s.prefill else s for s in plan.spans)
         trial = replace(plan, spans=spans)
-        assert not d._can_replay_decode(trial)
+        assert not allowed(trial)
         with pytest.raises(RuntimeError, match="decode geometry"):
-            mgr.can_replay_transfer(trial)
+            replay(trial)
     late.num_preemptions += 1
-    assert not d._can_replay_decode(plan)
+    assert not allowed(plan)
     late.num_preemptions -= 1
     late.kv_transfer_params["remote_num_tokens"] -= 1
-    assert not d._can_replay_decode(plan)
+    assert not allowed(plan)
 
 
 @pytest.mark.parametrize(

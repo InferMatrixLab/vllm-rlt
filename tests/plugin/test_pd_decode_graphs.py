@@ -6,6 +6,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 from vllm.config.compilation import CUDAGraphMode as Mode
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
@@ -116,27 +117,35 @@ def test_unqualified_graph_modes_fail_closed(graph_config, role, mode):
         InklingNixlScheduler(cfg, kv, None, 4, 4)
 
 
+def _plan(mgr, output, *, coordinated=True, single_group=True):
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = coordinated
+    step = LoopExecution(output.op, output.spans, {}, {}, mgr)
+    builder.plan_transfer_graph(step, output, single_group=single_group)
+    return step
+
+
 def test_exact_width_or_eager_and_no_local_fallback(graph_config):
     cfg, _ = graph_config
     mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
-    mgr.isolated_transfer = True
     mgr.full_decode_sizes = (1, 2, 4)
     for rows in (1, 2, 3, 4):
         spans = tuple(LoopSpan(str(j), 7, 1, 0) for j in range(rows))
         out = LoopSchedulerOutput.for_step(LoopOp.PRELUDE, spans)
-        assert not mgr.can_replay_transfer(out)
+        assert _plan(mgr, out).cudagraph_manager is None
         out.transfer_replay = "exact"
-        assert mgr.can_replay_transfer(out) == (rows != 3)
+        step = _plan(mgr, out)
+        assert (step.cudagraph_manager is mgr) == (rows != 3)
     out.kv_connector_metadata = object()
     with pytest.raises(RuntimeError, match="transfer"):
-        mgr.can_replay_transfer(out)
-    step = LoopExecution(LoopOp.PRELUDE, spans, {}, {}, mgr)
+        _plan(mgr, out)
     step.cudagraph_mode_override = Mode.FULL
     fn = Mock(return_value=7)
     with pytest.raises(RuntimeError, match="Required transfer"):
         mgr._fallback(step, "key miss", fn, ())
     fn.assert_not_called()
-    mgr.isolated_transfer = False
+    step = LoopExecution(LoopOp.PRELUDE, spans, {}, {}, mgr)
+    step.cudagraph_mode_override = Mode.FULL
     assert mgr._fallback(step, "key miss", fn, ()) == (7, False)
 
 
@@ -151,7 +160,6 @@ def test_transfer_tp_intersection_keeps_complete_shared_buckets(graph_config, mo
     runner.vllm_config.kv_transfer_config = cfg.kv_transfer_config
     assert not parallel_graph._supports_tp_graphs(runner)
     mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
-    mgr.isolated_transfer = True
     mgr.full_decode_sizes = (1, 2, 4)
     runner._loop_cudagraph_manager = mgr
     runner.kv_connector = object()
@@ -188,7 +196,6 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
 
     cfg, _ = graph_config
     mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
-    mgr.isolated_transfer = True
     mgr.full_decode_sizes = (1, 2, 4)
     runner = NS(
         _loop_cudagraph_manager=mgr,
@@ -214,7 +221,13 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
     spans = (LoopSpan("extension", 6, 1, 0, prefill=True), LoopSpan("active", 26, 1, 0))
     out = LoopSchedulerOutput.for_step(op, spans)
     out.transfer_replay = "exact"
-    step = LoopExecution(op, spans, {}, {}, mgr)
+    if op is LoopOp.PRELUDE:
+        req = request("extension", prompt=list(range(7)))
+        req.num_computed_tokens = 6
+        out.scheduled_new_reqs.append(
+            NewRequestData.from_request(req, ([1, 2],), list(req.all_token_ids))
+        )
+    step = _plan(mgr, out)
     token = loop_execution.set(step)
     builder = LoopInputBuilder()
     try:
@@ -276,7 +289,22 @@ def test_imported_token_replay_requires_first_exact_suffix(engines, change):
     step = d.schedule()
     assert step.transfer_replay and step.op is LoopOp.CORE
     trial = LoopSchedulerOutput.for_step(step.op, (replace(step.spans[0], **change),))
-    assert not d._can_replay_decode(trial)
+    d._graph_policy.authorize(trial, d._request_states, d._receives)
+    assert trial.transfer_replay is None
+
+
+def test_decode_eligibility_rejects_an_inconsistent_token_total(engines):
+    p, d = engines
+    prepare(engines)
+    d.schedule()
+    acknowledge(d, finished_recving={"dest"})
+    acknowledge(p, finished_sending={"source"})
+    complete(d, d.schedule())
+    step = d.schedule()
+    assert step.transfer_replay == "exact"
+    step.total_num_scheduled_tokens += 1
+    d._graph_policy.authorize(step, d._request_states, d._receives)
+    assert step.transfer_replay is None
 
 
 @pytest.mark.parametrize("bad", ["true", 1, None, [], {}])
@@ -301,7 +329,6 @@ def test_decode_padding_uses_only_captured_width_and_live_slots(graph_config, tp
     cfg, _ = graph_config
     cfg.parallel_config.tensor_parallel_size = tp
     mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
-    mgr.isolated_transfer = True
     mgr.full_decode_sizes = (1, 2, 4, 8)
     runner = NS(
         dp_size=1, parallel_config=cfg.parallel_config, vllm_config=cfg, _loop_cudagraph_manager=mgr
@@ -314,8 +341,8 @@ def test_decode_padding_uses_only_captured_width_and_live_slots(graph_config, tp
     rows = tuple((s.request_id, i, s.token_start, 1, s.prefill) for i, s in enumerate(spans))
     batch = NS(num_tokens=live, has_prefill=True, decode_graph_eligible=True)
     desc = BatchExecutionDescriptor(Mode.NONE, live, live)
-    selected = mgr if mgr.can_replay_transfer(plan) else None
-    step = LoopExecution(LoopOp.CORE, spans, {}, {}, selected)
+    step = LoopExecution(LoopOp.CORE, spans, {}, {}, mgr)
+    builder.plan_transfer_graph(step, plan, single_group=True)
     actual = builder._pad_graph_inputs(runner, step, batch, desc, rows)
     if padded is None:
         assert actual is desc and step.cudagraph_manager is None
@@ -420,7 +447,6 @@ def test_padded_prefill_uses_total_tokens_and_preserves_logical_spans(
     cfg.parallel_config.tensor_parallel_size = tp
     cfg.compilation_config.cudagraph_mode = Mode.PIECEWISE
     mgr = LoopCudaGraphManager(cfg, Mode.PIECEWISE)
-    mgr.isolated_transfer = True
     mgr.piecewise_sizes = (8, 16)
     runner = NS(
         dp_size=1, parallel_config=cfg.parallel_config, vllm_config=cfg, _loop_cudagraph_manager=mgr
@@ -431,13 +457,13 @@ def test_padded_prefill_uses_total_tokens_and_preserves_logical_spans(
     plan = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
     plan.transfer_replay = "exact"
     live = sum(lengths)
-    assert mgr.can_replay_transfer(plan) == (live in mgr.piecewise_sizes)
+    assert (_plan(mgr, plan).cudagraph_manager is mgr) == (live in mgr.piecewise_sizes)
     plan.transfer_replay = "padded"
     rows = tuple((s.request_id, i, s.token_start, s.token_count, True) for i, s in enumerate(spans))
     batch = NS(num_tokens=live, has_prefill=True, decode_graph_eligible=live == 1)
     desc = BatchExecutionDescriptor(Mode.NONE, live, len(spans))
-    selected = mgr if mgr.can_replay_transfer(plan) else None
-    step = LoopExecution(plan.op, spans, {}, {}, selected)
+    step = LoopExecution(plan.op, spans, {}, {}, mgr)
+    builder.plan_transfer_graph(step, plan, single_group=True)
     actual = builder._pad_graph_inputs(runner, step, batch, desc, rows)
     if physical is None:
         assert actual is desc and step.cudagraph_manager is None
@@ -453,22 +479,22 @@ def test_prefill_rejects_inconsistent_plan_and_local_rows(graph_config):
     cfg, _ = graph_config
     cfg.compilation_config.cudagraph_mode = Mode.PIECEWISE
     mgr = LoopCudaGraphManager(cfg, Mode.PIECEWISE)
-    mgr.isolated_transfer = True
     mgr.piecewise_sizes = (8,)
     span = LoopSpan("a", 0, 3, 0, prefill=True)
     mixed = LoopSchedulerOutput.for_step(LoopOp.CORE, (span, LoopSpan("b", 3, 1, 0)))
     mixed.transfer_replay = "padded"
     with pytest.raises(RuntimeError, match="prefill geometry"):
-        mgr.can_replay_transfer(mixed)
+        _plan(mgr, mixed)
     plan = LoopSchedulerOutput.for_step(LoopOp.CORE, (span,))
     plan.transfer_replay = "padded"
     plan.total_num_scheduled_tokens += 1
     with pytest.raises(RuntimeError, match="prefill geometry"):
-        mgr.can_replay_transfer(plan)
+        _plan(mgr, plan)
+    plan.total_num_scheduled_tokens -= 1
     runner = NS(
         dp_size=1, parallel_config=cfg.parallel_config, vllm_config=cfg, _loop_cudagraph_manager=mgr
     )
-    step = LoopExecution(LoopOp.CORE, (span,), {}, {}, mgr)
+    step = _plan(mgr, plan)
     with pytest.raises(RuntimeError, match="incompatible local rows"):
         LoopInputBuilder()._pad_graph_inputs(
             runner,
@@ -476,4 +502,57 @@ def test_prefill_rejects_inconsistent_plan_and_local_rows(graph_config):
             NS(num_tokens=3),
             BatchExecutionDescriptor(Mode.NONE, 3, 1),
             (("a", 0, 0, 3, False),),
+        )
+
+
+@pytest.mark.parametrize("decode", [True, False])
+@pytest.mark.parametrize("policy", ["exact", "padded", None])
+@pytest.mark.parametrize("width", [3, 4])
+def test_bind_never_rounds_again_or_promotes_an_eager_step(
+    graph_config, monkeypatch, decode, policy, width
+):
+    from vllm_rlt.worker import transfer_graph
+
+    cfg, _ = graph_config
+    cfg.parallel_config.tensor_parallel_size = 2
+    mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY if decode else Mode.PIECEWISE)
+    mgr.full_decode_sizes = mgr.piecewise_sizes = (2, 4)
+    spans = tuple(LoopSpan(str(i), 6, 1, 0, prefill=not decode) for i in range(width))
+    output = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
+    output.transfer_replay = policy
+    rows = tuple((s.request_id, i, 6, 1, s.prefill) for i, s in enumerate(spans))
+    batch = NS(num_tokens=width, decode_graph_eligible=decode, has_prefill=not decode)
+    count = Mock(wraps=transfer_graph.get_padded_size)
+    monkeypatch.setattr(transfer_graph, "get_padded_size", count)
+    step = _plan(mgr, output)
+    assert count.call_count == int(policy == "padded")
+    # A late lookup here would reclassify exact misses or widen an approved step.
+    count.side_effect = AssertionError("second width selection")
+    mgr.get_padded_num_reqs = mgr.padded_piecewise_size = count
+    runner = NS(vllm_config=cfg, _loop_cudagraph_manager=mgr)
+    desc = BatchExecutionDescriptor(Mode.NONE, width, width)
+    actual = LoopInputBuilder()._pad_graph_inputs(runner, step, batch, desc, rows)
+    if policy is None or (policy == "exact" and width == 3):
+        assert actual is desc and step.cudagraph_manager is None
+    else:
+        assert actual.cg_mode is (Mode.FULL if decode else Mode.PIECEWISE)
+        assert actual.num_tokens == 4
+    assert output.total_num_scheduled_tokens == width
+
+
+def test_transfer_plan_requires_single_group_and_coordinated_tp(graph_config):
+    cfg, _ = graph_config
+    cfg.parallel_config.tensor_parallel_size = 2
+    mgr = LoopCudaGraphManager(cfg, Mode.FULL_DECODE_ONLY)
+    mgr.full_decode_sizes = (1,)
+    out = LoopSchedulerOutput.for_step(LoopOp.CORE, (LoopSpan("a", 17, 1, 0),))
+    out.transfer_replay = "padded"
+    assert _plan(mgr, out, single_group=False).cudagraph_manager is None
+    assert _plan(mgr, out, coordinated=False).cudagraph_manager is None
+    step = _plan(mgr, out)
+    assert step.cudagraph_manager is mgr
+    runner = NS(vllm_config=cfg, _loop_cudagraph_manager=mgr)
+    with pytest.raises(SystemExit, match="TP graph replay failed"):
+        LoopInputBuilder()._pad_graph_inputs(
+            runner, step, NS(num_tokens=1), BatchExecutionDescriptor(Mode.NONE, 1, 1), None
         )

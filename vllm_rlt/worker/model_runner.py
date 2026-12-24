@@ -288,8 +288,6 @@ class LoopModelRunner(GPUModelRunner):
                     raise ValueError("this model adapter does not support isolated KV transfer")
                 validate(self)
                 self.kv_connector = TransferOnlyKVConnector(self.kv_connector)
-                if self._loop_cudagraph_manager is not None:
-                    self._loop_cudagraph_manager.isolated_transfer = True
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -623,10 +621,6 @@ class LoopModelRunner(GPUModelRunner):
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
         graphs = self._loop_cudagraph_manager
-        if graphs is not None and graphs.isolated_transfer:
-            # A graph decision covers the complete plan, never one local subset.
-            if len(groups) != 1 or not graphs.can_replay_transfer(scheduler_output):
-                graphs = None
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
@@ -659,6 +653,10 @@ class LoopModelRunner(GPUModelRunner):
             )
             if ordinary_decode:
                 step.decode_slot_capacity = self.max_num_reqs
+            if graphs is not None and isinstance(self.kv_connector, TransferOnlyKVConnector):
+                self._loop_input_builder.plan_transfer_graph(
+                    step, scheduler_output, single_group=len(groups) == 1
+                )
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result

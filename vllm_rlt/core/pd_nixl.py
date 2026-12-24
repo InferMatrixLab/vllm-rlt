@@ -9,7 +9,6 @@ from copy import copy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import NixlPullConnector
@@ -22,10 +21,9 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 
-from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.output import LoopSchedulerOutput
+from vllm_rlt.core.pd_graph import TransferGraphPolicy
 from vllm_rlt.core.pd_handoff import compatible_pages, handoff_key, layout_key, valid_source
-from vllm_rlt.core.pd_prelude import valid_decode_installation
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler, _IterationDetails
 from vllm_rlt.core.state import _RequestState
@@ -100,21 +98,7 @@ class LoopNixlScheduler(LoopScheduler):
             raise ValueError("NIXL PD requires TP-only execution and static uncached KV storage")
         if vllm_config.scheduler_config.async_scheduling:
             raise ValueError("NIXL PD requires synchronous scheduling")
-        self._graphs = not model.enforce_eager
-        if self._graphs:
-            mode = vllm_config.compilation_config.cudagraph_mode
-            if self._producer and mode is not CUDAGraphMode.PIECEWISE:
-                raise ValueError("NIXL P supports eager execution or PIECEWISE")
-            if not self._producer and mode is not CUDAGraphMode.FULL_DECODE_ONLY:
-                raise ValueError("NIXL D supports eager execution or FULL_DECODE_ONLY")
-        self._graph_padding = cfg.get_from_extra_config("rlt_graph_padding", False)
-        if not isinstance(self._graph_padding, bool) or (self._graph_padding and not self._graphs):
-            raise ValueError("rlt_graph_padding requires a boolean and an enabled PD graph mode")
-        self._first_prelude = cfg.get_from_extra_config("rlt_first_prelude_graph", False)
-        if not isinstance(self._first_prelude, bool) or (
-            self._first_prelude and (self._producer or not self._graphs)
-        ):
-            raise ValueError("rlt_first_prelude_graph requires a boolean and D decode graphs")
+        self._graph_policy = TransferGraphPolicy.from_config(vllm_config, producer=self._producer)
         self._timeout = float(cfg.get_from_extra_config("rlt_receive_timeout_s", 90))
         if not math.isfinite(self._timeout) or self._timeout <= 0:
             raise ValueError("receive timeout must be positive and finite")
@@ -351,76 +335,9 @@ class LoopNixlScheduler(LoopScheduler):
                 self._dirty = True
             elif not self._producer and req.prefill_stats is not None and not req.num_preemptions:
                 req.prefill_stats.set(req.num_prompt_tokens, 0, req.num_computed_tokens)
-        if self._graphs and output.spans:
-            can_replay = self._can_replay_prefill if self._producer else self._can_replay_decode
-            if can_replay(output):
-                output.transfer_replay = "padded" if self._graph_padding else "exact"
+        if self._graph_policy is not None:
+            self._graph_policy.authorize(output, self._request_states, self._receives)
         return output
-
-    def _can_replay_prefill(self, output: LoopSchedulerOutput) -> bool:
-        # The producer also accepts local requests. Never route them, a mixed
-        # step or an overlapping chunk through the PD prefill graph.
-        if (
-            output.kv_connector_metadata is not None
-            or output.scheduled_spec_decode_tokens
-            or len(output.num_scheduled_tokens) != len(output.spans)
-        ):
-            return False
-        for span in output.spans:
-            req = self._request_states[span.request_id].request
-            if (
-                not span.prefill
-                or span.explicit_position
-                or span.depth != output.spans[0].depth
-                or req.kv_transfer_params is None
-                or req.status != RequestStatus.RUNNING
-                or req.num_preemptions
-                or span.token_start != req.num_computed_tokens
-                or span.token_end > req.num_prompt_tokens
-            ):
-                return False
-        return True
-
-    def _can_replay_decode(self, output: LoopSchedulerOutput) -> bool:
-        # MRv2 installs new requests and block tables outside the graph.
-        installing = bool(output.scheduled_new_reqs)
-        if (
-            output.kv_connector_metadata is not None
-            or (installing and not (self._first_prelude and valid_decode_installation(output)))
-            or output.scheduled_spec_decode_tokens
-            or output.total_num_scheduled_tokens != len(output.spans)
-            or len(output.num_scheduled_tokens) != len(output.spans)
-        ):
-            return False
-        for span in output.spans:
-            req = self._request_states[span.request_id].request
-            if (
-                span.token_count != 1
-                or span.depth != output.spans[0].depth
-                or span.explicit_position
-                or span.request_id in self._receives
-                or req.status != RequestStatus.RUNNING
-            ):
-                return False
-            if span.prefill:
-                if installing:
-                    route = req.kv_transfer_params
-                    if route is None or route.get("remote_num_tokens") != span.token_start:
-                        return False
-                elif output.op not in (LoopOp.CORE, LoopOp.CODA):
-                    return False
-                if (
-                    span.chunk_id != 0
-                    or not span.token_start
-                    or span.token_start != req.num_computed_tokens
-                    or span.token_end != req.num_prompt_tokens
-                    or req.num_output_tokens
-                    or req.num_preemptions
-                ):
-                    return False
-            elif not req.num_output_tokens:
-                return False
-        return True
 
     def _release_finished_request(self, state: _RequestState, *, was_admitted: bool) -> None:
         req = state.request

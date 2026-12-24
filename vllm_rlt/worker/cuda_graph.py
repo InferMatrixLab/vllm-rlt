@@ -25,7 +25,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.core.pd_prelude import valid_decode_installation
 from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback
@@ -448,33 +447,6 @@ class _PreparedGraphCache:
 
 
 class LoopCudaGraphManager:
-    # Set only after cache validation and detaching the connector from MRv2.
-    isolated_transfer = False
-
-    def can_replay_transfer(self, output) -> bool:
-        if not output.transfer_replay:
-            return False
-        # Only the physical input descriptor may grow. The scheduler's spans,
-        # imported prefix, slot ownership and sampling rows remain live-sized.
-        width = output.total_num_scheduled_tokens
-        if output.kv_connector_metadata is not None or not output.spans:
-            raise RuntimeError("Invalid transfer replay plan")
-        if self.mode is CUDAGraphMode.PIECEWISE:
-            if not all(s.prefill and not s.explicit_position for s in output.spans) or (
-                sum(s.token_count for s in output.spans) != width
-            ):
-                raise RuntimeError("Invalid transfer prefill geometry")
-            sizes = self.piecewise_sizes
-        elif self.mode is CUDAGraphMode.FULL_DECODE_ONLY:
-            if width != len(output.spans) or not valid_decode_installation(output):
-                raise RuntimeError("Invalid transfer decode geometry")
-            sizes = self.full_decode_sizes
-        else:
-            return False
-        if output.transfer_replay == "padded":
-            return get_padded_size(sizes, width) is not None
-        return output.transfer_replay == "exact" and width in sizes
-
     def __init__(self, config, mode):
         self.config = config
         self._configure_mode(mode)

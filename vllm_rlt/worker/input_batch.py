@@ -19,6 +19,7 @@ from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import InputRowKey, LoopExecution, PreparedBatch, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback
+from vllm_rlt.worker.transfer_graph import TransferGraphPlan
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.states import RequestState
 
+    from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
 
@@ -750,6 +752,20 @@ class LoopInputBuilder:
             cu_num_logits_np=batch.cu_num_logits_np[: count + 1],
         )
 
+    def plan_transfer_graph(
+        self, step: LoopExecution, output: LoopSchedulerOutput, *, single_group: bool
+    ) -> None:
+        graphs = step.cudagraph_manager
+        assert graphs is not None
+        step.transfer_graph = TransferGraphPlan.select(
+            graphs,
+            output,
+            direct=single_group and _direct_group(step),
+            coordinated=self.tp_graph_padding,
+        )
+        if step.transfer_graph.mode is CUDAGraphMode.NONE:
+            step.cudagraph_manager = None
+
     def _pad_graph_inputs(
         self,
         runner: LoopModelRunner,
@@ -760,20 +776,15 @@ class LoopInputBuilder:
     ) -> BatchExecutionDescriptor:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
+        if step.transfer_graph is not None:
+            return step.transfer_graph.bind(
+                runner.vllm_config, step, batch_req_state, batch_desc, rows
+            )
         # Native dispatch has already synchronized DP counts at this point.
         if runner.dp_size > 1:
             return batch_desc
         tp = runner.parallel_config.tensor_parallel_size > 1
-        isolated = getattr(graphs, "isolated_transfer", False)
-        if isolated:
-            if (
-                step.cudagraph_manager is None
-                or (tp and not self.tp_graph_padding)
-                or not _direct_group(step)
-            ):
-                step.cudagraph_manager = None
-                return batch_desc
-        elif tp:
+        if tp:
             if not self.tp_graph_padding or not _direct_group(step):
                 return batch_desc
         elif rows is None:
@@ -781,14 +792,8 @@ class LoopInputBuilder:
 
         # The scheduler plan is shared. A rank-local row map can validate this
         # decision but must never change the execution path or physical width.
-        # D's post-READ suffix still owns prompt positions. MRv2 must confirm
-        # that it can use one-token decode geometry over an existing prefix.
-        uniform_decode = (
-            graphs.mode is CUDAGraphMode.FULL_DECODE_ONLY
-            if isolated
-            else all(not s.prefill and s.token_count == 1 for s in step.spans)
-        )
-        if tp or isolated:
+        uniform_decode = all(not s.prefill and s.token_count == 1 for s in step.spans)
+        if tp:
             real_tokens = (
                 len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
             )
@@ -809,7 +814,7 @@ class LoopInputBuilder:
         if verify_requests is not None:
             tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode:
-            if not tp and not isolated and batch_req_state.has_prefill:
+            if not tp and batch_req_state.has_prefill:
                 return batch_desc
             tokens = graphs.get_padded_num_reqs(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
@@ -825,7 +830,6 @@ class LoopInputBuilder:
             step.cudagraph_mode_override = mode
         if (
             tp
-            or isolated
             or tokens > real_tokens
             or verify_requests is not None
             or (mode is CUDAGraphMode.FULL and batch_desc.cg_mode is not CUDAGraphMode.FULL)
@@ -833,13 +837,11 @@ class LoopInputBuilder:
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
-            if (tp or isolated) and (
+            if tp and (
                 rows is None
                 or len(rows) != len(step.spans)
                 or batch_req_state.num_tokens != real_tokens
-                or (isolated and uniform_decode and not batch_req_state.decode_graph_eligible)
-                or (isolated and not uniform_decode and not all(row[4] for row in rows))
-                or (not isolated and uniform_decode and batch_req_state.has_prefill)
+                or (uniform_decode and batch_req_state.has_prefill)
             ):
                 check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
             query_width = width if verify_requests is not None else 1
@@ -976,12 +978,10 @@ class LoopInputBuilder:
         if len(by_id) != len(batch_req_state.req_ids):
             return None, None
         # In a mixed Prelude, check prompt ownership in MRv2's actual row order.
-        graphs = step.cudagraph_manager
         decode_prelude = (
             step.op is LoopOp.PRELUDE
-            and graphs is not None
-            and graphs.isolated_transfer
-            and graphs.mode is CUDAGraphMode.FULL_DECODE_ONLY
+            and step.transfer_graph is not None
+            and step.transfer_graph.mode is CUDAGraphMode.FULL
         )
         computed_tokens = runner.req_states.num_computed_tokens_np
         rows = []

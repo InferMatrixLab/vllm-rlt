@@ -103,5 +103,5 @@ def check_graph_fallback(config: VllmConfig, step: LoopExecution, reason: str) -
         # response. SystemExit reaches the executor's worker monitor instead.
         width = step.num_tokens_after_padding or sum(s.token_count for s in step.spans)
         raise SystemExit(f"TP graph replay failed for {step.op.value} at width {width}: {reason}")
-    if step.cudagraph_manager is not None and step.cudagraph_manager.isolated_transfer:
+    if step.transfer_graph is not None:
         raise RuntimeError(f"Required transfer graph replay failed: {reason}")
