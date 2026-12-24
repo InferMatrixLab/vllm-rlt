@@ -629,3 +629,33 @@ def test_ready_decode_gets_a_turn_before_the_next_pull(pair, outcome):
     else:
         assert not meta.reqs_to_recv["late"].awaiting_kvs
         assert not d.has_request("late")
+
+
+def test_benchmark_expires_idle_connections_before_vllm(monkeypatch, tmp_path):
+    import asyncio
+    import sys
+    from pathlib import Path
+
+    import httpx
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/inkling_pd"))
+    import bench
+
+    async_client = httpx.AsyncClient
+    calls = []
+
+    def client(**kwargs):
+        # vLLM closes idle connections at five seconds by default.
+        assert 0 < kwargs.get("limits", httpx.Limits()).keepalive_expiry < 5
+        return async_client(**kwargs)
+
+    async def generate(client, prefill, decode, prompt, count):
+        calls.append(decode)
+        yield [42] * count
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setattr(bench, "generate", generate)
+    args = "bench --prefill http://p --decode http://d --cases 4/2 --concurrency 1".split()
+    monkeypatch.setattr(sys, "argv", [*args, "--output", str(tmp_path / "output.jsonl")])
+    asyncio.run(bench.main())
+    assert calls == [None, "http://d"]

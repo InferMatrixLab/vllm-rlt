@@ -35,7 +35,10 @@ async def main():
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1, 4, 8])
     args = parser.parse_args()
 
-    async with httpx.AsyncClient(timeout=300, trust_env=False) as client:
+    # P can be idle for a full decode. Retire pooled connections before
+    # vLLM's five-second default without retrying a handoff.
+    limits = httpx.Limits(max_connections=100, max_keepalive_connections=20, keepalive_expiry=2)
+    async with httpx.AsyncClient(timeout=300, trust_env=False, limits=limits) as client:
         for case in args.cases:
             length, count = map(int, case.split("/"))
             for c in args.concurrency:
