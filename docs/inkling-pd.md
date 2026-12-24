@@ -94,13 +94,20 @@ On D, replace `--enforce-eager` with a native
 Choose widths appropriate to the service concurrency. In exact mode a missing
 width takes the eager path before a graph is selected.
 
-The receive runs on a separate control step. The first Prelude installs
-worker state eagerly. After its receipt, the imported one-token suffix can
-use exact Core and Coda graphs if MRv2 classifies it as decode.
+The READ runs on a separate control step. By default D runs the first
+Prelude eagerly. The imported one-token suffix can then use Core and
+Coda graphs if MRv2 classifies it as decode.
 It keeps its prompt identity for positions, sampling and cache accounting.
 Ordinary decode can replay from Prelude. The worker checks the captured
 widths across TP ranks at startup. A worker-local miss after a shared replay
 decision stops the engine to avoid mismatched collective execution.
+
+To replay the first Prelude as well, set `"rlt_first_prelude_graph": true`
+in D's `kv_connector_extra_config` with `FULL_DECODE_ONLY`. All ranks must
+finish the READ first. MRv2 installs each request and its block tables
+outside the graph. Only the forward for the final prompt token over a
+nonempty imported prefix can join existing decode rows. Recomputed
+requests and other prompt chunks stay eager.
 
 To let D use the next captured size, set `"rlt_graph_padding": true` in
 the consumer's `kv_connector_extra_config`. The default is exact replay

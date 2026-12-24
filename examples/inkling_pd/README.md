@@ -43,6 +43,10 @@ export RLT_GRAPH_SIZES=128,512 RLT_GRAPH_PADDING=true
 export RLT_GRAPH_SIZES=1,2,4,8 RLT_GRAPH_PADDING=true
 ```
 
+On D, set `RLT_FIRST_PRELUDE_GRAPH=true` with `RLT_GRAPH_SIZES` to replay
+the first Prelude after a completed READ. This works with exact widths
+and with padding. The first Prelude runs eagerly by default.
+
 P and D can use different policies. Sizes above the largest shared bucket
 stay eager. Review the [replay constraints](../../docs/inkling-pd.md#decode-graphs)
 before enabling graphs.

@@ -25,6 +25,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.core.pd_prelude import valid_decode_installation
 from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback
@@ -465,7 +466,7 @@ class LoopCudaGraphManager:
                 raise RuntimeError("Invalid transfer prefill geometry")
             sizes = self.piecewise_sizes
         elif self.mode is CUDAGraphMode.FULL_DECODE_ONLY:
-            if output.scheduled_new_reqs or width != len(output.spans):
+            if width != len(output.spans) or not valid_decode_installation(output):
                 raise RuntimeError("Invalid transfer decode geometry")
             sizes = self.full_decode_sizes
         else:

@@ -20,6 +20,7 @@ from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.output import LoopSchedulerOutput
+from vllm_rlt.core.pd_prelude import valid_decode_installation
 from vllm_rlt.core.scheduler import LoopScheduler, _IterationDetails
 from vllm_rlt.core.state import _RequestState
 
@@ -193,6 +194,11 @@ class InklingNixlScheduler(LoopScheduler):
         self._graph_padding = cfg.get_from_extra_config("rlt_graph_padding", False)
         if not isinstance(self._graph_padding, bool) or (self._graph_padding and not self._graphs):
             raise ValueError("rlt_graph_padding requires a boolean and an enabled PD graph mode")
+        self._first_prelude = cfg.get_from_extra_config("rlt_first_prelude_graph", False)
+        if not isinstance(self._first_prelude, bool) or (
+            self._first_prelude and (self._producer or not self._graphs)
+        ):
+            raise ValueError("rlt_first_prelude_graph requires a boolean and D decode graphs")
         self._timeout = float(cfg.get_from_extra_config("rlt_receive_timeout_s", 90))
         if not math.isfinite(self._timeout) or self._timeout <= 0:
             raise ValueError("receive timeout must be positive and finite")
@@ -425,12 +431,12 @@ class InklingNixlScheduler(LoopScheduler):
                 return False
         return True
 
-    def _can_replay_decode(self, output):
-        # The first Prelude installs worker state. After its synchronous
-        # receipt, the one-token prompt suffix can use MRv2 decode geometry.
+    def _can_replay_decode(self, output: LoopSchedulerOutput) -> bool:
+        # MRv2 installs new requests and block tables outside the graph.
+        installing = bool(output.scheduled_new_reqs)
         if (
             output.kv_connector_metadata is not None
-            or output.scheduled_new_reqs
+            or (installing and not (self._first_prelude and valid_decode_installation(output)))
             or output.scheduled_spec_decode_tokens
             or output.total_num_scheduled_tokens != len(output.spans)
             or len(output.num_scheduled_tokens) != len(output.spans)
@@ -447,9 +453,14 @@ class InklingNixlScheduler(LoopScheduler):
             ):
                 return False
             if span.prefill:
+                if installing:
+                    route = req.kv_transfer_params
+                    if route is None or route.get("remote_num_tokens") != span.token_start:
+                        return False
+                elif output.op not in (LoopOp.CORE, LoopOp.CODA):
+                    return False
                 if (
-                    output.op not in (LoopOp.CORE, LoopOp.CODA)
-                    or span.chunk_id != 0
+                    span.chunk_id != 0
                     or not span.token_start
                     or span.token_start != req.num_computed_tokens
                     or span.token_end != req.num_prompt_tokens

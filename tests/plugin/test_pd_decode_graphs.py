@@ -184,7 +184,8 @@ def test_transfer_tp_intersection_keeps_complete_shared_buckets(graph_config, mo
 @pytest.mark.parametrize(
     "computed,pcp,eligible", [(6, False, True), (0, False, False), (6, True, False)]
 )
-def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp, eligible):
+@pytest.mark.parametrize("op", [LoopOp.PRELUDE, LoopOp.CORE])
+def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp, eligible, op):
     import numpy as np
 
     cfg, _ = graph_config
@@ -199,22 +200,29 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
         decode_query_len=1,
         use_pp=False,
         pcp_manager=object() if pcp else None,
+        fast_prefill=None,
+        _decode_pipeline=False,
+        model=NS(),
+        dcp_size=1,
+        ubatch_runner=None,
+        speculator=None,
         req_states=NS(
+            num_computed_tokens_np=np.array([26, computed]),
             req_id_to_index={"extension": 1, "active": 0},
             prefill_len=NS(np=np.array([8, 7])),
             num_computed_prefill_tokens=np.array([8, computed]),
         ),
     )
     spans = (LoopSpan("extension", 6, 1, 0, prefill=True), LoopSpan("active", 26, 1, 0))
-    out = LoopSchedulerOutput.for_step(LoopOp.CORE, spans)
+    out = LoopSchedulerOutput.for_step(op, spans)
     out.transfer_replay = "exact"
-    step = LoopExecution(LoopOp.CORE, spans, {}, {}, mgr)
+    step = LoopExecution(op, spans, {}, {}, mgr)
     token = loop_execution.set(step)
     builder = LoopInputBuilder()
     try:
         batch, query = builder.gather_batch_req_state(runner, out, False)
         desc = BatchExecutionDescriptor(Mode.NONE, 2, 2)
-        rows = (("extension", 1, 6, 1, True), ("active", 0, 26, 1, False))
+        rows, _ = builder._resolve_input_rows(runner, step, batch, 0)
         if not eligible:
             with pytest.raises(RuntimeError, match="local rows"):
                 builder._pad_graph_inputs(runner, step, batch, desc, rows)
@@ -227,6 +235,20 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
         ] == ["extension"]
         assert step.is_uniform_decode and mgr.mode_for(step) is Mode.FULL
         assert step.spans[0].prefill
+        if op is LoopOp.PRELUDE:
+            # The request order may differ from the scheduler's. A different
+            # owner of the uncomputed prompt token must stop the replay.
+            step.spans = tuple(reversed(spans))
+            assert builder._resolve_input_rows(runner, step, batch, 0)[0] == rows
+            stale = batch._replace(is_prefilling_np=~batch.is_prefilling_np)
+            bad, _ = builder._resolve_input_rows(runner, step, stale, 0)
+            assert bad is None
+            with pytest.raises(RuntimeError, match="local rows"):
+                builder._pad_graph_inputs(runner, step, stale, desc, bad)
+            cfg.parallel_config.tensor_parallel_size = 2
+            builder.tp_graph_padding = True
+            with pytest.raises(SystemExit, match="local rows"):
+                builder._pad_graph_inputs(runner, step, stale, desc, bad)
     finally:
         loop_execution.reset(token)
 

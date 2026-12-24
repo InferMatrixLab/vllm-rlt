@@ -975,6 +975,14 @@ class LoopInputBuilder:
             by_id[span.request_id] = span
         if len(by_id) != len(batch_req_state.req_ids):
             return None, None
+        # In a mixed Prelude, check prompt ownership in MRv2's actual row order.
+        graphs = step.cudagraph_manager
+        decode_prelude = (
+            step.op is LoopOp.PRELUDE
+            and graphs is not None
+            and graphs.isolated_transfer
+            and graphs.mode is CUDAGraphMode.FULL_DECODE_ONLY
+        )
         computed_tokens = runner.req_states.num_computed_tokens_np
         rows = []
         ordered_spans: list[LoopSpan] = []
@@ -990,6 +998,7 @@ class LoopInputBuilder:
                 matched is None
                 or matched.token_start != computed_tokens[slot]
                 or matched.token_count != count
+                or (decode_prelude and matched.prefill != prefilling)
             ):
                 return None, None
             rows.append(
