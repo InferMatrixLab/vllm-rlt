@@ -16,6 +16,9 @@ OURO = SimpleNamespace(model_type="ouro", total_ut_steps=4)
 def _config(text, batch_depth, *, optional_pools, async_scheduling=False):
     return Mock(
         model_config=Mock(
+            architecture=(
+                "OuroForCausalLM" if text is OURO else "Inkling2LoopForConditionalGeneration"
+            ),
             hf_text_config=text,
             dtype=torch.float32,
             max_model_len=32,

@@ -1337,7 +1337,9 @@ def test_inkling_tp_padding_qualifies_model_and_cache_owners(case):
     )
     runner.model_state = object.__new__(LoopInklingModelState)
     runner.model_state.vllm_config = runner.vllm_config
-    runner.vllm_config.model_config = SimpleNamespace(hf_text_config=text)
+    runner.vllm_config.model_config = SimpleNamespace(
+        architecture="Inkling2LoopForConditionalGeneration", hf_text_config=text
+    )
     backends = [Inkling2AttentionBackend, object if case == "backend" else InklingSconvBackend]
     runner.attn_groups = [[SimpleNamespace(backend=b)] for b in backends]
     assert LoopLayout.from_model_config(runner.vllm_config.model_config).self_speculation

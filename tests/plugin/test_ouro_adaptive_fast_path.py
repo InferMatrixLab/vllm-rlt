@@ -30,9 +30,10 @@ def _make_config(
     overrides = {k: getattr(AttentionBackendEnum, v) for k, v in (backend_per_kind or {}).items()}
     return SimpleNamespace(
         model_config=SimpleNamespace(
+            architecture="OuroForCausalLM",
             hf_text_config=SimpleNamespace(
                 model_type="ouro", total_ut_steps=4, sliding_window=sliding_window
-            )
+            ),
         ),
         attention_config=SimpleNamespace(
             backend=getattr(AttentionBackendEnum, backend), backend_per_kind=overrides

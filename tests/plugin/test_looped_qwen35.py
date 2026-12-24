@@ -62,6 +62,7 @@ def _make_model_config(
         looped_qwen=looped_qwen,
     )
     return SimpleNamespace(
+        architecture=LOOPED_QWEN_ARCH,
         architectures=architectures if architectures is not None else [LOOPED_QWEN_ARCH],
         hf_config=hf_cfg,
         hf_text_config=text_cfg,
@@ -1341,12 +1342,12 @@ def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
         looped_qwen={"num_passes": 3},
     )
     config, kv_config = scheduler_config_factory(
+        architecture=LOOPED_QWEN_ARCH,
         text_config=text_cfg,
         max_num_seqs=8,
         max_num_batched_tokens=64,
         prefix=False,
     )
-    config.model_config.architectures = [LOOPED_QWEN_ARCH]
     config.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",
@@ -1401,8 +1402,9 @@ def test_looped_qwen_rejects_invalid_request_options(scheduler_config_factory):
         num_hidden_layers=64,
         looped_qwen={"num_passes": 3},
     )
-    config_ok, kv_ok = scheduler_config_factory(text_config=text_cfg, prefix=False)
-    config_ok.model_config.architectures = [LOOPED_QWEN_ARCH]
+    config_ok, kv_ok = scheduler_config_factory(
+        architecture=LOOPED_QWEN_ARCH, text_config=text_cfg, prefix=False
+    )
     config_ok.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",
@@ -1437,11 +1439,11 @@ def test_looped_qwen_rejects_unsupported_self_speculation(
         looped_qwen={"num_passes": 3},
     )
     config, kv_config = scheduler_config_factory(
+        architecture=LOOPED_QWEN_ARCH,
         text_config=text_cfg,
         additional_config=additional_config,
         prefix=False,
     )
-    config.model_config.architectures = [LOOPED_QWEN_ARCH]
     config.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",

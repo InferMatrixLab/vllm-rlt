@@ -89,7 +89,11 @@ def test_core_only_and_two_stage_schedulers_visit_only_applicable_policies(
         model_type="dory", n_recurrent_loops=3, n_input_layers=pre, n_output_layers=coda
     )
     s = batch_scheduler_factory(
-        tokens=16, slots=4, ouro=decode, text_config=None if decode else dory
+        tokens=16,
+        slots=4,
+        ouro=decode,
+        text_config=None if decode else dory,
+        architecture=None if decode else "DoryForCausalLM",
     )
     for idx, (stage, depth) in enumerate(work):
         seed(s, f"r{idx}", stage, 1 if decode else 2, depth=depth, decode=decode)

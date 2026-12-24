@@ -37,7 +37,7 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
     assert isinstance(cfg, OuroConfig)
     assert (cfg.total_ut_steps, cfg.early_exit_threshold, cfg.sliding_window) == (4, 0.75, None)
     assert LoopLayout.from_model_config(
-        SimpleNamespace(architectures=cfg.architectures, hf_text_config=cfg)
+        SimpleNamespace(architecture=cfg.architectures[0], hf_text_config=cfg)
     ) == LoopLayout(
         4,
         False,

@@ -1,7 +1,9 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 
 class LoopOp(StrEnum):
@@ -27,53 +29,27 @@ class LoopLayout:
         return LoopOp.PRELUDE if self.has_prelude else LoopOp.CORE
 
     @classmethod
-    def from_model_config(cls, model_config) -> "LoopLayout":
-        from vllm_rlt.models.looped_qwen35.config import (
-            is_looped_qwen_model_config,
-            resolve_looped_qwen_num_passes,
-        )
+    def from_model_config(cls, model_config: Any) -> "LoopLayout":
+        # vLLM has already selected one implementation from the HF candidates.
+        architecture = getattr(model_config, "architecture", None)
+        if not isinstance(architecture, str) or not architecture.strip():
+            raise ValueError("Missing or invalid model architecture for RLT loop layout")
+        builder = _LOOP_LAYOUT_BUILDERS.get(architecture)
+        if builder is None:
+            raise ValueError(f"Unsupported RLT model architecture {architecture!r}")
+        return builder(model_config)
 
-        if is_looped_qwen_model_config(model_config):
-            num_passes = resolve_looped_qwen_num_passes(model_config)
-            return cls(num_passes, True, True, num_passes > 1)
-        text = model_config.hf_text_config
-        if text.model_type == "arloop":
-            return cls(
-                text.loop_count,
-                False,
-                False,
-                False,
-                async_core_lookahead=text.loop_count > 1,
-            )
-        if text.model_type == "ouro":
-            return cls(
-                text.total_ut_steps,
-                False,
-                False,
-                True,
-                early_exit=True,
-                prefer_running_core=True,
-                full_input_admission=True,
-                async_core_lookahead=True,
-                self_speculation=True,
-            )
-        if text.model_type == "dory":
-            return cls(
-                text.n_recurrent_loops,
-                text.n_input_layers > 0,
-                text.n_output_layers > 0,
-                False,
-            )
-        loop = getattr(text, "loop_config", None)
-        if loop and hasattr(text, "num_loop_passes"):
-            return cls(
-                text.num_loop_passes,
-                True,
-                True,
-                loop["is_varloop"],
-                self_speculation=True,
-            )
-        raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
+
+LoopLayoutBuilder = Callable[[Any], LoopLayout]
+_LOOP_LAYOUT_BUILDERS: dict[str, LoopLayoutBuilder] = {}
+
+
+def register_loop_layout(architecture: str, builder: LoopLayoutBuilder) -> None:
+    """Register a layout builder, allowing repeated registration of the same function."""
+    existing = _LOOP_LAYOUT_BUILDERS.get(architecture)
+    if existing is not None and existing is not builder:
+        raise ValueError(f"Conflicting loop layout for architecture {architecture!r}")
+    _LOOP_LAYOUT_BUILDERS[architecture] = builder
 
 
 @dataclass(frozen=True, slots=True)
