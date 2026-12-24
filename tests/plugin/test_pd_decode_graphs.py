@@ -112,7 +112,7 @@ def test_unqualified_graph_modes_fail_closed(graph_config, role, mode):
     cfg, kv = graph_config
     cfg.kv_transfer_config.kv_role = role
     cfg.compilation_config.cudagraph_mode = mode
-    with pytest.raises(ValueError, match="Inkling"):
+    with pytest.raises(ValueError, match="NIXL"):
         InklingNixlScheduler(cfg, kv, None, 4, 4)
 
 

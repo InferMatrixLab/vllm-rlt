@@ -75,7 +75,7 @@ class LoopInklingModelState(DefaultModelState):
         ):
             raise ValueError("Inkling transfer graphs require compatible attention and Short Conv")
         validate_inkling_pages(
-            model.hf_text_config,
+            cast("Inkling2LoopModel", self.model.model),
             LoopLayout.from_model_config(model),
             runner.kv_cache_config,
             runner.kv_caches_by_layer,

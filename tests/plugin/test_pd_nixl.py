@@ -4,13 +4,15 @@ import json
 from types import SimpleNamespace
 
 import pytest
+import torch
 from vllm.config import KVTransferConfig
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from tests.plugin._scheduler_helpers import complete, request
 from vllm_rlt.core.output import LoopSchedulerOutput
-from vllm_rlt.core.pd_nixl import InklingNixlScheduler, compatible_pages
+from vllm_rlt.core.pd_handoff import compatible_pages
+from vllm_rlt.core.pd_nixl import InklingNixlScheduler
 
 
 def config_for(factory, role, *, tp=2, **kwargs):
@@ -18,7 +20,7 @@ def config_for(factory, role, *, tp=2, **kwargs):
     config.model_config.hf_text_config.loop_core_layers = range(1, 4)
     config.model_config.enforce_eager = True
     config.model_config.enable_sleep_mode = False
-    config.model_config.dtype = "torch.bfloat16"
+    config.model_config.dtype = torch.bfloat16
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
     config.cache_config.block_size = 4
     config.cache_config.enable_extensible_kv_cache = False
@@ -123,6 +125,8 @@ def test_chunk_and_page_boundaries(pair, length):
         ("remote_registration_generation", None),
         ("remote_blocks_expiry_time", float("nan")),
         ("remote_lease_extension", 0),
+        ("remote_lease_extension", True),
+        ("remote_blocks_expiry_time", None),
         ("remote_block_ids", [[1], [1]]),
         ("rlt_num_blocks", 1),
         ("rlt_layout", "wrong"),
@@ -581,10 +585,29 @@ def test_shutdown_stays_with_native_worker(control_runner, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "fault", ["none", "same_group", "offset", "stride", "storage", "bounds", "missing", "dtype"]
+    "fault",
+    [
+        "none",
+        "same_group",
+        "offset",
+        "stride",
+        "storage",
+        "bounds",
+        "missing",
+        "dtype",
+        "aliased_name",
+        "unknown_layout",
+        "missing_layout",
+        "noncompact",
+        "missing_pass",
+        "compressed",
+        "unplanned",
+        "out_of_range",
+    ],
 )
-def test_registered_pages_follow_the_native_plan(fault):
-    import torch
+@pytest.mark.parametrize("order", ["LBNHC", "LBHNC"])
+def test_registered_pages_follow_the_native_plan(fault, order):
+    from vllm.models.inkling2.nvidia.attention import Inkling2Attention
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
     from vllm.v1.kv_cache_layout import KVCacheLayout
@@ -592,14 +615,25 @@ def test_registered_pages_follow_the_native_plan(fault):
 
     from vllm_rlt.models.inkling2.pd import validate_inkling_pages
 
-    text = SimpleNamespace(num_hidden_layers=1, loop_core_layers=range(1))
+    # Exercise vLLM's actual lookup with noncanonical layer and pass names.
+    attn = object.__new__(Inkling2Attention)
+    torch.nn.Module.__init__(attn)
+    attn.prefix = "stack.alpha.query"
+    attn.kv_cache = torch.empty(0)
+    attn.pass_caches = [
+        SimpleNamespace(prefix=name, kv_cache=torch.empty(0)) for name in ("extra.b", "extra.c")
+    ]
+    conv = [SimpleNamespace(prefix=f"short/{n}") for n in (7, 11, 13)]
+    layer = SimpleNamespace(attn=attn, conv_states=conv)
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_hidden_layers=1), loop_core=range(1), layers=[layer]
+    )
     spec = AttentionSpec(block_size=4, num_kv_heads=2, head_size=4, dtype=torch.bfloat16)
     groups = []
     tensors = []
     blocks = 3
     page = spec.page_size_bytes
-    for kind in ("attn", "conv_state"):
-        names = [f"model.layers.0.{kind}{suffix}" for suffix in ("", ".pass1", ".pass2")]
+    for names in (["stack.alpha.query", "extra.b", "extra.c"], ["short/7", "short/11", "short/13"]):
         groups.append(
             KVCacheGroup(
                 dict.fromkeys(names, spec),
@@ -608,14 +642,14 @@ def test_registered_pages_follow_the_native_plan(fault):
             )
         )
         tensors.append(KVCacheTensor(3 * blocks * page, names, blocks * page, page))
-    plan = KVCacheConfig(blocks, tensors, groups, kv_cache_layout="LBNHC")
+    plan = KVCacheConfig(blocks, tensors, groups, kv_cache_layout=order)
     device = torch.device("cpu")
-    pages = allocate_kv_cache(plan, device, KVCacheLayout.LBNHC)
+    pages = allocate_kv_cache(plan, device, KVCacheLayout[order])
     name, peer, _ = groups[0].layer_names
     view = pages[name]
     assert view.data_ptr() == pages[groups[1].layer_names[0]].data_ptr()
     if fault == "none":
-        validate_inkling_pages(text, SimpleNamespace(num_loops=3), plan, pages, device)
+        validate_inkling_pages(model, SimpleNamespace(num_loops=3), plan, pages, device)
         return
     if fault == "same_group":
         pages[name] = pages[peer]
@@ -625,6 +659,26 @@ def test_registered_pages_follow_the_native_plan(fault):
         pages[name] = view.as_strided(view.shape, (1, *view.stride()[1:]))
     elif fault == "storage":
         pages[name] = view.clone()
+    elif fault == "unknown_layout":
+        plan.kv_cache_layout = "UNKNOWN"
+    elif fault == "missing_layout":
+        plan.kv_cache_layout = None
+    elif fault == "noncompact":
+        plan.kv_cache_layout = "LHBNC"
+    elif fault == "aliased_name":
+        conv[2].prefix = attn.prefix
+    elif fault == "missing_pass":
+        attn.pass_caches.pop()
+    elif fault == "compressed":
+        from dataclasses import replace
+
+        groups[0].kv_cache_specs.update(
+            dict.fromkeys(groups[0].layer_names, replace(spec, tokens_per_state=2))
+        )
+    elif fault == "unplanned":
+        conv[0].prefix = "unregistered"
+    elif fault == "out_of_range":
+        model.loop_core = range(2)
     elif fault == "bounds":
         # The logical values still fit, but a READ of the last padded page
         # would extend past the allocation registered with NIXL.
@@ -638,12 +692,26 @@ def test_registered_pages_follow_the_native_plan(fault):
         del pages[peer]
     elif fault == "dtype":
         pages[name] = view.view(torch.float16)
-    with pytest.raises(ValueError, match="geometry|backing plan|incomplete"):
-        validate_inkling_pages(text, SimpleNamespace(num_loops=3), plan, pages, device)
+    with pytest.raises(
+        ValueError, match="geometry|backing plan|incomplete|duplicate|core layers|page layout"
+    ):
+        validate_inkling_pages(model, SimpleNamespace(num_loops=3), plan, pages, device)
 
 
 @pytest.mark.parametrize(
-    "bad", ["sleep", "prefix", "shared", "async", "extensible", "backoff", "role"]
+    "bad",
+    [
+        "sleep",
+        "prefix",
+        "shared",
+        "async",
+        "extensible",
+        "backoff",
+        "role",
+        "other",
+        "dtype",
+        "dtype_string",
+    ],
 )
 def test_unsupported_configuration_fails_closed(scheduler_config_factory, bad):
     config, cache = config_for(
@@ -656,10 +724,31 @@ def test_unsupported_configuration_fails_closed(scheduler_config_factory, bad):
     config.model_config.enable_sleep_mode = bad == "sleep"
     config.cache_config.enable_extensible_kv_cache = bad == "extensible"
     config.num_reprefillable_tokens = int(bad == "backoff")
+    if bad == "other":
+        config.model_config.hf_text_config.model_type = "other"
+    if bad in ("dtype", "dtype_string"):
+        config.model_config.dtype = torch.float16 if bad == "dtype" else "torch.bfloat16"
     if bad == "role":
         config.kv_transfer_config.kv_role = "kv_both"
-    with pytest.raises(ValueError, match="Inkling"):
+    with pytest.raises(ValueError, match="Inkling|NIXL"):
         InklingNixlScheduler(config, cache, None, 4, 4)
+
+
+def test_unexpected_native_prompt_truncation_is_rejected_before_allocation(pair, monkeypatch):
+    p, _ = pair
+    req = request("truncated", prompt=[1, 2, 3], max_tokens=1)
+    req.kv_transfer_params = {"do_remote_decode": True}
+
+    def truncate(request):
+        request.num_prompt_tokens -= 1
+
+    monkeypatch.setattr(p.connector, "on_new_request", truncate)
+    p.add_request(req)
+    assert not p.has_request("truncated")
+    step = p.schedule()
+    assert not step.spans and step.kv_connector_metadata.reqs_not_processed == {"truncated"}
+    assert complete(p, step)[0].outputs[0].error.code == "kv_transfer_failed"
+    assert not p.has_finished_requests()
 
 
 def test_waiting_for_kv_heartbeat_and_no_partial_read(pair, monkeypatch):

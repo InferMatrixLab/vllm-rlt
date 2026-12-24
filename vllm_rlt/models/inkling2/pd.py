@@ -1,33 +1,80 @@
 """Check Inkling's logical cache owners against the native allocator plan."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, cast
+
 import torch
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import create_kv_cache_views
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+    from vllm.models.inkling2.nvidia.loop import Inkling2LoopModel
+    from vllm.models.inkling2.nvidia.model import Inkling2DecoderLayer
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+    from vllm_rlt.core.loop_types import LoopLayout
+
 logger = init_logger(__name__)
 
 
-def validate_inkling_pages(text, layout, config, caches, device):
-    """Check the complete per-pass device views before publishing their handshake."""
+def validate_inkling_model(model: ModelConfig, layout: LoopLayout) -> None:
+    text = model.hf_text_config
     if (
-        not text.loop_core_layers
-        or not 0
-        <= min(text.loop_core_layers)
-        <= max(text.loop_core_layers)
-        < text.num_hidden_layers
+        text.model_type != "inkling2_model"
+        or not getattr(text, "loop_core_layers", None)
+        or not layout.has_prelude
+        or not layout.has_coda
+        or layout.num_loops < 1
+        or getattr(text, "loop_share_cache", True)
+        or model.dtype != torch.bfloat16
+    ):
+        raise ValueError("Inkling PD requires full-depth BF16 and independent per-pass KV")
+
+
+def _cache_owners(model: Inkling2LoopModel, layout: LoopLayout) -> set[str]:
+    core = model.loop_core
+    if (
+        not core
+        or len(model.layers) != model.config.num_hidden_layers
+        or not 0 <= min(core) <= max(core) < len(model.layers)
     ):
         raise ValueError("invalid Inkling loop core layers")
-    expected = {
-        f"model.layers.{layer}.{kind}" + (f".pass{depth}" if depth else "")
-        for layer in range(text.num_hidden_layers)
-        for kind in ("attn", "conv_state")
-        for depth in range(layout.num_loops if layer in text.loop_core_layers else 1)
-    }
+    owners: set[str] = set()
+    for index, module in enumerate(model.layers):
+        layer = cast("Inkling2DecoderLayer", module)
+        passes = layout.num_loops if index in core else 1
+        if len(layer.conv_states) != passes or len(layer.attn.pass_caches) + 1 != passes:
+            raise ValueError(f"incomplete Inkling pass caches for layer {index}")
+        for depth, conv in enumerate(layer.conv_states):
+            # These are the keys used to build attention metadata for this pass.
+            attention, _ = layer.attn._pass_cache(depth)
+            for name in (attention, conv.prefix):
+                if not name or name in owners:
+                    raise ValueError(f"invalid or duplicate Inkling cache owner {name!r}")
+                owners.add(name)
+    return owners
+
+
+def validate_inkling_pages(
+    model: Inkling2LoopModel,
+    layout: LoopLayout,
+    config: KVCacheConfig,
+    caches: Mapping[str, torch.Tensor],
+    device: torch.device,
+) -> None:
+    """Check all per-pass device views before a worker accepts transfer work."""
+    expected = _cache_owners(model, layout)
     planned = [name for group in config.transfer_groups for name in group.layer_names]
     if set(planned) != expected or len(planned) != len(expected) or expected != caches.keys():
         raise ValueError("incomplete Inkling per-pass attention or Short Conv registration")
-    page_layout = KVCacheLayout[config.kv_cache_layout]
+    order = config.kv_cache_layout
+    if order is None or order not in KVCacheLayout.__members__:
+        raise ValueError(f"unknown Inkling page layout {order!r}")
+    page_layout = KVCacheLayout[order]
     if not page_layout.is_block_compact:
         raise ValueError(f"unsupported Inkling page layout {page_layout.name}")
     # MRv2 allocates one device buffer. Rebuild only its view metadata on the
@@ -40,11 +87,15 @@ def validate_inkling_pages(text, layout, config, caches, device):
     raw = torch.empty(first.nbytes(), device="meta", dtype=torch.int8)
     group_ids = config.transfer_group_index_by_layer
     for tensor in tensors:
+        if not tensor.layers:
+            raise ValueError("empty Inkling backing plan")
         group_id = group_ids[tensor.layers[0]]
         group = config.transfer_groups[group_id]
         spec = group.kv_cache_specs[tensor.layers[0]]
         if (
             tensor.host_resident
+            or spec.block_size != group.block_size
+            or spec.tokens_per_state != 1
             or tensor.size != first.nbytes()
             or any(
                 group_ids[n] != group_id or group.kv_cache_specs[n] != spec for n in tensor.layers
@@ -65,9 +116,6 @@ def validate_inkling_pages(text, layout, config, caches, device):
                 or view.dtype != ref.dtype
                 or view.layout != torch.strided
                 or view.shape != ref.shape
-                or view.ndim != 4
-                or view.shape[2] != group.block_size
-                or view.shape[0] != config.num_blocks
                 or view.stride() != ref.stride()
                 or view.storage_offset() != ref.storage_offset()
                 or view.untyped_storage().data_ptr() != first.data_ptr()

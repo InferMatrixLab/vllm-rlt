@@ -1,12 +1,13 @@
-"""Inkling 1P1D. The trusted router forwards the producer's kv_transfer_params."""
+"""Synchronous loop scheduling with native NIXL pull and a trusted router."""
 
-import hashlib
-import json
+from __future__ import annotations
+
 import math
-import struct
 import time
+from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -16,19 +17,25 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import NixlConne
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.engine import EngineCoreOutput, FinishReason
-from vllm.v1.outputs import LogprobsLists
-from vllm.v1.request import RequestStatus
+from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.core.output import LoopSchedulerOutput
+from vllm_rlt.core.pd_handoff import compatible_pages, handoff_key, layout_key, valid_source
 from vllm_rlt.core.pd_prelude import valid_decode_installation
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler, _IterationDetails
 from vllm_rlt.core.state import _RequestState
 
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig, VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
-@dataclass
+
+@dataclass(slots=True)
 class Receive:
     deadline: float
     source: tuple[str, str]
@@ -38,112 +45,24 @@ class Receive:
     failed: bool = False
 
 
-def layout_key(config, depth):
-    """Include the ordered owners and cache specs. P and D can have different capacities."""
-    groups = [
-        (
-            g.block_size,
-            g.sliding_window_reach,
-            [(n, str(spec)) for n, spec in g.kv_cache_specs.items()],
-        )
-        for g in config.transfer_groups
-    ]
-    return hashlib.sha256(json.dumps([config.kv_cache_layout, depth, groups]).encode()).hexdigest()
-
-
-def handoff_key(tokens, params):
-    """Catch accidental mixing of a valid history and another request's page list."""
-    digest = hashlib.sha256(struct.pack(f"<{len(tokens)}I", *tokens))
-    identity = (
-        params["remote_engine_id"],
-        params["remote_request_id"],
-        params["remote_registration_generation"],
-        params["remote_block_ids"],
-        params["rlt_num_blocks"],
-    )
-    digest.update(json.dumps(identity, separators=(",", ":")).encode())
-    return digest.hexdigest()
-
-
-def compatible_pages(groups, length, local, remote):
-    """The native pull aligns group tails. Every live token needs two real pages."""
-    if not len(groups) == len(local) == len(remote):
-        return False
-    for group, dest, source in zip(groups, local, remote, strict=True):
-        reach = group.sliding_window_reach
-        first = max(0, length - reach) if reach else 0
-        needed = (length - 1) // group.block_size - first // group.block_size + 1
-        if not needed <= len(dest) <= len(source):
-            return False
-        if any(b <= 0 for b in dest) or any(b <= 0 for b in source[-len(dest) :]):
-            return False
-    return True
-
-
-def _valid_source(params, groups, count, degree):
-    if (
-        params.get("transfer_mode") != "pull"
-        or params.get("do_remote_prefill") is not True
-        or params.get("do_remote_decode") is not False
-        or any(
-            type(params.get(k)) is not int or params[k] != expected
-            for k, expected in (
-                ("tp_size", degree),
-                ("pp_size", 1),
-                ("dcp_size", 1),
-                ("remote_num_tokens", count),
-            )
-        )
-        or any(
-            not isinstance(params.get(k), str) or not params[k]
-            for k in ("remote_engine_id", "remote_request_id", "remote_host")
-        )
-        or type(params.get("remote_port")) is not int
-        or not 0 < params["remote_port"] <= 65535
-        or type(params.get("remote_registration_generation")) is not int
-        or params["remote_registration_generation"] < 0
-    ):
-        return False
-    # Producer monotonic timestamps are not comparable with this host's clock.
-    # Native NIXL rebases the deadline and checks it before and after each READ.
-    for key in ("remote_blocks_expiry_time", "remote_lease_extension"):
-        value = params.get(key)
-        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-            return False
-    pages = params.get("remote_block_ids")
-    capacity = params.get("rlt_num_blocks")
-    if (
-        type(capacity) is not int
-        or not isinstance(pages, (list, tuple))
-        or len(pages) != len(groups)
-    ):
-        return False
-    used = set()
-    for group, ids in zip(groups, pages, strict=True):
-        if (
-            not isinstance(ids, (list, tuple))
-            or not 0 < len(ids) <= (count - 1) // group.block_size + 1
-        ):
-            return False
-        for block in ids:
-            if type(block) is not int or not 0 <= block < capacity or block in used:
-                return False
-            if block:
-                used.add(block)
-    return True
-
-
-class InklingNixlScheduler(LoopScheduler):
+class LoopNixlScheduler(LoopScheduler):
     """P commits one sample. D admits prompt + sample only after all ranks complete."""
 
     connector: NixlPullConnector
     isolated_kv_transfer = True
 
-    def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
+    @abstractmethod
+    def validate_pd_model(self, model: ModelConfig) -> None:
+        """Reject layouts that cannot transfer the full committed prompt."""
+
+    def __init__(
+        self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig, *args: Any, **kwargs: Any
+    ) -> None:
         super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
         cfg = vllm_config.kv_transfer_config
         model = vllm_config.model_config
-        text = model.hf_text_config
+        assert model is not None
+        self.validate_pd_model(model)
         parallel = vllm_config.parallel_config
         self.tp_size = parallel.tensor_parallel_size
         if (
@@ -158,21 +77,15 @@ class InklingNixlScheduler(LoopScheduler):
                 g.host_resident or not g.enable_kv_transfer for g in kv_cache_config.kv_cache_groups
             )
         ):
-            raise ValueError("Inkling requires native GPU pull and all hybrid cache groups")
+            raise ValueError("NIXL PD requires native GPU pull and all hybrid cache groups")
         self._producer = cfg.kv_role == "kv_producer"
         if (
-            not getattr(text, "loop_core_layers", None)
-            or not self.layout.has_prelude
-            or not self.layout.has_coda
-            or self.layout.num_loops < 1
-            or getattr(text, "loop_share_cache", True)
-            or str(model.dtype) != "torch.bfloat16"
-            or vllm_config.lora_config is not None
+            vllm_config.lora_config is not None
             or vllm_config.speculative_config is not None
             or self.self_speculation
             or self.decode_pipeline
         ):
-            raise ValueError("Inkling PD requires full-depth BF16 and independent per-pass KV")
+            raise ValueError("NIXL PD does not support LoRA, speculation or decode pipelining")
         if (
             parallel.world_size != self.tp_size
             or parallel.data_parallel_size != 1
@@ -184,16 +97,16 @@ class InklingNixlScheduler(LoopScheduler):
             or vllm_config.cache_config.enable_extensible_kv_cache
             or model.enable_sleep_mode
         ):
-            raise ValueError("Inkling PD requires TP-only execution and static uncached KV storage")
+            raise ValueError("NIXL PD requires TP-only execution and static uncached KV storage")
         if vllm_config.scheduler_config.async_scheduling:
-            raise ValueError("Inkling PD requires synchronous scheduling")
+            raise ValueError("NIXL PD requires synchronous scheduling")
         self._graphs = not model.enforce_eager
         if self._graphs:
             mode = vllm_config.compilation_config.cudagraph_mode
             if self._producer and mode is not CUDAGraphMode.PIECEWISE:
-                raise ValueError("Inkling P supports eager execution or PIECEWISE")
+                raise ValueError("NIXL P supports eager execution or PIECEWISE")
             if not self._producer and mode is not CUDAGraphMode.FULL_DECODE_ONLY:
-                raise ValueError("Inkling D supports eager execution or FULL_DECODE_ONLY")
+                raise ValueError("NIXL D supports eager execution or FULL_DECODE_ONLY")
         self._graph_padding = cfg.get_from_extra_config("rlt_graph_padding", False)
         if not isinstance(self._graph_padding, bool) or (self._graph_padding and not self._graphs):
             raise ValueError("rlt_graph_padding requires a boolean and an enabled PD graph mode")
@@ -205,16 +118,22 @@ class InklingNixlScheduler(LoopScheduler):
         self._timeout = float(cfg.get_from_extra_config("rlt_receive_timeout_s", 90))
         if not math.isfinite(self._timeout) or self._timeout <= 0:
             raise ValueError("receive timeout must be positive and finite")
+        # NIXL would truncate P's prompt for these cache/verification modes.
+        # T0 must be sampled against the same full prefix that D imports.
+        if (
+            vllm_config.num_reprefillable_tokens
+            or kv_cache_config.has_mamba_layers
+            or any(g.prefix_replay_tokens for g in kv_cache_config.kv_cache_groups)
+        ):
+            raise ValueError("NIXL PD requires full prompt export without local recomputation")
         connector = KVConnectorFactory.create_connector(
             vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
         )
         if not isinstance(connector, NixlPullConnector) or connector.connector_scheduler is None:
-            raise ValueError("Inkling requires the pinned vLLM NIXL pull scheduler")
+            raise ValueError("PD requires the pinned vLLM NIXL pull scheduler")
         self.connector = connector
         self._native_scheduler = connector.connector_scheduler
         self.connector.bind_kv_cache_manager(self._kv_cache_manager)
-        if self._native_scheduler._prefill_backoff():
-            raise ValueError("Inkling must export the entire prompt after the final CODA")
         self._groups = kv_cache_config.transfer_groups
         self._num_blocks = kv_cache_config.num_blocks
         self._layout = layout_key(kv_cache_config, self.layout.num_loops)
@@ -224,17 +143,18 @@ class InklingNixlScheduler(LoopScheduler):
         self._dirty = False
         self._control_last = False
 
-    def get_kv_connector(self):
+    def get_kv_connector(self) -> NixlPullConnector:
         return self.connector
 
-    def _validate_request(self, request):
+    def _validate_request(self, request: LoopRequest) -> None:
         super()._validate_request(request)
         params = request.kv_transfer_params
         if self._producer and params is None:
             return  # Local generation, including requests with a one-token output budget.
         loop = request.loop_params
         if (
-            request.sampling_params.temperature != 0
+            request.sampling_params is None
+            or request.sampling_params.temperature != 0
             or loop.target_loops not in (None, self.layout.num_loops)
             or any(x is not None for x in (loop.exit_threshold, loop.min_loops, loop.max_loops))
         ):
@@ -258,10 +178,11 @@ class InklingNixlScheduler(LoopScheduler):
             request.num_prompt_tokens < 2
             or not isinstance(params, dict)
             or params.get("rlt_layout") != self._layout
-            or not _valid_source(params, self._groups, request.num_prompt_tokens - 1, self.tp_size)
+            or not valid_source(params, self._groups, request.num_prompt_tokens - 1, self.tp_size)
+            or request.prompt_token_ids is None
             or params.get("rlt_handoff") != handoff_key(request.prompt_token_ids, params)
         ):
-            raise VLLMValidationError("incompatible Inkling kv_transfer_params or token history")
+            raise VLLMValidationError("incompatible kv_transfer_params or token history")
         source = (params["remote_engine_id"], params["remote_request_id"])
         for other in self._receives.values():
             if other.source == source or (
@@ -270,7 +191,7 @@ class InklingNixlScheduler(LoopScheduler):
             ):
                 raise VLLMValidationError("duplicate READ or conflicting NIXL registration")
 
-    def add_request(self, request):
+    def add_request(self, request: Request) -> None:
         super().add_request(request)
         rid = request.request_id
         state = self._request_states.get(rid)
@@ -286,9 +207,12 @@ class InklingNixlScheduler(LoopScheduler):
             request.status = RequestStatus.WAITING_FOR_REMOTE_KVS
         # Pending receives are polled even without a new allocation. P has
         # nothing to send until admission. An arrival alone cannot force a poll.
+        length = request.num_prompt_tokens
         self.connector.on_new_request(request)
+        if request.num_prompt_tokens != length:
+            self._reject_request(state, "NIXL changed the committed prompt length")
 
-    def _error(self, req, message):
+    def _error(self, req: Request, message: str) -> EngineCoreOutput:
         req.status = RequestStatus.FINISHED_ERROR
         return EngineCoreOutput(
             req.request_id,
@@ -317,7 +241,7 @@ class InklingNixlScheduler(LoopScheduler):
         if (
             not held
             or transfer.get("remote_request_id") != rid
-            or not _valid_source(transfer, self._groups, request.num_prompt_tokens, self.tp_size)
+            or not valid_source(transfer, self._groups, request.num_prompt_tokens, self.tp_size)
             or transfer["remote_block_ids"]
             != self._native_scheduler.get_exchange_clipped_blocks(blocks)
         ):
@@ -331,12 +255,12 @@ class InklingNixlScheduler(LoopScheduler):
         grouped[request.client_index][-1].kv_transfer_params = transfer
         return committed
 
-    def _reject_receive(self, state, message):
+    def _reject_request(self, state: _RequestState, message: str) -> None:
         req = state.request
         self._rejected_outputs_by_client[req.client_index].append(self._error(req, message))
         self._release_finished_request(state, was_admitted=False)
 
-    def _admit_transfers(self):
+    def _admit_transfers(self) -> None:
         if not self._receives:
             return
         now = time.monotonic()
@@ -358,13 +282,13 @@ class InklingNixlScheduler(LoopScheduler):
             if req.is_finished():
                 continue
             if now >= receive.deadline:
-                self._reject_receive(state, "NIXL receive timed out")
+                self._reject_request(state, "NIXL receive timed out")
                 continue
             if defer or receive.pages is not None or busy >= self.max_num_active_seqs:
                 continue
             count, asynchronous = self.connector.get_num_new_matched_tokens(req, 0)
             if not asynchronous or count != req.num_prompt_tokens - 1:
-                self._reject_receive(state, "native prefill frontier mismatch")
+                self._reject_request(state, "native prefill frontier mismatch")
                 continue
             kv = self._kv_cache_manager
             # Reserve T0's slot atomically. On a page boundary it must never
@@ -390,14 +314,14 @@ class InklingNixlScheduler(LoopScheduler):
             assert req.kv_transfer_params is not None
             remote = req.kv_transfer_params["remote_block_ids"]
             if not compatible_pages(self._groups, count, clipped, remote):
-                self._reject_receive(state, "incompatible transfer group page mapping")
+                self._reject_request(state, "incompatible transfer group page mapping")
                 continue
             receive.pages = {b for group in clipped for b in group}
             self.connector.update_state_after_alloc(req, blocks, count)
             self._dirty = True
             busy += 1
 
-    def schedule(self, throttle_prefills=False):
+    def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._admit_transfers()
         if self._dirty or ((self._sending or self._receives) and not self._control_last):
             self._dirty = False
@@ -433,7 +357,7 @@ class InklingNixlScheduler(LoopScheduler):
                 output.transfer_replay = "padded" if self._graph_padding else "exact"
         return output
 
-    def _can_replay_prefill(self, output):
+    def _can_replay_prefill(self, output: LoopSchedulerOutput) -> bool:
         # The producer also accepts local requests. Never route them, a mixed
         # step or an overlapping chunk through the PD prefill graph.
         if (
@@ -513,8 +437,8 @@ class InklingNixlScheduler(LoopScheduler):
             return  # Cancellation and timeout must drain all ranks first.
         self._receives.pop(rid, None)
         if req.kv_transfer_params is not None:
-            # An abort before allocation queues an empty notification. Native
-            # metadata holds the request until the next control dispatch.
+            # NIXL queues this object for a later abort notification and
+            # mutates its route. Keep the ID and pages, but own that dict.
             cleanup = copy(req)
             cleanup.kv_transfer_params = dict(req.kv_transfer_params)
             self.connector.request_finished_all_groups(
@@ -524,7 +448,9 @@ class InklingNixlScheduler(LoopScheduler):
             self._dirty = True
         super()._release_finished_request(state, was_admitted=was_admitted)
 
-    def update_from_output(self, scheduler_output, model_runner_output):
+    def update_from_output(
+        self, scheduler_output: SchedulerOutput, model_runner_output: ModelRunnerOutput
+    ) -> dict[int, EngineCoreOutputs]:
         # A synchronous control receipt confirms all workers discarded the
         # unpublished requests. Published pages still require finished_sending.
         meta = scheduler_output.kv_connector_metadata
@@ -547,7 +473,7 @@ class InklingNixlScheduler(LoopScheduler):
                 req = state.request
                 if not req.is_finished():
                     if rid in reply.failed_recving or received.failed:
-                        self._reject_receive(state, "native NIXL read failed")
+                        self._reject_request(state, "native NIXL read failed")
                         continue
                     req.num_computed_tokens = req.num_prompt_tokens - 1
                     # The first model step must still deliver NewRequestData.
@@ -563,7 +489,9 @@ class InklingNixlScheduler(LoopScheduler):
                 stats.kv_connector_stats = reply.kv_connector_stats.to_dict()
         return outputs
 
-    def has_finished_requests(self):
+    def has_finished_requests(self) -> bool:
+        # EngineCore must still dispatch controls when no model pass is ready.
+        # The last canceled READ or outstanding lease can be its only work.
         return bool(
             self._dirty
             or self._sending
@@ -572,6 +500,15 @@ class InklingNixlScheduler(LoopScheduler):
             or super().has_finished_requests()
         )
 
-    def shutdown(self):
+    def shutdown(self) -> None:
         self.connector.shutdown()
         super().shutdown()
+
+
+class InklingNixlScheduler(LoopNixlScheduler):
+    """Keep the scheduler path used by existing Inkling launchers."""
+
+    def validate_pd_model(self, model: ModelConfig) -> None:
+        from vllm_rlt.models.inkling2.pd import validate_inkling_model
+
+        validate_inkling_model(model, self.layout)
