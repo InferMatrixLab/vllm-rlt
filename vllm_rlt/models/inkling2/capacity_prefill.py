@@ -182,7 +182,7 @@ class InklingPrefillPlan:
             and len(lengths) == len(batch.is_prefilling_np) == n
             and len(batch.seq_lens_cpu_upper_bound) == slots
             and _supported_queries(min(lengths), max(lengths))
-            and batch.max_query_len in (None, max(lengths), self.capacity.tokens)
+            and batch.max_query_len == self.capacity.tokens
             and len(offsets) == slots + 1
             and offsets[0] == 0
             and offsets[n] == batch.num_tokens

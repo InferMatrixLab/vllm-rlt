@@ -901,7 +901,7 @@ def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypat
         num_reqs_after_padding=count,
         num_tokens=tokens,
         num_tokens_after_padding=tokens,
-        max_query_len=None,
+        max_query_len=tokens,
         num_scheduled_tokens=[q] * count,
         query_start_loc_np=query.tolist(),
         seq_lens_cpu_upper_bound=seq.clone(),

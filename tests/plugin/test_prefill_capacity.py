@@ -106,7 +106,7 @@ def test_capacity_reuse_and_guards():
         num_reqs_after_padding=2,
         num_tokens=127,
         num_tokens_after_padding=128,
-        max_query_len=None,
+        max_query_len=128,
         num_scheduled_tokens=[127],
         query_start_loc_np=[0, 127, 127],
         seq_lens_cpu_upper_bound=torch.tensor([127, 0]),
@@ -114,6 +114,8 @@ def test_capacity_reuse_and_guards():
     )
     assert p.valid_geometry(batch)
     for name, bad in (
+        ("max_query_len", None),
+        ("max_query_len", 127),
         ("num_reqs_after_padding", 1),
         ("num_tokens_after_padding", 127),
         ("query_start_loc_np", [0, 127, 128]),
