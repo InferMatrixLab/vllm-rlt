@@ -146,6 +146,48 @@ def _cases(runner, provider, generate):
     ]
 
 
+def test_model_owns_warmup_eligibility_with_self_speculation(runner):
+    config, build = runner
+    config.additional_config["rlt_self_speculation"] = True
+    r = build()
+    calls = []
+    r.model_state = NS(register_loop_warmup=calls.append)
+    r.initialize_kv_cache()
+    assert calls == [r]
+
+
+@pytest.mark.parametrize("sm,expected_splits,warmup", [(90, 32, True), (100, 1, False)])
+def test_triton_warmup_and_sm100_decode_plan_are_mutually_exclusive(
+    runner, monkeypatch, sm, expected_splits, warmup
+):
+    from vllm.models.inkling2.nvidia import ops
+
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.models.inkling2 import metadata, model
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+    config, build = runner
+    config.device_info.sm = sm
+    # The fixture uncaches the native selector. Use it in both import sites.
+    monkeypatch.setattr(model, "use_sm100_kernels", ops.use_sm100_kernels)
+    monkeypatch.setattr(metadata, "num_compute_units", lambda: config.device_info.units)
+    r = build()
+    r.initialize_kv_cache()
+    assert bool(len(r.jit_warmup_registry)) is warmup
+    layers = r.model.model.layers
+    for layer in layers:
+        layer.attn._plan_decode = lambda md, tokens: (tokens, tokens, 32)
+    r.model._forward_step = lambda *args: None
+    step = LoopExecution(LoopOp.CORE, (), {}, {}, NS(warming_up=True))
+    token = loop_execution.set(step)
+    try:
+        model.LoopInklingForConditionalGeneration.forward(r.model, None, torch.arange(128))
+        nonlocal_attn = next(layer.attn for layer in layers if not layer.attn.is_local)
+        assert nonlocal_attn._plan_decode(NS(max_query_len=1), 128)[2] == expected_splits
+    finally:
+        loop_execution.reset(token)
+
+
 def test_attention_and_combine_classes(runner):
     from vllm_rlt.models.inkling2 import attention_warmup as w
 

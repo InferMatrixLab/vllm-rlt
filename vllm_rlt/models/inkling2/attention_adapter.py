@@ -43,8 +43,6 @@ def attention_error(attn: Any) -> str | None:
         return f"relative attention needs at least {_MIN_GQA} query heads per KV head"
     if attn.num_heads % attn.num_kv_heads:
         return "query heads must be divisible by KV heads"
-    if attn.num_heads > _TAIL_BLOCK:
-        return f"tail guard supports at most {_TAIL_BLOCK} query heads"
     try:
         native = signature(attn._fa4_attention)
         expected = signature(_guard_tail(attn._fa4_attention, None))
@@ -71,11 +69,12 @@ def _clear_unused(
     start = tl.load(Live) + tl.program_id(0)
     if start >= T:
         return
-    for i in range(tl.cdiv(ROW, BLOCK)):
-        col = i * BLOCK + tl.arange(0, BLOCK)
+    for offset in range(0, ROW, BLOCK):
+        col = offset + tl.arange(0, BLOCK)
         tl.store(Out + start * ROW + col, 0.0, mask=col < ROW)
-    h = tl.arange(0, BLOCK)
-    tl.store(Lse + h * T + start, 0.0, mask=h < ROW // D)
+    for offset in range(0, ROW // D, BLOCK):
+        head = offset + tl.arange(0, BLOCK)
+        tl.store(Lse + head * T + start, 0.0, mask=head < ROW // D)
 
 
 def _guard_tail(native, query):
@@ -84,7 +83,7 @@ def _guard_tail(native, query):
             raise RuntimeError("Unsupported attention output in FULL prefill capture")
         native(md, kv_cache, q, rel_logits, out, lse, num_splits, use_scheduler, num_decodes)
         t, heads, d = out.shape
-        if lse.shape != (heads, t) or heads > _TAIL_BLOCK:
+        if lse.shape != (heads, t):
             raise RuntimeError("Unexpected attention LSE layout in FULL prefill capture")
         _clear_unused[(t,)](out, lse, query[-1:], heads * d, d, t, _TAIL_BLOCK)
 

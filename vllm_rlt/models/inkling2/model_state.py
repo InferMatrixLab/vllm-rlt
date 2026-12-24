@@ -55,7 +55,8 @@ class LoopInklingModelState(DefaultModelState):
         parallel = config.parallel_config
         text = self.model_config.hf_text_config
         if (
-            parallel.tensor_parallel_size == parallel.world_size
+            not runner.loop_options.self_speculation
+            and parallel.tensor_parallel_size == parallel.world_size
             and parallel.data_parallel_size == 1
             and not parallel.enable_expert_parallel
             and parallel.decode_context_parallel_size == 1

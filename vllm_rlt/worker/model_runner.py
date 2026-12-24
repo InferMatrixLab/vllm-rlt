@@ -150,15 +150,14 @@ class LoopModelRunner(GPUModelRunner):
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
+        self.loop_options = options
         self._loop_cudagraph_manager = self._make_loop_graph_manager(vllm_config, graph_mode)
         if options.prefill_capacities and not isinstance(
             self._loop_cudagraph_manager, LoopCudaGraphManager
         ):
             raise ValueError("Capacity prefill requires an active CUDA loop graph manager")
         self._warm_loop_kernels = (
-            device.type == "cuda"
-            and vllm_config.kernel_config.enable_jit_warmup
-            and not options.self_speculation
+            device.type == "cuda" and vllm_config.kernel_config.enable_jit_warmup
         )
         self._loop_states: LoopStateStore = {}
         self._draft_states: LoopStateStore = {}

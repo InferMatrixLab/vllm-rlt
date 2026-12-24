@@ -199,6 +199,32 @@ def test_guard_tail_uses_static_capacity_and_device_length(monkeypatch):
     assert not order
 
 
+def test_attention_tail_clears_all_head_tiles_on_cpu(monkeypatch):
+    interpreter = pytest.importorskip("triton.runtime.interpreter")
+    from vllm.models.inkling2.nvidia.attention import Inkling2Attention
+
+    from vllm_rlt.models.inkling2 import attention_adapter as cp
+
+    class Attention:
+        num_heads = 260
+        num_kv_heads = 130
+        _fa4_attention = Inkling2Attention._fa4_attention
+
+    assert cp.attention_error(Attention()) is None
+    # Execute the kernel through Triton's CPU interpreter, including a partial last tile.
+    kernel = interpreter.InterpretedFunction(cp._clear_unused.fn)
+    monkeypatch.setattr(cp, "_clear_unused", kernel)
+    out = torch.ones(4, Attention.num_heads, 64)
+    lse = torch.ones(Attention.num_heads, 4)
+    query = torch.tensor([0, 2], dtype=torch.int32)
+    call = cp._guard_tail(lambda *_: None, query)
+    call(None, None, None, None, out, lse, None, None, 0)
+    assert (out[:2] == 1).all() and (lse[:, :2] == 1).all()
+    assert not out[2:].any() and not lse[:, 2:].any()
+    with pytest.raises(RuntimeError, match="LSE layout"):
+        call(None, None, None, None, out, lse[:-1], None, None, 0)
+
+
 def _split_config(pieces):
     return SimpleNamespace(
         additional_config={
