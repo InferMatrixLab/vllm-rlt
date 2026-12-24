@@ -6,6 +6,19 @@ from collections.abc import AsyncIterator
 import httpx
 
 
+async def _data_lines(stream: httpx.Response) -> AsyncIterator[str]:
+    # The wire uses LF or CRLF. Text splitlines also splits on U+0085,
+    # U+2028 and U+2029, which are legal inside a JSON string.
+    pending = b""
+    async for chunk in stream.aiter_bytes():
+        pieces = (pending + chunk).split(b"\n")
+        pending = pieces.pop()
+        for part in pieces:
+            yield part.removesuffix(b"\r").decode("utf-8")
+    if pending:
+        yield pending.removesuffix(b"\r").decode("utf-8")
+
+
 async def generate(
     client: httpx.AsyncClient,
     prefill: str,
@@ -50,7 +63,7 @@ async def generate(
         "POST", endpoint + "/v1/completions", json={**body, "stream": True}
     ) as result:
         result.raise_for_status()
-        async for line in result.aiter_lines():
+        async for line in _data_lines(result):
             if not line.startswith("data: "):
                 continue
             if line == "data: [DONE]":

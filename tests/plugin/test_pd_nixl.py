@@ -556,7 +556,9 @@ def test_proxy_forwards_native_transfer_params(pair, monkeypatch, count):
                 assert call.prompt == tokens and call.max_tokens == count - 1
                 d.add_request(req)
                 assert d.schedule().kv_connector_metadata.reqs_to_recv["api"].awaiting_kvs
-            data = json.dumps({"choices": [{"token_ids": [42] * call.max_tokens}]})
+            # JSON permits literal Unicode line separators. Only SSE framing ends the event.
+            choice = {"text": "x\u0085\u2028\u2029y", "token_ids": [42] * call.max_tokens}
+            data = json.dumps({"choices": [choice]}, ensure_ascii=False)
             return httpx.Response(200, text=f"data: {data}\n\ndata: [DONE]\n\n")
         assert call.prompt == tokens[:-1] and call.max_tokens == 1
         assert req.kv_transfer_params == {"do_remote_decode": True}
