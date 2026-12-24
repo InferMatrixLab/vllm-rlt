@@ -12,12 +12,16 @@ if TYPE_CHECKING:
     import numpy as np
     import torch
     from numpy.typing import NDArray
-    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.utils import AttentionGroup
 
+    from vllm_rlt.config import PrefillCapacity
     from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, _PreparedGraphCache
+
+from vllm.config.compilation import CUDAGraphMode
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
@@ -58,6 +62,8 @@ def prepare_cached_attn_metadata(
     block_tables: tuple[torch.Tensor, ...],
     slot_mappings: torch.Tensor,
     *,
+    attn_groups: list[list[AttentionGroup]] | None = None,
+    kv_cache_config: KVCacheConfig | None = None,
     for_capture: bool,
     ubatch_idx: int,
     model_specific_attn_metadata: object | None,
@@ -80,16 +86,36 @@ def prepare_cached_attn_metadata(
         and not ubatch_idx
         and model_specific_attn_metadata is None
     )
-    if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
-        return prepared.attn_metadata  # type: ignore[union-attr]
+    if step is not None and step.prefill_capacity is not None:
+        manager = step.cudagraph_manager
+        if (
+            not eligible
+            or cudagraph_mode is not CUDAGraphMode.FULL
+            or manager is None
+            or attn_groups is None
+            or kv_cache_config is None
+        ):
+            raise SystemExit("Incompatible MRv2 capacity-prefill frame")
+        plan = manager.prefill_plans.get(step.prefill_capacity)
+        if plan is None:
+            raise SystemExit(f"Missing prefill plan for {step.prefill_capacity}")
+        assert prepared is not None
+        if prepared.attn_metadata is not plan.metadata:
+            prepared.graph_cache = None
+            prepared.attn_metadata = plan.bind(
+                input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
+            )
+        return prepared.attn_metadata
+    if eligible:
+        assert prepared is not None
+        if prepared.attn_metadata is None:
+            prepared.graph_cache = None
+            prepared.attn_metadata = build(cudagraph_mode)
+        return prepared.attn_metadata
     if prepared is not None:
         prepared.attn_metadata = None
         prepared.graph_cache = None
-    metadata = build(cudagraph_mode)
-    if eligible:
-        assert prepared is not None
-        prepared.attn_metadata = metadata
-    return metadata
+    return build(cudagraph_mode)
 
 
 @dataclass(slots=True)
@@ -104,6 +130,7 @@ class LoopExecution:
     num_tokens_after_padding: int | None = field(init=False, default=None)
     cudagraph_mode_override: CUDAGraphMode | None = field(init=False, default=None)
     is_uniform_decode: bool | None = field(init=False, default=None)
+    prefill_capacity: PrefillCapacity | None = field(init=False, default=None)
     graph_stack: torch.Tensor | None = field(init=False, default=None)
     max_model_len: int | None = field(init=False, default=None)
     coda_tail_moe: bool = field(init=False, default=False)

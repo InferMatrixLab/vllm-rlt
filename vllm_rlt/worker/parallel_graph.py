@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -15,15 +16,17 @@ from vllm_rlt.config import LoopRuntimeConfig
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
+    from vllm_rlt.config import PrefillCapacity
     from vllm_rlt.core.loop_types import LoopLayout
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, LoopGraphCapture
     from vllm_rlt.worker.loop_execution import LoopExecution
     from vllm_rlt.worker.model_runner import LoopModelRunner
+    from vllm_rlt.worker.prefill import CapacityPrefill
 
 logger = init_logger("vllm.rlt.parallel_graph")
 
 
-def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
+def _tp_graph_error(runner: LoopModelRunner) -> str | None:
     from vllm.v1.executor.abstract import Executor
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
@@ -32,22 +35,84 @@ def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
     supports = getattr(runner.model_state, "supports_tp_graph_padding", None)
     # One scheduled row per request, one TP group and no external state owner.
     # A worker exit must be observed even when only rank zero returns the RPC.
-    return (
-        supports is not None
-        and parallel.world_size == parallel.tensor_parallel_size
-        and parallel.data_parallel_size == 1
-        and not parallel.enable_expert_parallel
-        and config.kv_transfer_config is None
-        and config.lora_config is None
-        and config.speculative_config is None
-        and not LoopRuntimeConfig.from_additional_config(
+    if supports is None:
+        return "model does not support TP graph padding"
+    if parallel.world_size != parallel.tensor_parallel_size or parallel.data_parallel_size != 1:
+        return "a single TP group is required"
+    if parallel.enable_expert_parallel:
+        return "expert parallelism is unsupported"
+    if config.kv_transfer_config is not None or config.lora_config is not None:
+        return "KV transfer and LoRA are unsupported"
+    if (
+        config.speculative_config is not None
+        or LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], config.additional_config)
         ).self_speculation
-        and runner.fast_prefill is None
-        and runner._supports_input_layout(())
-        and issubclass(Executor.get_class(config), MultiprocExecutor)
-        and supports(runner)
-    )
+    ):
+        return "speculation is unsupported"
+    if runner.fast_prefill is not None or not runner._supports_input_layout(()):
+        return "incompatible input layout or fast prefill"
+    if not issubclass(Executor.get_class(config), MultiprocExecutor):
+        return "the multiprocessing executor is required"
+    if not supports(runner):
+        return "model or KV layout does not support TP graph padding"
+    return None
+
+
+def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
+    return _tp_graph_error(runner) is None
+
+
+@dataclass(frozen=True)
+class _PrefillVote:
+    capacities: tuple[PrefillCapacity, ...]
+    piecewise_sizes: tuple[int, ...]
+    device: tuple[int, int]
+    issues: tuple[str, ...]
+
+
+def validate_capacity_prefill(
+    runner: LoopModelRunner,
+    capture: LoopGraphCapture,
+    capacities: tuple[PrefillCapacity, ...],
+    piecewise_sizes: tuple[int, ...],
+) -> CapacityPrefill:
+    """Every opted-in rank votes before entering a captured TP collective."""
+    tp = runner.parallel_config.tensor_parallel_size
+    if tp < 2:
+        raise ValueError("Capacity prefill currently requires tensor_parallel_size >= 2")
+    issues: list[str] = []
+    device = (0, 0)
+    provider = None
+    try:
+        if not capture.supports_piecewise:
+            issues.append("model does not support the required PIECEWISE fallback")
+        provider = capture.capacity_prefill()
+        if error := _tp_graph_error(runner):
+            issues.append(error)
+        if provider is None:
+            issues.append("model does not implement capacity prefill")
+        else:
+            issues.extend(provider.validate(runner, capacities))
+        device = torch.cuda.get_device_capability(runner.device)
+    except Exception as exc:
+        # A local probe failure must not strand peers waiting for this vote.
+        issues.append(f"{type(exc).__name__}: {exc}")
+    local = _PrefillVote(capacities, piecewise_sizes, device, tuple(issues))
+    votes: list[_PrefillVote | None] = [None] * tp
+    torch.distributed.all_gather_object(votes, local, group=get_tp_group().cpu_group)
+    errors = []
+    for rank, vote in enumerate(votes):
+        if vote is None:
+            errors.append(f"rank {rank}: missing prefill vote")
+        elif vote.issues:
+            errors.extend(f"rank {rank}: {issue}" for issue in vote.issues)
+        elif vote != votes[0]:
+            errors.append(f"rank {rank} differs from rank 0: {vote} vs {votes[0]}")
+    if errors:
+        raise ValueError("Incompatible TP capacity prefill: " + "; ".join(errors))
+    assert provider is not None
+    return provider
 
 
 def coordinate_tp_graphs(
@@ -81,9 +146,15 @@ def coordinate_tp_graphs(
     graphs.piecewise_sizes = tuple(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
+    graphs.captured_prefill_capacities = tuple(
+        capacity
+        for capacity in graphs.captured_prefill_capacities
+        if (CUDAGraphMode.FULL, capacity) in common
+    )
     logger.info(
-        "RLT shared TP graphs: FULL=%s PIECEWISE=%s",
+        "RLT shared TP graphs: FULL decode=%s FULL prefill=%s PIECEWISE=%s",
         graphs.full_decode_sizes,
+        graphs.captured_prefill_capacities,
         graphs.piecewise_sizes,
     )
     return True

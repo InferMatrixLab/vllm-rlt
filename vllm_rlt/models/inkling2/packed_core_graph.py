@@ -18,6 +18,7 @@ from vllm_rlt.models.inkling2.compact_core import (
 from vllm_rlt.models.inkling2.metadata import SconvGraphMetadata, use_attention_metadata
 from vllm_rlt.models.inkling2.state import pack_core_inputs
 from vllm_rlt.worker.cuda_graph import CoreGraphCapture, LoopGraphCapture
+from vllm_rlt.worker.prefill import CapacityPrefill
 
 
 class InklingGraphCapture(LoopGraphCapture):
@@ -29,8 +30,13 @@ class InklingGraphCapture(LoopGraphCapture):
         self.prefill_pipeline = prefill_pipeline
         self.packed_cache = packed_cache
 
+    def capacity_prefill(self) -> CapacityPrefill:
+        from vllm_rlt.models.inkling2.capacity_prefill import InklingCapacityPrefill
+
+        return InklingCapacityPrefill()
+
     def persistent_metadata_storage(self) -> set[int]:
-        storage = set()
+        storage: set[int] = set()
         for groups in self.runner.attn_groups:
             for group in groups:
                 builder = group.get_metadata_builder()
@@ -113,7 +119,7 @@ class PackedCoreGraphBuffers:
             for index, group in enumerate(runner.kv_cache_config.kv_cache_groups)
             for name in group.layer_names
         }
-        by_route = {}
+        by_route: dict[tuple[tuple[int, ...], tuple[int, ...]], InklingSconvMetadata] = {}
         self.conv_metadata = {}
         self.conv_sources = []
         self.conv_owners = []

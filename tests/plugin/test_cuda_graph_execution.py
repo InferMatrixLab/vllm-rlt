@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from tests.plugin._runner_helpers import _make_runner
+from vllm_rlt.config import PrefillCapacity
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 
 
@@ -1359,3 +1360,132 @@ def test_non_output_rank_propagates_replay_failure_through_mp_rpc(monkeypatch):
     process = SimpleNamespace(rank=1, worker=worker, handle_output=lambda *_: pytest.fail("reply"))
     with pytest.raises(SystemExit, match="TP graph replay failed"):
         WorkerProc._execute_worker_rpc(process, ("execute_model", (), {}, 0))
+
+
+def test_capacity_isolates_prepared_and_global_entries_and_ignores_first_row(monkeypatch):
+    case = _prepared_replay(monkeypatch)
+    step = case.step
+    step.prefill_capacity = PrefillCapacity(2, 1)
+    assert case.run() == "eager"
+    step.prefill_capacity = None
+    assert case.run() == "graph"
+    step.prefill_capacity = PrefillCapacity(128, 2)
+    step.num_tokens_after_padding = 128
+    case.graphs.sizes = {2, 128}
+
+    def set_lengths(*lengths):
+        step.spans = step.ordered_spans = tuple(
+            LoopSpan(str(i), 0, n, 0, prefill=True) for i, n in enumerate(lengths)
+        )
+
+    case.graphs.warming_up = True
+    set_lengths(64, 64)
+    assert case.run(body=lambda *_: "capacity") == "capacity"
+    case.graphs.warming_up = False
+    set_lengths(43, 73)
+    assert case.run() == "capacity"
+    set_lengths(123)
+    assert case.run() == "capacity"
+    step.prepared_batch.graph_cache = None
+    set_lengths(73, 43)
+    assert case.run() == "capacity"
+    step.prefill_capacity = PrefillCapacity(128, 3)
+    assert case.run() == "eager"
+
+
+def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.prefill import CapacityVariant
+
+    graphs = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.warmed_up = True
+    graphs.piecewise_sizes = ()
+    graphs.full_decode_sizes = (64, 128, 256)
+    graphs.captured_prefill_capacities = (
+        PrefillCapacity(64, 1),
+        PrefillCapacity(128, 2),
+        PrefillCapacity(256, 2),
+    )
+    graphs.entries = {}
+    layout = LoopLayout(3, True, True, True)
+    for capacity in graphs.captured_prefill_capacities:
+        n = capacity.tokens
+        for op in [(LoopOp.PRELUDE, 0), *((LoopOp.CORE, d) for d in range(3)), (LoopOp.CODA, 0)]:
+            for variant in (op, CapacityVariant(capacity, op)):
+                if variant != op and n == 256 and op == (LoopOp.CORE, 2):
+                    continue
+                key = CUDAGraphMode.FULL, variant, n, 1 if variant == op else None, (), 7, None
+                graphs.entries[key] = SimpleNamespace(operation=op, metadata_layout=(n,))
+
+    def gather(out, local, group):
+        peer = local[1].copy()
+        assert (CUDAGraphMode.FULL, PrefillCapacity(256, 2)) not in peer
+        del peer[CUDAGraphMode.FULL, PrefillCapacity(128, 2)]
+        out[:] = [local, (local[0], peer)]
+
+    monkeypatch.setattr(parallel_graph, "get_tp_group", lambda: SimpleNamespace(cpu_group=None))
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    assert parallel_graph.coordinate_tp_graphs(_tp_runner(), graphs, layout)
+    assert graphs.full_decode_sizes == (64, 128, 256)
+    assert graphs.captured_prefill_capacities == (PrefillCapacity(64, 1),)
+
+
+@pytest.mark.parametrize(
+    ("veto", "error"),
+    {
+        "none": None,
+        "local": "rank 0: unsupported dtype",
+        "remote": "rank 1: unsupported device",
+        "sizes": "rank 1 differs",
+        "capability": "rank 1 differs",
+        "tp": "tensor_parallel_size",
+        "missing": "rank 0: model does not implement",
+        "exception": "rank 0: RuntimeError: init",
+        "fallback": "rank 0: model does not support the required PIECEWISE fallback",
+    }.items(),
+)
+def test_capacity_votes_before_new_tp_capture(monkeypatch, veto, error):
+    pytest.importorskip("vllm")
+    from vllm_rlt.worker import parallel_graph
+
+    runner = _tp_runner(1 if veto == "tp" else 2)
+    runner.device = "cuda"
+    provider = SimpleNamespace(
+        validate=lambda *_: ("unsupported dtype",) if veto == "local" else ()
+    )
+
+    def make_provider():
+        if veto == "exception":
+            raise RuntimeError("init")
+        return None if veto == "missing" else provider
+
+    capture = SimpleNamespace(supports_piecewise=veto != "fallback", capacity_prefill=make_provider)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
+    cpu = object()
+    monkeypatch.setattr(parallel_graph, "get_tp_group", lambda: SimpleNamespace(cpu_group=cpu))
+    sizes = (PrefillCapacity(64, 1), PrefillCapacity(128, 2))
+
+    def vote(votes, local, group):
+        assert group is cpu and veto != "tp"
+        changes = {
+            "capability": {"device": (8, 6)},
+            "sizes": {"capacities": sizes[:1]},
+            "remote": {"issues": ("unsupported device",)},
+        }
+        votes[:] = [local, replace(local, **changes.get(veto, {"issues": ()}))]
+
+    gather = Mock(side_effect=vote)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    if error is None:
+        assert (
+            parallel_graph.validate_capacity_prefill(runner, capture, sizes, (64, 128)) is provider
+        )
+    else:
+        with pytest.raises(ValueError, match=error):
+            parallel_graph.validate_capacity_prefill(runner, capture, sizes, (64, 128))
+    assert gather.call_count == int(veto != "tp")
