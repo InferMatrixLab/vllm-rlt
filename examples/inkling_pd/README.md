@@ -9,6 +9,8 @@ requires Python and httpx. See the [state and lifetime contract](../../docs/inkl
 Set `MODEL_DIR` to the local checkpoint path on each host. The model supplies
 its layer count, Core range and loop depth. Set `TP_SIZE` to the same value
 on both sides. Expose the corresponding local GPU IDs in each terminal.
+Both services use the alias `inkling` by default. To change it, export
+`SERVED_MODEL_NAME` in both terminals and pass the same name to `bench.py --model`.
 
 ```bash
 export MODEL_DIR=/path/to/inkling
@@ -34,7 +36,8 @@ Leave `RLT_GRAPH_SIZES` unset on either role to keep that instance eager.
 Set it before the corresponding launch for exact replay. On P the values
 count **tokens** in PIECEWISE graphs. On D they count **requests** in
 FULL_DECODE_ONLY graphs. To also allow padding to the next captured size,
-set `RLT_GRAPH_PADDING=true` on that role. For example, in separate shells:
+set `RLT_GRAPH_PADDING=true` on that role. Run the following exports in
+the corresponding terminals **before** starting the services.
 
 ```bash
 # P
@@ -56,12 +59,14 @@ before enabling graphs.
 ```bash
 python examples/inkling_pd/bench.py \
   --prefill http://127.0.0.1:8100 --decode http://127.0.0.1:8101 \
-  --cases 128/32 513/32 --concurrency 1 4 --output results.jsonl
+  --model inkling --cases 128/32 513/32 --concurrency 1 4 --output results.jsonl
 ```
 
 `proxy.py` implements the routing step inside the trusted client. It takes
-token IDs and a fixed output budget. It forwards only parameters returned
-by P and never exposes them in the output. With a budget of one it skips D.
+token IDs and a fixed output budget. Pass `model="my-alias"` to `generate()`
+if the services use a custom alias. The client forwards only parameters
+returned by P and never exposes them in the output. With a budget of one
+it skips D.
 
 The example runs colocated generation on P and 1P1D on the same prompts.
 TTFT and TPOT use client time in seconds. Each event stores the arrival

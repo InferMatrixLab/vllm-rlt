@@ -5,6 +5,8 @@ from collections.abc import AsyncIterator
 
 import httpx
 
+DEFAULT_MODEL = "inkling"
+
 
 async def _data_lines(stream: httpx.Response) -> AsyncIterator[str]:
     # The wire uses LF or CRLF. Text splitlines also splits on U+0085,
@@ -25,12 +27,16 @@ async def generate(
     decode: str | None,
     prompt: list[int],
     count: int,
+    *,
+    model: str = DEFAULT_MODEL,
 ) -> AsyncIterator[list[int]]:
     """Yield received token groups. Never accept or return client-supplied routing data."""
     if not prompt or count < 1:
         raise ValueError("expected a nonempty prompt and a positive token budget")
+    if not model.strip():
+        raise ValueError("expected a served model name")
     body = dict(
-        model="inkling",
+        model=model,
         prompt=prompt,
         max_tokens=count,
         temperature=0,

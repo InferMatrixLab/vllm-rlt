@@ -7,13 +7,13 @@ import time
 from pathlib import Path
 
 import httpx
-from proxy import generate
+from proxy import DEFAULT_MODEL, generate
 
 
-async def run_one(client, p, d, prompt, count):
+async def run_one(client, p, d, prompt, count, *, model=DEFAULT_MODEL):
     tokens, events = [], []
     start = time.monotonic()
-    async for ids in generate(client, p, d, prompt, count):
+    async for ids in generate(client, p, d, prompt, count, model=model):
         events.append((time.monotonic() - start, len(ids)))
         tokens.extend(ids)
     if len(tokens) != count:
@@ -28,6 +28,9 @@ async def run_one(client, p, d, prompt, count):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--model", default=DEFAULT_MODEL, help="served model name on both endpoints"
+    )
     parser.add_argument("--prefill", required=True)
     parser.add_argument("--decode", required=True)
     parser.add_argument("--output", type=Path, required=True)
@@ -48,10 +51,15 @@ async def main():
                 for mode, d in (("single", None), ("pd", args.decode)):
                     start = time.monotonic()
                     rows = await asyncio.gather(
-                        *(run_one(client, args.prefill, d, ids, count) for ids in prompts)
+                        *(
+                            run_one(client, args.prefill, d, ids, count, model=args.model)
+                            for ids in prompts
+                        )
                     )
                     wall = time.monotonic() - start
-                    result = dict(mode=mode, case=case, c=c, wall=wall, requests=rows)
+                    result = dict(
+                        model=args.model, mode=mode, case=case, c=c, wall=wall, requests=rows
+                    )
                     with args.output.open("a") as f:
                         print(json.dumps(result), file=f)
                     print(mode, case, c, round(c * count / wall, 2), "output tok/s", flush=True)

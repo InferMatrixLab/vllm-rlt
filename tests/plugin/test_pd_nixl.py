@@ -796,8 +796,9 @@ def test_repeated_cancellation_and_page_reuse(pair):
     assert reused
 
 
+@pytest.mark.parametrize("model", [None, "my-inkling"])
 @pytest.mark.parametrize("count", [1, 4])
-def test_proxy_forwards_native_transfer_params(pair, monkeypatch, count):
+def test_proxy_forwards_native_transfer_params(pair, monkeypatch, count, model):
     import asyncio
     from pathlib import Path
 
@@ -815,6 +816,7 @@ def test_proxy_forwards_native_transfer_params(pair, monkeypatch, count):
 
     def handler(post):
         call = CompletionRequest.model_validate_json(post.content)
+        assert call.model == (model or "inkling")
         req = LoopRequest(
             request_id="api",
             prompt_token_ids=call.prompt,
@@ -848,9 +850,9 @@ def test_proxy_forwards_native_transfer_params(pair, monkeypatch, count):
 
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            return [
-                ids async for ids in generate(client, "http://p", "http://d", tokens[:-1], count)
-            ]
+            options = {} if model is None else {"model": model}
+            stream = generate(client, "http://p", "http://d", tokens[:-1], count, **options)
+            return [ids async for ids in stream]
 
     assert asyncio.run(run()) == ([[42]] if count == 1 else [[42], [42] * 3])
     assert calls == (["p"] if count == 1 else ["p", "d"])
@@ -924,13 +926,18 @@ def test_benchmark_expires_idle_connections_before_vllm(monkeypatch, tmp_path):
         assert 0 < kwargs.get("limits", httpx.Limits()).keepalive_expiry < 5
         return async_client(**kwargs)
 
-    async def generate(client, prefill, decode, prompt, count):
-        calls.append(decode)
+    async def generate(client, prefill, decode, prompt, count, *, model):
+        calls.append((decode, model))
         yield [42] * count
 
     monkeypatch.setattr(httpx, "AsyncClient", client)
     monkeypatch.setattr(bench, "generate", generate)
     args = "bench --prefill http://p --decode http://d --cases 4/2 --concurrency 1".split()
-    monkeypatch.setattr(sys, "argv", [*args, "--output", str(tmp_path / "output.jsonl")])
+    output = tmp_path / "output.jsonl"
+    monkeypatch.setattr(sys, "argv", [*args, "--model", "served-loop", "--output", str(output)])
     asyncio.run(bench.main())
-    assert calls == [None, "http://d"]
+    assert calls == [(None, "served-loop"), ("http://d", "served-loop")]
+    assert [json.loads(line)["model"] for line in output.read_text().splitlines()] == [
+        "served-loop",
+        "served-loop",
+    ]
