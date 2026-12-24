@@ -7,6 +7,9 @@ from importlib.metadata import entry_points
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
+ASYNC_LOOP_SCHEDULER = "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
+GPU_LOOP_WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
+
 POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 
 
