@@ -27,6 +27,7 @@ from vllm_rlt.models.looped_qwen35.layers import (
     SlicedLoRALinear,
     apply_loopcd_hidden,
     fold_lora_pair,
+    project_cross_pass_mids,
 )
 from vllm_rlt.models.looped_qwen35.model import (
     LoopQwen3_5ForCausalLM,
@@ -437,6 +438,146 @@ def test_fold_lora_pair_validation_and_loopcd():
     assert torch.equal(out[1], m_prev[1])
     assert torch.equal(out[3], m_prev[3])
     assert not torch.equal(out[0], m_prev[0])
+
+    # CrossPassMixer residual fusion matches pre-added x + residual on CPU.
+    torch.manual_seed(1)
+    mx = PreFoldedCrossPassMixer(16, 4)
+    mx.load_from_ckpt(
+        {
+            "core_steps.0.mixer.gamma": torch.randn(16) * 0.02,
+            "core_steps.0.mixer.delta_kappa": torch.randn(16) * 0.02,
+            "core_steps.0.mixer.gamma_pass": torch.randn(2, 16) * 0.01,
+            "core_steps.0.mixer.gamma_rem": torch.randn(2, 16) * 0.01,
+            "core_steps.0.mixer.dkappa_pass": torch.randn(2, 16) * 0.01,
+            "core_steps.0.mixer.dkappa_rem": torch.randn(2, 16) * 0.01,
+            "core_steps.0.mixer.norm.weight": torch.ones(16) + 0.01 * torch.randn(16),
+            "core_steps.0.mixer.mix_a": torch.randn(4, 16) * 0.05,
+            "core_steps.0.mixer.mix_b": torch.randn(16, 4) * 0.05,
+        },
+        step_idx=0,
+        p_idx=0,
+        rem_idx=1,
+        dev=torch.device("cpu"),
+    )
+    x = torch.randn(3, 16, dtype=torch.bfloat16)
+    res = torch.randn(3, 16, dtype=torch.bfloat16)
+    mp = torch.randn(3, 16, dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        mx(x, mp, residual=res),
+        mx(x + res, mp),
+        atol=1e-2,
+        rtol=1e-2,
+    )
+
+
+@pytest.mark.gpu
+def test_triton_fused_adapters_parity_and_cudagraph():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA unavailable")
+    dev = torch.device("cuda:0")
+    hidden, rank, n_layers = 256, 32, 3
+    torch.manual_seed(42)
+
+    ckpt: dict[str, torch.Tensor] = {
+        "workspace_entry.g_state_base": torch.randn(hidden) * 0.02,
+        "workspace_entry.g_mix_base": torch.randn(hidden) * 0.02,
+        "workspace_entry.g_state_pass": torch.randn(2, hidden) * 0.01,
+        "workspace_entry.g_state_rem": torch.randn(2, hidden) * 0.01,
+        "workspace_entry.g_mix_pass": torch.randn(2, hidden) * 0.01,
+        "workspace_entry.g_mix_rem": torch.randn(2, hidden) * 0.01,
+        "workspace_entry.norm_s.weight": torch.ones(hidden) + 0.02 * torch.randn(hidden),
+        "workspace_entry.norm_a.weight": torch.ones(hidden) + 0.02 * torch.randn(hidden),
+        "workspace_entry.entry_a": torch.randn(rank, hidden * 2) * 0.02,
+        "workspace_entry.entry_b": torch.randn(hidden, rank) * 0.02,
+    }
+    for i in range(n_layers):
+        pfx = f"core_steps.{i}.mixer."
+        ckpt.update(
+            {
+                f"{pfx}gamma": torch.randn(hidden) * 0.02,
+                f"{pfx}delta_kappa": torch.randn(hidden) * 0.02,
+                f"{pfx}gamma_pass": torch.randn(2, hidden) * 0.01,
+                f"{pfx}gamma_rem": torch.randn(2, hidden) * 0.01,
+                f"{pfx}dkappa_pass": torch.randn(2, hidden) * 0.01,
+                f"{pfx}dkappa_rem": torch.randn(2, hidden) * 0.01,
+                f"{pfx}norm.weight": torch.ones(hidden) + 0.02 * torch.randn(hidden),
+                f"{pfx}mix_a": torch.randn(rank, hidden) * 0.02,
+                f"{pfx}mix_b": torch.randn(hidden, rank) * 0.02,
+            }
+        )
+
+    we = PreFoldedWorkspaceEntry(hidden, rank)
+    we.load_from_ckpt(ckpt, p_idx=0, rem_idx=1, dev=dev, dtype=torch.bfloat16)
+    mixers = []
+    for i in range(n_layers):
+        mx = PreFoldedCrossPassMixer(hidden, rank)
+        mx.load_from_ckpt(ckpt, step_idx=i, p_idx=0, rem_idx=1, dev=dev, dtype=torch.bfloat16)
+        mixers.append(mx)
+    stacked_a = torch.cat([mx._mix_a_eff_t for mx in mixers], dim=1).contiguous()
+
+    anchor = torch.randn(16, hidden, device=dev, dtype=torch.bfloat16)
+    m_prev = torch.randn(16, hidden, device=dev, dtype=torch.bfloat16)
+    m_ref = torch.randn(16, hidden, device=dev, dtype=torch.bfloat16)
+    residual = torch.randn(16, hidden, device=dev, dtype=torch.bfloat16)
+    cd_mask = (torch.arange(16, device=dev) % 2) == 0
+
+    def _run_fused(a_in, mp_in, res_in, ref_in, mask_in):
+        x = we(a_in, mp_in)
+        mids = project_cross_pass_mids(mp_in, stacked_a, eps=mixers[0].norm.eps)
+        for i, mx in enumerate(mixers):
+            r = res_in if i > 0 else None
+            x = mx(x, mp_in, residual=r, precomputed_mid=mids[:, i * rank : (i + 1) * rank])
+        return apply_loopcd_hidden(x, ref_in, omega=0.15, token_mask=mask_in)
+
+    def _run_ref(a_in, mp_in, res_in, ref_in, mask_in):
+        we._has_fused_cache = False
+        for mx in mixers:
+            mx._has_fused_cache = False
+        try:
+            x = we(a_in, mp_in)
+            for i, mx in enumerate(mixers):
+                r = res_in if i > 0 else None
+                x = mx(x, mp_in, residual=r)
+            mf = x.float()
+            h_raw = mf + 0.15 * (mf - ref_in.float())
+            h_cd = h_raw * (
+                torch.sqrt(torch.mean(mf * mf, dim=-1, keepdim=True) + 1e-6)
+                / torch.sqrt(torch.mean(h_raw * h_raw, dim=-1, keepdim=True) + 1e-6)
+            )
+            return torch.where(mask_in.unsqueeze(-1), h_cd, mf).to(x.dtype)
+        finally:
+            we._has_fused_cache = True
+            for mx in mixers:
+                mx._has_fused_cache = True
+
+    with torch.inference_mode():
+        fused_out = _run_fused(anchor, m_prev, residual, m_ref, cd_mask)
+        ref_out = _run_ref(anchor, m_prev, residual, m_ref, cd_mask)
+        torch.testing.assert_close(fused_out, ref_out, atol=2e-2, rtol=2e-2)
+        # Masked-off rows in LoopCD remain exact.
+        cd_fused = apply_loopcd_hidden(m_prev, m_ref, omega=0.15, token_mask=cd_mask)
+        assert torch.equal(cd_fused[~cd_mask], m_prev[~cd_mask])
+
+        # CUDA Graph capture + replay with mutated inputs.
+        g_a = anchor.clone()
+        g_mp = m_prev.clone()
+        g_res = residual.clone()
+        g_ref = m_ref.clone()
+        g_mask = cd_mask.clone()
+        # Warmup on capture stream
+        _ = _run_fused(g_a, g_mp, g_res, g_ref, g_mask)
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            g_out = _run_fused(g_a, g_mp, g_res, g_ref, g_mask)
+        g_a.copy_(torch.randn_like(g_a))
+        g_mp.copy_(torch.randn_like(g_mp))
+        g_res.copy_(torch.randn_like(g_res))
+        g_ref.copy_(torch.randn_like(g_ref))
+        g_mask.copy_(~g_mask)
+        graph.replay()
+        expected = _run_fused(g_a, g_mp, g_res, g_ref, g_mask)
+        torch.testing.assert_close(g_out, expected, atol=0.0, rtol=0.0)
 
 
 class _FakeLinearAttnLayer(nn.Module):
