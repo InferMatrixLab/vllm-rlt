@@ -679,6 +679,11 @@ class LoopCudaGraphManager:
                 self.full_verify_sizes = captured_verify_sizes
                 self.captured_prefill_capacities = self.requested_prefill_capacities
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
+        except BaseException:
+            # Even a failed capture can own KV views. Release them after leaving
+            # graph_capture and ordering the caller stream behind the capture stream.
+            self.clear_captures()
+            raise
         finally:
             self.warming_up = False
             self._capture_stacks.clear()
@@ -726,6 +731,10 @@ class LoopCudaGraphManager:
 
     def clear_captures(self) -> None:
         """Drop every graph and plan borrowing the previous KV allocation."""
+        self._capture_inputs = None
+        self._capture_metadata = None
+        self._capture_stacks.clear()
+        self.entries.clear()
         self.prefill_plans.clear()
         self.captured_prefill_capacities = ()
         self.prefill_provider = None
@@ -733,10 +742,25 @@ class LoopCudaGraphManager:
         self.full_decode_sizes = ()
         self.full_verify_sizes = {}
         self.piecewise_sizes = ()
-        self.entries.clear()
         self._full_layout_ids.clear()
         self.compact_core_graphs.clear()
         self.packed_core_graphs.clear()
+
+    def retain_prefill_capacities(self, shared: tuple[PrefillCapacity, ...]) -> None:
+        """Release rejected TP captures before the first prepared batch can borrow them."""
+        if shared == self.captured_prefill_capacities:
+            return
+        # Entries retain staged tensors independently of the plan. Other graph
+        # variants may use exactly the same physical token width.
+        for key in tuple(self.entries):
+            variant = key[1]
+            if isinstance(variant, CapacityVariant) and variant.capacity not in shared:
+                del self.entries[key]
+        for capacity in self.prefill_plans.keys() - set(shared):
+            del self.prefill_plans[capacity]
+        self.captured_prefill_capacities = shared
+        if not shared:
+            self.prefill_provider = None
 
     def select_prefill(self, spans: tuple[LoopSpan, ...], tokens: int) -> PrefillCapacity | None:
         if not self.captured_prefill_capacities or not spans or not all(s.prefill for s in spans):

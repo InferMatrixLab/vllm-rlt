@@ -694,7 +694,8 @@ def test_eager_router_geometry_and_backend(runner, monkeypatch, sm, smem_kib):
     )
 
 
-def test_rebinding_kv_invalidates_captures_and_input_owners(runner, monkeypatch):
+@pytest.mark.parametrize("warmed_up", [True, False], ids=["complete", "partial"])
+def test_rebinding_kv_invalidates_captures_and_input_owners(runner, monkeypatch, warmed_up):
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_rlt.config import PrefillCapacity
@@ -717,10 +718,15 @@ def test_rebinding_kv_invalidates_captures_and_input_owners(runner, monkeypatch)
         additional_config={"rlt_prefill_capacities": [[128, 2]]},
     )
     graphs = r._loop_cudagraph_manager = LoopCudaGraphManager(cfg, CUDAGraphMode.FULL_AND_PIECEWISE)
-    graphs.warmed_up = True
+    graphs.warmed_up = warmed_up
     graphs.entries["stale"] = object()
     graphs.prefill_plans[PrefillCapacity(128, 2)] = object()
-    graphs.captured_prefill_capacities = graphs.requested_prefill_capacities
+    if warmed_up:
+        graphs.captured_prefill_capacities = graphs.requested_prefill_capacities
+    else:
+        graphs._capture_inputs = object()
+        graphs._capture_metadata = object()
+        graphs._capture_stacks["stale"] = object()
     inputs = r._loop_input_builder
     inputs.single_logit_builder = object()
     inputs.tp_graph_padding = True
@@ -728,6 +734,8 @@ def test_rebinding_kv_invalidates_captures_and_input_owners(runner, monkeypatch)
     r.initialize_kv_cache()
     assert inputs.prepared_batch is inputs.single_logit_builder is None
     assert not inputs.tp_graph_padding and not graphs.warmed_up
+    assert graphs._capture_inputs is graphs._capture_metadata is None
+    assert not graphs._capture_stacks
     assert (
         not graphs.prefill_plans and not graphs.entries and not graphs.captured_prefill_capacities
     )

@@ -282,7 +282,7 @@ class LoopModelRunner(GPUModelRunner):
         # Graphs, prepared inputs and the single-logit builder borrow the old block tables.
         self._loop_input_builder.reset_kv_cache()
         graphs = self._loop_cudagraph_manager
-        if isinstance(graphs, LoopCudaGraphManager) and graphs.warmed_up:
+        if isinstance(graphs, LoopCudaGraphManager):
             graphs.clear_captures()
         with _loop_uva_defaults(self._uva_capacity):
             super().initialize_kv_cache(*args, **kwargs)
@@ -331,9 +331,10 @@ class LoopModelRunner(GPUModelRunner):
                     # vLLM releases the temporary KV cache and graph pool next.
                     self._loop_cudagraph_manager.discard_profile_captures()
         if not profile_only:
-            self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
-                self, self._loop_cudagraph_manager, layout
-            )
+            graphs = self._loop_cudagraph_manager
+            self._loop_input_builder.tp_graph_padding = isinstance(
+                graphs, LoopCudaGraphManager
+            ) and coordinate_tp_graphs(self, graphs, layout)
             lock_workspace()
         return memory
 

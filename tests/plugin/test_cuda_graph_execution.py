@@ -1118,6 +1118,10 @@ def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
 
     def fail_warm(*args):
         events.append("fail")
+        graphs.entries["partial"] = object()
+        graphs.prefill_plans[PrefillCapacity(8, 1)] = object()
+        graphs._capture_inputs = object()
+        graphs._capture_metadata = object()
         raise RuntimeError("capture failed")
 
     monkeypatch.setattr(graphs, "_warm_shape", fail_warm)
@@ -1125,6 +1129,8 @@ def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
         graphs.warmup(runner, LoopLayout(2, True, True, False))
     assert events == ["enter", "fail", "exit", ("wait", "caller", "capture")]
     assert not graphs.warming_up
+    assert not graphs.warmed_up and not graphs.entries and not graphs.prefill_plans
+    assert graphs._capture_inputs is graphs._capture_metadata is None
 
 
 @pytest.mark.parametrize("mode_name", ("FULL", "PIECEWISE"))
@@ -1394,6 +1400,8 @@ def test_capacity_isolates_prepared_and_global_entries_and_ignores_first_row(mon
 
 
 def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
+    from weakref import ref
+
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
@@ -1411,6 +1419,10 @@ def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
         PrefillCapacity(128, 2),
         PrefillCapacity(256, 2),
     )
+    graphs.prefill_plans = {
+        cap: torch.zeros(cap.tokens) for cap in graphs.captured_prefill_capacities
+    }
+    rejected = ref(graphs.prefill_plans[PrefillCapacity(128, 2)])
     graphs.entries = {}
     layout = LoopLayout(3, True, True, True)
     for capacity in graphs.captured_prefill_capacities:
@@ -1420,7 +1432,11 @@ def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
                 if variant != op and n == 256 and op == (LoopOp.CORE, 2):
                     continue
                 key = CUDAGraphMode.FULL, variant, n, 1 if variant == op else None, (), 7, None
-                graphs.entries[key] = SimpleNamespace(operation=op, metadata_layout=(n,))
+                graphs.entries[key] = SimpleNamespace(
+                    operation=op,
+                    metadata_layout=(n,),
+                    metadata=graphs.prefill_plans[capacity] if variant != op else None,
+                )
 
     def gather(out, local, group):
         peer = local[1].copy()
@@ -1433,6 +1449,25 @@ def test_capacity_requires_complete_compatible_rank_plans(monkeypatch):
     assert parallel_graph.coordinate_tp_graphs(_tp_runner(), graphs, layout)
     assert graphs.full_decode_sizes == (64, 128, 256)
     assert graphs.captured_prefill_capacities == (PrefillCapacity(64, 1),)
+    assert tuple(graphs.prefill_plans) == graphs.captured_prefill_capacities
+    assert rejected() is None
+    # The entries also own the staged metadata. Dropping just the plans would
+    # leave their row maps alive, while same-width decode must stay usable.
+    assert {key[1].capacity for key in graphs.entries if isinstance(key[1], CapacityVariant)} == {
+        PrefillCapacity(64, 1)
+    }
+    assert {key[2] for key in graphs.entries if not isinstance(key[1], CapacityVariant)} == {
+        64,
+        128,
+        256,
+    }
+
+    runner = _tp_runner()
+    runner.model_state.supports_tp_graph_padding = lambda _: False
+    monkeypatch.setattr(torch.distributed, "all_gather_object", lambda out, local, group: None)
+    assert not parallel_graph.coordinate_tp_graphs(runner, graphs, layout)
+    assert not graphs.captured_prefill_capacities and not graphs.prefill_plans
+    assert all(not isinstance(key[1], CapacityVariant) for key in graphs.entries)
 
 
 @pytest.mark.parametrize(

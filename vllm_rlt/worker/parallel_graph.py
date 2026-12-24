@@ -128,6 +128,7 @@ def coordinate_tp_graphs(
     inventories: list[tuple[CUDAGraphMode, dict] | None] = [None] * tp
     torch.distributed.all_gather_object(inventories, local, group=get_tp_group().cpu_group)
     if all(inventory is None for inventory in inventories):
+        graphs.retain_prefill_capacities(())
         return False
 
     # Retain only buckets with the same complete operation and layout signatures.
@@ -146,10 +147,12 @@ def coordinate_tp_graphs(
     graphs.piecewise_sizes = tuple(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
-    graphs.captured_prefill_capacities = tuple(
-        capacity
-        for capacity in graphs.captured_prefill_capacities
-        if (CUDAGraphMode.FULL, capacity) in common
+    graphs.retain_prefill_capacities(
+        tuple(
+            capacity
+            for capacity in graphs.captured_prefill_capacities
+            if (CUDAGraphMode.FULL, capacity) in common
+        )
     )
     logger.info(
         "RLT shared TP graphs: FULL decode=%s FULL prefill=%s PIECEWISE=%s",
