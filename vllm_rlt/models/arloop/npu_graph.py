@@ -11,12 +11,11 @@ import torch
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.cudagraph_utils import build_slot_mappings_by_layer
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp
 from vllm_rlt.worker import npu_graph as acl
-from vllm_rlt.worker.loop_execution import LoopExecution
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 logger = init_logger("vllm.rlt.arloop")
 
@@ -60,67 +59,35 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
         # FULL attention metadata must match an exact single-token capture.
         if query_len != 1 or num_reqs not in self.full_decode_sizes:
             return None
+        step = loop_execution.get()
+        if step is not None and (
+            step.explicit_positions or (step.packed_core and num_reqs not in self._packed)
+        ):
+            return None
         if all(self.has_graph(depth, num_reqs) for depth in range(self._num_loops)):
             return num_reqs
         return None
 
-    def warmup(self, runner: Any, layout: LoopLayout, *, profile_only: bool = False) -> None:
-        if not runner.model_state.create_loop_graph_capture(runner, has_prefill_shapes=False):
-            self.warmed_up = not profile_only
-            return
+    def _allocate_static_buffers(
+        self, runner: Any, model: Any, layout: LoopLayout, max_batch_size: int
+    ) -> None:
+        # State has a different lifetime and shape for every exact capture size.
         self.graph_pool = acl._torch_npu().graph_pool_handle()
-        self._num_loops = layout.num_loops
-        self.warming_up = True
-        try:
-            for size in self.decode_sizes:
-                try:
-                    self._capture_batch(runner, size, profile_only)
-                except RuntimeError as exc:
-                    self._inputs.pop(size, None)
-                    self._packed.pop(size, None)
-                    for depth in range(self._num_loops):
-                        self.graphs.pop((depth, size), None)
-                    if not acl._is_stream_resource_capture_error(exc):
-                        raise
-                    logger.warning("ARLoop ACLGraph resource limit at batch=%d: %s", size, exc)
-                    break
-        finally:
-            self.warming_up = False
-        if not profile_only:
-            self.full_decode_sizes = tuple(sorted(self._inputs))
-            self.warmed_up = True
-            logger.info(
-                "ARLoop Ascend ACLGraph capture complete: %d per-depth, %d packed, batches=%s",
-                len(self.graphs),
-                len(self._packed),
-                self.full_decode_sizes,
-            )
 
-    def _capture_batch(self, runner: Any, size: int, profile_only: bool) -> None:
-        model = runner.get_model()
-        batch = acl.AscendInputBatch.make_dummy(
-            num_reqs=size, num_tokens=size, input_buffers=runner.input_buffers, max_query_len=1
+    def _capture_batch(
+        self, runner: Any, model: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
+    ) -> None:
+        size = batch_size
+        input_ids, positions, metadata, by_layer = self._prepare_capture_inputs(
+            runner, layout, size, max_batch_size
         )
-        tables, mappings = runner.prepare_dummy_attn(batch)
-        by_layer = build_slot_mappings_by_layer(mappings, runner.kv_cache_config)
-        metadata = runner.model_state.prepare_attn(
-            batch,
-            CUDAGraphMode.FULL,
-            tables,
-            mappings,
-            runner.attn_groups,
-            runner.kv_cache_config,
-            for_capture=True,
-        )
-
         # Persistent graph inputs live outside the shared graph memory pool.
         buffers = _Inputs(
-            batch.input_ids.clone(),
-            batch.positions.clone(),
-            model._get_scratch_slots(size, batch.positions),
-            model._get_scratch_ve(size, batch.positions),
+            input_ids.clone(),
+            positions.clone(),
+            model._get_scratch_slots(size, positions),
+            model._get_scratch_ve(size, positions),
         )
-        self._inputs[size] = buffers
         for depth in range(self._num_loops):
             fn = model._core_graph_fns[depth]
             args = (buffers.slots, buffers.ve, buffers.input_ids, buffers.positions)
@@ -131,18 +98,21 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
                     "rlt arloop aclgraph capture depth=%d batch=%d profile=%s",
                     depth,
                     size,
-                    profile_only,
+                    self._profile_only,
                 )
 
         if size > 1 and model.can_pack_decode(runner.attn_groups):
             try:
-                self._capture_packed(model.packed_decode, buffers, metadata, profile_only)
+                self._capture_packed(model.packed_decode, buffers, metadata, self._profile_only)
             except RuntimeError as exc:
                 if not acl._is_stream_resource_capture_error(exc):
                     raise
                 # Keep all successful ordinary captures. Mixed rows can still
                 # execute together using the eager tensor body.
                 logger.warning("ARLoop packed ACLGraph resource limit at batch=%d: %s", size, exc)
+
+        # Publish only complete per-depth sets. Warmup handles partial captures.
+        self._inputs[size] = buffers
 
     def _capture_packed(
         self, packed: Any, buffers: _Inputs, metadata: dict[str, Any], profile_only: bool

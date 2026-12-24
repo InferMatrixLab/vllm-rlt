@@ -1,6 +1,7 @@
 """ARLoop state for Ascend MRv2, imported only on NPU."""
 
-from typing import Any
+from collections.abc import Mapping
+from typing import Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -10,11 +11,12 @@ from vllm_ascend.worker.v2.model_states.default import AscendModelState
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.worker.loop_execution import loop_execution
+from vllm_rlt.worker.npu_graph import LoopAscendModelStateMixin
 
 logger = init_logger("vllm.rlt.arloop")
 
 
-class LoopARLoopAscendModelState(AscendModelState):
+class LoopARLoopAscendModelState(LoopAscendModelStateMixin, AscendModelState):
     """Keep Ascend's attention metadata, including its host sequence lengths."""
 
     # Fixed-depth CORE groups can sample only in the final pass.
@@ -34,7 +36,9 @@ class LoopARLoopAscendModelState(AscendModelState):
         if callable(clear_scratch):
             clear_scratch()
 
-        options = LoopRuntimeConfig.from_additional_config(self.vllm_config.additional_config)
+        options = LoopRuntimeConfig.from_additional_config(
+            cast(Mapping[str, object], self.vllm_config.additional_config)
+        )
         self._trace_packed = options.trace_steps
         packed = getattr(self.model, "packed_decode", None)
         if packed is not None:
@@ -66,38 +70,14 @@ class LoopARLoopAscendModelState(AscendModelState):
         self._kv_layout_logged = True
 
     def create_loop_graph_capture(self, runner: Any, *, has_prefill_shapes: bool) -> bool:
-        from vllm_ascend.utils import use_updatable_graph
-
-        config = self.vllm_config
-        supported = (
-            not has_prefill_shapes
-            and runner.device.type == "npu"
-            and runner.parallel_config.world_size == 1
-            and runner.pcp_manager is None
-            and runner.dcp_size == 1
-            and runner.ubatch_runner is None
-            and config.kv_transfer_config is None
-            and config.speculative_config is None
-            and config.lora_config is None
-            and not self.model_config.enable_sleep_mode
-            and getattr(self.model_config, "rswa_window", None) is None
-            and all(
-                use_updatable_graph(group.backend)
-                for groups in runner.attn_groups
-                for group in groups
-            )
+        return not has_prefill_shapes and bool(
+            super().create_loop_graph_capture(runner, has_prefill_shapes=has_prefill_shapes)
         )
-        if not supported:
-            logger.warning("ARLoop runs decode eagerly on Ascend for this configuration")
-        return supported
 
     def prepare_attn(
         self, input_batch: Any, cudagraph_mode: CUDAGraphMode, *args: Any, **kwargs: Any
     ) -> dict[str, Any]:
-        # The outer MRv2 runner is eager. Only eligible decode steps have a FULL override.
         step = loop_execution.get()
-        if step is not None and step.cudagraph_mode_override is CUDAGraphMode.FULL:
-            cudagraph_mode = CUDAGraphMode.FULL
         if self._trace_packed and step is not None and step.packed_core:
             logger.info(
                 "rlt arloop packed forward depths=%s request_ids=%s",

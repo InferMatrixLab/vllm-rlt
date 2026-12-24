@@ -677,8 +677,16 @@ class LoopModelRunner(GPUModelRunner):
                     )
                 finally:
                     loop_execution.reset(context)
+                # Fixed-depth CORE adapters have one terminal group even when
+                # mixed prefill and decode need distinct physical forwards.
+                single_receipt = len(groups) == 1 or (
+                    core_samples
+                    and getattr(
+                        getattr(self, "model_state", None), "rlt_single_terminal_group", False
+                    )
+                )
                 if (
-                    len(groups) == 1
+                    single_receipt
                     and (core_samples or key == "block_verify" or mixed_block_coda)
                     and (
                         step.terminal_mask_gpu is not None
@@ -688,17 +696,10 @@ class LoopModelRunner(GPUModelRunner):
                         )
                     )
                 ):
-                    # Forward the async receipt when no group or early-exit rows need merging.
+                    assert self._pending_loop_output is None
                     self._pending_loop_output = sample_result
-                    return None
-                if core_samples and getattr(
-                    getattr(self, "model_state", None), "rlt_single_terminal_group", False
-                ):
-                    # One terminal group owns all sampled rows. Submit any remaining
-                    # groups without forcing the asynchronous receipt onto the host.
-                    assert self._pending_loop_output is None and not step.exit_depths
-                    assert all(span.last_core for span in spans)
-                    self._pending_loop_output = sample_result
+                    if len(groups) == 1:
+                        return None
                     continue
                 self._collect_group_outputs(
                     sample_result, step, manual_coda, sampled, drafts, logprobs

@@ -74,10 +74,8 @@ class ARLoopConfig(PretrainedConfig):
             raise ValueError("Invalid residual block/window size")
 
 
-def supports_grouped_core(config: Any, options: Any = None) -> bool:
+def supports_packed_decode(config: Any, options: Any = None) -> bool:
     """Gate both the scheduler and adapter on the same three-pass decode contract."""
-    if getattr(config.model_config, "hf_text_config", None) is None:
-        return False
     if not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False):
         return False
     from vllm.platforms import current_platform

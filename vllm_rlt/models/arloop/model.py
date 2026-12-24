@@ -31,8 +31,9 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.platforms import current_platform
 
+from vllm_rlt.config import supports_packed_cross_depth_decode
 from vllm_rlt.models.arloop.attnres import attnres_route
-from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig, supports_grouped_core
+from vllm_rlt.models.arloop.config import _VE_GATE_CHANNELS, ARLoopConfig
 from vllm_rlt.models.arloop.model_state import (
     LoopARLoopModelState,
     _ARLoopBatchState,
@@ -437,7 +438,7 @@ class LoopARLoopForCausalLM(nn.Module):
             self._make_core_graph_fn(depth) for depth in range(config.loop_count)
         )
         self.packed_decode: ARLoopPackedDecode | None = None
-        if supports_grouped_core(vllm_config):
+        if supports_packed_cross_depth_decode(vllm_config):
             self.packed_decode = ARLoopPackedDecode(self)
 
     def can_pack_decode(self, attn_groups: Any = None) -> bool:

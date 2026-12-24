@@ -19,6 +19,7 @@ def test_arloop_npu_accepts_only_exact_decode_batches():
 
     manager = object.__new__(ARLoopAscendGraphManager)
     manager._trace = False
+    manager._packed = {}
     manager._num_loops = 3
     manager.full_decode_sizes = (1, 2)
     manager.graphs = {(d, n): object() for d in range(3) for n in (1, 2)}
@@ -42,6 +43,21 @@ def test_arloop_npu_accepts_only_exact_decode_batches():
     assert not check(replace(span, input_token=123))
     assert not check(replace(span, exit_threshold=0.5))
     assert not check(replace(span, block_start=17))
+
+    # Missing packed captures must not request FULL metadata on an eager fallback.
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    mixed = LoopExecution(LoopOp.CORE, (span, replace(other, depth=1)), {}, {}, manager)
+    mixed.packed_core = True
+    token = loop_execution.set(mixed)
+    try:
+        assert manager.get_padded_num_reqs(2) is None
+        manager._packed[2] = object()
+        assert manager.get_padded_num_reqs(2) == 2
+        mixed.explicit_positions = True
+        assert manager.get_padded_num_reqs(2) is None
+    finally:
+        loop_execution.reset(token)
 
     # A captured batch of two cannot serve one request, even with two tokens.
     manager.full_decode_sizes = (2,)
@@ -93,7 +109,7 @@ def test_arloop_npu_replay_updates_tasks_and_isolates_state(monkeypatch):
     patch(acl, "AscendInputBatch", SimpleNamespace(make_dummy=_dummy_batch))
     patch(acl, "set_forward_context", lambda *a, **kw: nullcontext())
     patch(acl, "set_current_vllm_config", lambda *_: nullcontext())
-    patch(module, "build_slot_mappings_by_layer", lambda *_: {})
+    patch(acl, "build_slot_mappings_by_layer", lambda *_: {})
     patch(module, "get_forward_context", lambda: SimpleNamespace(attn_metadata="live"))
     patch(module.logger, "info", lambda fmt, *args: messages.append(fmt % args))
     stream = SimpleNamespace(wait_stream=lambda main: events.append(("wait", main)))

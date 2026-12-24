@@ -32,7 +32,6 @@ from vllm_rlt.config import (
     block_speculation_plugins,
     coalesce_adaptive_batches,
     supports_block_speculation,
-    supports_grouped_core,
     supports_packed_cross_depth_decode,
     supports_prefill_pipeline,
 )
@@ -135,8 +134,7 @@ class LoopScheduler(SchedulerInterface):
             cast(Mapping[str, object], vllm_config.additional_config)
         )
         self._coalesce_adaptive_batches = coalesce_adaptive_batches(vllm_config, kv_cache_config)
-        self._fixed_packed_decode = supports_grouped_core(vllm_config, options)
-        self._packed_cross_depth_decode = self._fixed_packed_decode or (
+        self._packed_cross_depth_decode = (
             options.cross_depth_decode
             and supports_packed_cross_depth_decode(vllm_config, kv_cache_config)
         )

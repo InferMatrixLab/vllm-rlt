@@ -1116,35 +1116,39 @@ def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config
 
     from vllm.platforms import current_platform
 
-    from vllm_rlt.config import LoopRuntimeConfig, supports_grouped_core
+    from vllm_rlt.config import LoopRuntimeConfig, supports_packed_cross_depth_decode
+    from vllm_rlt.models.arloop.config import supports_packed_decode
 
     options = LoopRuntimeConfig()
-    config, _ = scheduler_config_factory(
+    config, cache = scheduler_config_factory(
         async_scheduling=True,
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
     )
-    assert supports_grouped_core(config, options)
+    assert supports_packed_cross_depth_decode(config)
+    assert supports_packed_cross_depth_decode(config, cache)
+    multi = SimpleNamespace(kv_cache_groups=cache.kv_cache_groups * 2)
+    assert not supports_packed_cross_depth_decode(config, multi)
     for flag in ("scheduler_enable_cross_depth", "cross_depth_decode"):
-        assert not supports_grouped_core(config, replace(options, **{flag: False}))
+        assert not supports_packed_decode(config, replace(options, **{flag: False}))
     for kwargs in (
         {},
         {"ouro": True},
         {"text_config": SimpleNamespace(model_type="arloop", loop_count=2)},
     ):
         other, _ = scheduler_config_factory(async_scheduling=True, **kwargs)
-        assert not supports_grouped_core(other, options)
+        assert not supports_packed_cross_depth_decode(other)
         del other.scheduler_config.async_scheduling
-        assert not supports_grouped_core(other, options)
+        assert not supports_packed_cross_depth_decode(other)
     del config.scheduler_config.async_scheduling
-    assert not supports_grouped_core(config, options)
+    assert not supports_packed_cross_depth_decode(config)
     config.scheduler_config.async_scheduling = False
-    assert not supports_grouped_core(config, options)
+    assert not supports_packed_cross_depth_decode(config)
     config.scheduler_config.async_scheduling = True
     config.parallel_config.use_ubatching = True
-    assert not supports_grouped_core(config, options)
+    assert not supports_packed_cross_depth_decode(config)
     config.parallel_config.use_ubatching = False
     monkeypatch.setattr(current_platform, "device_type", "cuda")
-    assert not supports_grouped_core(config, options)
+    assert not supports_packed_cross_depth_decode(config)
 
 
 @pytest.fixture
@@ -1158,7 +1162,7 @@ def arloop_ascend_state(monkeypatch):
         def initialize_kv_cache(self, config, block_tables):
             events.append((config, block_tables))
 
-        def prepare_attn(self, input_batch, cudagraph_mode):
+        def prepare_attn(self, input_batch, cudagraph_mode, *args, **kwargs):
             return SimpleNamespace(_seq_lens_cpu=input_batch.seq_lens_cpu, mode=cudagraph_mode)
 
     default_module = "vllm_ascend.worker.v2.model_states.default"
@@ -1236,7 +1240,9 @@ def test_arloop_grouped_forward_preserves_async_sample(
     receipt.get_output.assert_not_called()
 
 
-def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(monkeypatch):
+def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(
+    monkeypatch, scheduler_config_factory
+):
     from collections import namedtuple
     from unittest.mock import MagicMock
 
@@ -1244,6 +1250,7 @@ def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(monkeypat
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from tests.plugin._runner_helpers import _make_runner
+    from vllm_rlt.config import supports_packed_cross_depth_decode
     from vllm_rlt.core.loop_types import LoopOp, LoopSpan
     from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.models.arloop.model import LoopARLoopForCausalLM
@@ -1252,6 +1259,13 @@ def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(monkeypat
     runner._loop_states, runner._draft_states = {}, {}
     runner._trace_steps = runner._prefill_pipeline = False
     runner._pending_loop_output = runner._loop_cudagraph_manager = None
+
+    config, cache = scheduler_config_factory(
+        async_scheduling=True,
+        text_config=SimpleNamespace(model_type="arloop", loop_count=3),
+    )
+    runner._async_scheduling = config.scheduler_config.async_scheduling
+    runner._packed_cross_depth_decode = supports_packed_cross_depth_decode(config, cache)
     runner.model_state = SimpleNamespace(rlt_single_terminal_group=True)
     runner.attn_groups = [[object()]]
     runner.model = object.__new__(LoopARLoopForCausalLM)
@@ -1315,14 +1329,14 @@ def test_arloop_ascend_state_preserves_host_lengths_and_clears_scratch(
     from vllm_rlt.core.loop_types import LoopOp
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
-    eager = state.prepare_attn(batch, CUDAGraphMode.NONE)
+    eager = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
     assert eager._seq_lens_cpu is batch.seq_lens_cpu
     assert eager.mode is CUDAGraphMode.NONE
     step = LoopExecution(LoopOp.CORE, (), {}, {})
     step.cudagraph_mode_override = CUDAGraphMode.FULL
     token = loop_execution.set(step)
     try:
-        replay = state.prepare_attn(batch, CUDAGraphMode.NONE)
+        replay = state.prepare_attn(batch, CUDAGraphMode.NONE, (), None, [], None)
         assert replay._seq_lens_cpu is batch.seq_lens_cpu
         assert replay.mode is CUDAGraphMode.FULL
     finally:
@@ -1333,10 +1347,9 @@ def test_arloop_ascend_capture_allows_async_decode(monkeypatch, arloop_ascend_st
     _, state_module, _ = arloop_ascend_state
     del sys.modules[state_module]
     from vllm_rlt.models.arloop.npu_state import LoopARLoopAscendModelState
+    from vllm_rlt.worker import npu_graph
 
-    utils = ModuleType("vllm_ascend.utils")
-    utils.use_updatable_graph = lambda backend: backend == "updatable"
-    monkeypatch.setitem(sys.modules, utils.__name__, utils)
+    monkeypatch.setattr(npu_graph, "use_updatable_graph", lambda backend: backend == "updatable")
     state = LoopARLoopAscendModelState()
     state.vllm_config = SimpleNamespace(
         scheduler_config=SimpleNamespace(async_scheduling=True),
