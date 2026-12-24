@@ -851,6 +851,8 @@ def test_tp_explicit_prefill_positions_need_one_query_per_request(case):
 
 @pytest.mark.parametrize("count", [1, 2, 4])
 def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypatch):
+    from functools import partial
+
     pytest.importorskip("vllm")
     from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
     from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
@@ -874,7 +876,7 @@ def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypat
     conv = InklingSconvMetadata(tables[1], slots[1], scratch, scratch)
     att = Inkling2AttentionMetadata(
         num_actual_tokens=tokens,
-        max_query_len=q,
+        max_query_len=tokens,
         query_start_loc=query,
         max_seq_len=q,
         seq_lens=seq,
@@ -908,12 +910,13 @@ def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypat
         seq_lens=seq,
     )
     plan = InklingPrefillPlan(runner, capacity, meta)
+    bind = partial(plan.bind, build=lambda: pytest.fail("Inkling must reuse captured views"))
     tables[0][0, 0] = 5
     slots.fill_(7)
     scratch.fill_(3)
-    live = plan.bind(batch, tables, slots, groups, config)
+    live = bind(batch, tables, slots, groups, config)
     assert live["att"].max_query_len == tokens
-    assert att.max_query_len == q
+    assert live["att"] is att
     assert len(calls) == 1 and calls[0][0] is plan.query and calls[0][-1] == tokens
     assert calls[0][3] is live["conv"].seq_idx and calls[0][4] is live["conv"].query_start
     assert live["att"].block_table[0, 0] == 5 and live["conv"].slot_mapping[0] == 7
@@ -923,7 +926,7 @@ def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypat
     assert live["other"] is live["conv"]
     for t, s in [(tables, slots.clone()), (tables[::-1], slots), (tables[:1], slots)]:
         with pytest.raises(SystemExit):
-            plan.bind(batch, t, s, groups, config)
+            bind(batch, t, s, groups, config)
     for field, value in (
         ("max_query_len", 7),
         ("num_tokens", 7),
@@ -934,17 +937,19 @@ def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypat
         ("num_scheduled_tokens", [q] * (count - 1) + [q - 1]),
     ):
         with pytest.raises(SystemExit):
-            plan.bind(
-                SimpleNamespace(**{**vars(batch), field: value}), tables, slots, groups, config
-            )
+            bind(SimpleNamespace(**{**vars(batch), field: value}), tables, slots, groups, config)
     with pytest.raises(SystemExit):
-        plan.bind(batch, tables, slots, groups, object())
+        bind(batch, tables, slots, groups, object())
     with pytest.raises(ValueError, match="short-convolution"):
         InklingPrefillPlan(runner, capacity, dict.fromkeys(meta, att))
     with pytest.raises(ValueError, match="row map"):
         InklingPrefillPlan(runner, capacity, {**meta, "conv": replace(conv, seq_idx=scratch[:-1])})
     with pytest.raises(ValueError, match="mapping"):
         InklingPrefillPlan(runner, capacity, {"att": conv, "conv": att, "other": conv})
+    with pytest.raises(SystemExit, match="Incompatible Inkling"):
+        InklingPrefillPlan(
+            runner, capacity, {**meta, "att": replace(att, max_query_len=tokens - 1)}
+        )
     att.num_decode_reqs = 1
     with pytest.raises(SystemExit):
         InklingPrefillPlan(runner, capacity, meta)

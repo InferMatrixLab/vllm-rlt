@@ -621,6 +621,10 @@ class LoopInputBuilder:
             if step is not None and step.num_tokens_after_padding is not None:
                 batch.input_ids[batch.num_tokens :].zero_()
                 batch.positions[batch.num_tokens :].zero_()
+        if step is not None and step.prefill_capacity is not None:
+            # MRv2 normally leaves this unset, so native metadata builders
+            # would infer a different upper bound for every live batch.
+            batch.max_query_len = batch_desc.max_query_len
         self.prepared_batch = (
             PreparedBatch(
                 row_keys,  # type: ignore[arg-type]

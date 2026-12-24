@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import torch
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -41,7 +43,11 @@ class CapacityPrefillPlan(Protocol):
         slots: torch.Tensor,
         groups: list[list[AttentionGroup]],
         cache: KVCacheConfig,
-    ) -> dict[str, Any]: ...
+        *,
+        build: Callable[[], dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Bind live views or call build() for the native FULL metadata."""
+        ...
 
 
 class CapacityPrefill(Protocol):

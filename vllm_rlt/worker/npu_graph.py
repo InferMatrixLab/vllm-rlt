@@ -100,6 +100,8 @@ class LoopOuroAscendModelState(AscendModelState):
             cudagraph_mode,
             block_tables,
             slot_mappings,
+            attn_groups=attn_groups,
+            kv_cache_config=kv_cache_config,
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,

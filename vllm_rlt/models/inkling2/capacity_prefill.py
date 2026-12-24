@@ -21,6 +21,8 @@ from vllm_rlt.models.inkling2.attention_adapter import (
 from vllm_rlt.worker.cuda_graph import same_tensor_view
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.models.inkling2.nvidia.loop import Inkling2LoopDecoderLayer, Inkling2LoopModel
     from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -90,13 +92,11 @@ class InklingCapacityPrefill:
         return InklingPrefillPlan(runner, capacity, metadata)
 
 
-def _capture_attention(
-    md: Inkling2AttentionMetadata, capacity: PrefillCapacity
-) -> Inkling2AttentionMetadata:
+def _validate_capture_attention(md: Inkling2AttentionMetadata, capacity: PrefillCapacity) -> None:
     slots = capacity.slots
     query = capacity.tokens // slots
     if not (
-        md.max_query_len == query
+        md.max_query_len == capacity.tokens
         and md.num_actual_tokens == capacity.tokens
         and md.num_decode_reqs == md.num_decode_tokens == 0
         and md.query_lens_cpu.shape == md.seq_lens_cpu.shape == (slots,)
@@ -104,8 +104,6 @@ def _capture_attention(
         and (md.seq_lens_cpu == query).all()
     ):
         raise SystemExit(f"Incompatible Inkling prefill attention metadata for {capacity}")
-    # A single live query may occupy the entire bucket. Device offsets mask inactive tiles.
-    return replace(md, max_query_len=capacity.tokens)
 
 
 class InklingPrefillPlan:
@@ -157,7 +155,8 @@ class InklingPrefillPlan:
                         self.query, value.query_start_loc
                     ) or not same_tensor_view(self.seqs, value.seq_lens):
                         raise ValueError(f"Missing live MRv2 query or sequence lengths for {name}")
-                    unique[id(value)] = _capture_attention(value, capacity)
+                    _validate_capture_attention(value, capacity)
+                    unique[id(value)] = value
                 else:
                     unique[id(value)] = replace(
                         value, seq_idx=self.seq_idx, query_start=self.starts
@@ -205,7 +204,10 @@ class InklingPrefillPlan:
         slots: torch.Tensor,
         groups: list[list[AttentionGroup]],
         cache: KVCacheConfig,
+        *,
+        build: Callable[[], dict[str, Any]],
     ) -> dict[str, Any]:
+        """Keep the captured attention views and refresh only Inkling's SConv maps."""
         if not (
             self.cache is cache
             and self.groups is groups

@@ -367,30 +367,82 @@ def test_prefill_policy_has_no_model_or_tensor_dependency():
     assert choose(100, 4) is None
 
 
+def _native_prefill_runner(config):
+    """Use MRv2's real input buffers, Ouro adapter and FlashAttention metadata on CPU."""
+    from vllm.v1.attention.backends.flash_attn import (
+        FlashAttentionBackend,
+        FlashAttentionMetadataBuilder,
+    )
+    from vllm.v1.worker.gpu.input_batch import InputBuffers
+    from vllm.v1.worker.utils import AttentionGroup
+
+    from vllm_rlt.models.ouro import _OuroModelState
+
+    runner = _make_runner()
+    runner.device = torch.device("cpu")
+    runner.parallel_config = config.parallel_config = SimpleNamespace(
+        tensor_parallel_size=2,
+        data_parallel_size=1,
+        world_size=2,
+        distributed_executor_backend="mp",
+        enable_expert_parallel=False,
+    )
+    config.lora_config = config.kv_transfer_config = config.speculative_config = None
+    runner.vllm_config = config
+    runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
+    runner._decode_pipeline = False
+    runner.dcp_size = 1
+    runner.model_state = object.__new__(_OuroModelState)
+    runner.model_state.model_config = config.model_config
+    runner.model_state.mm_prefix_ranges = None
+    # Only this test opts in. Production Ouro doesn't advertise TP graph padding.
+    runner.model_state.supports_tp_graph_padding = lambda _: True
+    runner.input_buffers = InputBuffers(3, 65, runner.device)
+    tables = (torch.zeros((3, 4), dtype=torch.int32),)
+    slots = torch.zeros((1, 65), dtype=torch.int64)
+    runner.block_tables = SimpleNamespace(
+        input_block_tables=tables,
+        slot_mappings=slots,
+        cp_size=1,
+        get_dummy_block_tables=lambda n: tables,
+        get_dummy_slot_mappings=lambda n: slots,
+    )
+    runner._base_prepare_attn = lambda _: (tables, slots)
+    # Skip CUDA-specific initialization and scheduling, keeping the real builder.
+    fa = object.__new__(FlashAttentionMetadataBuilder)
+    fa.aot_schedule = fa.use_full_cuda_graph = False
+    fa.aot_sliding_window = fa.rswa_window = None
+    fa.dcp_world_size = 1
+    fa.model_config = config.model_config
+    group = AttentionGroup(FlashAttentionBackend, ["att"], object(), 0, metadata_builders=[fa])
+    runner.attn_groups = [[group]]
+    runner.kv_cache_config = SimpleNamespace(kv_cache_groups=[group])
+    return runner
+
+
 def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypatch):
-    """Exercise the entire extension boundary without any Inkling metadata."""
+    """Exercise startup validation, capture, input preparation and native metadata reuse."""
     from contextlib import nullcontext
 
     from vllm.config.compilation import CUDAGraphMode
-    from vllm.v1.worker.gpu.cudagraph_utils import AttentionState, BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+    from vllm.v1.worker.gpu.input_batch import InputBatch
 
     from vllm_rlt.core.loop_types import LoopLayout
     from vllm_rlt.worker import cuda_graph as cg
-    from vllm_rlt.worker.loop_execution import (
-        LoopExecution,
-        PreparedBatch,
-        loop_execution,
-        prepare_cached_attn_metadata,
-    )
+    from vllm_rlt.worker import parallel_graph as pg
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     calls = []
     bucket = PrefillCapacity(65, 3)
     mode = CUDAGraphMode.FULL
-    config = _split_config((64, 136))
+    config = _split_config((136,))
     config.additional_config = {"rlt_prefill_capacities": [[65, 3]]}
+    runner = _native_prefill_runner(config)
 
     class Plan:
-        metadata = {}
+        def __init__(self, metadata):
+            self.metadata = metadata
 
         def persistent_storage(self):
             return set()
@@ -399,20 +451,25 @@ def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypat
             calls.append("capture")
             return nullcontext()
 
-        def bind(self, *args):
+        def bind(self, batch, tables, slots, groups, cache, *, build):
+            assert groups is runner.attn_groups and cache is runner.kv_cache_config
             calls.append("bind")
-            return self.metadata
+            return build()
 
     class Provider:
         def validate(self, runner, capacities):
+            assert capacities == (bucket,)
+            calls.append("validate")
             return ()
 
         def supports_batch(self, spans):
             return True
 
         def create_plan(self, runner, capacity, metadata):
-            assert capacity == bucket and metadata == {"source": None}
-            return Plan()
+            assert capacity == bucket
+            assert metadata["att"].query_start_loc.tolist() == [0, 21, 43, 65]
+            assert metadata["att"].max_query_len == bucket.tokens
+            return Plan(metadata)
 
     class Capture(cg.LoopGraphCapture):
         def capacity_prefill(self):
@@ -425,79 +482,93 @@ def test_another_model_can_capture_and_bind_nonuniform_resumed_prefill(monkeypat
         assert [s.token_count for s in step.spans] == [21, 22, 22]
         calls.append(step.op)
 
-    def prepare(n, tokens, *args, **kwargs):
-        assert (n, tokens) == (3, 65)
-        assert kwargs["full_cudagraph"] and kwargs["max_query_len"] == 22
-        return AttentionState({"source": None}, {})
+    def gather(votes, local, group):
+        votes[:] = [local, local]
 
     monkeypatch.setattr(torch.cuda, "Stream", object)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (8, 6))
+    monkeypatch.setattr(pg, "get_tp_group", lambda: SimpleNamespace(cpu_group="cpu"))
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(cg, "set_forward_context", lambda *_a, **_kw: nullcontext())
-    monkeypatch.setattr(cg, "prepare_inputs_to_capture", prepare)
     assert cg.LoopGraphCapture().capacity_prefill() is None
     graphs = cg.LoopCudaGraphManager(config, CUDAGraphMode.FULL_AND_PIECEWISE)
-    capture = Capture()
-    graphs.prefill_provider = capture.capacity_prefill()
-    runner = _make_runner()
+    runner.model = model
     runner.get_model = lambda: model
-    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1)
-    runner.model_state = object()
-    runner.input_buffers = SimpleNamespace(
-        query_start_loc=torch.zeros(4),
-        seq_lens=torch.zeros(3),
-        input_ids=torch.zeros(65),
-        positions=torch.zeros(65),
-        is_padding=torch.zeros(65),
-    )
-    runner.block_tables = SimpleNamespace(input_block_tables=(), slot_mappings=torch.zeros(65))
-    runner.attn_groups = []
-    runner.kv_cache_config = object()
-    runner.pcp_manager = runner.ubatch_runner = None
-    runner.dcp_size = 1
-    config.parallel_config = runner.parallel_config
-    runner.vllm_config = config
     runner._loop_cudagraph_manager = graphs
+    capture = Capture()
+    graphs.prefill_provider = pg.validate_capacity_prefill(
+        runner, capture, graphs.requested_prefill_capacities, graphs.prefill_sizes
+    )
     assert graphs._warm_shape(
         runner, capture, LoopLayout(1, False, False, False), 3, 65, True, (1,), capacity=bucket
     )
-    assert calls == ["capture", LoopOp.CORE]
+    assert calls == ["validate", "capture", LoopOp.CORE]
     graphs.captured_prefill_capacities = graphs.requested_prefill_capacities
     graphs.piecewise_sizes = graphs.prefill_sizes
     builder = runner._loop_input_builder
     builder.tp_graph_padding = True
-    spans = tuple(LoopSpan(str(i), 7, n, 0, prefill=True) for i, n in enumerate((20, 22, 23)))
-    step = LoopExecution(LoopOp.PRELUDE, spans, {}, {}, graphs)
-    rows = tuple((s.request_id, i, s.token_start, s.token_count, True) for i, s in enumerate(spans))
-    state = SimpleNamespace(num_tokens=65, has_prefill=True)
-    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 65, None)
+    # Resumed, uneven queries with a larger live maximum than any dummy row.
+    batch = InputBatch.make_dummy(3, 65, runner.input_buffers)
+    batch.num_tokens = 51
+    batch.num_scheduled_tokens[:] = [8, 11, 32]
+    batch.query_start_loc_np[:] = [0, 8, 19, 51]
+    batch.query_start_loc.copy_(torch.from_numpy(batch.query_start_loc_np))
+    batch.num_computed_tokens_np[:] = 7
+    batch.seq_lens.copy_(torch.from_numpy(batch.num_scheduled_tokens) + 7)
+    batch.seq_lens_cpu_upper_bound.copy_(batch.seq_lens)
+    batch.is_prefilling_np[:] = True
+    batch.has_prefill = True
+    runner.req_states = SimpleNamespace(num_computed_tokens_np=batch.num_computed_tokens_np)
+    runner._base_prepare_inputs = lambda *_: batch
+    state = SimpleNamespace(
+        num_tokens=batch.num_tokens,
+        has_prefill=True,
+        req_ids=batch.req_ids,
+        num_scheduled_tokens=batch.num_scheduled_tokens,
+        idx_mapping_np=batch.idx_mapping_np,
+        is_prefilling_np=batch.is_prefilling_np,
+        num_draft_tokens_np=None,
+    )
+    spans = tuple(
+        LoopSpan(key, 7, int(n), 0, prefill=True)
+        for key, n in zip(batch.req_ids, batch.num_scheduled_tokens, strict=True)
+    )
+    step = LoopExecution(LoopOp.PRELUDE, spans[::-1], {}, {}, graphs)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, batch.num_tokens, None)
+    rows, _ = builder._resolve_input_rows(runner, step, state, 0)
     with pytest.raises(SystemExit, match="incompatible local rows"):
         bad = LoopExecution(LoopOp.PRELUDE, spans, {}, {}, graphs)
-        builder._pad_graph_inputs(runner, bad, state, desc, (("0", 0, 0, 20, True), *rows[1:]))
-    actual = builder._pad_graph_inputs(runner, step, state, desc, rows[::-1])
-    assert actual.cg_mode is mode and step.prefill_capacity == bucket
-    batch, tables, slots = object(), (), torch.zeros(65)
-    step.prepared_batch = PreparedBatch(rows, actual, batch, attn_inputs=(tables, slots))
+        builder._pad_graph_inputs(runner, bad, state, desc, (("0", 0, 0, 8, True), *rows[1:]))
+    token = loop_execution.set(step)
+    try:
+        assert batch.max_query_len is None
+        assert builder.prepare_inputs(runner, None, state, desc, 0) is batch
+        assert step.prefill_capacity == bucket and step.ordered_spans == spans
+        tables, slots = builder.prepare_attn(runner, batch)
 
-    def bind():
-        return prepare_cached_attn_metadata(
-            step,
-            batch,
-            desc.cg_mode,
-            tables,
-            slots,
-            attn_groups=runner.attn_groups,
-            kv_cache_config=runner.kv_cache_config,
-            for_capture=False,
-            ubatch_idx=0,
-            model_specific_attn_metadata=None,
-            build=lambda _: pytest.fail("unexpected generic build"),
-        )
+        def bind():
+            return runner.model_state.prepare_attn(
+                batch, desc.cg_mode, tables, slots, runner.attn_groups, runner.kv_cache_config
+            )
 
-    assert bind() is bind() is graphs.prefill_plans[bucket].metadata
-    assert calls == ["capture", LoopOp.CORE, "bind"]
-    step.prepared_batch.attn_inputs = (tables, slots.clone())
-    with pytest.raises(SystemExit, match="frame"):
-        bind()
-    step.prepared_batch.attn_inputs = (tables, slots)
-    graphs.discard_profile_captures()
-    with pytest.raises(SystemExit, match="Missing prefill plan"):
-        bind()
+        metadata = bind()
+        assert metadata is bind() and metadata is not graphs.prefill_plans[bucket].metadata
+        assert calls == ["validate", "capture", LoopOp.CORE, "bind"]
+        assert metadata["att"].num_actual_tokens == bucket.tokens
+        assert metadata["att"].max_query_len == bucket.tokens
+        assert metadata["att"].query_start_loc.tolist() == [0, 8, 19, 51]
+        assert metadata["att"].seq_lens.tolist() == [15, 18, 39]
+        # Recapturing the same capacity still changes the owning plan.
+        step.prepared_batch.graph_cache = object()
+        graphs.prefill_plans[bucket] = Plan(graphs.prefill_plans[bucket].metadata)
+        assert bind() is not metadata and calls.count("bind") == 2
+        assert step.prepared_batch.graph_cache is None
+        step.prepared_batch.attn_inputs = (tables, slots.clone())
+        with pytest.raises(SystemExit, match="frame"):
+            bind()
+        step.prepared_batch.attn_inputs = (tables, slots)
+        graphs.discard_profile_captures()
+        with pytest.raises(SystemExit, match="Missing prefill plan"):
+            bind()
+    finally:
+        loop_execution.reset(token)

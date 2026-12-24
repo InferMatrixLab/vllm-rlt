@@ -873,7 +873,9 @@ class LoopCudaGraphManager:
                 runner.attn_groups,
                 runner.kv_cache_config,
                 full_cudagraph=mode is CUDAGraphMode.FULL,
-                max_query_len=query_len + bool(extra),
+                # A single live request can occupy the whole capacity, even
+                # though MRv2 distributes dummy tokens across all slots.
+                max_query_len=capacity.tokens if capacity is not None else query_len + bool(extra),
                 pcp_manager=runner.pcp_manager,
             )
         finally:

@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vllm_rlt.config import PrefillCapacity
     from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, _PreparedGraphCache
+    from vllm_rlt.worker.prefill import CapacityPrefillPlan
 
 from vllm.config.compilation import CUDAGraphMode
 
@@ -48,6 +49,7 @@ class PreparedBatch:
     packed_state: PackedLoopState | None = None
     decode_slots_prepared: bool = False
     keep_model_state: bool = True
+    bound_prefill_plan: CapacityPrefillPlan | None = None
 
     def unpack_state(self) -> None:
         if self.packed_state is not None:
@@ -62,8 +64,8 @@ def prepare_cached_attn_metadata(
     block_tables: tuple[torch.Tensor, ...],
     slot_mappings: torch.Tensor,
     *,
-    attn_groups: list[list[AttentionGroup]] | None = None,
-    kv_cache_config: KVCacheConfig | None = None,
+    attn_groups: list[list[AttentionGroup]],
+    kv_cache_config: KVCacheConfig,
     for_capture: bool,
     ubatch_idx: int,
     model_specific_attn_metadata: object | None,
@@ -86,6 +88,7 @@ def prepare_cached_attn_metadata(
         and not ubatch_idx
         and model_specific_attn_metadata is None
     )
+    plan = None
     if step is not None and step.prefill_capacity is not None:
         manager = step.cudagraph_manager
         if (
@@ -99,23 +102,31 @@ def prepare_cached_attn_metadata(
         plan = manager.prefill_plans.get(step.prefill_capacity)
         if plan is None:
             raise SystemExit(f"Missing prefill plan for {step.prefill_capacity}")
-        assert prepared is not None
-        if prepared.attn_metadata is not plan.metadata:
+    if not eligible:
+        if prepared is not None:
+            prepared.bound_prefill_plan = None
+            prepared.attn_metadata = None
             prepared.graph_cache = None
-            prepared.attn_metadata = plan.bind(
-                input_batch, block_tables, slot_mappings, attn_groups, kv_cache_config
-            )
-        return prepared.attn_metadata
-    if eligible:
-        assert prepared is not None
-        if prepared.attn_metadata is None:
-            prepared.graph_cache = None
-            prepared.attn_metadata = build(cudagraph_mode)
-        return prepared.attn_metadata
-    if prepared is not None:
-        prepared.attn_metadata = None
+        return build(cudagraph_mode)
+
+    assert prepared is not None
+    # A plan may build fresh metadata instead of returning its capture dictionary.
+    if prepared.attn_metadata is None or prepared.bound_prefill_plan is not plan:
         prepared.graph_cache = None
-    return build(cudagraph_mode)
+        prepared.attn_metadata = (
+            build(cudagraph_mode)
+            if plan is None
+            else plan.bind(
+                input_batch,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                build=lambda: build(cudagraph_mode),
+            )
+        )
+        prepared.bound_prefill_plan = plan
+    return prepared.attn_metadata
 
 
 @dataclass(slots=True)
