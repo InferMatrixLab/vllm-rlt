@@ -37,9 +37,7 @@ def test_core_decisions(batch_scheduler_factory, a, b, expected, count):
     assert {i.depth for i in plan.spans} == ({0, 1} if 0 < a < 64 else {0})
 
 
-def test_same_depth_full_skips_impossible_shared_prefill_pack(
-    batch_scheduler_factory, monkeypatch
-):
+def test_same_depth_full_skips_impossible_shared_prefill_pack(batch_scheduler_factory, monkeypatch):
     from vllm_rlt.core.batch_builder import LoopBatchBuilder
     from vllm_rlt.core.ready_queue import ReadyQueueView
 
