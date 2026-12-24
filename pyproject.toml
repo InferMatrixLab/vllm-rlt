@@ -50,6 +50,7 @@ files = [
     "vllm_rlt/compat/ascend_patch.py",
     "vllm_rlt/core",
     "vllm_rlt/entrypoints/auto_executor.py",
+    "vllm_rlt/worker/core_replay.py",
     "vllm_rlt/worker/gpu_worker.py",
     "vllm_rlt/worker/graph_utils.py",
     "vllm_rlt/worker/input_batch.py",
