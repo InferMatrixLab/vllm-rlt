@@ -1,8 +1,7 @@
 # Compatibility
 
-This page describes the vLLM plugin branch. The installation pin and code
-gates define the supported setup. The evidence column describes the scope
-of the checks available for it.
+The pinned vLLM version and runtime checks define which configurations
+vLLM-RLT supports. The evidence column lists the checks run for each setup.
 
 ## Software and Hardware
 

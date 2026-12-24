@@ -32,7 +32,7 @@ uv pip install --torch-backend=auto ./vllm-0.35.0rc0
 From the same source workspace, clone and install the plugin.
 
 ```bash
-git clone --branch vllm-rlt-plugin2 https://github.com/InferMatrixLab/vllm-rlt.git
+git clone https://github.com/InferMatrixLab/vllm-rlt.git
 uv pip install --torch-backend=auto -e ./vllm-rlt
 ```
 

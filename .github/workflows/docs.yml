@@ -3,7 +3,7 @@ name: Documentation checks
 on:
   pull_request:
   push:
-    branches: [main, vllm-rlt-plugin2]
+    branches: [main]
 
 permissions:
   contents: read
