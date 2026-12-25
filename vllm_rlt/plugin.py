@@ -28,3 +28,11 @@ def register() -> None:
         "ARLoopForCausalLM",
         "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
     )
+    ModelRegistry.register_model(
+        "GlmLoopForCausalLM",
+        "vllm_rlt.models.glm_loop.model:LoopGlmForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "GlmLoopForConditionalGeneration",
+        "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
+    )

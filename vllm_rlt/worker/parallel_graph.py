@@ -36,7 +36,10 @@ def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
         supports is not None
         and parallel.world_size == parallel.tensor_parallel_size
         and parallel.data_parallel_size == 1
-        and not parallel.enable_expert_parallel
+        and (
+            not parallel.enable_expert_parallel
+            or bool(getattr(runner.model_state, "supports_tp_ep_graph_padding", False))
+        )
         and config.kv_transfer_config is None
         and config.lora_config is None
         and config.speculative_config is None

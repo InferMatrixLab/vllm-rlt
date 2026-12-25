@@ -244,7 +244,11 @@ class LoopModelRunner(GPUModelRunner):
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().load_model(*args, **kwargs)
+            result = super().load_model(*args, **kwargs)
+        validate = getattr(getattr(self, "model", None), "validate_rlt_runtime", None)
+        if callable(validate):
+            validate()
+        return result
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
         if (

@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache, cached_property
 from typing import Any, Protocol
 
@@ -66,6 +66,13 @@ class LoopGraphCapture:
 
     def persistent_metadata_storage(self) -> set[int]:
         return set()
+
+    def full_metadata(
+        self, metadata: dict[str, Any], persistent_storage: set[int]
+    ) -> GraphMetadata | None:
+        if not _supports_full_graph_metadata(metadata, persistent_storage):
+            return None
+        return _FullGraphMetadata(metadata, persistent_storage)
 
     def piecewise_metadata(
         self, metadata: dict[str, Any], max_reqs: int, persistent_storage: set[int]
@@ -264,10 +271,19 @@ def _metadata_layout(metadata):
     layout = {}
     for value in metadata.values():
         if id(value) not in layout:
-            layout[id(value)] = (
-                type(value),
-                tuple((name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)),
+            top_fields = tuple(
+                (name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)
             )
+            nested = tuple(
+                (
+                    attr,
+                    type(sub),
+                    tuple((name, _tensor_layout(t)) for name, t in _metadata_fields(sub)),
+                )
+                for attr, sub in _nested_sub_metadata(value)
+                if is_dataclass(sub)
+            )
+            layout[id(value)] = (type(value), top_fields + nested)
     return tuple(layout.values())
 
 
@@ -775,10 +791,10 @@ class LoopCudaGraphManager:
                 self._capture_inputs = inputs
                 storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
-                if not _supports_full_graph_metadata(attn.attn_metadata, storage):
+                self._capture_metadata = capture.full_metadata(attn.attn_metadata, storage)
+                if self._capture_metadata is None:
                     self._capture_inputs = None
                     return False
-                self._capture_metadata = _FullGraphMetadata(attn.attn_metadata, storage)
             else:
                 self._capture_metadata = capture.piecewise_metadata(
                     attn.attn_metadata,

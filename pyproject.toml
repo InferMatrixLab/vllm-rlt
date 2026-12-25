@@ -62,6 +62,7 @@ files = [
     "vllm_rlt/models/arloop/config.py",
     "vllm_rlt/models/arloop/model.py",
     "vllm_rlt/models/arloop/model_state.py",
+    "vllm_rlt/models/glm_loop",
     "vllm_rlt/models/inkling2/metadata.py",
     "vllm_rlt/models/inkling2/model_state.py",
     "vllm_rlt/models/inkling2/state.py",
@@ -69,5 +70,12 @@ files = [
 ]
 
 [[tool.mypy.overrides]]
-module = ["vllm_ascend", "vllm_ascend.*", "torch_npu", "torch_npu.*"]
+module = [
+    "vllm_ascend",
+    "vllm_ascend.*",
+    "torch_npu",
+    "torch_npu.*",
+    "vllm.models.glm_loop",
+    "vllm.models.glm_loop.*",
+]
 ignore_missing_imports = true
