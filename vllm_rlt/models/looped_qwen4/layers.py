@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -14,16 +13,34 @@ from torch import nn
 _MAX_FUSED_ZERO_PAD_BYTES = 4 * 1024 * 1024
 # Source: Standard FP32 stabilization epsilon for rms_match and LoopCD-Hidden.
 _MATCH_EPS = 1e-6
+# Source: Zero-velocity norm threshold in loop_guards.riccati_damp_step.
+_RICCATI_ZERO_NORM_EPS = 1e-12
 
 
 @dataclass(slots=True)
-class LoopedCoreState:
-    """Per-span state threaded across PRELUDE -> CORE passes -> CODA."""
+class LoopedCodaState:
+    """Per-span recurrent state passed into CODA."""
 
-    anchor: torch.Tensor | None
-    m0: torch.Tensor | None = None
-    m_prev: torch.Tensor | None = None
-    m_penult: torch.Tensor | None = None
+    m0: torch.Tensor
+    m_prev: torch.Tensor
+    m_penult: torch.Tensor
+
+
+@dataclass(slots=True)
+class LoopedCoreState(LoopedCodaState):
+    """Per-span recurrent state threaded across extra CORE passes."""
+
+    anchor: torch.Tensor
+
+
+class ResidualGate(nn.Module):
+    """Per-pass residual blend gate buffer for ``residual_refine`` mode."""
+
+    gate: torch.Tensor
+
+    def __init__(self, dims: int) -> None:
+        super().__init__()
+        self.register_buffer("gate", torch.zeros(int(dims), dtype=torch.float32))
 
 
 def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
@@ -33,35 +50,25 @@ def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
     return min(max(0, int(idx)), max(0, limit))
 
 
-def _resolve_buf(mod: nn.Module, dotted: str) -> torch.Tensor:
-    cur: nn.Module = mod
-    parts = dotted.split(".")
-    for part in parts[:-1]:
-        cur = getattr(cur, part)
-    buf = getattr(cur, parts[-1])
-    if not isinstance(buf, torch.Tensor):
-        raise TypeError(f"Expected Tensor at {dotted}, got {type(buf)}")
-    return buf
-
-
 def _validate_staged_shapes(
     mod: nn.Module, staged: dict[str, torch.Tensor]
-) -> dict[str, torch.Tensor]:
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    resolved: list[tuple[torch.Tensor, torch.Tensor]] = []
     for name, val in staged.items():
-        live = _resolve_buf(mod, name)
+        live = mod.get_buffer(name)
         if tuple(live.shape) != tuple(val.shape):
             raise ValueError(
                 f"Adapter buffer shape mismatch for {name}: "
                 f"expected {tuple(live.shape)}, got {tuple(val.shape)}"
             )
-    return staged
+        resolved.append((live, val))
+    return resolved
 
 
 def _commit_staged_buffers(
-    mod: nn.Module, staged: dict[str, torch.Tensor], *, dev: torch.device
+    staged: Sequence[tuple[torch.Tensor, torch.Tensor]], *, dev: torch.device
 ) -> None:
-    for name, val in staged.items():
-        live = _resolve_buf(mod, name)
+    for live, val in staged:
         live.copy_(val.to(device=dev, dtype=live.dtype))
 
 
@@ -79,33 +86,19 @@ def outlier_guarded_loopcd_hidden(
     m_prev: torch.Tensor,
     m_ref: torch.Tensor,
     *,
-    omega: float | torch.Tensor,
+    omega: torch.Tensor,
     rms_match_enabled: bool = True,
     outlier_rms_thresh: float = 0.0,
-    thinking: bool | torch.Tensor = True,
+    thinking_mask: torch.Tensor | None = None,
     eps: float = _MATCH_EPS,
 ) -> torch.Tensor:
-    """Apply LoopCD-Hidden extrapolation with optional outlier masking and thinking gate."""
+    """Apply LoopCD-Hidden extrapolation with optional outlier masking and thinking mask."""
     if m_prev.shape != m_ref.shape:
         raise ValueError(
             f"Shape mismatch: m_prev={tuple(m_prev.shape)}, m_ref={tuple(m_ref.shape)}"
         )
 
-    if isinstance(omega, torch.Tensor):
-        omega_t = omega.to(device=m_prev.device, dtype=torch.float32)
-        omega_nonzero: torch.Tensor | None = omega_t != 0.0
-        omega_f: float | torch.Tensor = omega_t
-    else:
-        if not math.isfinite(float(omega)):
-            raise ValueError(f"omega must be finite, got {omega!r}")
-        if float(omega) == 0.0:
-            return m_prev
-        omega_f = float(omega)
-        omega_nonzero = None
-
-    if isinstance(thinking, bool) and not thinking:
-        return m_prev
-
+    omega_t = omega.to(device=m_prev.device, dtype=torch.float32)
     mf = m_prev.float()
     rf = m_ref.float()
 
@@ -115,19 +108,18 @@ def outlier_guarded_loopcd_hidden(
     else:
         keep_mask = torch.ones_like(mf, dtype=torch.bool)
 
-    if isinstance(thinking, torch.Tensor):
-        t_mask = thinking.to(device=mf.device, dtype=torch.bool)
+    if thinking_mask is not None:
+        t_mask = thinking_mask.to(device=mf.device, dtype=torch.bool)
         while t_mask.ndim < mf.ndim:
             t_mask = t_mask.unsqueeze(-1)
         active_mask = keep_mask & t_mask
     else:
-        t_mask = None
         active_mask = keep_mask
 
     delta = torch.where(active_mask, mf - rf, torch.zeros_like(mf))
-    h_cd = mf + omega_f * delta
+    h_cd = mf + omega_t * delta
     if rms_match_enabled:
-        if float(outlier_rms_thresh) == 0.0 and t_mask is None:
+        if float(outlier_rms_thresh) == 0.0 and thinking_mask is None:
             h_cd = rms_match_fp32(h_cd, mf, eps=eps)
         else:
             km = keep_mask.to(dtype=mf.dtype)
@@ -139,10 +131,7 @@ def outlier_guarded_loopcd_hidden(
             h_scaled = torch.where(cnt > 0.0, h_cd * scale, h_cd)
             h_cd = torch.where(active_mask, h_scaled, mf)
 
-    h_out = h_cd.to(m_prev.dtype)
-    if omega_nonzero is not None:
-        h_out = torch.where(omega_nonzero, h_out, m_prev)
-    return h_out
+    return h_cd.to(m_prev.dtype)
 
 
 def rms_per_stream(x: torch.Tensor, hc_count: int, eps: float = _MATCH_EPS) -> torch.Tensor:
@@ -191,26 +180,14 @@ class GroupedStandardRMSNorm(nn.Module):
         return normed.reshape(orig_shape) * self.weight
 
 
-# Source: Golden ratio contraction limit (phi - 1) in loop_guards.riccati_damp_step.
-_RICCATI_RHO_MAX = 0.6180339887498949
-# Source: Zero-velocity norm threshold in loop_guards.riccati_damp_step.
-_RICCATI_ZERO_NORM_EPS = 1e-12
-
-
 def riccati_damp_step(
     h_prev: torch.Tensor,
     h_cand: torch.Tensor,
-    prev_delta: torch.Tensor | None = None,
+    prev_delta: torch.Tensor,
     *,
-    pass_idx: int = 3,
-    min_pass_idx: int = 3,
     rho_guard: float = 0.58,
 ) -> torch.Tensor:
     """Bound pass contraction ``||h_next - h_prev|| / ||prev_delta|| <= rho_guard``."""
-    if not (0.0 < float(rho_guard) < _RICCATI_RHO_MAX):
-        raise ValueError(f"rho_guard must lie in (0, {_RICCATI_RHO_MAX}), got {rho_guard!r}")
-    if int(pass_idx) < int(min_pass_idx) or prev_delta is None:
-        return h_cand
     h_prev_f = h_prev.to(dtype=torch.float64)
     step = h_cand.to(dtype=torch.float64) - h_prev_f
     n_prev = torch.linalg.vector_norm(prev_delta.to(dtype=torch.float64), dim=-1, keepdim=True)
@@ -259,7 +236,7 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
         per_pass: bool,
         max_slot: int | None = None,
         delta_rms_match: bool = False,
-    ) -> dict[str, torch.Tensor]:
+    ) -> list[tuple[torch.Tensor, torch.Tensor]]:
         gs = tensors["workspace_entry.g_state_base"].float().clone()
         gm = tensors["workspace_entry.g_mix_base"].float().clone()
         if per_pass:
@@ -287,8 +264,10 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
         return _validate_staged_shapes(self, staged)
 
     @torch.no_grad()
-    def commit_staged(self, staged: dict[str, torch.Tensor], *, dev: torch.device) -> None:
-        _commit_staged_buffers(self, staged, dev=dev)
+    def commit_staged(
+        self, staged: Sequence[tuple[torch.Tensor, torch.Tensor]], *, dev: torch.device
+    ) -> None:
+        _commit_staged_buffers(staged, dev=dev)
 
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
         orig_dtype = anchor.dtype
@@ -326,7 +305,6 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         self.register_buffer("dk_eff", torch.zeros(hc_hidden, dtype=torch.float32))
         self.register_buffer("rms_flag", torch.zeros(1, dtype=torch.float32))
         self.has_mixer_slot = False
-        self._pending_mixer_slot = False
 
     @torch.no_grad()
     def stage_from_ckpt(
@@ -339,46 +317,44 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         per_pass: bool,
         max_slot: int | None = None,
         delta_rms_match: bool = False,
-    ) -> dict[str, torch.Tensor]:
+    ) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
         pfx = f"core_steps.{step_idx}.mixer."
-        has_slot = f"{pfx}gamma" in tensors
-        if not has_slot:
-            # Mixers are sparse (loop_config.mixer_layers); an absent step is identity.
-            staged = {k: torch.zeros_like(v) for k, v in self.named_buffers() if "." not in k}
-            staged["norm.weight"] = torch.ones_like(self.norm.weight)
-            staged["rms_flag"] = torch.tensor([1.0 if delta_rms_match else 0.0])
-        else:
-            g = tensors[f"{pfx}gamma"].float().clone()
-            dk = tensors[f"{pfx}delta_kappa"].float().clone()
-            if per_pass:
-                ns = tensors[f"{pfx}gamma_pass"].shape[0]
-                pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
-                g = (
-                    g
-                    + tensors[f"{pfx}gamma_pass"][pi].float()
-                    + tensors[f"{pfx}gamma_rem"][ri].float()
-                )
-                dk = (
-                    dk
-                    + tensors[f"{pfx}dkappa_pass"][pi].float()
-                    + tensors[f"{pfx}dkappa_rem"][ri].float()
-                )
-            staged = {
-                "norm.weight": tensors[f"{pfx}norm.weight"].float(),
-                "mix_a_t": tensors[f"{pfx}mix_a"].float().t().contiguous(),
-                "mix_b_t": tensors[f"{pfx}mix_b"].float().t().contiguous(),
-                "g_eff": torch.tanh(g) if delta_rms_match else g,
-                "dk_eff": torch.tanh(dk) if delta_rms_match else dk,
-                "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
-            }
-        validated = _validate_staged_shapes(self, staged)
-        self._pending_mixer_slot = has_slot
-        return validated
+        if f"{pfx}gamma" not in tensors:
+            # Mixers are sparse (loop_config.mixer_layers); stage absence explicitly.
+            return None
+        g = tensors[f"{pfx}gamma"].float().clone()
+        dk = tensors[f"{pfx}delta_kappa"].float().clone()
+        if per_pass:
+            ns = tensors[f"{pfx}gamma_pass"].shape[0]
+            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
+            g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
+            dk = (
+                dk
+                + tensors[f"{pfx}dkappa_pass"][pi].float()
+                + tensors[f"{pfx}dkappa_rem"][ri].float()
+            )
+        staged = {
+            "norm.weight": tensors[f"{pfx}norm.weight"].float(),
+            "mix_a_t": tensors[f"{pfx}mix_a"].float().t().contiguous(),
+            "mix_b_t": tensors[f"{pfx}mix_b"].float().t().contiguous(),
+            "g_eff": torch.tanh(g) if delta_rms_match else g,
+            "dk_eff": torch.tanh(dk) if delta_rms_match else dk,
+            "rms_flag": torch.tensor([1.0 if delta_rms_match else 0.0], dtype=torch.float32),
+        }
+        return _validate_staged_shapes(self, staged)
 
     @torch.no_grad()
-    def commit_staged(self, staged: dict[str, torch.Tensor], *, dev: torch.device) -> None:
-        _commit_staged_buffers(self, staged, dev=dev)
-        self.has_mixer_slot = self._pending_mixer_slot
+    def commit_staged(
+        self, staged: Sequence[tuple[torch.Tensor, torch.Tensor]] | None, *, dev: torch.device
+    ) -> None:
+        if staged is None:
+            self.g_eff.zero_()
+            self.dk_eff.zero_()
+            self.rms_flag.zero_()
+            self.has_mixer_slot = False
+            return
+        _commit_staged_buffers(staged, dev=dev)
+        self.has_mixer_slot = True
 
     def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
         orig_dtype = x.dtype
@@ -390,48 +366,15 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         return out.to(orig_dtype)
 
 
-def _infer_linear_dims(base: nn.Module) -> tuple[int | None, int | None]:
-    """Infer local ``(in_features, out_features)`` seen by ``base.forward(x)``."""
-    in_dim: int | None = None
-    in_attrs = (
-        ("in_features", "input_size_per_partition", "input_size")
-        if bool(getattr(base, "input_is_parallel", True))
-        else ("in_features", "input_size", "input_size_per_partition")
-    )
-    for attr in in_attrs:
-        val = getattr(base, attr, None)
-        if isinstance(val, int) and val > 0:
-            in_dim = int(val)
-            break
+def _infer_linear_dims(base: nn.Module) -> tuple[int, int]:
+    """Return ``(in_features, out_features)`` for a TP=1 ``LinearBase`` or ``nn.Linear``."""
+    if isinstance(base, nn.Linear):
+        return int(base.in_features), int(base.out_features)
+    from vllm.model_executor.layers.linear import LinearBase
 
-    out_dim: int | None = None
-    out_attrs = (
-        ("out_features", "output_size")
-        if bool(getattr(base, "gather_output", False))
-        else ("out_features", "output_size_per_partition", "output_size")
-    )
-    for attr in out_attrs:
-        val = getattr(base, attr, None)
-        if isinstance(val, int) and val > 0:
-            out_dim = int(val)
-            break
-    if out_dim is None:
-        for attr in ("output_partition_sizes", "output_sizes"):
-            sizes = getattr(base, attr, None)
-            if sizes is not None:
-                total = sum(int(x) for x in sizes)
-                if total > 0:
-                    out_dim = total
-                    break
-
-    if (in_dim is None or out_dim is None) and getattr(base, "quant_method", None) is None:
-        weight = getattr(base, "weight", None)
-        if isinstance(weight, torch.Tensor) and weight.ndim == 2 and weight.is_floating_point():
-            if out_dim is None and weight.shape[0] > 0:
-                out_dim = int(weight.shape[0])
-            if in_dim is None and weight.shape[1] > 0:
-                in_dim = int(weight.shape[1])
-    return in_dim, out_dim
+    if isinstance(base, LinearBase):
+        return int(base.input_size), int(base.output_size)
+    raise TypeError(f"Unsupported LoRA base module: {type(base).__name__}")
 
 
 class SlicedLoRALinear(nn.Module):
@@ -441,24 +384,29 @@ class SlicedLoRALinear(nn.Module):
     def validate_base_slices(
         base: nn.Module,
         slices: Sequence[tuple[int, int, torch.Tensor, torch.Tensor]],
-    ) -> None:
+    ) -> tuple[int, int]:
+        if not slices:
+            raise ValueError("SlicedLoRALinear requires at least one slice")
         in_dim, out_dim = _infer_linear_dims(base)
         parsed: list[tuple[int, int]] = []
-        seen: set[tuple[int, int]] = set()
         for start, end, a_t, b_eff_t in slices:
             rng = (int(start), int(end))
             if rng[0] < 0 or rng[0] >= rng[1]:
                 raise ValueError(f"Invalid slice range {rng}; expected 0 <= start < end")
-            if rng in seen:
-                raise ValueError(f"Duplicate slice range {rng} in SlicedLoRALinear")
-            seen.add(rng)
+            if rng[1] > out_dim:
+                raise ValueError(f"Slice range {rng} exceeds base output dimension {out_dim}")
             parsed.append(rng)
             if a_t.ndim != 2 or b_eff_t.ndim != 2:
                 raise ValueError(
                     f"LoRA slice tensors for {rng} must be 2D, "
                     f"got {tuple(a_t.shape)} and {tuple(b_eff_t.shape)}"
                 )
-            if a_t.shape[1] != b_eff_t.shape[0]:
+            if a_t.shape[0] != in_dim:
+                raise ValueError(
+                    f"Slice input feature mismatch for {rng}: expected {in_dim}, "
+                    f"got {tuple(a_t.shape)}"
+                )
+            if a_t.shape[1] == 0 or a_t.shape[1] != b_eff_t.shape[0]:
                 raise ValueError(
                     f"LoRA rank mismatch for {rng}: {tuple(a_t.shape)} vs {tuple(b_eff_t.shape)}"
                 )
@@ -468,18 +416,12 @@ class SlicedLoRALinear(nn.Module):
                     f"Slice output width mismatch for {rng}: expected {width}, "
                     f"got {tuple(b_eff_t.shape)}"
                 )
-            if in_dim is not None and a_t.shape[0] != in_dim:
-                raise ValueError(
-                    f"Slice input feature mismatch for {rng}: expected {in_dim}, "
-                    f"got {tuple(a_t.shape)}"
-                )
-            if out_dim is not None and rng[1] > out_dim:
-                raise ValueError(f"Slice range {rng} exceeds base output dimension {out_dim}")
 
         parsed.sort()
         for prev_rng, cur_rng in zip(parsed, parsed[1:]):
             if prev_rng[1] > cur_rng[0]:
                 raise ValueError(f"Overlapping slice ranges {prev_rng} and {cur_rng}")
+        return in_dim, out_dim
 
     def __init__(
         self,
@@ -489,7 +431,7 @@ class SlicedLoRALinear(nn.Module):
         fp32_eval: bool = False,
     ) -> None:
         super().__init__()
-        self.validate_base_slices(base, slices)
+        in_dim, out_dim = self.validate_base_slices(base, slices)
         self.base = base
         self.fp32_eval = fp32_eval
         self.requires_unquantized_input = True
@@ -507,41 +449,26 @@ class SlicedLoRALinear(nn.Module):
 
         self._n_slices = len(self._ranges)
         self._range_to_idx = {rng: idx for idx, rng in enumerate(self._ranges)}
-        self._total_rank = r_cursor
         self._has_fused = False
 
-        if self._n_slices > 0 and r_cursor > 0:
-            _, inferred_out_dim = _infer_linear_dims(base)
-            if inferred_out_dim is not None and max(e for _, e in self._ranges) <= inferred_out_dim:
-                a0 = getattr(self, "a_t_0")
-                in0, dt0, dev0 = int(a0.shape[0]), a0.dtype, a0.device
-                active_elems = sum(
-                    (e - s) * (r1 - r0)
-                    for (s, e), (r0, r1) in zip(self._ranges, self._rank_offsets)
-                )
-                zero_bytes = max(0, r_cursor * inferred_out_dim - active_elems) * a0.element_size()
-                uniform = zero_bytes <= _MAX_FUSED_ZERO_PAD_BYTES and all(
-                    getattr(self, f"a_t_{i}").shape[0] == in0
-                    and getattr(self, f"a_t_{i}").dtype == dt0
-                    and getattr(self, f"b_t_{i}").dtype == dt0
-                    and getattr(self, f"a_t_{i}").device == dev0
-                    and getattr(self, f"b_t_{i}").device == dev0
-                    for i in range(self._n_slices)
-                )
-                if uniform:
-                    self.register_buffer(
-                        "_fused_a_t",
-                        torch.empty((in0, r_cursor), dtype=dt0, device=dev0),
-                        persistent=False,
-                    )
-                    self.register_buffer(
-                        "_fused_b_t",
-                        torch.zeros((r_cursor, inferred_out_dim), dtype=dt0, device=dev0),
-                        persistent=False,
-                    )
-                    self._has_fused = True
-                    if not self._fused_b_t.is_meta:
-                        self._sync_fused_buffers_()
+        a0 = self.get_buffer("a_t_0")
+        active_elems = sum(
+            (e - s) * (r1 - r0) for (s, e), (r0, r1) in zip(self._ranges, self._rank_offsets)
+        )
+        zero_bytes = max(0, r_cursor * out_dim - active_elems) * a0.element_size()
+        if zero_bytes <= _MAX_FUSED_ZERO_PAD_BYTES:
+            self.register_buffer(
+                "_fused_a_t",
+                torch.empty((in_dim, r_cursor), dtype=a0.dtype, device=a0.device),
+                persistent=False,
+            )
+            self.register_buffer(
+                "_fused_b_t",
+                torch.zeros((r_cursor, out_dim), dtype=a0.dtype, device=a0.device),
+                persistent=False,
+            )
+            self._has_fused = True
+            self._sync_fused_buffers_()
 
     @torch.no_grad()
     def _sync_fused_buffers_(self) -> None:
@@ -549,8 +476,8 @@ class SlicedLoRALinear(nn.Module):
             return
         self._fused_b_t.zero_()
         for idx, ((s0, s1), (r0, r1)) in enumerate(zip(self._ranges, self._rank_offsets)):
-            self._fused_a_t[:, r0:r1].copy_(getattr(self, f"a_t_{idx}"))
-            self._fused_b_t[r0:r1, s0:s1].copy_(getattr(self, f"b_t_{idx}"))
+            self._fused_a_t[:, r0:r1].copy_(self.get_buffer(f"a_t_{idx}"))
+            self._fused_b_t[r0:r1, s0:s1].copy_(self.get_buffer(f"b_t_{idx}"))
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -567,8 +494,8 @@ class SlicedLoRALinear(nn.Module):
     def zero_slices_(self) -> None:
         """Zero all slice LoRA buffers in-place."""
         for idx in range(self._n_slices):
-            getattr(self, f"a_t_{idx}").zero_()
-            getattr(self, f"b_t_{idx}").zero_()
+            self.get_buffer(f"a_t_{idx}").zero_()
+            self.get_buffer(f"b_t_{idx}").zero_()
         if self._has_fused:
             self._fused_a_t.zero_()
             self._fused_b_t.zero_()
@@ -590,14 +517,28 @@ class SlicedLoRALinear(nn.Module):
             if rng not in self._range_to_idx:
                 raise ValueError(f"Slice range {rng} not in pre-allocated topology {self._ranges}")
             idx = self._range_to_idx[rng]
-            buf_a = getattr(self, f"a_t_{idx}")
-            buf_b = getattr(self, f"b_t_{idx}")
+            buf_a = self.get_buffer(f"a_t_{idx}")
+            buf_b = self.get_buffer(f"b_t_{idx}")
             if tuple(buf_a.shape) != tuple(a_t.shape) or tuple(buf_b.shape) != tuple(b_eff_t.shape):
                 raise ValueError(
                     f"Slice shape mismatch for range {rng}: "
                     f"expected ({tuple(buf_a.shape)}, {tuple(buf_b.shape)}), "
                     f"got ({tuple(a_t.shape)}, {tuple(b_eff_t.shape)})"
                 )
+
+    @torch.no_grad()
+    def copy_validated_slices_(
+        self,
+        slices: Sequence[tuple[int, int, torch.Tensor, torch.Tensor]],
+    ) -> None:
+        """Copy pre-validated slices into live buffers without re-validating or re-zeroing."""
+        for start, end, a_t, b_eff_t in slices:
+            idx = self._range_to_idx[(int(start), int(end))]
+            buf_a = self.get_buffer(f"a_t_{idx}")
+            buf_b = self.get_buffer(f"b_t_{idx}")
+            buf_a.copy_(a_t.to(device=buf_a.device, dtype=buf_a.dtype))
+            buf_b.copy_(b_eff_t.to(device=buf_b.device, dtype=buf_b.dtype))
+        self._sync_fused_buffers_()
 
     @torch.no_grad()
     def update_slices_(
@@ -609,21 +550,15 @@ class SlicedLoRALinear(nn.Module):
         self.validate_slices(slices, allow_partial=allow_partial)
         if allow_partial:
             self.zero_slices_()
-        for start, end, a_t, b_eff_t in slices:
-            idx = self._range_to_idx[(int(start), int(end))]
-            buf_a = getattr(self, f"a_t_{idx}")
-            buf_b = getattr(self, f"b_t_{idx}")
-            buf_a.copy_(a_t.to(device=buf_a.device, dtype=buf_a.dtype))
-            buf_b.copy_(b_eff_t.to(device=buf_b.device, dtype=buf_b.dtype))
-        self._sync_fused_buffers_()
+        self.copy_validated_slices_(slices)
 
     def forward(self, x: torch.Tensor):
         res = self.base(x)
         out, bias = res if isinstance(res, tuple) else (res, None)
-        if self._n_slices == 0 or self._total_rank == 0 or out.numel() == 0:
+        if out.numel() == 0:
             return res
 
-        if not self.fp32_eval and self._has_fused and out.shape[-1] == self._fused_b_t.shape[1]:
+        if not self.fp32_eval and self._has_fused:
             x2d = x.reshape(-1, x.shape[-1])
             low_rank = torch.mm(x2d, self._fused_a_t.to(x2d.dtype))
             delta = torch.mm(low_rank, self._fused_b_t.to(x2d.dtype)).reshape_as(out)
@@ -632,8 +567,8 @@ class SlicedLoRALinear(nn.Module):
             out = out.clone()
             for idx in range(self._n_slices):
                 start, end = self._ranges[idx]
-                a_t = getattr(self, f"a_t_{idx}")
-                b_t = getattr(self, f"b_t_{idx}")
+                a_t = self.get_buffer(f"a_t_{idx}")
+                b_t = self.get_buffer(f"b_t_{idx}")
                 if self.fp32_eval:
                     delta = ((x.float() @ a_t.float()) @ b_t.float()).to(out.dtype)
                 else:
@@ -647,9 +582,7 @@ def fold_lora_pair(
     key_prefix: str,
     *,
     lora_alpha: float,
-    p_idx: int | None,
-    rem_idx: int | None,
-    per_pass: bool,
+    pass_indices: tuple[int, int] | None = None,
     dtype: torch.dtype = torch.bfloat16,
     max_slot: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -670,7 +603,8 @@ def fold_lora_pair(
     )
 
     gate = torch.ones(rank, dtype=torch.float32)
-    if per_pass and p_idx is not None and rem_idx is not None:
+    if pass_indices is not None:
+        p_idx, rem_idx = pass_indices
         ns = tensors[kp].shape[0]
         pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
         gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
@@ -686,7 +620,7 @@ def zero_loop_modules(
     loop_pass_layers: Sequence[Sequence[nn.Module]],
     coda_layers: Sequence[nn.Module],
     *,
-    residual_gates: Sequence[nn.Module] = (),
+    residual_gates: Sequence[ResidualGate] = (),
 ) -> None:
     """Zero all pre-allocated adapter buffers in-place without mutating module topology."""
     for we in workspace_entries:
@@ -694,9 +628,7 @@ def zero_loop_modules(
         we.gm_eff.zero_()
         we.rms_flag.zero_()
     for gm in residual_gates:
-        gate = getattr(gm, "gate", None)
-        if isinstance(gate, torch.Tensor):
-            gate.zero_()
+        gm.gate.zero_()
     for pass_mixers in cross_pass_mixers:
         for mx in pass_mixers:
             mx.g_eff.zero_()

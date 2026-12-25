@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,6 +30,8 @@ DEFAULT_ENTRY_RANK = 128
 DEFAULT_LORA_ALPHA = 32.0
 # Source: jasontitus/loopedqwen LoopCD-Hidden default extrapolation coefficient.
 DEFAULT_LOOP_CD_OMEGA = 0.15
+# Source: Golden ratio contraction limit (phi - 1) in loop_guards.riccati_damp_step.
+_RICCATI_RHO_MAX = 0.6180339887498949
 
 
 @dataclass
@@ -93,7 +96,7 @@ def is_looped_qwen4_model_config(model_config: Any) -> bool:
 def resolve_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
     """Resolve local adapter checkpoint path without implicit network fetches."""
     raw = (ckpt_spec or "").strip()
-    if not raw or raw.lower() in ("none", "zero", "off", "false", "0"):
+    if not raw or raw.lower() == "zero":
         return None
     cand = Path(raw).expanduser()
     if cand.is_file():
@@ -108,13 +111,27 @@ def _load_ckpt_metadata_raw(ckpt_path: str | None) -> dict[str, Any]:
     if not meta_path.is_file():
         return {}
     with meta_path.open("r", encoding="utf-8") as handle:
-        data = json.load(handle)
-    return dict(data) if isinstance(data, Mapping) else {}
+        try:
+            data = json.load(handle)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed adapter metadata JSON in {meta_path}: {exc}") from exc
+    if not isinstance(data, Mapping):
+        raise ValueError(
+            f"Expected JSON object in adapter metadata {meta_path}, got {type(data).__name__}"
+        )
+    return dict(data)
 
 
 def _extract_loop_config(meta: Mapping[str, Any]) -> dict[str, Any]:
-    loop_cfg = meta.get("loop_config", meta)
-    return dict(loop_cfg) if isinstance(loop_cfg, Mapping) else {}
+    if "loop_config" not in meta:
+        return dict(meta)
+    loop_cfg = meta["loop_config"]
+    if not isinstance(loop_cfg, Mapping):
+        raise ValueError(
+            f"Expected 'loop_config' in adapter metadata to be a mapping, "
+            f"got {type(loop_cfg).__name__}"
+        )
+    return dict(loop_cfg)
 
 
 def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
@@ -132,9 +149,8 @@ def _read_merged_config(model_config: Any) -> tuple[str | None, dict[str, Any]]:
     merged = _normalize_loop_fields(
         {k: v for k, v in adapter_metadata.items() if k != "loop_config"}
     )
-    nested = adapter_metadata.get("loop_config")
-    if isinstance(nested, Mapping):
-        merged.update(_normalize_loop_fields(nested))
+    if "loop_config" in adapter_metadata:
+        merged.update(_normalize_loop_fields(_extract_loop_config(adapter_metadata)))
     merged.update({k: v for k, v in model_overrides.items() if k != "ckpt_path"})
     return ckpt_path, merged
 
@@ -159,8 +175,16 @@ def resolve_looped_qwen_config(model_config: Any) -> LoopedQwenConfig:
 
     default_omega = DEFAULT_LOOP_CD_OMEGA if ckpt_path else 0.0
     loop_cd_omega = float(merged.get("loop_cd_omega", default_omega))
-    if control_t1 or num_passes <= 1:
+    if num_passes <= 1:
         loop_cd_omega = 0.0
+    if not math.isfinite(loop_cd_omega):
+        raise ValueError(f"loop_cd_omega must be finite, got {loop_cd_omega!r}")
+
+    riccati_rho_guard = float(merged.get("riccati_rho_guard", 0.0))
+    if riccati_rho_guard != 0.0 and not (0.0 < riccati_rho_guard < _RICCATI_RHO_MAX):
+        raise ValueError(
+            f"riccati_rho_guard must be 0 or in (0, {_RICCATI_RHO_MAX}), got {riccati_rho_guard!r}"
+        )
 
     raw_tmax = merged.get("t_max")
     raw_clamp = merged.get("clamp_pass_idx")
@@ -183,7 +207,7 @@ def resolve_looped_qwen_config(model_config: Any) -> LoopedQwenConfig:
         loop_cd_rms_match=bool(merged.get("loop_cd_rms_match", True)),
         loop_cd_thinking=bool(merged.get("loop_cd_thinking", True)),
         loop_cd_outlier_thresh=float(merged.get("loop_cd_outlier_thresh", 0.0)),
-        riccati_rho_guard=float(merged.get("riccati_rho_guard", 0.0)),
+        riccati_rho_guard=riccati_rho_guard,
         delta_rms_match=bool(merged.get("delta_rms_match", False)),
         control_t1=control_t1,
     )

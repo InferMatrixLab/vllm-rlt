@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import torch
 from torch import nn
@@ -15,15 +15,12 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group, get_tensor_model_parallel_world_size
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
-from vllm.model_executor.models.utils import (
-    PPMissingLayer,
-    WeightsMapper,
-    maybe_prefix,
-)
+from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.models.loop_kv_scales import propagate_loop_pass_kv_scales
 from vllm_rlt.models.looped_qwen4.config import (
     LoopedQwenConfig,
     load_ckpt_metadata_json,
@@ -33,7 +30,9 @@ from vllm_rlt.models.looped_qwen4.config import (
 from vllm_rlt.models.looped_qwen4.layers import (
     HCPreFoldedCrossPassMixer,
     HCPreFoldedWorkspaceEntry,
+    LoopedCodaState,
     LoopedCoreState,
+    ResidualGate,
     SlicedLoRALinear,
     _clamp_slot,
     fold_lora_pair,
@@ -43,20 +42,7 @@ from vllm_rlt.models.looped_qwen4.layers import (
 )
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
-# Source: Qwen4Exp GQA output gate multiplier when attention output gate is enabled.
-_ATTN_OUTPUT_GATE_MULT = 2
-
-_KV_SCALE_ATTRS: tuple[str, ...] = (
-    "k_scale",
-    "v_scale",
-    "q_scale",
-    "_k_scale",
-    "_v_scale",
-    "_q_scale",
-    "_k_scale_float",
-    "_v_scale_float",
-    "_q_scale_float",
-)
+_StateT = TypeVar("_StateT")
 
 
 def _resolve_vq4_impl_module() -> Any:
@@ -88,130 +74,69 @@ else:
     Qwen4ExpForConditionalGenerationBase = _vq4_impl.Qwen4ExpForConditionalGeneration
 
 
-def _share_attr_list(dst: Any, src: Any, attrs: Sequence[str]) -> None:
-    for attr in attrs:
-        if hasattr(src, attr):
-            setattr(dst, attr, getattr(src, attr))
-
-
-def _share_qwen4_layer_base_modules(dst_layer: nn.Module, src_layer: nn.Module) -> None:
+def _share_qwen4_layer_base_modules(dst_layer: Any, src_layer: Any) -> None:
     """Share all frozen weight-bearing submodules from ``src_layer`` into ``dst_layer``.
 
     Keeps stateful per-pass owners distinct (``linear_attn``, ``self_attn``,
     ``self_attn.indexer``, and ``mlp.experts`` MoE runner shell) while sharing
     routed expert weights, hyper-connections, and attention projections by reference.
     """
-    _share_attr_list(dst_layer, src_layer, ("attn_hyper_connection", "mlp_hyper_connection"))
+    dst_layer.attn_hyper_connection = src_layer.attn_hyper_connection
+    dst_layer.mlp_hyper_connection = src_layer.mlp_hyper_connection
 
-    src_mlp = getattr(src_layer, "mlp", None)
-    dst_mlp = getattr(dst_layer, "mlp", None)
-    if src_mlp is not None and dst_mlp is not None:
-        if hasattr(src_mlp, "gate"):
-            dst_mlp.gate = src_mlp.gate
-        if hasattr(src_mlp, "experts"):
-            src_exp = src_mlp.experts
-            dst_exp = getattr(dst_mlp, "experts", None)
-            if (
-                dst_exp is not None
-                and hasattr(src_exp, "routed_experts")
-                and hasattr(dst_exp, "routed_experts")
-            ):
-                dst_exp.routed_experts = src_exp.routed_experts
-                if hasattr(dst_exp, "gate") and hasattr(dst_mlp, "gate"):
-                    dst_exp.gate = dst_mlp.gate
-            else:
-                dst_mlp.experts = src_exp
-        if hasattr(src_mlp, "shared_expert_gate"):
-            dst_mlp.shared_expert_gate = src_mlp.shared_expert_gate
-        src_se = getattr(src_mlp, "shared_expert", None)
-        dst_se = getattr(dst_mlp, "shared_expert", None)
-        if src_se is not None and dst_se is not None:
-            _share_attr_list(
-                dst_se,
-                src_se,
-                ("gate_up_proj", "gate_proj", "up_proj", "down_proj", "expert_gate", "act_fn"),
-            )
+    src_mlp = src_layer.mlp
+    dst_mlp = dst_layer.mlp
+    dst_mlp.gate = src_mlp.gate
+    dst_mlp.shared_expert_gate = src_mlp.shared_expert_gate
+    if hasattr(src_mlp.experts, "routed_experts"):
+        dst_mlp.experts.routed_experts = src_mlp.experts.routed_experts
+        dst_mlp.experts.gate = dst_mlp.gate
+    else:
+        dst_mlp.experts = src_mlp.experts
 
-    if getattr(src_layer, "layer_type", "") == "linear_attention" or hasattr(
-        src_layer, "linear_attn"
-    ):
-        _share_attr_list(
-            dst_layer.linear_attn,
-            src_layer.linear_attn,
-            (
-                "in_proj_qkvz",
-                "in_proj_ba",
-                "in_proj_qkv",
-                "in_proj_z",
-                "in_proj_b",
-                "in_proj_a",
-                "out_proj",
-                "conv1d",
-                "A_log",
-                "dt_bias",
-                "norm",
-            ),
-        )
-    elif hasattr(src_layer, "self_attn") and hasattr(dst_layer, "self_attn"):
-        dst_sa = dst_layer.self_attn
+    if src_mlp.shared_expert is not None:
+        src_se = src_mlp.shared_expert
+        dst_se = dst_mlp.shared_expert
+        dst_se.gate_up_proj = src_se.gate_up_proj
+        dst_se.down_proj = src_se.down_proj
+        dst_se.expert_gate = src_se.expert_gate
+        dst_se.act_fn = src_se.act_fn
+
+    if src_layer.layer_type == "linear_attention":
+        src_la = src_layer.linear_attn
+        dst_la = dst_layer.linear_attn
+        dst_la.in_proj_qkvz = src_la.in_proj_qkvz
+        dst_la.in_proj_ba = src_la.in_proj_ba
+        dst_la.out_proj = src_la.out_proj
+        dst_la.conv1d = src_la.conv1d
+        dst_la.A_log = src_la.A_log
+        dst_la.dt_bias = src_la.dt_bias
+        dst_la.norm = src_la.norm
+    else:
         src_sa = src_layer.self_attn
-        _share_attr_list(
-            dst_sa,
-            src_sa,
-            ("qkv_proj", "q_proj", "k_proj", "v_proj", "o_proj", "q_norm", "k_norm", "rotary_emb"),
-        )
+        dst_sa = dst_layer.self_attn
+        dst_sa.qkv_proj = src_sa.qkv_proj
+        dst_sa.o_proj = src_sa.o_proj
+        dst_sa.q_norm = src_sa.q_norm
+        dst_sa.k_norm = src_sa.k_norm
+        dst_sa.rotary_emb = src_sa.rotary_emb
         src_idx = getattr(src_sa, "indexer", None)
-        dst_idx = getattr(dst_sa, "indexer", None)
-        if src_idx is not None and dst_idx is not None:
-            _share_attr_list(
-                dst_idx, src_idx, ("index_qk_proj", "q_layernorm", "k_layernorm", "rotary_emb")
-            )
-
-
-@torch.no_grad()
-def _propagate_loop_pass_kv_scales(
-    base_layers: nn.ModuleList,
-    loop_pass_layers: nn.ModuleList,
-    core_start: int,
-    core_end: int,
-) -> None:
-    """Copy calibrated KV/Q scale scalars from pass-0 attention owners into extra passes."""
-    for pass_mod in loop_pass_layers:
-        pass_layers = cast(Sequence[nn.Module], pass_mod)
-        for i in range(core_end - core_start):
-            src_layer = base_layers[core_start + i]
-            dst_layer = pass_layers[i]
-            if not (hasattr(src_layer, "self_attn") and hasattr(dst_layer, "self_attn")):
-                continue
-            for src_owner, dst_owner in (
-                (
-                    getattr(src_layer.self_attn, "attn", None),
-                    getattr(dst_layer.self_attn, "attn", None),
-                ),
-                (src_layer.self_attn, dst_layer.self_attn),
-            ):
-                if src_owner is None or dst_owner is None:
-                    continue
-                for attr in _KV_SCALE_ATTRS:
-                    src_val = getattr(src_owner, attr, None)
-                    dst_val = getattr(dst_owner, attr, None)
-                    if src_val is None:
-                        continue
-                    if isinstance(src_val, torch.Tensor) and isinstance(dst_val, torch.Tensor):
-                        dst_val.copy_(src_val)
-                    elif isinstance(src_val, (int, float)) and isinstance(dst_val, (int, float)):
-                        setattr(dst_owner, attr, src_val)
+        if src_idx is not None:
+            dst_idx = dst_sa.indexer
+            dst_idx.q_layernorm = src_idx.q_layernorm
+            dst_idx.k_layernorm = src_idx.k_layernorm
+            dst_idx.rotary_emb = src_idx.rotary_emb
+            if hasattr(src_idx, "index_qk_proj"):
+                dst_idx.index_qk_proj = src_idx.index_qk_proj
 
 
 def _plan_qwen4_layer_loras(
-    layer: nn.Module,
+    layer: Any,
     tensors: dict[str, torch.Tensor],
     *,
     key_prefix: str,
     lora_alpha: float,
-    p_idx: int | None,
-    rem_idx: int | None,
-    per_pass: bool,
+    pass_indices: tuple[int, int] | None,
     fp32_eval: bool,
     dtype: torch.dtype,
     device: torch.device,
@@ -227,9 +152,7 @@ def _plan_qwen4_layer_loras(
             tensors,
             f"{key_prefix}.{sub_key}",
             lora_alpha=lora_alpha,
-            p_idx=p_idx,
-            rem_idx=rem_idx,
-            per_pass=per_pass,
+            pass_indices=pass_indices,
             dtype=dtype,
             max_slot=max_slot,
         )
@@ -248,7 +171,7 @@ def _plan_qwen4_layer_loras(
                 m: SlicedLoRALinear = mod,
                 s: list[tuple[int, int, torch.Tensor, torch.Tensor]] = slices,
             ) -> None:
-                m.update_slices_(s, allow_partial=True)
+                m.copy_validated_slices_(s)
 
             commits.append(_update)
             return
@@ -256,17 +179,16 @@ def _plan_qwen4_layer_loras(
             raise RuntimeError(
                 "Cannot attach new SlicedLoRALinear topology during adapter hot-reload."
             )
-        SlicedLoRALinear.validate_base_slices(mod, slices)
+        wrapped = SlicedLoRALinear(mod, slices, fp32_eval=fp32_eval)
 
-        def _wrap(
+        def _attach(
             o: Any = owner,
             a: str = attr,
-            m: nn.Module = mod,
-            s: list[tuple[int, int, torch.Tensor, torch.Tensor]] = slices,
+            w: SlicedLoRALinear = wrapped,
         ) -> None:
-            setattr(o, a, SlicedLoRALinear(m, s, fp32_eval=fp32_eval))
+            setattr(o, a, w)
 
-        commits.append(_wrap)
+        commits.append(_attach)
 
     hidden = int(config.hidden_size)
     targets: list[tuple[Any, str, list[tuple[str, int, int]]]] = []
@@ -297,11 +219,7 @@ def _plan_qwen4_layer_loras(
             ]
         )
     else:
-        # Source: Qwen3NextAttention treats an absent/None output-gate option as enabled.
-        output_gate = getattr(config, "attn_output_gate", True)
-        q_mult = _ATTN_OUTPUT_GATE_MULT if output_gate is None or output_gate else 1
-        q_dim = int(config.num_attention_heads) * int(config.head_dim) * q_mult
-        kv_dim = int(config.num_key_value_heads) * int(config.head_dim)
+        q_dim, k_dim, v_dim = (int(x) for x in layer.self_attn.qkv_proj.output_sizes[:3])
         targets.extend(
             [
                 (
@@ -309,14 +227,14 @@ def _plan_qwen4_layer_loras(
                     "qkv_proj",
                     [
                         ("self_attn.q_proj", 0, q_dim),
-                        ("self_attn.k_proj", q_dim, q_dim + kv_dim),
-                        ("self_attn.v_proj", q_dim + kv_dim, q_dim + 2 * kv_dim),
+                        ("self_attn.k_proj", q_dim, q_dim + k_dim),
+                        ("self_attn.v_proj", q_dim + k_dim, q_dim + k_dim + v_dim),
                     ],
                 ),
                 (layer.self_attn, "o_proj", [("self_attn.o_proj", 0, hidden)]),
             ]
         )
-    mlp = cast(Any, layer.mlp)
+    mlp = layer.mlp
     targets.append((mlp, "gate", [("mlp.gate", 0, int(config.num_experts))]))
     se = mlp.shared_expert
     if se is None and any(k.startswith(f"{key_prefix}.mlp.shared_expert.") for k in tensors):
@@ -366,13 +284,13 @@ def _cat_span_tensors(parts: list[torch.Tensor]) -> torch.Tensor:
     return parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
 
 
-def _pop_span_states(step: LoopExecution, spans: Sequence[Any]) -> list[LoopedCoreState]:
-    popped: list[LoopedCoreState] = []
-    for span in spans:
-        state = step.states_by_request[span.request_id].pop(span.token_start)
-        assert isinstance(state, LoopedCoreState)
-        popped.append(state)
-    return popped
+def _pop_span_states(
+    step: LoopExecution, spans: Sequence[Any], state_type: type[_StateT]
+) -> list[_StateT]:
+    return [
+        cast(_StateT, step.states_by_request[span.request_id].pop(span.token_start))
+        for span in spans
+    ]
 
 
 class LoopedQwen4ExpModel(Qwen4ExpModel):
@@ -380,7 +298,6 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
 
     loop_cfg: LoopedQwenConfig
     cd_omega_buf: torch.Tensor
-    cd_thinking_buf: torch.Tensor
     loop_pass_layers: nn.ModuleList
     workspace_entries: nn.ModuleList
     cross_pass_mixers: nn.ModuleList
@@ -412,18 +329,17 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
 
         T = self.loop_cfg.num_passes
         hidden = int(self.config.hidden_size)
-        hc_count = int(getattr(self.config, "hc_count", 4))
+        hc_count = int(self.config.hc_count)
         hc_hidden = hidden * hc_count
-        eps = float(getattr(self.config, "rms_norm_eps", 1e-6))
+        eps = float(self.config.rms_norm_eps)
 
         self.loop_pass_layers = nn.ModuleList()
         self.workspace_entries = nn.ModuleList()
         self.cross_pass_mixers = nn.ModuleList()
         self.residual_gates = nn.ModuleList()
-        self.register_buffer("cd_omega_buf", torch.zeros(1, dtype=torch.float32), persistent=False)
         self.register_buffer(
-            "cd_thinking_buf",
-            torch.tensor([1.0 if self.loop_cfg.loop_cd_thinking else 0.0], dtype=torch.float32),
+            "cd_omega_buf",
+            torch.tensor([float(self.loop_cfg.loop_cd_omega)], dtype=torch.float32),
             persistent=False,
         )
 
@@ -459,46 +375,14 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                         )
                     )
                 elif self.loop_cfg.mode == "residual_refine":
-                    gate_mod = nn.Module()
-                    gate_mod.register_buffer("gate", torch.zeros(hc_hidden, dtype=torch.float32))
-                    self.residual_gates.append(gate_mod)
+                    self.residual_gates.append(ResidualGate(hc_hidden))
                 self.cross_pass_mixers.append(pass_mixers)
 
-            comp_cfg = getattr(vllm_config, "compilation_config", None)
-            moe_list = getattr(comp_cfg, "static_all_moe_layers", None)
-            if isinstance(moe_list, list) and moe_list:
-                self._reorder_static_moe_layers(moe_list, ce)
-
         self._loop_adapters_loaded = False
-        self._loras_topology_frozen = False
-
-    def _reorder_static_moe_layers(self, moe_list: list[str], ce: int) -> None:
-        ordered_moe: list[str] = []
-        seen_moe: set[str] = set()
-
-        def _collect(lyr: nn.Module) -> None:
-            exp = getattr(getattr(lyr, "mlp", None), "experts", None)
-            ln = getattr(exp, "layer_name", None)
-            if isinstance(ln, str) and ln in moe_list and ln not in seen_moe:
-                ordered_moe.append(ln)
-                seen_moe.add(ln)
-
-        for lyr in (
-            *self.layers[:ce],
-            *(lyr for pl in self.loop_pass_layers for lyr in cast(Sequence[nn.Module], pl)),
-            *self.layers[ce:],
-        ):
-            _collect(lyr)
-        for ln in moe_list:
-            if ln not in seen_moe:
-                ordered_moe.append(ln)
-        moe_list[:] = ordered_moe
 
     def _sync_cd_buffers(self, dev: torch.device) -> None:
         self.cd_omega_buf.data.fill_(float(self.loop_cfg.loop_cd_omega))
-        self.cd_thinking_buf.data.fill_(1.0 if self.loop_cfg.loop_cd_thinking else 0.0)
         self.cd_omega_buf.data = self.cd_omega_buf.data.to(device=dev)
-        self.cd_thinking_buf.data = self.cd_thinking_buf.data.to(device=dev)
 
     @torch.no_grad()
     def _zero_all_adapters(self) -> None:
@@ -510,7 +394,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
             cast(Sequence[Sequence[HCPreFoldedCrossPassMixer]], self.cross_pass_mixers),
             cast(Sequence[Sequence[nn.Module]], self.loop_pass_layers),
             cast(Sequence[nn.Module], self.layers[base_lora_start : ce + n_coda]),
-            residual_gates=cast(Sequence[nn.Module], self.residual_gates),
+            residual_gates=cast(Sequence[ResidualGate], self.residual_gates),
         )
 
     def load_loop_adapters(self, ckpt_override: str | None = None) -> None:
@@ -524,8 +408,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
             if ckpt_override is not None
             else self.loop_cfg.ckpt_path
         )
-        embed_weight = getattr(self.embed_tokens, "weight", None)
-        assert isinstance(embed_weight, torch.Tensor)
+        embed_weight = cast(torch.Tensor, cast(Any, self.embed_tokens).weight)
         dev = embed_weight.device
         dtype = embed_weight.dtype
 
@@ -537,11 +420,8 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                     ckpt_path=None,
                     t_max=None,
                     loop_cd_omega=0.0,
-                    control_t1=self.loop_cfg.control_t1,
-                    num_passes=1 if self.loop_cfg.control_t1 else self._init_loop_cfg.num_passes,
                 )
             self._sync_cd_buffers(dev)
-            self._loras_topology_frozen = True
             self._loop_adapters_loaded = True
             return
 
@@ -561,19 +441,23 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                     setattr(staged_cfg, key, value)
 
         max_slot = staged_cfg.effective_max_slot()
-        allow_new = not self._loras_topology_frozen
+        allow_new = not self._loop_adapters_loaded
         tensors = st_torch.load_file(target_ckpt, device="cpu")
         T = staged_cfg.num_passes
         cs, ce = staged_cfg.core_start, staged_cfg.core_end
 
-        staged_we: list[tuple[HCPreFoldedWorkspaceEntry, dict[str, torch.Tensor]]] = []
+        staged_we: list[
+            tuple[HCPreFoldedWorkspaceEntry, list[tuple[torch.Tensor, torch.Tensor]]]
+        ] = []
         staged_rg: list[tuple[torch.Tensor, torch.Tensor]] = []
-        staged_mx: list[tuple[HCPreFoldedCrossPassMixer, dict[str, torch.Tensor]]] = []
+        staged_mx: list[
+            tuple[HCPreFoldedCrossPassMixer, list[tuple[torch.Tensor, torch.Tensor]] | None]
+        ] = []
         lora_commits: list[Callable[[], None]] = []
         n_rg_slots: int | None = None
 
         def stage_loras(
-            layer: nn.Module, prefix: str, p_idx: int | None = None, rem_idx: int | None = None
+            layer: nn.Module, prefix: str, pass_indices: tuple[int, int] | None = None
         ) -> None:
             lora_commits.extend(
                 _plan_qwen4_layer_loras(
@@ -581,9 +465,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                     tensors,
                     key_prefix=prefix,
                     lora_alpha=staged_cfg.lora_alpha,
-                    p_idx=p_idx,
-                    rem_idx=rem_idx,
-                    per_pass=staged_cfg.per_pass_conditioning and p_idx is not None,
+                    pass_indices=pass_indices if staged_cfg.per_pass_conditioning else None,
                     fp32_eval=staged_cfg.fp32_lora_eval,
                     dtype=dtype,
                     device=dev,
@@ -595,7 +477,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
 
         if staged_cfg.control_t1:
             for i in range(ce - cs):
-                stage_loras(self.layers[cs + i], f"core_steps.{i}.layer", 0, 0)
+                stage_loras(self.layers[cs + i], f"core_steps.{i}.layer", (0, 0))
 
         for p in range(1, T):
             p_idx = p - 1
@@ -616,9 +498,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                     )
                 )
             elif staged_cfg.mode == "residual_refine":
-                gm = self.residual_gates[p - 1]
-                gate_buf = gm.gate
-                assert isinstance(gate_buf, torch.Tensor)
+                gate_buf = cast(ResidualGate, self.residual_gates[p - 1]).gate
                 if n_rg_slots is None:
                     n_rg_slots = max(
                         (
@@ -658,25 +538,24 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                         ),
                     )
                 )
-                stage_loras(pass_layers_p[i], f"core_steps.{i}.layer", p_idx, rem_idx)
+                stage_loras(pass_layers_p[i], f"core_steps.{i}.layer", (p_idx, rem_idx))
 
         n_coda = min(staged_cfg.coda_lora_layers, len(self.layers) - ce)
         for j in range(n_coda):
             stage_loras(self.layers[ce + j], f"coda.{j}")
 
         self._zero_all_adapters()
-        for we, staged in staged_we:
-            we.commit_staged(staged, dev=dev)
+        for we, staged_w in staged_we:
+            we.commit_staged(staged_w, dev=dev)
         for gate_buf, g_val in staged_rg:
             gate_buf.copy_(g_val.to(device=gate_buf.device, dtype=gate_buf.dtype))
-        for mx, staged in staged_mx:
-            mx.commit_staged(staged, dev=dev)
+        for mx, staged_m in staged_mx:
+            mx.commit_staged(staged_m, dev=dev)
         for commit in lora_commits:
             commit()
 
         self.loop_cfg = staged_cfg
         self._sync_cd_buffers(dev)
-        self._loras_topology_frozen = True
         self._loop_adapters_loaded = True
 
     def _prepare_prelude_streams(
@@ -690,10 +569,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
             if input_ids is None:
                 raise ValueError("input_ids or inputs_embeds is required")
             hidden_states = self.embed_input_ids(input_ids)
-        hc_count = int(getattr(self.config, "hc_count", 4))
-        if hidden_states.shape[-1] == int(self.config.hidden_size):
-            hidden_states = torch.cat([hidden_states] * hc_count, dim=-1)
-        return hidden_states
+        return torch.cat([hidden_states] * int(self.config.hc_count), dim=-1)
 
     def _run_prelude(
         self,
@@ -705,13 +581,14 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         deepstack_input_embeds: IntermediateTensors | None,
     ) -> torch.Tensor:
         cs = self.loop_cfg.core_start
-        hc_count = int(getattr(self.config, "hc_count", 4))
+        hc_count = int(self.config.hc_count)
+        use_ple_prefetch = current_platform.is_cuda()
         block_output: torch.Tensor | None = None
         injection: torch.Tensor | None = None
-        if cs > 0 and getattr(self.layers[0], "ple", None) is not None:
+        if use_ple_prefetch and cs > 0:
             self._start_layer_ple_prefetch(self.layers[0], ple_toks, query_start_loc, ngram_context)
         for lid in range(0, cs):
-            if lid + 1 < cs and getattr(self.layers[lid + 1], "ple", None) is not None:
+            if use_ple_prefetch and lid + 1 < cs:
                 self._start_layer_ple_prefetch(
                     self.layers[lid + 1], ple_toks, query_start_loc, ngram_context
                 )
@@ -745,10 +622,9 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
 
     def _run_core_pass0(self, positions: torch.Tensor, anchor: torch.Tensor) -> torch.Tensor:
         cs, ce = self.loop_cfg.core_start, self.loop_cfg.core_end
-
         hidden_states = anchor
-        block_output: torch.Tensor | None = None
-        injection: torch.Tensor | None = None
+        block_output: Any = None
+        injection: Any = None
         for lid in range(cs, ce):
             hidden_states, block_output, injection = self.layers[lid](
                 hidden_states=hidden_states,
@@ -759,11 +635,9 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                 query_start_loc=None,
                 ngram_context=None,
             )
-        if block_output is not None:
-            hidden_states = cast(Any, self.layers[ce - 1]).mlp_hyper_connection.combine(
-                hidden_states, block_output, injection
-            )
-        return hidden_states
+        return cast(Any, self.layers[ce - 1]).mlp_hyper_connection.combine(
+            hidden_states, block_output, injection
+        )
 
     def _run_extra_pass(
         self,
@@ -786,8 +660,8 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         pass_mixers = cast(
             Sequence[HCPreFoldedCrossPassMixer], self.cross_pass_mixers[pass_idx - 1]
         )
-        bo: torch.Tensor | None = None
-        inj: torch.Tensor | None = None
+        bo: Any = None
+        inj: Any = None
         for i in range(ce - cs):
             if pass_mixers[i].has_mixer_slot:
                 if bo is not None:
@@ -804,51 +678,45 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                 query_start_loc=None,
                 ngram_context=None,
             )
-        if bo is not None:
-            x = pass_layers[-1].mlp_hyper_connection.combine(x, bo, inj)
+        x = pass_layers[-1].mlp_hyper_connection.combine(x, bo, inj)
 
-        max_slot = self.loop_cfg.effective_max_slot()
-        if mode == "residual_refine" and self.residual_gates:
-            rg_idx = _clamp_slot(pass_idx - 1, len(self.residual_gates), max_slot)
-            g = self.residual_gates[rg_idx].gate
+        if mode == "residual_refine":
+            g = cast(ResidualGate, self.residual_gates[pass_idx - 1]).gate
             xf = m_prev.float()
             x = (xf + g * (x.float() - xf)).to(x.dtype)
-        if self.loop_cfg.riccati_rho_guard > 0.0 and pass_idx >= 3 and prev_m_before is not None:
+        if prev_m_before is not None:
             x = riccati_damp_step(
                 m_prev,
                 x,
                 m_prev - prev_m_before,
-                pass_idx=pass_idx,
                 rho_guard=self.loop_cfg.riccati_rho_guard,
             )
         return x
 
+    def _loopcd_enabled(self, thinking_mask: torch.Tensor | None) -> bool:
+        return self.loop_cfg.loop_cd_omega != 0.0 and (
+            thinking_mask is not None or self.loop_cfg.loop_cd_thinking
+        )
+
     def _apply_loopcd(
         self,
         m_prev: torch.Tensor,
-        m0: torch.Tensor,
-        m_penult: torch.Tensor,
+        m_ref: torch.Tensor,
         thinking_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        m_ref = m0 if self.loop_cfg.loop_cd_ref == "first" else m_penult
-        omega_eff = (
-            self.cd_omega_buf
-            if thinking_mask is not None
-            else (self.cd_omega_buf * self.cd_thinking_buf)
-        )
         return outlier_guarded_loopcd_hidden(
             m_prev,
             m_ref,
-            omega=omega_eff,
+            omega=self.cd_omega_buf,
             rms_match_enabled=self.loop_cfg.loop_cd_rms_match,
             outlier_rms_thresh=self.loop_cfg.loop_cd_outlier_thresh,
-            thinking=thinking_mask if thinking_mask is not None else True,
+            thinking_mask=thinking_mask,
         )
 
     def _run_coda(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         ce = self.loop_cfg.core_end
-        block_output: torch.Tensor | None = None
-        injection: torch.Tensor | None = None
+        block_output: Any = None
+        injection: Any = None
         for lid in range(ce, len(self.layers)):
             hidden_states, block_output, injection = self.layers[lid](
                 hidden_states=hidden_states,
@@ -859,11 +727,9 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                 query_start_loc=None,
                 ngram_context=None,
             )
-        final_mixer = self.hyper_connection_mixer
-        assert final_mixer is not None and block_output is not None and injection is not None
-        multi_hidden, sample_hidden_states, _ = final_mixer.combine_and_mix(
-            hidden_states, block_output, injection
-        )
+        multi_hidden, sample_hidden_states, _ = cast(
+            Any, self.hyper_connection_mixer
+        ).combine_and_mix(hidden_states, block_output, injection)
         if self._mtp_hidden_buffer is not None:
             self._mtp_hidden_buffer[: multi_hidden.shape[0]].copy_(multi_hidden)
         return sample_hidden_states
@@ -891,90 +757,64 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                 deepstack_input_embeds,
             )
             for span, part in zip(spans, _slice_span_tensors(anchor, spans), strict=True):
-                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = (
-                    LoopedCoreState(anchor=part)
-                )
+                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = part
             return anchor
 
         if step.op is LoopOp.CORE:
-            if not spans:
-                raise ValueError("CORE step requires at least one LoopSpan")
             depth = spans[0].depth
-            if any(span.depth != depth for span in spans):
-                raise ValueError("Mixed-depth CORE spans are not supported in fixed-depth mode")
-
-            states = _pop_span_states(step, spans)
-            anchors: list[torch.Tensor] = []
             if depth == 0:
-                for st in states:
-                    assert st.anchor is not None
-                    anchors.append(st.anchor)
+                anchors = _pop_span_states(step, spans, torch.Tensor)
                 m0 = self._run_core_pass0(positions, _cat_span_tensors(anchors))
-                for span, st, part in zip(
-                    spans, states, _slice_span_tensors(m0, spans), strict=True
+                for span, anchor_part, part in zip(
+                    spans, anchors, _slice_span_tensors(m0, spans), strict=True
                 ):
-                    step.states_by_request[span.request_id][span.token_start] = LoopedCoreState(
-                        anchor=None if span.last_core else st.anchor,
-                        m0=part,
-                        m_prev=part,
-                        m_penult=part,
+                    next_state: LoopedCodaState = (
+                        LoopedCodaState(m0=part, m_prev=part, m_penult=part)
+                        if span.last_core
+                        else LoopedCoreState(
+                            anchor=anchor_part, m0=part, m_prev=part, m_penult=part
+                        )
                     )
+                    step.states_by_request[span.request_id][span.token_start] = next_state
                 return m0
 
-            m_prev_parts: list[torch.Tensor] = []
-            prev_before_parts: list[torch.Tensor] = []
-            for st in states:
-                assert (
-                    st.anchor is not None
-                    and st.m_prev is not None
-                    and st.m0 is not None
-                    and st.m_penult is not None
-                )
-                anchors.append(st.anchor)
-                m_prev_parts.append(st.m_prev)
-                if depth >= 3:
-                    prev_before_parts.append(st.m_penult)
+            states = _pop_span_states(step, spans, LoopedCoreState)
+            use_riccati = self.loop_cfg.riccati_rho_guard > 0.0 and depth >= 3
+            prev_m_before = (
+                _cat_span_tensors([st.m_penult for st in states]) if use_riccati else None
+            )
             m_prev_out = self._run_extra_pass(
                 depth,
                 positions,
-                _cat_span_tensors(anchors),
-                _cat_span_tensors(m_prev_parts),
-                prev_m_before=_cat_span_tensors(prev_before_parts) if depth >= 3 else None,
+                _cat_span_tensors([st.anchor for st in states]),
+                _cat_span_tensors([st.m_prev for st in states]),
+                prev_m_before=prev_m_before,
             )
             for span, st, new_p in zip(
                 spans, states, _slice_span_tensors(m_prev_out, spans), strict=True
             ):
-                step.states_by_request[span.request_id][span.token_start] = LoopedCoreState(
-                    anchor=None if span.last_core else st.anchor,
-                    m0=st.m0,
-                    m_prev=new_p,
-                    m_penult=st.m_prev,
+                next_state = (
+                    LoopedCodaState(m0=st.m0, m_prev=new_p, m_penult=st.m_prev)
+                    if span.last_core
+                    else LoopedCoreState(
+                        anchor=st.anchor, m0=st.m0, m_prev=new_p, m_penult=st.m_prev
+                    )
                 )
+                step.states_by_request[span.request_id][span.token_start] = next_state
             return m_prev_out
 
         if step.op is LoopOp.CODA:
-            states = _pop_span_states(step, spans)
-            coda_prev: list[torch.Tensor] = []
-            coda_m0: list[torch.Tensor] = []
-            coda_penult: list[torch.Tensor] = []
-            for st in states:
-                assert st.m_prev is not None and st.m0 is not None and st.m_penult is not None
-                coda_prev.append(st.m_prev)
-                coda_m0.append(st.m0)
-                coda_penult.append(st.m_penult)
-            m_prev = _cat_span_tensors(coda_prev)
-            m0 = (
-                m_prev
-                if all(a is b for a, b in zip(coda_m0, coda_prev, strict=True))
-                else _cat_span_tensors(coda_m0)
+            coda_states = _pop_span_states(step, spans, LoopedCodaState)
+            m_prev = _cat_span_tensors([st.m_prev for st in coda_states])
+            if not self._loopcd_enabled(thinking_mask):
+                return self._run_coda(positions, m_prev)
+            m_ref = _cat_span_tensors(
+                [
+                    st.m0 if self.loop_cfg.loop_cd_ref == "first" else st.m_penult
+                    for st in coda_states
+                ]
             )
-            if all(a is b for a, b in zip(coda_penult, coda_prev, strict=True)):
-                m_penult = m_prev
-            elif all(a is b for a, b in zip(coda_penult, coda_m0, strict=True)):
-                m_penult = m0
-            else:
-                m_penult = _cat_span_tensors(coda_penult)
-            hidden_states = self._apply_loopcd(m_prev, m0, m_penult, thinking_mask=thinking_mask)
+            hidden_states = self._apply_loopcd(m_prev, m_ref, thinking_mask=thinking_mask)
             return self._run_coda(positions, hidden_states)
 
         raise ValueError(f"Unsupported loop op: {step.op!r}")
@@ -1028,11 +868,15 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         m_prev = m0
         m_penult = m0
         for p in range(1, T):
-            prev_m_before = m_penult
+            prev_m_before = m_penult if (self.loop_cfg.riccati_rho_guard > 0.0 and p >= 3) else None
             m_penult = m_prev
             m_prev = self._run_extra_pass(p, positions, anchor, m_prev, prev_m_before=prev_m_before)
 
-        hidden_states = self._apply_loopcd(m_prev, m0, m_penult, thinking_mask=thinking_mask)
+        if self._loopcd_enabled(thinking_mask):
+            m_ref = m0 if self.loop_cfg.loop_cd_ref == "first" else m_penult
+            hidden_states = self._apply_loopcd(m_prev, m_ref, thinking_mask=thinking_mask)
+        else:
+            hidden_states = m_prev
         return self._run_coda(positions, hidden_states)
 
 
@@ -1062,16 +906,12 @@ class LoopedQwen4ExpForCausalLM(Qwen4ExpForCausalLMBase):
         self.model = LoopedQwen4ExpModel(
             vllm_config=vllm_config, prefix=maybe_prefix(prefix, "model")
         )
-        self.lm_head: ParallelLMHead | PPMissingLayer
-        if get_pp_group().is_last_rank:
-            self.lm_head = ParallelLMHead(
-                config.vocab_size,
-                config.hidden_size,
-                quant_config=self.quant_config,
-                prefix=maybe_prefix(prefix, "lm_head"),
-            )
-        else:
-            self.lm_head = PPMissingLayer()
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=self.quant_config,
+            prefix=maybe_prefix(prefix, "lm_head"),
+        )
         self.logits_processor = LogitsProcessor(config.vocab_size)
         self.make_empty_intermediate_tensors = self.model.make_empty_intermediate_tensors
         self.set_moe_parameters(self.model.layers)
@@ -1086,7 +926,7 @@ class LoopedQwen4ExpForCausalLM(Qwen4ExpForCausalLMBase):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded = super().load_weights(weights)
-        _propagate_loop_pass_kv_scales(
+        propagate_loop_pass_kv_scales(
             self.model.layers,
             self.model.loop_pass_layers,
             self.model.loop_cfg.core_start,

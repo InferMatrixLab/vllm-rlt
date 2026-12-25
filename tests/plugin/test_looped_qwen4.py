@@ -17,10 +17,12 @@ import torch
 from torch import nn
 
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.models.loop_kv_scales import propagate_loop_pass_kv_scales
 from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
 from vllm_rlt.models.looped_qwen4 import config as looped_qwen4_config
 from vllm_rlt.models.looped_qwen4.config import (
     is_looped_qwen4_model_config,
+    resolve_adapter_checkpoint,
     resolve_looped_qwen4_num_passes,
     resolve_looped_qwen_config,
 )
@@ -30,6 +32,7 @@ from vllm_rlt.models.looped_qwen4.layers import (
     SlicedLoRALinear,
     _clamp_slot,
     fold_lora_pair,
+    outlier_guarded_loopcd_hidden,
     zero_loop_modules,
 )
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
@@ -540,6 +543,7 @@ def make_model(monkeypatch):
             q_dim = config.num_attention_heads * config.head_dim * 2
             kv_dim = config.num_key_value_heads * config.head_dim
             self.qkv_proj = nn.Linear(config.hidden_size, q_dim + 2 * kv_dim, bias=False)
+            self.qkv_proj.output_sizes = [q_dim, kv_dim, kv_dim]
             self.o_proj = nn.Linear(config.hidden_size, config.hidden_size, bias=False)
             self.q_norm = nn.Identity()
             self.k_norm = nn.Identity()
@@ -558,10 +562,12 @@ def make_model(monkeypatch):
             self.down_proj = nn.Linear(
                 cfg.shared_expert_intermediate_size, cfg.hidden_size, bias=False
             )
+            self.expert_gate = nn.Identity()
+            self.act_fn = nn.SiLU()
 
         def forward(self, x):
             gate, up = self.gate_up_proj(x).chunk(2, dim=-1)
-            return self.down_proj(torch.nn.functional.silu(gate) * up)
+            return self.down_proj(self.act_fn(gate) * up)
 
     class _CpuMoeStub(nn.Module):
         def __init__(self, *, vllm_config, prefix="", **kwargs):
@@ -879,7 +885,7 @@ def test_fold_lora_rejects_missing_parameters(missing):
     }
     tensors.pop(f"proj.{missing}")
     with pytest.raises(KeyError, match=f"proj.{missing}"):
-        fold_lora_pair(tensors, "proj", lora_alpha=2, p_idx=0, rem_idx=1, per_pass=True)
+        fold_lora_pair(tensors, "proj", lora_alpha=2, pass_indices=(0, 1))
 
 
 def test_folded_lora_matches_unfused_equation():
@@ -890,9 +896,9 @@ def test_folded_lora_matches_unfused_equation():
         "proj.pass_delta": torch.randn(2, 2),
         "proj.rem_delta": torch.randn(2, 2),
     }
-    a, b = fold_lora_pair(
-        tensors, "proj", lora_alpha=4, p_idx=0, rem_idx=1, per_pass=True, dtype=torch.float32
-    )
+    pair = fold_lora_pair(tensors, "proj", lora_alpha=4, pass_indices=(0, 1), dtype=torch.float32)
+    assert pair is not None
+    a, b = pair
     base = nn.Linear(4, 6, bias=False)
     wrapped = SlicedLoRALinear(base, [(0, 6, a, b)])
     x = torch.randn(3, 4)
@@ -912,6 +918,7 @@ def test_absent_mixer_step_is_identity():
     mixer = HCPreFoldedCrossPassMixer(4, 2, 2)
     assert mixer.has_mixer_slot is False
     staged = mixer.stage_from_ckpt({}, step_idx=0, p_idx=0, rem_idx=1, per_pass=True)
+    assert staged is None
     mixer.commit_staged(staged, dev=torch.device("cpu"))
     assert mixer.has_mixer_slot is False
     x, m_prev = torch.randn(3, 8), torch.randn(3, 8)
@@ -923,13 +930,28 @@ def test_mixer_slot_commits_atomically_and_resets():
     hc_hidden = 8
     tensors = {
         "core_steps.0.mixer.norm.weight": torch.ones(hc_hidden),
-        "core_steps.0.mixer.mix_a": torch.zeros(2, hc_hidden),
-        "core_steps.0.mixer.mix_b": torch.zeros(hc_hidden, 2),
+        "core_steps.0.mixer.mix_a": torch.ones(2, hc_hidden),
+        "core_steps.0.mixer.mix_b": torch.ones(hc_hidden, 2),
         "core_steps.0.mixer.gamma": torch.ones(hc_hidden),
-        "core_steps.0.mixer.delta_kappa": torch.zeros(hc_hidden),
+        "core_steps.0.mixer.delta_kappa": torch.full((hc_hidden,), 0.5),
     }
     staged = mixer.stage_from_ckpt(tensors, step_idx=0, p_idx=0, rem_idx=1, per_pass=False)
+    assert staged is not None
     assert mixer.has_mixer_slot is False
+    mixer.commit_staged(staged, dev=torch.device("cpu"))
+    assert mixer.has_mixer_slot is True
+
+    # Staging an absent mixer does not mutate the live slot until commit.
+    absent = mixer.stage_from_ckpt({}, step_idx=0, p_idx=0, rem_idx=1, per_pass=False)
+    assert absent is None
+    assert mixer.has_mixer_slot is True
+    mix_a_before = mixer.mix_a_t.clone()
+    mixer.commit_staged(absent, dev=torch.device("cpu"))
+    assert mixer.has_mixer_slot is False
+    torch.testing.assert_close(mixer.mix_a_t, mix_a_before)
+    x, m_prev = torch.randn(3, hc_hidden), torch.randn(3, hc_hidden)
+    torch.testing.assert_close(mixer(x, m_prev), x)
+
     mixer.commit_staged(staged, dev=torch.device("cpu"))
     assert mixer.has_mixer_slot is True
     zero_loop_modules([], [[mixer]], [], [])
@@ -1103,3 +1125,408 @@ def test_qwen4_rejects_self_speculation(additional_config):
     groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
     with pytest.raises(ValueError, match=r"^This model does not support RLT self-speculation\.$"):
         LoopScheduler(config, KVCacheConfig(64, [], groups), None, 4, 4)
+
+
+def test_checkpoint_sentinel_and_malformed_metadata_errors(tmp_path: Path):
+    assert resolve_adapter_checkpoint(None) is None
+    assert resolve_adapter_checkpoint("") is None
+    assert resolve_adapter_checkpoint("zero") is None
+    assert resolve_adapter_checkpoint("ZERO") is None
+    for alias in ("none", "off", "false", "0"):
+        assert resolve_adapter_checkpoint(alias) == alias
+
+    ckpt = tmp_path / "adapter.safetensors"
+    ckpt.write_bytes(b"")
+    cfg = _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt)}).model_config
+    # Missing sibling metadata file falls back cleanly to defaults.
+    assert resolve_looped_qwen_config(cfg).num_passes == 3
+
+    meta_path = ckpt.with_suffix(".json")
+    meta_path.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(ValueError, match="Malformed adapter metadata JSON"):
+        resolve_looped_qwen_config(cfg)
+
+    meta_path.write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected JSON object"):
+        resolve_looped_qwen_config(cfg)
+
+    meta_path.write_text(json.dumps({"loop_config": [1, 2]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="Expected 'loop_config'"):
+        resolve_looped_qwen_config(cfg)
+
+
+@pytest.mark.parametrize(
+    "bad_cfg, match",
+    [
+        ({"loop_cd_omega": float("nan")}, "loop_cd_omega must be finite"),
+        ({"loop_cd_omega": float("inf")}, "loop_cd_omega must be finite"),
+        ({"riccati_rho_guard": -0.1}, "riccati_rho_guard must be 0 or in"),
+        ({"riccati_rho_guard": 0.7}, "riccati_rho_guard must be 0 or in"),
+        ({"riccati_rho_guard": float("nan")}, "riccati_rho_guard must be 0 or in"),
+    ],
+)
+def test_config_validates_loopcd_and_riccati_bounds(bad_cfg, match):
+    cfg = _make_qwen4_vllm_config(looped_qwen={"num_passes": 3, **bad_cfg}).model_config
+    with pytest.raises(ValueError, match=match):
+        resolve_looped_qwen_config(cfg)
+
+
+def test_lora_single_validation_and_single_reset_counts(make_model, tmp_path, monkeypatch):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt), num_passes=3)
+
+    counts = {"base_val": 0, "slice_val": 0, "zero": 0}
+    orig_base_val = SlicedLoRALinear.validate_base_slices
+    orig_slice_val = SlicedLoRALinear.validate_slices
+    orig_zero = SlicedLoRALinear.zero_slices_
+
+    def _count_base(base, slices):
+        counts["base_val"] += 1
+        return orig_base_val(base, slices)
+
+    def _count_slice(self, slices, *, allow_partial=False):
+        counts["slice_val"] += 1
+        return orig_slice_val(self, slices, allow_partial=allow_partial)
+
+    def _count_zero(self):
+        counts["zero"] += 1
+        return orig_zero(self)
+
+    monkeypatch.setattr(SlicedLoRALinear, "validate_base_slices", staticmethod(_count_base))
+    monkeypatch.setattr(SlicedLoRALinear, "validate_slices", _count_slice)
+    monkeypatch.setattr(SlicedLoRALinear, "zero_slices_", _count_zero)
+
+    lm.model.load_loop_adapters()
+    n_wrappers = sum(1 for m in lm.model.modules() if isinstance(m, SlicedLoRALinear))
+    assert n_wrappers > 0
+    assert counts == {"base_val": n_wrappers, "slice_val": 0, "zero": 0}
+
+    # Partial reload: drop one slice from a multi-slice projection and verify 1x validate/reset.
+    tensors = st_torch.load_file(ckpt)
+    for suf in ("lora_a", "lora_b", "pass_delta", "rem_delta"):
+        tensors.pop(f"core_steps.0.layer.linear_attn.in_proj_a.{suf}")
+    partial_ckpt = tmp_path / "partial.safetensors"
+    st_torch.save_file(tensors, partial_ckpt)
+    counts.update(base_val=0, slice_val=0, zero=0)
+    lm.model.load_loop_adapters(str(partial_ckpt))
+    assert counts == {"base_val": 0, "slice_val": n_wrappers, "zero": n_wrappers}
+
+    ba_mod = lm.model.loop_pass_layers[0][0].linear_attn.in_proj_ba
+    assert isinstance(ba_mod, SlicedLoRALinear)
+    assert torch.count_nonzero(ba_mod.get_buffer("a_t_1")) == 0
+    assert torch.count_nonzero(ba_mod.get_buffer("a_t_0")) > 0
+
+
+def test_zero_init_freezes_topology_via_single_loaded_flag(make_model, tmp_path):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(num_passes=3)
+    assert not hasattr(lm.model, "_loras_topology_frozen")
+    lm.model.load_loop_adapters()
+    assert lm.model._loop_adapters_loaded is True
+    with pytest.raises(RuntimeError, match="Cannot attach new SlicedLoRALinear topology"):
+        lm.model.load_loop_adapters(str(ckpt))
+
+    lm2 = make_model(ckpt_path=str(ckpt), num_passes=3)
+    lm2.model.load_loop_adapters()
+    lm2.model.load_loop_adapters("zero")
+    assert lm2.loop_cfg.ckpt_path is None
+    assert lm2.loop_cfg.loop_cd_omega == pytest.approx(0.0)
+    assert lm2.loop_cfg.num_passes == 3
+    assert lm2.loop_cfg.control_t1 is False
+
+
+def test_coda_skips_loopcd_and_extra_cats_when_disabled(make_model, tmp_path, monkeypatch):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt), num_passes=3, loop_cd_omega=0.0)
+    lm.model.load_loop_adapters()
+
+    ids = torch.tensor([1, 4, 2, 6, 3])
+    positions = torch.tensor([0, 1, 2, 0, 1])
+    spans = (LoopSpan("a", 0, 3, 0, prefill=True), LoopSpan("b", 0, 2, 0, prefill=True))
+    states: dict[str, dict[int, object]] = {}
+
+    with torch.no_grad():
+        ref = lm(ids, positions)
+        for op, depth in [
+            (LoopOp.PRELUDE, 0),
+            (LoopOp.CORE, 0),
+            (LoopOp.CORE, 1),
+            (LoopOp.CORE, 2),
+        ]:
+            current = tuple(
+                replace(span, depth=depth, last_core=(op is LoopOp.CORE and depth == 2))
+                for span in spans
+            )
+            tok = loop_execution.set(LoopExecution(op, current, states, {}))
+            try:
+                lm(ids if op is LoopOp.PRELUDE else None, positions)
+            finally:
+                loop_execution.reset(tok)
+
+        from vllm_rlt.models.looped_qwen4 import model as q4_model
+
+        cat_calls = 0
+        orig_cat = q4_model._cat_span_tensors
+
+        def _counting_cat(parts):
+            nonlocal cat_calls
+            cat_calls += 1
+            return orig_cat(parts)
+
+        def _forbid_loopcd(*args, **kwargs):
+            raise AssertionError("_apply_loopcd must not run when LoopCD is disabled")
+
+        monkeypatch.setattr(q4_model, "_cat_span_tensors", _counting_cat)
+        monkeypatch.setattr(lm.model, "_apply_loopcd", _forbid_loopcd)
+
+        tok = loop_execution.set(
+            LoopExecution(LoopOp.CODA, tuple(replace(s, depth=3) for s in spans), states, {})
+        )
+        try:
+            actual = lm(None, positions)
+        finally:
+            loop_execution.reset(tok)
+
+    assert cat_calls == 1
+    torch.testing.assert_close(actual, ref)
+
+
+def test_loopcd_enabled_concats_only_selected_ref_and_supports_mask(
+    make_model, tmp_path, monkeypatch
+):
+    ckpt = tmp_path / "adapter.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    lm = make_model(ckpt_path=str(ckpt), num_passes=3, loop_cd_omega=0.15, loop_cd_ref="first")
+    lm.model.load_loop_adapters()
+
+    ids = torch.tensor([1, 4, 2, 6, 3])
+    positions = torch.tensor([0, 1, 2, 0, 1])
+    thinking_mask = torch.tensor([True, False, True, False, True])
+    spans = (LoopSpan("a", 0, 3, 0, prefill=True), LoopSpan("b", 0, 2, 0, prefill=True))
+    states: dict[str, dict[int, object]] = {}
+
+    with torch.no_grad():
+        ref = lm.model(ids, positions, thinking_mask=thinking_mask)
+        for op, depth in [
+            (LoopOp.PRELUDE, 0),
+            (LoopOp.CORE, 0),
+            (LoopOp.CORE, 1),
+            (LoopOp.CORE, 2),
+        ]:
+            current = tuple(replace(span, depth=depth) for span in spans)
+            tok = loop_execution.set(LoopExecution(op, current, states, {}))
+            try:
+                lm.model(ids if op is LoopOp.PRELUDE else None, positions)
+            finally:
+                loop_execution.reset(tok)
+
+        from vllm_rlt.models.looped_qwen4 import model as q4_model
+
+        cat_calls = 0
+        orig_cat = q4_model._cat_span_tensors
+
+        def _counting_cat(parts):
+            nonlocal cat_calls
+            cat_calls += 1
+            return orig_cat(parts)
+
+        monkeypatch.setattr(q4_model, "_cat_span_tensors", _counting_cat)
+        tok = loop_execution.set(
+            LoopExecution(LoopOp.CODA, tuple(replace(s, depth=3) for s in spans), states, {})
+        )
+        try:
+            actual = lm.model(None, positions, thinking_mask=thinking_mask)
+        finally:
+            loop_execution.reset(tok)
+
+    assert cat_calls == 2
+    torch.testing.assert_close(actual, ref)
+
+    # Verify per-token mask preserves unmasked rows unchanged.
+    m_prev = torch.randn(4, 16)
+    m_ref = torch.randn(4, 16)
+    mask = torch.tensor([True, False, True, False])
+    out = outlier_guarded_loopcd_hidden(
+        m_prev, m_ref, omega=torch.tensor([0.2]), thinking_mask=mask, outlier_rms_thresh=2.0
+    )
+    torch.testing.assert_close(out[1], m_prev[1])
+    torch.testing.assert_close(out[3], m_prev[3])
+
+
+def test_residual_refine_and_riccati_delta_gating(make_model, tmp_path, monkeypatch):
+    ckpt = tmp_path / "rr.safetensors"
+    _write_qwen4_test_adapter_ckpt(ckpt)
+    tensors = st_torch.load_file(ckpt)
+    hc_hidden = 16 * 4
+    tensors["residual_gates.0"] = torch.full((hc_hidden,), 0.25)
+    tensors["residual_gates.1"] = torch.full((hc_hidden,), 0.50)
+    st_torch.save_file(tensors, ckpt)
+
+    lm = make_model(
+        ckpt_path=str(ckpt),
+        num_passes=4,
+        mode="residual_refine",
+        riccati_rho_guard=0.55,
+        loop_cd_omega=0.15,
+    )
+    lm.model.load_loop_adapters()
+    ids = torch.tensor([1, 4, 2, 6, 3])
+    positions = torch.tensor([0, 1, 2, 0, 1])
+    spans = (LoopSpan("a", 0, 3, 0, prefill=True), LoopSpan("b", 0, 2, 0, prefill=True))
+    states: dict[str, dict[int, object]] = {}
+
+    seen_prev_before: dict[int, bool] = {}
+    orig_extra = lm.model._run_extra_pass
+
+    def _record_extra(pass_idx, pos, anchor, m_prev, prev_m_before=None):
+        seen_prev_before[pass_idx] = prev_m_before is not None
+        return orig_extra(pass_idx, pos, anchor, m_prev, prev_m_before=prev_m_before)
+
+    monkeypatch.setattr(lm.model, "_run_extra_pass", _record_extra)
+
+    with torch.no_grad():
+        ref = lm(ids, positions)
+        seen_prev_before.clear()
+        for op, depth in [
+            (LoopOp.PRELUDE, 0),
+            (LoopOp.CORE, 0),
+            (LoopOp.CORE, 1),
+            (LoopOp.CORE, 2),
+            (LoopOp.CORE, 3),
+            (LoopOp.CODA, 4),
+        ]:
+            current = tuple(replace(span, depth=depth) for span in spans)
+            tok = loop_execution.set(LoopExecution(op, current, states, {}))
+            try:
+                actual = lm(ids if op is LoopOp.PRELUDE else None, positions)
+            finally:
+                loop_execution.reset(tok)
+
+    assert seen_prev_before == {1: False, 2: False, 3: True}
+    torch.testing.assert_close(actual, ref)
+
+    # When riccati_rho_guard == 0, depth >= 3 must not gather prev_m_before.
+    lm_off = make_model(ckpt_path=str(ckpt), num_passes=4, mode="residual_refine")
+    lm_off.model.load_loop_adapters()
+    seen_off: dict[int, bool] = {}
+    orig_extra_off = lm_off.model._run_extra_pass
+
+    def _record_off(pass_idx, pos, anchor, m_prev, prev_m_before=None):
+        seen_off[pass_idx] = prev_m_before is not None
+        return orig_extra_off(pass_idx, pos, anchor, m_prev, prev_m_before=prev_m_before)
+
+    monkeypatch.setattr(lm_off.model, "_run_extra_pass", _record_off)
+    states_off: dict[str, dict[int, object]] = {}
+    with torch.no_grad():
+        for op, depth in [
+            (LoopOp.PRELUDE, 0),
+            (LoopOp.CORE, 0),
+            (LoopOp.CORE, 1),
+            (LoopOp.CORE, 2),
+            (LoopOp.CORE, 3),
+            (LoopOp.CODA, 4),
+        ]:
+            current = tuple(replace(span, depth=depth) for span in spans)
+            tok = loop_execution.set(LoopExecution(op, current, states_off, {}))
+            try:
+                lm_off(ids if op is LoopOp.PRELUDE else None, positions)
+            finally:
+                loop_execution.reset(tok)
+    assert seen_off == {1: False, 2: False, 3: False}
+
+
+def test_shared_kv_scale_propagation_and_fused_qsa_output_sizes(make_model, tmp_path):
+    lm = make_model(num_passes=3)
+    base_sa = lm.model.layers[2].self_attn
+    base_sa.k_scale = torch.tensor(2.5)
+    base_sa._v_scale_float = 1.75
+    base_sa.attn.q_scale = torch.tensor(0.5)
+    for pass_layers in lm.model.loop_pass_layers:
+        dst_sa = pass_layers[1].self_attn
+        dst_sa.k_scale = torch.tensor(1.0)
+        dst_sa._v_scale_float = 1.0
+        dst_sa.attn.q_scale = torch.tensor(1.0)
+
+    copied = propagate_loop_pass_kv_scales(lm.model.layers, lm.model.loop_pass_layers, 1, 3)
+    assert copied == 6
+    for pass_layers in lm.model.loop_pass_layers:
+        dst_sa = pass_layers[1].self_attn
+        assert dst_sa.k_scale.item() == pytest.approx(2.5)
+        assert dst_sa._v_scale_float == pytest.approx(1.75)
+        assert dst_sa.attn.q_scale.item() == pytest.approx(0.5)
+
+    # Fused QSA exposes a 4th indexer slice in qkv_proj.output_sizes; [:3] still yields Q/K/V.
+    from vllm_rlt.models.looped_qwen4.model import _plan_qwen4_layer_loras
+
+    q_dim, kv_dim, idx_dim = 32, 8, 12
+    fused_qkv = nn.Linear(16, q_dim + 2 * kv_dim + idx_dim, bias=False)
+    fused_qkv.output_sizes = [q_dim, kv_dim, kv_dim, idx_dim]
+    fake_layer = SimpleNamespace(
+        layer_type="indexed_attention",
+        self_attn=SimpleNamespace(
+            qkv_proj=fused_qkv,
+            o_proj=nn.Linear(16, 16, bias=False),
+        ),
+        mlp=SimpleNamespace(
+            gate=nn.Linear(16, 4, bias=False),
+            experts=SimpleNamespace(gate=None),
+            shared_expert=None,
+        ),
+    )
+    tensors = {
+        "p.self_attn.v_proj.lora_a": torch.randn(2, 16),
+        "p.self_attn.v_proj.lora_b": torch.randn(kv_dim, 2),
+    }
+    commits = _plan_qwen4_layer_loras(
+        fake_layer,
+        tensors,
+        key_prefix="p",
+        lora_alpha=4.0,
+        pass_indices=None,
+        fp32_eval=False,
+        dtype=torch.float32,
+        device=torch.device("cpu"),
+        config=lm.config,
+    )
+    for commit in commits:
+        commit()
+    assert isinstance(fake_layer.self_attn.qkv_proj, SlicedLoRALinear)
+    assert fake_layer.self_attn.qkv_proj._ranges == [(q_dim + kv_dim, q_dim + 2 * kv_dim)]
+
+
+def test_infer_linear_dims_rejects_unknown_module():
+    with pytest.raises(TypeError, match="Unsupported LoRA base module"):
+        SlicedLoRALinear(nn.Identity(), [(0, 4, torch.ones(4, 2), torch.ones(2, 4))])
+
+
+def test_share_layer_handles_optional_qsa_indexer_and_unfused_index_proj(make_model):
+    from vllm_rlt.models.looped_qwen4.model import _share_qwen4_layer_base_modules
+
+    lm = make_model(num_passes=3)
+    src = lm.model.layers[2]
+    dst = lm.model.loop_pass_layers[0][1]
+    src.self_attn.indexer = SimpleNamespace(
+        q_layernorm=nn.LayerNorm(8),
+        k_layernorm=nn.LayerNorm(8),
+        rotary_emb=nn.Identity(),
+        index_qk_proj=nn.Linear(16, 8, bias=False),
+    )
+    dst.self_attn.indexer = SimpleNamespace(
+        q_layernorm=nn.LayerNorm(8),
+        k_layernorm=nn.LayerNorm(8),
+        rotary_emb=nn.Identity(),
+        index_qk_proj=nn.Linear(16, 8, bias=False),
+    )
+    _share_qwen4_layer_base_modules(dst, src)
+    assert dst.self_attn.indexer.q_layernorm is src.self_attn.indexer.q_layernorm
+    assert dst.self_attn.indexer.index_qk_proj is src.self_attn.indexer.index_qk_proj
+
+    # Fused QSA deletes index_qk_proj on the indexer; sharing still succeeds cleanly.
+    del src.self_attn.indexer.index_qk_proj
+    del dst.self_attn.indexer.index_qk_proj
+    _share_qwen4_layer_base_modules(dst, src)
+    assert dst.self_attn.indexer.k_layernorm is src.self_attn.indexer.k_layernorm
+    assert not hasattr(dst.self_attn.indexer, "index_qk_proj")

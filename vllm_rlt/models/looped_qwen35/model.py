@@ -28,6 +28,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, m
 from vllm.sequence import IntermediateTensors
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.models.loop_kv_scales import propagate_loop_pass_kv_scales
 from vllm_rlt.models.looped_qwen35.config import (
     LoopedQwen3_5Config,
     resolve_looped_qwen_config,
@@ -47,18 +48,6 @@ from vllm_rlt.worker.loop_execution import (
 )
 
 logger = init_logger(__name__)
-
-_KV_SCALE_ATTRS: tuple[str, ...] = (
-    "k_scale",
-    "v_scale",
-    "q_scale",
-    "_k_scale",
-    "_v_scale",
-    "_q_scale",
-    "_k_scale_float",
-    "_v_scale_float",
-    "_q_scale_float",
-)
 
 
 @dataclass(slots=True)
@@ -131,43 +120,6 @@ def _share_layer_base_modules(
         dst_sa.q_norm = src_sa.q_norm
         dst_sa.k_norm = src_sa.k_norm
         dst_sa.rotary_emb = src_sa.rotary_emb
-
-
-@torch.no_grad()
-def propagate_loop_pass_kv_scales(
-    base_layers: Sequence[nn.Module] | nn.ModuleList,
-    loop_pass_layers: Sequence[Sequence[nn.Module]] | nn.ModuleList,
-    core_start: int,
-    core_end: int,
-) -> int:
-    """Copy calibrated KV-cache scales from pass-0 attention submodules to extra passes."""
-    n_copied = 0
-    for pass_layers_mod in loop_pass_layers:
-        pass_layers = cast(nn.ModuleList, pass_layers_mod)
-        for i in range(core_end - core_start):
-            src_sa = getattr(base_layers[core_start + i], "self_attn", None)
-            dst_sa = getattr(pass_layers[i], "self_attn", None)
-            if src_sa is None or dst_sa is None:
-                continue
-            pairs = [(src_sa, dst_sa)]
-            src_attn = getattr(src_sa, "attn", None)
-            dst_attn = getattr(dst_sa, "attn", None)
-            if src_attn is not None and dst_attn is not None:
-                pairs.append((src_attn, dst_attn))
-            for s_obj, d_obj in pairs:
-                for attr in _KV_SCALE_ATTRS:
-                    if not (hasattr(s_obj, attr) and hasattr(d_obj, attr)):
-                        continue
-                    s_val = getattr(s_obj, attr)
-                    d_val = getattr(d_obj, attr)
-                    if isinstance(s_val, torch.Tensor) and isinstance(d_val, torch.Tensor):
-                        if s_val.shape == d_val.shape and not s_val.is_meta and not d_val.is_meta:
-                            d_val.copy_(s_val.to(device=d_val.device, dtype=d_val.dtype))
-                            n_copied += 1
-                    elif isinstance(s_val, (int, float)):
-                        setattr(d_obj, attr, s_val)
-                        n_copied += 1
-    return n_copied
 
 
 def _attach_layer_loras(
