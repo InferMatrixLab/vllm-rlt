@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.connector import NixlPull
 from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import NixlConnectorMetadata
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestError
+from vllm.utils.math_utils import cdiv
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -314,6 +315,15 @@ class LoopNixlScheduler(LoopScheduler):
             )
         )
 
+    def _decode_headroom(self, req: LoopRequest) -> int:
+        # A parked READ cannot be preempted to let a full worker finish.
+        # T0 already has a slot. Do not count on future window evictions.
+        held = max(req.num_prompt_tokens, req.num_computed_tokens)
+        end = min(self.max_model_len, req.num_prompt_tokens + req.max_tokens - 1)
+        if held >= end:
+            return 0
+        return sum(cdiv(end, g.block_size) - cdiv(held, g.block_size) for g in self._groups)
+
     def _admit_transfers(self) -> None:
         if not self._receives:
             return
@@ -327,9 +337,10 @@ class LoopNixlScheduler(LoopScheduler):
         # A completed READ keeps its slot through first install. A canceled
         # READ keeps it through the final aggregated completion.
         loads = waiting + len(self._submitted)
-        budget = self.max_num_active_seqs - running - loads
-        if self._max_loads is not None:
-            budget = min(budget, self._max_loads - loads)
+        slots = self.max_num_active_seqs - running - loads
+        # Only an explicit in-flight limit allows a READ ahead of a worker slot.
+        budget = slots if self._max_loads is None else self._max_loads - loads
+        reserved: int | None = None
         if self._loads_per_step is not None:
             budget = min(budget, self._loads_per_step)
         # Keep alternating with ready model work. A zero budget still needs
@@ -355,11 +366,20 @@ class LoopNixlScheduler(LoopScheduler):
                 self._reject_request(state, "native prefill frontier mismatch")
                 continue
             kv = self._kv_cache_manager
+            if slots <= 0 and reserved is None:
+                reserved = sum(
+                    self._decode_headroom(s.request)
+                    for key, s in self._request_states.items()
+                    if s.request.status == RequestStatus.RUNNING
+                    or self._holds_waiting_kv(s.request)
+                    or (key in self._submitted and not s.request.is_finished())
+                )
             # Reserve T0's slot atomically. On a page boundary it must never
             # shift the native tail alignment or be a destination of this READ.
             allocation = kv.allocate_slots(
                 req,
                 1,
+                reserved_blocks=reserved or 0,
                 num_external_computed_tokens=count,
                 delay_cache_blocks=True,
                 skip_zeroing_group_ids=self.connector.get_loaded_kv_cache_group_ids(req),
@@ -377,6 +397,9 @@ class LoopNixlScheduler(LoopScheduler):
             self._submitted.add(rid)
             self._dirty = True
             budget -= 1
+            slots -= 1
+            if reserved is not None:
+                reserved += self._decode_headroom(req)
 
     def _control_step(self, output: LoopSchedulerOutput) -> LoopSchedulerOutput:
         self._dirty = False

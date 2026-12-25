@@ -376,6 +376,51 @@ def test_native_load_limits(pair, per_step):
         assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"b"}
 
 
+@pytest.mark.parametrize(
+    "pair,prefetch",
+    [
+        ({"max_num_seqs": 1, "per_step": 1}, False),
+        ({"max_num_seqs": 1, "max_inflight": 1}, True),
+        ({"max_num_seqs": 1, "max_inflight": 1, "num_kv_blocks": 13}, False),
+    ],
+    indirect=["pair"],
+)
+def test_load_with_full_worker_preserves_decode_progress(pair, prefetch):
+    p, d = pair
+    active = prepare(pair, rid="active", max_tokens=9)
+    assert d.schedule().kv_connector_metadata.reqs_to_recv["active"].awaiting_kvs
+    acknowledge(d, finished_recving={"active"})
+    acknowledge(p, finished_sending={"source-active"})
+    complete(d, d.schedule())
+    late = prepare(pair, rid="late", max_tokens=1)
+    # With 13 blocks the second READ would fit, but the next decode page would not.
+    loaded = False
+    # Each pass can alternate with a control step.
+    passes = (active.max_tokens + late.max_tokens) * (d.layout.num_loops + 2)
+    for i in range(2 * passes + 2):
+        step = d.schedule()
+        if step.kv_connector_metadata is not None:
+            if "late" in step.kv_connector_metadata.reqs_to_recv:
+                assert not loaded and (prefetch or active.is_finished())
+                loaded = True
+                acknowledge(d, finished_recving={"late"})
+                acknowledge(p, finished_sending={"source-late"})
+            else:
+                complete(d, step)
+        else:
+            if step.scheduled_new_reqs:
+                assert loaded and active.is_finished()
+                assert [row.req_id for row in step.scheduled_new_reqs] == ["late"]
+            complete(d, step, 42)
+        if i == 0:
+            assert loaded == prefetch
+        if late.is_finished():
+            break
+    assert active.num_output_tokens == active.max_tokens
+    assert late.num_output_tokens == late.max_tokens
+    assert not d._submitted and not d._receives and not p._sending
+
+
 @pytest.mark.parametrize("pair", [{"max_inflight": 1}], indirect=True)
 @pytest.mark.parametrize("expire", [False, True])
 def test_draining_load_holds_budget_and_checks_deadlines(pair, expire):

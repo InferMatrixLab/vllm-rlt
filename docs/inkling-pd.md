@@ -66,10 +66,12 @@ engines handle the lifetimes independently.
   rejects the request.
 
 D respects `max_async_kv_loads_per_step` for new READs and
-`max_num_inflight_kv_loads` for outstanding loads. A completed import
-keeps its slot until installation, and a canceled READ keeps it until
-completion. `PAUSED_NEW` stops new READs while allowing requests that
-already hold KV to finish. `PAUSED_ALL` defers installation until resume.
+`max_num_inflight_kv_loads` for outstanding loads. Only an explicit
+in-flight limit permits a READ while all worker slots are occupied, and
+only if the pool can still serve earlier decodes. A completed import
+counts until installation, and a canceled READ counts until completion.
+`PAUSED_NEW` stops new READs while allowing requests that already hold KV
+to finish. `PAUSED_ALL` defers installation until resume.
 
 One logical loop step can issue several physical forwards. To avoid submitting
 the same transfer twice, the runner consumes connector metadata once in a
