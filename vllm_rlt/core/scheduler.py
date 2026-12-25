@@ -322,6 +322,10 @@ class LoopScheduler(SchedulerInterface):
         finally:
             self._cached_num_running = None
 
+    def _prefill_hits(self, request: LoopRequest) -> tuple[int, int]:
+        """Local and external tokens at first admission, before the first span runs."""
+        return request.num_computed_tokens, 0
+
     def _finalize_schedule_output(
         self,
         selected: ScheduledSpans,
@@ -360,7 +364,7 @@ class LoopScheduler(SchedulerInterface):
                         request.record_event(EngineCoreEventType.SCHEDULED)
                     # On dispatch, the reservation has succeeded and advanced only by
                     # the cache hit. The response's prefill stats use the first admission.
-                    hit = request.num_computed_tokens
+                    hit, external = self._prefill_hits(request)
                     if hasattr(self._kv_cache_manager, "record_prefix_cache_stats"):
                         self._kv_cache_manager.record_prefix_cache_stats(request, hit)
                     req_prefill_stats = getattr(request, "prefill_stats", None)
@@ -368,7 +372,7 @@ class LoopScheduler(SchedulerInterface):
                         req_prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
                             num_local_cached_tokens=hit,
-                            num_external_cached_tokens=0,
+                            num_external_cached_tokens=external,
                         )
                     output.scheduled_new_reqs.append(
                         NewRequestData.from_request(

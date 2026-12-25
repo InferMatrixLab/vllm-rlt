@@ -7,7 +7,7 @@ import time
 from abc import abstractmethod
 from copy import copy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
@@ -39,9 +39,6 @@ class Receive:
     deadline: float
     source: tuple[str, str]
     generation: int
-    # None until the connector owns the destination of an outstanding READ.
-    pages: set[int] | None = None
-    failed: bool = False
 
 
 class LoopNixlScheduler(LoopScheduler):
@@ -66,7 +63,7 @@ class LoopNixlScheduler(LoopScheduler):
         self.tp_size = parallel.tensor_parallel_size
         if (
             cfg is None
-            or cfg.kv_connector != "NixlConnector"
+            or KVConnectorFactory.get_connector_class(cfg) is not NixlPullConnector
             or cfg.kv_role not in ("kv_producer", "kv_consumer")
             or cfg.kv_buffer_device != "cuda"
             or cfg.kv_load_failure_policy != "fail"
@@ -111,13 +108,15 @@ class LoopNixlScheduler(LoopScheduler):
             or any(g.prefix_replay_tokens for g in kv_cache_config.kv_cache_groups)
         ):
             raise ValueError("NIXL PD requires full prompt export without local recomputation")
-        connector = KVConnectorFactory.create_connector(
-            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        self.connector = cast(
+            NixlPullConnector,
+            KVConnectorFactory.create_connector(
+                vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+            ),
         )
-        if not isinstance(connector, NixlPullConnector) or connector.connector_scheduler is None:
+        if self.connector.connector_scheduler is None:
             raise ValueError("PD requires the pinned vLLM NIXL pull scheduler")
-        self.connector = connector
-        self._native_scheduler = connector.connector_scheduler
+        self._native_scheduler = self.connector.connector_scheduler
         self.connector.bind_kv_cache_manager(self._kv_cache_manager)
         self._groups = kv_cache_config.transfer_groups
         self._num_blocks = kv_cache_config.num_blocks
@@ -125,6 +124,8 @@ class LoopNixlScheduler(LoopScheduler):
         self._max_loads = vllm_config.scheduler_config.max_num_inflight_kv_loads
         self._loads_per_step = vllm_config.scheduler_config.max_async_kv_loads_per_step
         self._receives: dict[str, Receive] = {}
+        self._submitted: set[str] = set()
+        self._invalid_reads: set[str] = set()
         self._sending: set[str] = set()
         self._unpublished: set[str] = set()
         self._dirty = False
@@ -256,6 +257,11 @@ class LoopNixlScheduler(LoopScheduler):
         self._rejected_outputs_by_client[req.client_index].append(self._error(req, message))
         self._release_finished_request(state, was_admitted=False)
 
+    def _prefill_hits(self, request: LoopRequest) -> tuple[int, int]:
+        if self._producer:
+            return super()._prefill_hits(request)
+        return 0, request.num_computed_tokens
+
     def _holds_waiting_kv(self, request: LoopRequest) -> bool:
         return (
             not self._producer
@@ -273,27 +279,42 @@ class LoopNixlScheduler(LoopScheduler):
             or self._holds_waiting_kv(state.request)
             or (
                 state.request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
-                and self._receives[rid].pages is not None
+                and rid in self._submitted
             )
             for rid, state in self._request_states.items()
         )
 
     def _pending_transfers(self) -> bool:
-        if self._sending or self._pause_state == PauseState.UNPAUSED:
-            return bool(self._sending or self._receives)
-        return any(r.pages is not None for r in self._receives.values())
+        return bool(
+            self._sending
+            or self._submitted
+            or (self._pause_state == PauseState.UNPAUSED and self._receives)
+        )
+
+    def _prefix_blocks(self, rid: str, count: int) -> KVCacheBlocks:
+        # Keep the native block objects, excluding any extra page reserved for T0.
+        return KVCacheBlocks(
+            tuple(
+                table[: (count - 1) // group.block_size + 1]
+                for table, group in zip(
+                    self._kv_cache_manager.get_blocks(rid).blocks, self._groups, strict=True
+                )
+            )
+        )
 
     def _admit_transfers(self) -> None:
         if not self._receives:
             return
         now = time.monotonic()
-        waiting = sum(self._holds_waiting_kv(s.request) for s in self._request_states.values())
-        running = sum(
-            s.request.status == RequestStatus.RUNNING for s in self._request_states.values()
-        )
+        running = waiting = 0
+        for state in self._request_states.values():
+            if state.request.status == RequestStatus.RUNNING:
+                running += 1
+            elif self._holds_waiting_kv(state.request):
+                waiting += 1
         # A completed READ keeps its slot through first install. A canceled
         # READ keeps it through the final aggregated completion.
-        loads = waiting + sum(r.pages is not None for r in self._receives.values())
+        loads = waiting + len(self._submitted)
         budget = self.max_num_active_seqs - running - loads
         if self._max_loads is not None:
             budget = min(budget, self._max_loads - loads)
@@ -308,14 +329,14 @@ class LoopNixlScheduler(LoopScheduler):
         for rid, receive in list(self._receives.items()):
             state = self._request_states[rid]
             req = state.request
-            if receive.pages is not None and now > receive.deadline + self._timeout:
+            if rid in self._submitted and now > receive.deadline + self._timeout:
                 raise RuntimeError("NIXL read failed to quiesce before the drain deadline")
             if req.is_finished():
                 continue
             if now >= receive.deadline:
                 self._reject_request(state, "NIXL receive timed out")
                 continue
-            if budget <= 0 or receive.pages is not None:
+            if budget <= 0 or rid in self._submitted:
                 continue
             count, asynchronous = self.connector.get_num_new_matched_tokens(req, 0)
             if not asynchronous or count != req.num_prompt_tokens - 1:
@@ -333,22 +354,15 @@ class LoopNixlScheduler(LoopScheduler):
             )
             if allocation is None:
                 continue
-            blocks = KVCacheBlocks(
-                tuple(
-                    table[: (count - 1) // group.block_size + 1]
-                    for table, group in zip(kv.get_blocks(rid).blocks, self._groups, strict=True)
-                )
-            )
-            clipped = self._native_scheduler.get_exchange_clipped_blocks(
-                blocks.get_unhashed_block_ids_all_groups()
-            )
+            blocks = self._prefix_blocks(rid, count)
+            local = blocks.get_unhashed_block_ids_all_groups()
             assert req.kv_transfer_params is not None
             remote = req.kv_transfer_params["remote_block_ids"]
-            if not compatible_pages(self._groups, count, clipped, remote):
+            if not compatible_pages(self._groups, count, local, remote):
                 self._reject_request(state, "incompatible transfer group page mapping")
                 continue
-            receive.pages = {b for group in clipped for b in group}
             self.connector.update_state_after_alloc(req, blocks, count)
+            self._submitted.add(rid)
             self._dirty = True
             budget -= 1
 
@@ -388,8 +402,6 @@ class LoopNixlScheduler(LoopScheduler):
                     req, self._kv_cache_manager.get_blocks(new.req_id), 0
                 )
                 self._dirty = True
-            elif not self._producer and req.prefill_stats is not None and not req.num_preemptions:
-                req.prefill_stats.set(req.num_prompt_tokens, 0, req.num_computed_tokens)
         if self._graph_policy is not None:
             self._graph_policy.authorize(output, self._request_states, self._receives)
         return output
@@ -404,8 +416,7 @@ class LoopNixlScheduler(LoopScheduler):
             if was_admitted:
                 self._req_ids_to_remove_from_worker.add(rid)
             return
-        receive = self._receives.get(rid)
-        if receive is not None and receive.pages is not None:
+        if rid in self._submitted:
             return  # Cancellation and timeout must drain all ranks first.
         self._receives.pop(rid, None)
         if req.kv_transfer_params is not None:
@@ -436,18 +447,25 @@ class LoopNixlScheduler(LoopScheduler):
         reply = model_runner_output.kv_connector_output
         if reply is not None:
             self.connector.update_connector_output(reply)
-            for receive in self._receives.values():
-                if receive.pages and not receive.pages.isdisjoint(reply.invalid_block_ids):
-                    receive.failed = True
+            # Native HMA reports failed request IDs at final rank completion.
+            # Only flat block errors need a reverse lookup and a pending record.
+            if reply.invalid_block_ids:
+                for rid in self._submitted:
+                    prefix = self._request_states[rid].request.num_prompt_tokens - 1
+                    ids = self._prefix_blocks(rid, prefix).get_unhashed_block_ids_all_groups()
+                    if any(not reply.invalid_block_ids.isdisjoint(group) for group in ids):
+                        self._invalid_reads.add(rid)
             for rid in reply.finished_recving or ():
-                received = self._receives.get(rid)
-                if received is None or received.pages is None:
+                if rid not in self._submitted:
                     continue
+                self._submitted.remove(rid)
                 del self._receives[rid]
+                failed = rid in reply.failed_recving or rid in self._invalid_reads
+                self._invalid_reads.discard(rid)
                 state = self._request_states[rid]
                 req = state.request
                 if not req.is_finished():
-                    if rid in reply.failed_recving or received.failed:
+                    if failed:
                         self._reject_request(state, "native NIXL read failed")
                         continue
                     req.num_computed_tokens = req.num_prompt_tokens - 1

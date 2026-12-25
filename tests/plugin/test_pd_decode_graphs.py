@@ -86,7 +86,7 @@ def test_replay_progress_while_another_request_waits_for_read(engines):
     # The previous control dispatch gives the imported request a turn first.
     first = d.schedule()
     assert first.op is LoopOp.PRELUDE and not first.transfer_replay
-    assert d._receives["late"].pages is None
+    assert "late" not in d._submitted
     complete(d, first)
 
     control = d.schedule()
@@ -100,7 +100,7 @@ def test_replay_progress_while_another_request_waits_for_read(engines):
     complete(d, core)
 
     d.finish_requests("late", RequestStatus.FINISHED_ABORTED)
-    assert d._receives["late"].pages
+    assert "late" in d._submitted
     acknowledge(d, finished_recving={"late"})
     acknowledge(p, finished_sending={"later"})
     assert not d.has_request("late")

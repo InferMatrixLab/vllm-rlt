@@ -1,6 +1,7 @@
 """Real native control plane and cache allocator. Only worker replies are simulated."""
 
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +14,7 @@ from vllm.v1.request import RequestStatus
 
 from tests.plugin._scheduler_helpers import complete, request
 from vllm_rlt.core.output import LoopSchedulerOutput
-from vllm_rlt.core.pd_handoff import compatible_pages
+from vllm_rlt.core.pd_handoff import compatible_pages, handoff_key
 from vllm_rlt.core.pd_nixl import InklingNixlScheduler
 
 
@@ -61,7 +62,8 @@ def test_varloop_checkpoint_text_config(scheduler_config_factory, role):
 def pair(scheduler_config_factory, request):
     def make(role):
         config, cache = config_for(scheduler_config_factory, role, **getattr(request, "param", {}))
-        return InklingNixlScheduler(config, cache, None, 4, 4)
+        block_size = math.lcm(*(group.block_size for group in cache.kv_cache_groups))
+        return InklingNixlScheduler(config, cache, None, block_size, 4)
 
     p, d = make("kv_producer"), make("kv_consumer")
     yield p, d
@@ -454,6 +456,96 @@ def test_decode_cleanup_preserves_other_abort_notification(pair):
     assert d.schedule().finished_req_ids == {"dest"}
 
 
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+@pytest.mark.parametrize("name", ["NixlConnector", "NixlPullConnector", "NixlPushConnector"])
+def test_resolve_native_pull_connector(scheduler_config_factory, role, name):
+    from vllm.distributed.kv_transfer.kv_connector.v1.nixl import NixlPullConnector
+
+    config, cache = config_for(scheduler_config_factory, role)
+    config.kv_transfer_config.kv_connector = name
+    if name == "NixlPushConnector":
+        with pytest.raises(ValueError, match="pull"):
+            InklingNixlScheduler(config, cache, None, 4, 4)
+        return
+    scheduler = InklingNixlScheduler(config, cache, None, 4, 4)
+    try:
+        assert type(scheduler.connector) is NixlPullConnector
+    finally:
+        scheduler.shutdown()
+
+
+@pytest.mark.parametrize("preemptions", [0, 1])
+def test_external_hit_recorded_once_at_first_admission(pair, monkeypatch, preemptions):
+    _, d = pair
+    req = prepare(pair)
+    d.schedule()
+    acknowledge(d, finished_recving={"dest"})
+    req.num_preemptions = preemptions
+    calls = []
+
+    def record(self, num_prompt_tokens, num_local_cached_tokens, num_external_cached_tokens):
+        calls.append((num_prompt_tokens, num_local_cached_tokens, num_external_cached_tokens))
+
+    monkeypatch.setattr(type(req.prefill_stats), "set", record)
+    assert d.schedule().scheduled_new_reqs
+    assert calls == ([] if preemptions else [(14, 0, 13)])
+
+
+@pytest.mark.parametrize("pair", [{"sliding_window_block_size": 8}], indirect=True)
+@pytest.mark.parametrize("length", [15, 16, 17])
+def test_pull_clips_once_per_submission_and_excludes_t0(pair, length, monkeypatch):
+    _, d = pair
+    req = prepare(pair, length)
+    clips = []
+    clip = d._native_scheduler.get_exchange_clipped_blocks
+
+    def record(blocks, *args, **kwargs):
+        clips.append(blocks)
+        return clip(blocks, *args, **kwargs)
+
+    monkeypatch.setattr(d._native_scheduler, "get_exchange_clipped_blocks", record)
+    read = d.schedule().kv_connector_metadata.reqs_to_recv[req.request_id]
+    assert len(clips) == 1
+    tables = d._kv_cache_manager.get_block_ids(req.request_id)
+    for ids, table, size in zip(read.local_block_ids, tables, (4, 8), strict=True):
+        expected = [b for b in table[: (length + size - 1) // size] if b]
+        assert ids == expected
+        if length % size == 0:
+            assert table[-1] not in ids
+
+
+def test_hole_in_live_suffix_rejected_before_pull(pair):
+    _, d = pair
+    tokens, params = export(pair, length=15)
+    params["remote_block_ids"][1][-1] = 0
+    params["rlt_handoff"] = handoff_key(tokens, params)
+    req = request("hole", prompt=tokens)
+    req.kv_transfer_params = params
+    d.add_request(req)
+    step = d.schedule()
+    assert not step.kv_connector_metadata.reqs_to_recv["hole"].awaiting_kvs
+    assert complete(d, step)[0].outputs[0].error.code == "kv_transfer_failed"
+    assert not d.has_request("hole") and not any(d._kv_cache_manager.get_block_ids("hole"))
+
+
+def test_normal_receipt_never_scans_pending_reads(pair, monkeypatch):
+    _, d = pair
+    prepare(pair)
+    d.schedule()
+
+    class NoScan(dict):
+        def values(self):
+            pytest.fail("an ordinary receipt must not walk pending READs")
+
+        items = values
+        __iter__ = values
+
+    monkeypatch.setattr(d, "_receives", NoScan(d._receives))
+    acknowledge(d)
+    acknowledge(d, finished_recving={"dest"})
+    assert d._request_states["dest"].request.status == RequestStatus.WAITING
+
+
 def test_preallocation_abort_uses_native_cleanup(pair):
     p, d = pair
     req = prepare(pair)
@@ -592,7 +684,7 @@ def test_native_pull_lifecycle(pair, outcome):
         d._receives["dest"].deadline = time.monotonic() - 0.01
         d.schedule()
     if outcome == "invalid":
-        acknowledge(d, invalid_block_ids={next(iter(d._receives["dest"].pages))})
+        acknowledge(d, invalid_block_ids={meta.local_block_ids[0][0]})
     assert d.has_request("dest") and d._kv_cache_manager.get_block_ids("dest")[0]
     acknowledge(
         d, finished_recving={"dest"}, failed_recving={"dest"} if outcome == "failure" else set()
@@ -1034,7 +1126,9 @@ def test_repeated_cancellation_and_page_reuse(pair):
         rid = req.request_id
         plan = d.schedule()
         assert plan.kv_connector_metadata.reqs_to_recv[rid].awaiting_kvs
-        pages = d._receives[rid].pages
+        pages = {
+            b for ids in plan.kv_connector_metadata.reqs_to_recv[rid].local_block_ids for b in ids
+        }
         reused |= bool(seen.intersection(pages))
         seen.update(pages)
         if step % 2 == 0:
@@ -1146,7 +1240,7 @@ def test_ready_decode_gets_a_turn_before_the_next_pull(pair, outcome):
         turn = d.schedule()
         assert [s.request_id for s in turn.spans] == [active.request_id]
         assert turn.kv_connector_metadata is None
-        assert d._receives["late"].pages is None
+        assert "late" not in d._submitted
         complete(d, turn)
         if outcome == "abort":
             d.finish_requests("late", RequestStatus.FINISHED_ABORTED)
@@ -1154,10 +1248,10 @@ def test_ready_decode_gets_a_turn_before_the_next_pull(pair, outcome):
     if outcome == "no_slot":
         assert params["remote_engine_id"] in meta.heartbeat_by_engine
         assert not meta.reqs_to_recv
-        assert d._receives["late"].pages is None
+        assert "late" not in d._submitted
     elif outcome == "read":
         assert meta.reqs_to_recv["late"].awaiting_kvs
-        assert d._receives["late"].pages and not late.num_computed_tokens
+        assert "late" in d._submitted and not late.num_computed_tokens
     else:
         assert not meta.reqs_to_recv["late"].awaiting_kvs
         assert not d.has_request("late")
