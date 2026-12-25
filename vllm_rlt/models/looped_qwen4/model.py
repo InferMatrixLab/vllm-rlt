@@ -25,18 +25,20 @@ from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.models.looped_qwen4.config import (
+    LoopedQwenConfig,
+    load_ckpt_metadata_json,
+    resolve_adapter_checkpoint,
+    resolve_looped_qwen_config,
+)
 from vllm_rlt.models.looped_qwen4.layers import (
     HCPreFoldedCrossPassMixer,
     HCPreFoldedWorkspaceEntry,
     LoopedCoreState,
-    LoopedQwenConfig,
     SlicedLoRALinear,
     _clamp_slot,
     fold_lora_pair,
-    load_ckpt_metadata_json,
     outlier_guarded_loopcd_hidden,
-    resolve_adapter_checkpoint,
-    resolve_looped_qwen_config,
     riccati_damp_step,
     zero_loop_modules,
 )
@@ -119,7 +121,7 @@ def _resolve_qwen4_loop_config(vllm_config: VllmConfig) -> LoopedQwenConfig:
     num_layers = int(getattr(hf_text, "num_hidden_layers", _QWEN4_35B_LAYERS) or _QWEN4_35B_LAYERS)
     cs, ce, coda_l = _default_qwen4_geometry_for_layers(num_layers)
     return resolve_looped_qwen_config(
-        vllm_config,
+        vllm_config.model_config,
         default_core_start=cs,
         default_core_end=ce,
         default_coda_lora_layers=coda_l,

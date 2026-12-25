@@ -2,11 +2,6 @@
 
 from dataclasses import dataclass
 from enum import StrEnum
-from types import SimpleNamespace
-
-from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
-
-_LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
 
 
 class LoopOp(StrEnum):
@@ -78,29 +73,14 @@ class LoopLayout:
                 loop["is_varloop"],
                 self_speculation=True,
             )
-        if text.model_type in _LOOPED_QWEN4_MODEL_TYPES:
-            hf_config = getattr(model_config, "hf_config", None)
-            looped = getattr(text, "looped_qwen", None)
-            if looped is None and hf_config is not None:
-                looped = getattr(hf_config, "looped_qwen", None)
-            if looped is None:
-                arch = getattr(model_config, "architecture", None)
-                archs = (
-                    getattr(model_config, "architectures", None)
-                    or getattr(hf_config, "architectures", None)
-                    or getattr(text, "architectures", None)
-                    or ()
-                )
-                if arch in LOOPED_QWEN4_MODELS or any(
-                    item in LOOPED_QWEN4_MODELS for item in archs
-                ):
-                    looped = {}
-            if looped is not None:
-                # Resolve exactly the same overrides as the model, including CONTROL_T1.
-                from vllm_rlt.models.looped_qwen4.layers import resolve_looped_qwen_config
+        from vllm_rlt.models.looped_qwen4.config import (
+            is_looped_qwen4_model_config,
+            resolve_looped_qwen4_num_passes,
+        )
 
-                cfg = resolve_looped_qwen_config(SimpleNamespace(model_config=model_config))
-                return cls(cfg.num_passes, True, True, False)
+        if is_looped_qwen4_model_config(model_config):
+            num_passes = resolve_looped_qwen4_num_passes(model_config)
+            return cls(num_passes, True, True, False)
         raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
 
 
