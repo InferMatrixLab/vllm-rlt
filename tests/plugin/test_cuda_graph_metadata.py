@@ -723,7 +723,8 @@ def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
         (LoopOp.CORE, (1, 1, 1), False, (1, 1, 1), 4),
         (LoopOp.CODA, (1, 1, 1), False, (0, 1, 2), 4),
         (LoopOp.PRELUDE, (1, 1), False, (0, 0), 2),
-        (LoopOp.CORE, (1,) * 5, False, (0,) * 5, None),
+        (LoopOp.CORE, (1,) * 5, False, (0,) * 5, 8),
+        (LoopOp.CORE, (1,) * 9, False, (0,) * 9, None),
         (LoopOp.PRELUDE, (1,), True, (0,), 8),
         (LoopOp.CORE, (5, 3), True, (1, 1), 8),
         (LoopOp.CODA, (8, 1), True, (2, 2), 16),
@@ -744,7 +745,7 @@ def test_tp_group_dispatch_by_live_tokens(op, counts, prefill, depths, expected)
     builder.tp_graph_padding = True
     graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
     graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
-    graphs.full_decode_sizes = (1, 2, 4)
+    graphs.full_decode_sizes = (1, 2, 4, 8)
     graphs.piecewise_sizes = (8, 16)
     spans = tuple(
         LoopSpan(str(i), 128, n, depth, prefill=prefill, last_core=op is LoopOp.CORE)
@@ -800,8 +801,10 @@ def test_local_rows_do_not_select_the_tp_bucket(case):
     batch = SimpleNamespace(num_tokens=n, has_prefill=False)
     desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, n, n)
     if case in ("exact", "pad"):
+        chosen = builder._pad_graph_inputs(runner, step, batch, desc)
+        assert chosen.num_tokens == 4
         with pytest.raises(SystemExit, match="incompatible local rows"):
-            builder._pad_graph_inputs(runner, step, batch, desc, None)
+            builder._check_graph_rows(runner, step, batch, None, transfer=False)
     else:
         rows = (
             tuple((s.request_id, i, 32, 1, False) for i, s in enumerate(spans))

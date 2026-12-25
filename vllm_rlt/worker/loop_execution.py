@@ -18,7 +18,6 @@ if TYPE_CHECKING:
 
     from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, _PreparedGraphCache
-    from vllm_rlt.worker.transfer_graph import TransferGraphPlan
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 
@@ -100,7 +99,6 @@ class LoopExecution:
     states_by_request: LoopStateStore
     draft_states_by_request: LoopStateStore
     cudagraph_manager: LoopCudaGraphManager | None = None
-    transfer_graph: TransferGraphPlan | None = field(init=False, default=None)
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)
     num_tokens_after_padding: int | None = field(init=False, default=None)

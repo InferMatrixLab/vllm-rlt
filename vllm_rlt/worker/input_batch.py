@@ -17,9 +17,9 @@ from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
 from vllm_rlt.worker.loop_execution import InputRowKey, LoopExecution, PreparedBatch, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback
-from vllm_rlt.worker.transfer_graph import TransferGraphPlan
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -28,7 +28,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.states import RequestState
 
-    from vllm_rlt.core.output import LoopSchedulerOutput
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
 
@@ -499,15 +498,9 @@ class LoopInputBuilder:
             spans = ()
             all_block = block_draft_coda = piggyback_entry = piggyback_coda = verify_block = False
             keep_model_state = not explicit_positions
-        row_keys, ordered_spans = self._resolve_input_rows(
-            runner,
-            step,
-            batch_req_state,
-            num_active_loras,
-            allow_drafts=True,
+        batch_desc, row_keys, ordered_spans = self._prepare_input_layout(
+            runner, step, batch_req_state, batch_desc, num_active_loras
         )
-        if step is not None and runner._loop_cudagraph_manager is not None:
-            batch_desc = self._pad_graph_inputs(runner, step, batch_req_state, batch_desc, row_keys)
         # Single-candidate drafts can use graph padding but cannot borrow a target frame.
         if (
             self.self_speculation
@@ -752,19 +745,66 @@ class LoopInputBuilder:
             cu_num_logits_np=batch.cu_num_logits_np[: count + 1],
         )
 
-    def plan_transfer_graph(
-        self, step: LoopExecution, output: LoopSchedulerOutput, *, single_group: bool
-    ) -> None:
-        graphs = step.cudagraph_manager
-        assert graphs is not None
-        step.transfer_graph = TransferGraphPlan.select(
-            graphs,
-            output,
-            direct=single_group and _direct_group(step),
-            coordinated=self.tp_graph_padding,
+    def _prepare_input_layout(
+        self,
+        runner: LoopModelRunner,
+        step: LoopExecution | None,
+        state: BatchReqState,
+        desc: BatchExecutionDescriptor,
+        num_active_loras: int,
+    ) -> tuple[
+        BatchExecutionDescriptor, tuple[InputRowKey, ...] | None, tuple[LoopSpan, ...] | None
+    ]:
+        # TP and NIXL commit to one shared width before validating local
+        # rows. Ordinary TP1 can use the resolved rows to size draft batches.
+        graph_step = (
+            step
+            if step is not None
+            and step.cudagraph_mode_override is not CUDAGraphMode.NONE
+            and runner._loop_cudagraph_manager is not None
+            else None
         )
-        if step.transfer_graph.mode is CUDAGraphMode.NONE:
-            step.cudagraph_manager = None
+        if graph_step is not None:
+            transfer = isinstance(getattr(runner, "kv_connector", None), TransferOnlyKVConnector)
+            shared = transfer or runner.parallel_config.tensor_parallel_size > 1
+            if shared:
+                desc = self._pad_graph_inputs(runner, graph_step, state, desc, transfer=transfer)
+        rows, ordered = self._resolve_input_rows(
+            runner, step, state, num_active_loras, allow_drafts=True
+        )
+        if graph_step is not None:
+            if shared:
+                self._check_graph_rows(runner, graph_step, state, rows, transfer=transfer)
+            elif rows is not None:
+                desc = self._pad_graph_inputs(runner, graph_step, state, desc, rows)
+        return desc, rows, ordered
+
+    @staticmethod
+    def _check_graph_rows(
+        runner: LoopModelRunner,
+        step: LoopExecution,
+        state: BatchReqState,
+        rows: tuple[InputRowKey, ...] | None,
+        *,
+        transfer: bool,
+    ) -> None:
+        if step.cudagraph_mode_override not in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
+            return
+        if step.is_uniform_decode:
+            tokens = len(step.spans)
+            compatible = state.decode_graph_eligible if transfer else not state.has_prefill
+        else:
+            tokens = sum(span.token_count for span in step.spans)
+            compatible = not transfer or (
+                rows is not None and all(prefill for _, _, _, _, prefill in rows)
+            )
+        if (
+            rows is None
+            or len(rows) != len(step.spans)
+            or state.num_tokens != tokens
+            or not compatible
+        ):
+            check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
 
     def _pad_graph_inputs(
         self,
@@ -772,28 +812,33 @@ class LoopInputBuilder:
         step: LoopExecution,
         batch_req_state: BatchReqState,
         batch_desc: BatchExecutionDescriptor,
-        rows: tuple[InputRowKey, ...] | None,
+        rows: tuple[InputRowKey, ...] | None = None,
+        *,
+        transfer: bool = False,
     ) -> BatchExecutionDescriptor:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
-        if step.transfer_graph is not None:
-            return step.transfer_graph.bind(
-                runner.vllm_config, step, batch_req_state, batch_desc, rows
-            )
-        # Native dispatch has already synchronized DP counts at this point.
-        if runner.dp_size > 1:
-            return batch_desc
         tp = runner.parallel_config.tensor_parallel_size > 1
-        if tp:
-            if not self.tp_graph_padding or not _direct_group(step):
-                return batch_desc
-        elif rows is None:
+        shared = transfer or tp
+        if (
+            runner.dp_size > 1
+            or (tp and not self.tp_graph_padding)
+            or (shared and not _direct_group(step))
+        ):
+            if transfer:
+                step.cudagraph_manager = None
+                step.cudagraph_mode_override = CUDAGraphMode.NONE
+            return batch_desc
+        if not shared and rows is None:
             return batch_desc
 
-        # The scheduler plan is shared. A rank-local row map can validate this
-        # decision but must never change the execution path or physical width.
-        uniform_decode = all(not s.prefill and s.token_count == 1 for s in step.spans)
-        if tp:
+        # The D scheduler has checked the final imported prompt position. It
+        # remains a prefill row, even when MRv2 can run it as one decode token.
+        extension = transfer and graphs.mode is CUDAGraphMode.FULL_DECODE_ONLY
+        uniform_decode = all(
+            s.token_count == 1 and (extension or not s.prefill) for s in step.spans
+        )
+        if shared:
             real_tokens = (
                 len(step.spans) if uniform_decode else sum(s.token_count for s in step.spans)
             )
@@ -802,7 +847,7 @@ class LoopInputBuilder:
         verify_requests = None
         width = step.spans[0].token_count
         if (
-            not tp
+            not shared
             and rows is not None
             and width > 1
             and all(span.verifies_block and span.token_count == width for span in step.spans)
@@ -814,7 +859,7 @@ class LoopInputBuilder:
         if verify_requests is not None:
             tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode:
-            if not tp and batch_req_state.has_prefill:
+            if not shared and batch_req_state.has_prefill:
                 return batch_desc
             tokens = graphs.get_padded_num_reqs(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
@@ -823,13 +868,15 @@ class LoopInputBuilder:
         else:
             tokens = None
         if tokens is None:
-            if tp:
+            if shared:
                 step.cudagraph_mode_override = CUDAGraphMode.NONE
+            if transfer:
+                step.cudagraph_manager = None
             return batch_desc
         if mode is CUDAGraphMode.FULL:
             step.cudagraph_mode_override = mode
         if (
-            tp
+            shared
             or tokens > real_tokens
             or verify_requests is not None
             or (mode is CUDAGraphMode.FULL and batch_desc.cg_mode is not CUDAGraphMode.FULL)
@@ -837,13 +884,6 @@ class LoopInputBuilder:
             if tokens > real_tokens:
                 step.num_tokens_after_padding = tokens
             step.cudagraph_mode_override = mode
-            if tp and (
-                rows is None
-                or len(rows) != len(step.spans)
-                or batch_req_state.num_tokens != real_tokens
-                or (uniform_decode and batch_req_state.has_prefill)
-            ):
-                check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
             query_width = width if verify_requests is not None else 1
             batch_desc = replace(
                 batch_desc,
@@ -977,10 +1017,6 @@ class LoopInputBuilder:
             by_id[span.request_id] = span
         if len(by_id) != len(batch_req_state.req_ids):
             return None, None
-        # The imported suffix remains a prompt row through Core and Coda.
-        transfer_decode = (
-            step.transfer_graph is not None and step.transfer_graph.mode is CUDAGraphMode.FULL
-        )
         computed_tokens = runner.req_states.num_computed_tokens_np
         rows = []
         ordered_spans: list[LoopSpan] = []
@@ -996,7 +1032,7 @@ class LoopInputBuilder:
                 matched is None
                 or matched.token_start != computed_tokens[slot]
                 or matched.token_count != count
-                or (transfer_decode and matched.prefill != prefilling)
+                or (step.is_uniform_decode and matched.prefill != prefilling)
             ):
                 return None, None
             rows.append(

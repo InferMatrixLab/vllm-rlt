@@ -824,7 +824,7 @@ def test_empty_control_step_runs_connector_once_without_forward(control_runner):
         ("new_block_ids_to_zero", [1]),
         ("kv_cache_block_copies", [object()]),
         ("scheduled_spec_decode_tokens", {"a": [2]}),
-        ("transfer_replay", "exact"),
+        ("force_eager", True),
         ("scheduled_cached_reqs", None),
     ],
 )

@@ -621,6 +621,11 @@ class LoopModelRunner(GPUModelRunner):
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
         graphs = self._loop_cudagraph_manager
+        force_eager = scheduler_output.force_eager or (
+            graphs is not None
+            and len(groups) != 1
+            and isinstance(self.kv_connector, TransferOnlyKVConnector)
+        )
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
@@ -632,8 +637,10 @@ class LoopModelRunner(GPUModelRunner):
                 tuple(spans),
                 self._loop_states,
                 self._draft_states,
-                graphs,
+                None if force_eager else graphs,
             )
+            if force_eager:
+                step.cudagraph_mode_override = CUDAGraphMode.NONE
             step.explicit_positions = (
                 mixed_prefill
                 or (compact_core and mixed_decode)
@@ -653,10 +660,6 @@ class LoopModelRunner(GPUModelRunner):
             )
             if ordinary_decode:
                 step.decode_slot_capacity = self.max_num_reqs
-            if graphs is not None and isinstance(self.kv_connector, TransferOnlyKVConnector):
-                self._loop_input_builder.plan_transfer_graph(
-                    step, scheduler_output, single_group=len(groups) == 1
-                )
             result = self._execute_loop_group(step, group_output, args, kwargs)
             if result is not None:
                 return result
