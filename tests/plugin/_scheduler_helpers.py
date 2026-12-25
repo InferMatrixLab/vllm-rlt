@@ -13,6 +13,7 @@ def request(
     prompt=None,
     block_hasher=None,
     threshold=None,
+    return_exit_depths=None,
     max_tokens=3,
     stop_token_ids=None,
     priority=0,
@@ -22,6 +23,8 @@ def request(
     from vllm_rlt.core.request import LoopRequest
 
     extra_args = {}
+    if return_exit_depths is not None:
+        extra_args["rlt_return_exit_depths"] = return_exit_depths
     if loops is not None:
         extra_args["rlt_target_loops"] = loops
     if threshold is not None:

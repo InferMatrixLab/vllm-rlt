@@ -306,7 +306,7 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(scheduler_fa
         speculate=True,
         additional_config={"rlt_speculative_tokens": 2, "rlt_trace_steps": True},
     )
-    decoder = request("a", max_tokens=8, stop_token_ids=[8])
+    decoder = request("a", max_tokens=8, stop_token_ids=[8], return_exit_depths=True)
     scheduler.add_request(decoder)
     prefill = [scheduler.schedule() for _ in range(4)]
     assert prefill[-1].spans[0].sample and not scheduler.schedule().spans
@@ -322,9 +322,12 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(scheduler_fa
     assert not any(complete(scheduler, plan) for plan in pending)
     caplog.clear()
     with caplog.at_level("INFO", logger=scheduler_mod.logger.name):
-        scheduler.update_from_output(
+        result = scheduler.update_from_output(
             verify, LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[7, 8, 43]])
         )
+    final = result[0].outputs[0]
+    assert final.new_token_ids == [7, 8]
+    assert final.kv_transfer_params == {"rlt_exit_depths": [4, 4, 4]}
     commits = [r.getMessage() for r in caplog.records if "rlt commit" in r.getMessage()]
     assert commits == [f"rlt commit request=a position={start + i} depth=4" for i in (1, 2)]
 
