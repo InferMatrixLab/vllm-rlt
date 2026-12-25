@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib
 import re
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -19,7 +19,7 @@ from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.loop_kv_scales import propagate_loop_pass_kv_scales
 from vllm_rlt.models.looped_qwen4.config import (
     LoopedQwenConfig,
@@ -40,7 +40,12 @@ from vllm_rlt.models.looped_qwen4.layers import (
     riccati_damp_step,
     zero_loop_modules,
 )
-from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+from vllm_rlt.worker.loop_execution import (
+    LoopExecution,
+    LoopStateStore,
+    PreparedBatch,
+    loop_execution,
+)
 
 _StateT = TypeVar("_StateT")
 
@@ -293,6 +298,58 @@ def _pop_span_states(
     ]
 
 
+@dataclass(slots=True)
+class _Qwen4BatchState:
+    """Batch-resident tensors reused across stages while a PreparedBatch stays live."""
+
+    anchor: torch.Tensor
+    m0: torch.Tensor | None
+    m_prev: torch.Tensor | None
+    m_penult: torch.Tensor | None
+    spans: tuple[LoopSpan, ...]
+    states_by_request: LoopStateStore
+
+    def unpack(self) -> None:
+        if self.m_prev is None:
+            for span, part in zip(
+                self.spans, _slice_span_tensors(self.anchor, self.spans), strict=True
+            ):
+                self.states_by_request.setdefault(span.request_id, {})[span.token_start] = part
+            return
+        assert self.m0 is not None and self.m_penult is not None
+        m_prev_parts = _slice_span_tensors(self.m_prev, self.spans)
+        m0_parts = (
+            m_prev_parts if self.m0 is self.m_prev else _slice_span_tensors(self.m0, self.spans)
+        )
+        if self.m_penult is self.m_prev:
+            m_penult_parts = m_prev_parts
+        elif self.m_penult is self.m0:
+            m_penult_parts = m0_parts
+        else:
+            m_penult_parts = _slice_span_tensors(self.m_penult, self.spans)
+        anchor_parts = (
+            _slice_span_tensors(self.anchor, self.spans)
+            if any(not span.last_core for span in self.spans)
+            else ()
+        )
+        for idx, span in enumerate(self.spans):
+            state: LoopedCodaState = (
+                LoopedCodaState(
+                    m0=m0_parts[idx],
+                    m_prev=m_prev_parts[idx],
+                    m_penult=m_penult_parts[idx],
+                )
+                if span.last_core
+                else LoopedCoreState(
+                    anchor=anchor_parts[idx],
+                    m0=m0_parts[idx],
+                    m_prev=m_prev_parts[idx],
+                    m_penult=m_penult_parts[idx],
+                )
+            )
+            self.states_by_request.setdefault(span.request_id, {})[span.token_start] = state
+
+
 class LoopedQwen4ExpModel(Qwen4ExpModel):
     """Recurrent Qwen4Exp backbone supporting eager full passes and RLT step execution."""
 
@@ -413,6 +470,16 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         dtype = embed_weight.dtype
 
         if not target_ckpt:
+            if ckpt_override is None:
+                if self.loop_cfg.num_passes > 1 and not self.loop_cfg.allow_zero_init:
+                    raise ValueError(
+                        "LoopedQwen4ExpModel with num_passes > 1 requires an adapter checkpoint; "
+                        'pass ckpt_path="zero" explicitly only for zero-initialized testing.'
+                    )
+            elif ckpt_override.strip().lower() != "zero":
+                raise ValueError(
+                    'Pass ckpt_override="zero" explicitly to zero-initialize adapters.'
+                )
             self._zero_all_adapters()
             if ckpt_override is not None:
                 self.loop_cfg = replace(
@@ -420,6 +487,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                     ckpt_path=None,
                     t_max=None,
                     loop_cd_omega=0.0,
+                    allow_zero_init=True,
                 )
             self._sync_cd_buffers(dev)
             self._loop_adapters_loaded = True
@@ -430,7 +498,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
 
         import safetensors.torch as st_torch
 
-        staged_cfg = replace(self.loop_cfg, ckpt_path=target_ckpt)
+        staged_cfg = replace(self.loop_cfg, ckpt_path=target_ckpt, allow_zero_init=False)
         if ckpt_override is not None:
             meta = load_ckpt_metadata_json(target_ckpt)
             for key in ("num_passes", "core_start", "core_end", "coda_lora_layers", "lora_alpha"):
@@ -447,11 +515,14 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         cs, ce = staged_cfg.core_start, staged_cfg.core_end
 
         staged_we: list[
-            tuple[HCPreFoldedWorkspaceEntry, list[tuple[torch.Tensor, torch.Tensor]]]
+            tuple[HCPreFoldedWorkspaceEntry, tuple[list[tuple[torch.Tensor, torch.Tensor]], bool]]
         ] = []
         staged_rg: list[tuple[torch.Tensor, torch.Tensor]] = []
         staged_mx: list[
-            tuple[HCPreFoldedCrossPassMixer, list[tuple[torch.Tensor, torch.Tensor]] | None]
+            tuple[
+                HCPreFoldedCrossPassMixer,
+                tuple[list[tuple[torch.Tensor, torch.Tensor]], bool] | None,
+            ]
         ] = []
         lora_commits: list[Callable[[], None]] = []
         n_rg_slots: int | None = None
@@ -746,7 +817,13 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
         deepstack_input_embeds: IntermediateTensors | None,
     ) -> torch.Tensor:
         spans = step.ordered_spans or step.spans
+        prepared: PreparedBatch | None = step.prepared_batch
+        if prepared is not None and not prepared.keep_model_state:
+            prepared = None
+
         if step.op is LoopOp.PRELUDE:
+            if prepared is not None:
+                prepared.unpack_state()
             streams = self._prepare_prelude_streams(input_ids, inputs_embeds)
             anchor = self._run_prelude(
                 positions,
@@ -756,65 +833,131 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                 ngram_context,
                 deepstack_input_embeds,
             )
-            for span, part in zip(spans, _slice_span_tensors(anchor, spans), strict=True):
-                step.states_by_request.setdefault(span.request_id, {})[span.token_start] = part
+            batch_state = _Qwen4BatchState(anchor, None, None, None, spans, step.states_by_request)
+            if prepared is not None:
+                prepared.packed_state = batch_state
+            else:
+                batch_state.unpack()
             return anchor
+
+        pending = prepared.packed_state if prepared is not None else None
+        if isinstance(pending, _Qwen4BatchState):
+            assert prepared is not None
+            prepared.packed_state = None
+        else:
+            pending = None
 
         if step.op is LoopOp.CORE:
             depth = spans[0].depth
             if depth == 0:
-                anchors = _pop_span_states(step, spans, torch.Tensor)
-                m0 = self._run_core_pass0(positions, _cat_span_tensors(anchors))
-                for span, anchor_part, part in zip(
-                    spans, anchors, _slice_span_tensors(m0, spans), strict=True
-                ):
-                    next_state: LoopedCodaState = (
-                        LoopedCodaState(m0=part, m_prev=part, m_penult=part)
-                        if span.last_core
-                        else LoopedCoreState(
-                            anchor=anchor_part, m0=part, m_prev=part, m_penult=part
-                        )
+                anchors: list[torch.Tensor] | None = None
+                if pending is not None:
+                    anchor = pending.anchor
+                else:
+                    anchors = _pop_span_states(step, spans, torch.Tensor)
+                    anchor = _cat_span_tensors(anchors)
+                m0 = self._run_core_pass0(positions, anchor)
+                if prepared is not None:
+                    prepared.packed_state = _Qwen4BatchState(
+                        anchor, m0, m0, m0, spans, step.states_by_request
                     )
-                    step.states_by_request[span.request_id][span.token_start] = next_state
+                else:
+                    assert anchors is not None
+                    for span, anchor_part, part in zip(
+                        spans, anchors, _slice_span_tensors(m0, spans), strict=True
+                    ):
+                        next_state: LoopedCodaState = (
+                            LoopedCodaState(m0=part, m_prev=part, m_penult=part)
+                            if span.last_core
+                            else LoopedCoreState(
+                                anchor=anchor_part, m0=part, m_prev=part, m_penult=part
+                            )
+                        )
+                        step.states_by_request[span.request_id][span.token_start] = next_state
                 return m0
 
-            states = _pop_span_states(step, spans, LoopedCoreState)
             use_riccati = self.loop_cfg.riccati_rho_guard > 0.0 and depth >= 3
-            prev_m_before = (
-                _cat_span_tensors([st.m_penult for st in states]) if use_riccati else None
-            )
+            states: list[LoopedCoreState] | None = None
+            if pending is not None:
+                assert (
+                    pending.m0 is not None
+                    and pending.m_prev is not None
+                    and pending.m_penult is not None
+                )
+                anchor = pending.anchor
+                m0 = pending.m0
+                m_prev_in = pending.m_prev
+                prev_m_before = pending.m_penult if use_riccati else None
+            else:
+                states = _pop_span_states(step, spans, LoopedCoreState)
+                anchor = _cat_span_tensors([st.anchor for st in states])
+                m_prev_in = _cat_span_tensors([st.m_prev for st in states])
+                prev_m_before = (
+                    _cat_span_tensors([st.m_penult for st in states]) if use_riccati else None
+                )
+                m0 = (
+                    _cat_span_tensors([st.m0 for st in states])
+                    if prepared is not None
+                    else m_prev_in
+                )
             m_prev_out = self._run_extra_pass(
                 depth,
                 positions,
-                _cat_span_tensors([st.anchor for st in states]),
-                _cat_span_tensors([st.m_prev for st in states]),
+                anchor,
+                m_prev_in,
                 prev_m_before=prev_m_before,
             )
-            for span, st, new_p in zip(
-                spans, states, _slice_span_tensors(m_prev_out, spans), strict=True
-            ):
-                next_state = (
-                    LoopedCodaState(m0=st.m0, m_prev=new_p, m_penult=st.m_prev)
-                    if span.last_core
-                    else LoopedCoreState(
-                        anchor=st.anchor, m0=st.m0, m_prev=new_p, m_penult=st.m_prev
-                    )
+            if prepared is not None:
+                prepared.packed_state = _Qwen4BatchState(
+                    anchor, m0, m_prev_out, m_prev_in, spans, step.states_by_request
                 )
-                step.states_by_request[span.request_id][span.token_start] = next_state
+            else:
+                assert states is not None
+                for span, st, new_p in zip(
+                    spans, states, _slice_span_tensors(m_prev_out, spans), strict=True
+                ):
+                    next_state = (
+                        LoopedCodaState(m0=st.m0, m_prev=new_p, m_penult=st.m_prev)
+                        if span.last_core
+                        else LoopedCoreState(
+                            anchor=st.anchor, m0=st.m0, m_prev=new_p, m_penult=st.m_prev
+                        )
+                    )
+                    step.states_by_request[span.request_id][span.token_start] = next_state
             return m_prev_out
 
         if step.op is LoopOp.CODA:
-            coda_states = _pop_span_states(step, spans, LoopedCodaState)
-            m_prev = _cat_span_tensors([st.m_prev for st in coda_states])
-            if not self._loopcd_enabled(thinking_mask):
-                return self._run_coda(positions, m_prev)
-            m_ref = _cat_span_tensors(
-                [
-                    st.m0 if self.loop_cfg.loop_cd_ref == "first" else st.m_penult
-                    for st in coda_states
-                ]
+            cd_enabled = self._loopcd_enabled(thinking_mask)
+            if pending is not None:
+                assert (
+                    pending.m0 is not None
+                    and pending.m_prev is not None
+                    and pending.m_penult is not None
+                )
+                m_prev = pending.m_prev
+                m_ref = (
+                    (pending.m0 if self.loop_cfg.loop_cd_ref == "first" else pending.m_penult)
+                    if cd_enabled
+                    else None
+                )
+            else:
+                coda_states = _pop_span_states(step, spans, LoopedCodaState)
+                m_prev = _cat_span_tensors([st.m_prev for st in coda_states])
+                m_ref = (
+                    _cat_span_tensors(
+                        [
+                            st.m0 if self.loop_cfg.loop_cd_ref == "first" else st.m_penult
+                            for st in coda_states
+                        ]
+                    )
+                    if cd_enabled
+                    else None
+                )
+            hidden_states = (
+                self._apply_loopcd(m_prev, m_ref, thinking_mask=thinking_mask)
+                if m_ref is not None
+                else m_prev
             )
-            hidden_states = self._apply_loopcd(m_prev, m_ref, thinking_mask=thinking_mask)
             return self._run_coda(positions, hidden_states)
 
         raise ValueError(f"Unsupported loop op: {step.op!r}")

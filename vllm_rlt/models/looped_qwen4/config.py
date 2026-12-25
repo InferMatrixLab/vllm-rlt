@@ -32,6 +32,7 @@ DEFAULT_LORA_ALPHA = 32.0
 DEFAULT_LOOP_CD_OMEGA = 0.15
 # Source: Golden ratio contraction limit (phi - 1) in loop_guards.riccati_damp_step.
 _RICCATI_RHO_MAX = 0.6180339887498949
+_ZERO_INIT_SENTINEL = "zero"
 
 
 @dataclass
@@ -59,6 +60,7 @@ class LoopedQwenConfig:
     riccati_rho_guard: float = 0.0
     delta_rms_match: bool = False
     control_t1: bool = False
+    allow_zero_init: bool = False
 
     def effective_max_slot(self) -> int | None:
         """Compute upper bound on conditioning table slot indices."""
@@ -95,8 +97,12 @@ def is_looped_qwen4_model_config(model_config: Any) -> bool:
 
 def resolve_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
     """Resolve local adapter checkpoint path without implicit network fetches."""
-    raw = (ckpt_spec or "").strip()
-    if not raw or raw.lower() == "zero":
+    if ckpt_spec is None:
+        return None
+    if not isinstance(ckpt_spec, str):
+        raise ValueError(f"Looped Qwen ckpt_path must be a string path or None, got {ckpt_spec!r}")
+    raw = ckpt_spec.strip()
+    if not raw or raw.lower() == _ZERO_INIT_SENTINEL:
         return None
     cand = Path(raw).expanduser()
     if cand.is_file():
@@ -139,10 +145,11 @@ def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
     return _extract_loop_config(_load_ckpt_metadata_raw(ckpt_path))
 
 
-def _read_merged_config(model_config: Any) -> tuple[str | None, dict[str, Any]]:
+def _read_merged_config(model_config: Any) -> tuple[str | None, bool, dict[str, Any]]:
     model_overrides = _read_model_overrides(model_config)
     raw_ckpt = model_overrides.get("ckpt_path")
-    ckpt_path = resolve_adapter_checkpoint(str(raw_ckpt)) if raw_ckpt else None
+    ckpt_path = resolve_adapter_checkpoint(raw_ckpt)
+    explicit_zero = isinstance(raw_ckpt, str) and raw_ckpt.strip().lower() == _ZERO_INIT_SENTINEL
     adapter_metadata = _load_ckpt_metadata_raw(ckpt_path)
 
     # Apply precedence once: top-level adapter metadata < nested loop_config < model overrides.
@@ -152,7 +159,7 @@ def _read_merged_config(model_config: Any) -> tuple[str | None, dict[str, Any]]:
     if "loop_config" in adapter_metadata:
         merged.update(_normalize_loop_fields(_extract_loop_config(adapter_metadata)))
     merged.update({k: v for k, v in model_overrides.items() if k != "ckpt_path"})
-    return ckpt_path, merged
+    return ckpt_path, explicit_zero, merged
 
 
 def _resolve_pass_count(merged: Mapping[str, Any]) -> tuple[bool, int]:
@@ -163,15 +170,21 @@ def _resolve_pass_count(merged: Mapping[str, Any]) -> tuple[bool, int]:
 
 def resolve_looped_qwen4_num_passes(model_config: Any) -> int:
     """Resolve the effective recurrent pass count, including single-pass override."""
-    _, merged = _read_merged_config(model_config)
+    _, _, merged = _read_merged_config(model_config)
     _, num_passes = _resolve_pass_count(merged)
     return num_passes
 
 
 def resolve_looped_qwen_config(model_config: Any) -> LoopedQwenConfig:
     """Merge ``config.json``, ``--hf-overrides``, and sibling adapter metadata per field."""
-    ckpt_path, merged = _read_merged_config(model_config)
+    ckpt_path, explicit_zero, merged = _read_merged_config(model_config)
     control_t1, num_passes = _resolve_pass_count(merged)
+    if num_passes > 1 and ckpt_path is None and not explicit_zero:
+        raise ValueError(
+            "Looped Qwen4 with num_passes > 1 requires a local adapter checkpoint via "
+            '`--hf-overrides \'{"looped_qwen":{"ckpt_path":...}}\'` or `config.json`; '
+            f'pass "{_ZERO_INIT_SENTINEL}" explicitly only for zero-initialized testing.'
+        )
 
     default_omega = DEFAULT_LOOP_CD_OMEGA if ckpt_path else 0.0
     loop_cd_omega = float(merged.get("loop_cd_omega", default_omega))
@@ -210,4 +223,5 @@ def resolve_looped_qwen_config(model_config: Any) -> LoopedQwenConfig:
         riccati_rho_guard=riccati_rho_guard,
         delta_rms_match=bool(merged.get("delta_rms_match", False)),
         control_t1=control_t1,
+        allow_zero_init=explicit_zero,
     )
