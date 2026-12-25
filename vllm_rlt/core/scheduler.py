@@ -870,6 +870,10 @@ class LoopScheduler(SchedulerInterface):
                 selected.append((state, self._split_prefill_coda(state, work, budget)))
                 break
 
+    def _holds_waiting_kv(self, request: LoopRequest) -> bool:
+        """Whether a waiting request already owns KV that must drain under PAUSED_NEW."""
+        return False
+
     def _iter_schedulable_requests(
         self,
         throttle_prefills: bool,
@@ -892,6 +896,12 @@ class LoopScheduler(SchedulerInterface):
                 status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                 and state.request.request_id not in failed_entries
             ):
+                if self._pause_state == PauseState.PAUSED_NEW and not self._holds_waiting_kv(
+                    state.request
+                ):
+                    if update_ready_since:
+                        state.ready_since_dispatch = None
+                    continue
                 waiting.append(state)
             elif state.num_in_flight_spans:
                 # Worker slots stay occupied until the finished request's receipts drain.
@@ -902,7 +912,7 @@ class LoopScheduler(SchedulerInterface):
             return
         worker_slots = self.max_num_seqs - num_running - num_draining
         available = max(0, min(self.max_num_active_seqs - num_running, worker_slots))
-        if self._pause_state == PauseState.PAUSED_NEW or (throttle_prefills and num_running):
+        if throttle_prefills and num_running:
             available = 0
         if not available:
             if update_ready_since:

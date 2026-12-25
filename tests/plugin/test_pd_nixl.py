@@ -7,6 +7,7 @@ import pytest
 import torch
 from vllm.config import KVTransferConfig
 from vllm.models.inkling2.configs import Inkling2ModelConfig
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -16,13 +17,15 @@ from vllm_rlt.core.pd_handoff import compatible_pages
 from vllm_rlt.core.pd_nixl import InklingNixlScheduler
 
 
-def config_for(factory, role, *, tp=2, **kwargs):
+def config_for(factory, role, *, tp=2, max_inflight=None, per_step=None, **kwargs):
     config, cache = factory(sliding_window=5, **kwargs)
     config.model_config.hf_text_config.loop_core_layers = range(1, 4)
     config.model_config.enforce_eager = True
     config.model_config.enable_sleep_mode = False
     config.model_config.dtype = torch.bfloat16
     config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    config.scheduler_config.max_num_inflight_kv_loads = max_inflight
+    config.scheduler_config.max_async_kv_loads_per_step = per_step
     config.cache_config.block_size = 4
     config.cache_config.enable_extensible_kv_cache = False
     parallel = config.parallel_config
@@ -55,9 +58,9 @@ def test_varloop_checkpoint_text_config(scheduler_config_factory, role):
 
 
 @pytest.fixture
-def pair(scheduler_config_factory):
+def pair(scheduler_config_factory, request):
     def make(role):
-        config, cache = config_for(scheduler_config_factory, role)
+        config, cache = config_for(scheduler_config_factory, role, **getattr(request, "param", {}))
         return InklingNixlScheduler(config, cache, None, 4, 4)
 
     p, d = make("kv_producer"), make("kv_consumer")
@@ -85,7 +88,7 @@ def export(pair, rid="source", length=13):
         out = complete(p, p.schedule(), 42)
         if req.is_finished():
             break
-        assert not out and not p._sending
+        assert not out and rid not in p._sending
     assert req.is_finished() and p.has_request(rid)
     result = out[0].outputs[0]
     assert result.new_token_ids == [42]
@@ -96,10 +99,11 @@ def export(pair, rid="source", length=13):
     return prompt + [42], params
 
 
-def prepare(pair, length=13):
+def prepare(pair, length=13, *, rid="dest", max_tokens=3):
     _, d = pair
-    tokens, params = export(pair, length=length)
-    dest = request("dest", prompt=tokens)
+    source = "source" if rid == "dest" else f"source-{rid}"
+    tokens, params = export(pair, source, length)
+    dest = request(rid, prompt=tokens, max_tokens=max_tokens)
     dest.kv_transfer_params = params
     d.add_request(dest)
     return dest
@@ -258,6 +262,196 @@ def test_unpublished_export_is_aborted_before_worker_lease(pair, monkeypatch, fa
     assert not p.has_request("good")
     assert p.schedule().finished_req_ids == {"bad", "good"}
     assert not p.has_finished_requests()
+
+
+@pytest.mark.parametrize("pause", [PauseState.PAUSED_NEW, PauseState.PAUSED_ALL])
+def test_pause_before_allocation_waits_for_resume(pair, pause):
+    _, d = pair
+    req = prepare(pair)
+    d.set_pause_state(pause)
+    step = d.schedule()
+    assert not step.spans and step.kv_connector_metadata is None
+    assert not d.get_num_unfinished_requests() and not d.has_requests()
+    assert not any(d._kv_cache_manager.get_block_ids(req.request_id))
+    d.set_pause_state(PauseState.UNPAUSED)
+    assert d.has_requests()
+    assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"dest"}
+
+
+def test_full_pause_drains_read_but_defers_installation(pair):
+    _, d = pair
+    req = prepare(pair)
+    assert d.schedule().kv_connector_metadata.reqs_to_recv["dest"].awaiting_kvs
+    blocks = d._kv_cache_manager.get_block_ids("dest")
+    d.set_pause_state(PauseState.PAUSED_ALL)
+    assert d.schedule().kv_connector_metadata is not None
+    acknowledge(d, finished_recving={"dest"})
+    assert req.status == RequestStatus.WAITING
+    assert not d.has_requests() and not d.schedule().spans
+    d.set_pause_state(PauseState.UNPAUSED)
+    assert d.has_requests()
+    first = d.schedule()
+    assert [r.req_id for r in first.scheduled_new_reqs] == ["dest"]
+    assert first.scheduled_new_reqs[0].block_ids == blocks
+
+
+def test_pause_drains_import_through_first_install_only(pair):
+    _, d = pair
+    req = prepare(pair, max_tokens=1)
+    assert d.schedule().kv_connector_metadata.reqs_to_recv["dest"].awaiting_kvs
+    blocks = d._kv_cache_manager.get_block_ids("dest")
+    prepare(pair, rid="queued")
+    d.set_pause_state(PauseState.PAUSED_NEW)
+    assert d.get_num_unfinished_requests() == 1
+    assert not d.schedule().kv_connector_metadata.reqs_to_recv
+    acknowledge(d, finished_recving={"dest"})
+    assert req.status == RequestStatus.WAITING and d.get_num_unfinished_requests() == 1
+    first = d.schedule()
+    assert [r.req_id for r in first.scheduled_new_reqs] == ["dest"]
+    assert first.scheduled_new_reqs[0].block_ids == blocks
+    assert first.spans[0].token_start == 13 and first.total_num_scheduled_tokens == 1
+    complete(d, first)
+    for _ in range(4):
+        complete(d, d.schedule())
+    assert req.is_finished()
+    cleanup = d.schedule()
+    assert cleanup.finished_req_ids == {"dest"}
+    assert not d.has_requests() and d.has_request("queued")
+    d.set_pause_state(PauseState.UNPAUSED)
+    assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"queued"}
+
+
+def test_export_reclaims_sliding_window_before_send_completion(pair, monkeypatch):
+    p, d = pair
+    kv = p._kv_cache_manager
+    free = kv.block_pool.get_num_free_blocks
+    initial = free()
+    last = {}
+    commit = p._commit_tokens
+
+    def at_last_chunk(req, *args, **kwargs):
+        last["free"] = free()
+        last["table"] = kv.get_block_ids(req.request_id)
+        return commit(req, *args, **kwargs)
+
+    monkeypatch.setattr(p, "_commit_tokens", at_last_chunk)
+    req = prepare(pair, 16)
+    assert free() == last["free"] + 3
+    full, swa = kv.get_block_ids("source")
+    assert full == last["table"][0]
+    assert swa == [0, 0, 0, last["table"][1][-1]]
+    read = d.schedule().kv_connector_metadata.reqs_to_recv[req.request_id]
+    assert read.remote.block_ids[0] == full
+    assert [b for b in read.remote.block_ids[1] if b] == [swa[-1]]
+    assert read.local_block_ids[1] == [d._kv_cache_manager.get_block_ids("dest")[1][3]]
+    assert free() == initial - 5 and p.has_request("source")
+    acknowledge(p, finished_sending={"source"})
+    assert free() == initial
+
+
+@pytest.mark.parametrize(
+    "pair,per_step", [({"per_step": 1}, True), ({"max_inflight": 1}, False)], indirect=["pair"]
+)
+def test_native_load_limits(pair, per_step):
+    _, d = pair
+    for rid in ("a", "b", "c"):
+        prepare(pair, rid=rid)
+    assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"a"}
+    second = d.schedule().kv_connector_metadata.reqs_to_recv
+    if per_step:
+        assert set(second) == {"b"}
+        assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"c"}
+    else:
+        assert not second
+        acknowledge(d, finished_recving={"a"})
+        # Force a control turn before normal installation. The completed load
+        # still owns a slot until the request is admitted.
+        d._dirty = True
+        assert not d.schedule().kv_connector_metadata.reqs_to_recv
+        first = d.schedule()
+        assert [row.req_id for row in first.scheduled_new_reqs] == ["a"]
+        complete(d, first)
+        assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"b"}
+
+
+@pytest.mark.parametrize("pair", [{"max_inflight": 1}], indirect=True)
+@pytest.mark.parametrize("expire", [False, True])
+def test_draining_load_holds_budget_and_checks_deadlines(pair, expire):
+    import time
+
+    _, d = pair
+    for rid in ("a", "b", "c"):
+        prepare(pair, rid=rid)
+    assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"a"}
+    if expire:
+        d._receives["a"].deadline = time.monotonic() - 0.01
+    else:
+        d.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+    d._receives["c"].deadline = time.monotonic() - 0.01
+    cleanup = d.schedule()
+    sends = cleanup.kv_connector_metadata.reqs_to_recv
+    assert set(sends) == {"c"} and not sends["c"].awaiting_kvs
+    errors = complete(d, cleanup)[0].outputs
+    assert {err.request_id for err in errors} == ({"a", "c"} if expire else {"c"})
+    assert not d.schedule().kv_connector_metadata.reqs_to_recv
+    assert d._kv_cache_manager.get_block_ids("a")[0]
+    acknowledge(d, finished_recving={"a"})
+    assert not d.has_request("a")
+    assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"b"}
+
+
+@pytest.mark.parametrize("pair", [{"per_step": 1}], indirect=True)
+def test_failed_reservation_does_not_spend_load_budget(pair, monkeypatch):
+    _, d = pair
+    for rid in ("a", "b", "c"):
+        prepare(pair, rid=rid)
+    allocate = d._kv_cache_manager.allocate_slots
+
+    def reserve(req, *args, **kwargs):
+        return None if req.request_id == "a" else allocate(req, *args, **kwargs)
+
+    monkeypatch.setattr(d._kv_cache_manager, "allocate_slots", reserve)
+    assert set(d.schedule().kv_connector_metadata.reqs_to_recv) == {"b"}
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_installed_decode_cleanup_only_retires_worker_slot(pair, abort, monkeypatch):
+    _, d = pair
+    req = prepare(pair, max_tokens=1)
+    d.schedule()
+    acknowledge(d, finished_recving={"dest"})
+    finishes = []
+    finish = d.connector.request_finished_all_groups
+
+    def record(request, blocks):
+        finishes.append(request.request_id)
+        return finish(request, blocks)
+
+    monkeypatch.setattr(d.connector, "request_finished_all_groups", record)
+    complete(d, d.schedule())
+    if abort:
+        d.finish_requests("dest", RequestStatus.FINISHED_ABORTED)
+    else:
+        for _ in range(4):
+            complete(d, d.schedule())
+    assert req.is_finished() and finishes == ["dest"]
+    cleanup = d.schedule()
+    assert cleanup.finished_req_ids == {"dest"}
+    assert cleanup.kv_connector_metadata is None and not d.has_requests()
+
+
+def test_decode_cleanup_preserves_other_abort_notification(pair):
+    _, d = pair
+    prepare(pair)
+    d.schedule()
+    acknowledge(d, finished_recving={"dest"})
+    complete(d, d.schedule())
+    prepare(pair, rid="early")
+    d.finish_requests(["early", "dest"], RequestStatus.FINISHED_ABORTED)
+    control = d.schedule()
+    assert set(control.kv_connector_metadata.reqs_to_recv) == {"early"}
+    assert not control.kv_connector_metadata.reqs_to_recv["early"].awaiting_kvs
+    assert d.schedule().finished_req_ids == {"dest"}
 
 
 def test_preallocation_abort_uses_native_cleanup(pair):

@@ -16,6 +16,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.nixl.metadata import NixlConne
 from vllm.exceptions import VLLMValidationError
 from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
@@ -121,6 +122,8 @@ class LoopNixlScheduler(LoopScheduler):
         self._groups = kv_cache_config.transfer_groups
         self._num_blocks = kv_cache_config.num_blocks
         self._layout = layout_key(kv_cache_config, self.layout.num_loops)
+        self._max_loads = vllm_config.scheduler_config.max_num_inflight_kv_loads
+        self._loads_per_step = vllm_config.scheduler_config.max_async_kv_loads_per_step
         self._receives: dict[str, Receive] = {}
         self._sending: set[str] = set()
         self._unpublished: set[str] = set()
@@ -217,7 +220,16 @@ class LoopNixlScheduler(LoopScheduler):
         if not self._producer or request.kv_transfer_params is None:
             return committed
         rid = request.request_id
-        blocks = self._kv_cache_manager.get_block_ids(rid)
+        # The last prefill chunk advances the window after the last allocation.
+        kv = self._kv_cache_manager
+        kv.remove_skipped_blocks(
+            request_id=rid,
+            processed_computed_tokens=max(
+                0, request.num_computed_tokens - request.num_in_flight_tokens
+            ),
+            num_prompt_tokens=request.num_prompt_tokens,
+        )
+        blocks = kv.get_block_ids_for_computed_tokens(rid, request.num_computed_tokens)
         held, params = self.connector.request_finished_all_groups(request, blocks)
         self._dirty = True
         request.kv_transfer_params = None
@@ -244,20 +256,55 @@ class LoopNixlScheduler(LoopScheduler):
         self._rejected_outputs_by_client[req.client_index].append(self._error(req, message))
         self._release_finished_request(state, was_admitted=False)
 
+    def _holds_waiting_kv(self, request: LoopRequest) -> bool:
+        return (
+            not self._producer
+            and request.status == RequestStatus.WAITING
+            and request.num_computed_tokens > 0
+        )
+
+    def get_num_unfinished_requests(self) -> int:
+        if self._pause_state == PauseState.PAUSED_ALL:
+            return 0
+        if self._pause_state == PauseState.UNPAUSED:
+            return super().get_num_unfinished_requests()
+        return sum(
+            state.request.status == RequestStatus.RUNNING
+            or self._holds_waiting_kv(state.request)
+            or (
+                state.request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+                and self._receives[rid].pages is not None
+            )
+            for rid, state in self._request_states.items()
+        )
+
+    def _pending_transfers(self) -> bool:
+        if self._sending or self._pause_state == PauseState.UNPAUSED:
+            return bool(self._sending or self._receives)
+        return any(r.pages is not None for r in self._receives.values())
+
     def _admit_transfers(self) -> None:
         if not self._receives:
             return
         now = time.monotonic()
-        busy = sum(
-            s.request.status == RequestStatus.RUNNING
-            or (s.request.status == RequestStatus.WAITING and s.request.num_computed_tokens > 0)
-            for s in self._request_states.values()
+        waiting = sum(self._holds_waiting_kv(s.request) for s in self._request_states.values())
+        running = sum(
+            s.request.status == RequestStatus.RUNNING for s in self._request_states.values()
         )
-        # When a model pass is ready, give it a turn after a control step.
-        # Defer allocation itself so a submitted READ is always dispatched
-        # immediately. Deadlines and mandatory cleanup still run every turn.
-        defer = self._model_turn and busy > 0 and not self._dirty
-        busy += sum(r.pages is not None for r in self._receives.values())
+        # A completed READ keeps its slot through first install. A canceled
+        # READ keeps it through the final aggregated completion.
+        loads = waiting + sum(r.pages is not None for r in self._receives.values())
+        budget = self.max_num_active_seqs - running - loads
+        if self._max_loads is not None:
+            budget = min(budget, self._max_loads - loads)
+        if self._loads_per_step is not None:
+            budget = min(budget, self._loads_per_step)
+        # Keep alternating with ready model work. A zero budget still needs
+        # deadline processing and cleanup for every outstanding load.
+        if self._pause_state != PauseState.UNPAUSED or (
+            self._model_turn and (running or waiting) and not self._dirty
+        ):
+            budget = 0
         for rid, receive in list(self._receives.items()):
             state = self._request_states[rid]
             req = state.request
@@ -268,7 +315,7 @@ class LoopNixlScheduler(LoopScheduler):
             if now >= receive.deadline:
                 self._reject_request(state, "NIXL receive timed out")
                 continue
-            if defer or receive.pages is not None or busy >= self.max_num_active_seqs:
+            if budget <= 0 or receive.pages is not None:
                 continue
             count, asynchronous = self.connector.get_num_new_matched_tokens(req, 0)
             if not asynchronous or count != req.num_prompt_tokens - 1:
@@ -303,14 +350,14 @@ class LoopNixlScheduler(LoopScheduler):
             receive.pages = {b for group in clipped for b in group}
             self.connector.update_state_after_alloc(req, blocks, count)
             self._dirty = True
-            busy += 1
+            budget -= 1
 
     def _control_step(self, output: LoopSchedulerOutput) -> LoopSchedulerOutput:
         self._dirty = False
         # Transfer-only dispatches also enter GPUWorker.annotate_profile().
         if _IterationDetails is not None and output.iteration_details is None:
             output.iteration_details = _IterationDetails()
-        output.has_pending_kv_transfers = bool(self._sending or self._receives)
+        output.has_pending_kv_transfers = self._pending_transfers()
         meta = self.connector.build_connector_meta(output)
         if self._unpublished:
             if not isinstance(meta, NixlConnectorMetadata):
@@ -323,7 +370,7 @@ class LoopNixlScheduler(LoopScheduler):
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._admit_transfers()
-        pending = bool(self._sending or self._receives)
+        pending = self._pending_transfers()
         if self._dirty or (pending and not self._model_turn):
             self._model_turn = True
             return self._control_step(LoopSchedulerOutput.make_empty())
@@ -364,13 +411,16 @@ class LoopNixlScheduler(LoopScheduler):
         if req.kv_transfer_params is not None:
             # NIXL queues this object for a later abort notification and
             # mutates its route. Keep the ID and pages, but own that dict.
+            # Pull submission clears do_remote_prefill. Once installed, D
+            # has no abort notification to send, but still needs the hook.
+            notify = self._producer or bool(req.kv_transfer_params.get("do_remote_prefill"))
             cleanup = copy(req)
             cleanup.kv_transfer_params = dict(req.kv_transfer_params)
             self.connector.request_finished_all_groups(
                 cleanup, self._kv_cache_manager.get_block_ids(rid)
             )
             req.kv_transfer_params = None
-            self._dirty = True
+            self._dirty |= notify
         super()._release_finished_request(state, was_admitted=was_admitted)
 
     def update_from_output(
@@ -420,9 +470,8 @@ class LoopNixlScheduler(LoopScheduler):
         # The last canceled READ or outstanding lease can be its only work.
         return bool(
             self._dirty
-            or self._sending
             or self._unpublished
-            or self._receives
+            or self._pending_transfers()
             or super().has_finished_requests()
         )
 
