@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from vllm.config import KVTransferConfig
+from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -35,6 +36,22 @@ def config_for(factory, role, *, tp=2, **kwargs):
         kv_role=role,
     )
     return config, cache
+
+
+@pytest.mark.parametrize("role", ["kv_producer", "kv_consumer"])
+def test_varloop_checkpoint_text_config(scheduler_config_factory, role):
+    config, cache = config_for(scheduler_config_factory, role)
+    config.model_config.hf_text_config = Inkling2ModelConfig(
+        model_type="inkling2_loop_text",
+        loop_config=dict(core_start=1, core_end=4, num_passes=3, gate_rank=1, is_varloop=True),
+        loop_num_passes=3,
+        loop_share_cache=False,
+    )
+    scheduler = InklingNixlScheduler(config, cache, None, 4, 4)
+    try:
+        assert scheduler.layout.num_loops == 3
+    finally:
+        scheduler.shutdown()
 
 
 @pytest.fixture
@@ -750,6 +767,7 @@ def test_registered_pages_follow_the_native_plan(fault, order):
         "backoff",
         "role",
         "other",
+        "untyped_loop_text",
         "dtype",
         "dtype_string",
     ],
@@ -767,6 +785,8 @@ def test_unsupported_configuration_fails_closed(scheduler_config_factory, bad):
     config.num_reprefillable_tokens = int(bad == "backoff")
     if bad == "other":
         config.model_config.hf_text_config.model_type = "other"
+    if bad == "untyped_loop_text":
+        config.model_config.hf_text_config.model_type = "inkling2_loop_text"
     if bad in ("dtype", "dtype_string"):
         config.model_config.dtype = torch.float16 if bad == "dtype" else "torch.bfloat16"
     if bad == "role":

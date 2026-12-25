@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.logger import init_logger
+from vllm.models.inkling2.configs import Inkling2ModelConfig
 from vllm.v1.kv_cache_interface import create_kv_cache_views
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
@@ -23,8 +24,10 @@ logger = init_logger(__name__)
 
 def validate_inkling_model(model: ModelConfig, layout: LoopLayout) -> None:
     text = model.hf_text_config
+    # VarLoop checkpoints can retain their serialized tag on the config instance.
+    loop_text = isinstance(text, Inkling2ModelConfig) and text.model_type == "inkling2_loop_text"
     if (
-        text.model_type != "inkling2_model"
+        (text.model_type != Inkling2ModelConfig.model_type and not loop_text)
         or not getattr(text, "loop_core_layers", None)
         or not layout.has_prelude
         or not layout.has_coda
