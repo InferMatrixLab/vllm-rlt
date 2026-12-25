@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gc
 import importlib
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -44,12 +43,6 @@ from vllm_rlt.models.looped_qwen4.layers import (
 )
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
-# Source: Qwen4-35B-A3B 40-layer geometry from jasontitus/loopedqwen.
-_QWEN4_35B_LAYERS = 40
-_QWEN4_35B_GEOMETRY = (12, 28, 8)
-# Source: Qwen3.8-Flash-Next 48-layer geometry from jasontitus/loopedqwen.
-_QWEN4_48L_LAYERS = 48
-_QWEN4_48L_GEOMETRY = (16, 32, 8)
 # Source: Qwen4Exp GQA output gate multiplier when attention output gate is enabled.
 _ATTN_OUTPUT_GATE_MULT = 2
 
@@ -93,39 +86,6 @@ else:
     Qwen4ExpModel = _vq4_impl.Qwen4ExpModel
     Qwen4ExpForCausalLMBase = _vq4_impl.Qwen4ExpForCausalLM
     Qwen4ExpForConditionalGenerationBase = _vq4_impl.Qwen4ExpForConditionalGeneration
-
-
-def _default_qwen4_geometry_for_layers(num_layers: int) -> tuple[int, int, int]:
-    """Return ``(core_start, core_end, coda_lora_layers)`` for Qwen4 architectures."""
-    n = int(num_layers)
-    if n == _QWEN4_35B_LAYERS:
-        return _QWEN4_35B_GEOMETRY
-    if n == _QWEN4_48L_LAYERS:
-        return _QWEN4_48L_GEOMETRY
-    if n < 12:
-        cs = max(1, n // 4)
-        ce = min(n - 1, max(cs + 1, (3 * n) // 4))
-        coda_l = max(1, n - ce)
-        return (cs, ce, coda_l)
-    blocks = max(3, n // 4)
-    pre_blocks = max(1, (blocks - max(1, round(blocks * 0.4))) // 2)
-    core_blocks = max(1, blocks - 2 * pre_blocks)
-    cs = pre_blocks * 4
-    ce = min(n - 4, (pre_blocks + core_blocks) * 4)
-    coda_l = max(4, ((n - ce) * 2 // 3 // 4) * 4 or min(8, n - ce))
-    return (cs, ce, coda_l)
-
-
-def _resolve_qwen4_loop_config(vllm_config: VllmConfig) -> LoopedQwenConfig:
-    hf_text = getattr(vllm_config.model_config, "hf_text_config", None)
-    num_layers = int(getattr(hf_text, "num_hidden_layers", _QWEN4_35B_LAYERS) or _QWEN4_35B_LAYERS)
-    cs, ce, coda_l = _default_qwen4_geometry_for_layers(num_layers)
-    return resolve_looped_qwen_config(
-        vllm_config.model_config,
-        default_core_start=cs,
-        default_core_end=ce,
-        default_coda_lora_layers=coda_l,
-    )
 
 
 def _share_attr_list(dst: Any, src: Any, attrs: Sequence[str]) -> None:
@@ -431,7 +391,7 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
             raise ValueError("LoopedQwen4ExpModel currently requires tensor_parallel_size == 1")
         if get_pp_group().world_size != 1:
             raise ValueError("LoopedQwen4ExpModel currently requires pipeline_parallel_size == 1")
-        cfg = _resolve_qwen4_loop_config(vllm_config)
+        cfg = resolve_looped_qwen_config(vllm_config.model_config)
         config = vllm_config.model_config.hf_text_config
         n_layers = config.num_hidden_layers
         if not (0 <= cfg.core_start < cfg.core_end < n_layers):
@@ -491,7 +451,6 @@ class LoopedQwen4ExpModel(Qwen4ExpModel):
                             hidden, hc_count, self.loop_cfg.mixer_rank, eps=eps
                         )
                     )
-                    gc.collect()
                 self.loop_pass_layers.append(pass_layers)
                 if self.loop_cfg.mode == "gated_workspace":
                     self.workspace_entries.append(

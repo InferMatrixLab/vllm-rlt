@@ -95,10 +95,16 @@ def test_loop_layout_from_model_config_qwen4(tmp_path: Path):
     assert is_looped_qwen4_model_config(cfg_other_type) is False
 
 
-def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
-    monkeypatch.delenv("VLLM_LOOPED_NUM_PASSES", raising=False)
-    monkeypatch.delenv("VLLM_LOOPED_CD_OMEGA", raising=False)
+def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path):
+    # Default 40-layer Qwen4-35B-A3B layout comes from config.py without caller kwargs.
+    cfg_defaults = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(num_hidden_layers=40, looped_qwen={}).model_config
+    )
+    assert (
+        cfg_defaults.core_start,
+        cfg_defaults.core_end,
+        cfg_defaults.coda_lora_layers,
+    ) == (12, 28, 8)
 
     ckpt_path = tmp_path / "alesha_v3.safetensors"
     ckpt_path.write_bytes(b"")
@@ -121,10 +127,7 @@ def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path, monkeypatch: py
         _make_qwen4_vllm_config(
             num_hidden_layers=40,
             looped_qwen={"ckpt_path": str(ckpt_path), "coda_lora_layers": 6},
-        ).model_config,
-        default_core_start=12,
-        default_core_end=28,
-        default_coda_lora_layers=8,
+        ).model_config
     )
     assert cfg_with_json.ckpt_path == str(ckpt_path.resolve())
     assert cfg_with_json.num_passes == 4
@@ -135,45 +138,84 @@ def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path, monkeypatch: py
     assert cfg_with_json.riccati_rho_guard == pytest.approx(0.58)
 
 
-def test_resolve_qwen4_t_max_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("VLLM_LOOPED_CKPT", raising=False)
-    monkeypatch.delenv("VLLM_LOOPED_T_MAX", raising=False)
+def test_resolve_qwen4_merges_partial_overrides(tmp_path: Path):
+    # hf_config and hf_text_config partial settings must merge per field.
+    ckpt_path = tmp_path / "adapter.safetensors"
+    ckpt_path.write_bytes(b"")
+    partial_cfg = SimpleNamespace(
+        hf_config=SimpleNamespace(looped_qwen={"ckpt_path": str(ckpt_path)}),
+        hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", looped_qwen={"num_passes": 3}),
+    )
+    resolved = resolve_looped_qwen_config(partial_cfg)
+    assert resolved.ckpt_path == str(ckpt_path.resolve())
+    assert resolved.num_passes == 3
+    assert LoopLayout.from_model_config(partial_cfg).num_loops == 3
 
-    # 1. Outer metadata T_max takes precedence over inner loop_config T_max/t_max.
-    ckpt_outer = tmp_path / "outer.safetensors"
-    ckpt_outer.write_bytes(b"")
-    (tmp_path / "outer.json").write_text(
-        json.dumps({"T_max": 3, "loop_config": {"num_passes": 4, "T_max": 5, "t_max": 6}}),
+    # --hf-overrides merges per field over config.json without dropping omitted fields.
+    model_dir = tmp_path / "qwen4_model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "qwen4_moe",
+                "looped_qwen": {
+                    "ckpt_path": str(ckpt_path),
+                    "num_passes": 4,
+                    "loop_cd_ref": "first",
+                },
+            }
+        ),
         encoding="utf-8",
     )
-    cfg_outer = resolve_looped_qwen_config(
-        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_outer), "t_max": 7}).model_config
+    override_cfg = SimpleNamespace(
+        model=str(model_dir),
+        hf_config=SimpleNamespace(looped_qwen={"loop_cd_omega": 0.0}),
+        hf_text_config=SimpleNamespace(model_type="qwen4_moe_text", looped_qwen=None),
+        hf_overrides={"looped_qwen": {"loop_cd_omega": 0.0}},
     )
-    assert cfg_outer.t_max == 3
-    assert cfg_outer.effective_max_slot() == 1
-    assert _clamp_slot(2, 3, cfg_outer.effective_max_slot()) == 1
+    resolved_override = resolve_looped_qwen_config(override_cfg)
+    assert resolved_override.ckpt_path == str(ckpt_path.resolve())
+    assert resolved_override.num_passes == 4
+    assert resolved_override.loop_cd_ref == "first"
+    assert resolved_override.loop_cd_omega == pytest.approx(0.0)
 
-    # 2. Inner T_max beats lowercase t_max when outer T_max is absent.
-    cfg_inner_upper = resolve_looped_qwen_config(
+
+def test_resolve_qwen4_t_max_precedence(tmp_path: Path):
+    # Precedence: top-level metadata < nested loop_config < model overrides.
+    ckpt_meta = tmp_path / "meta.safetensors"
+    ckpt_meta.write_bytes(b"")
+    (tmp_path / "meta.json").write_text(
+        json.dumps({"T_max": 3, "loop_config": {"num_passes": 4}}),
+        encoding="utf-8",
+    )
+    cfg_top_fallback = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_meta)}).model_config
+    )
+    assert cfg_top_fallback.t_max == 3
+    assert cfg_top_fallback.effective_max_slot() == 1
+    assert _clamp_slot(2, 3, cfg_top_fallback.effective_max_slot()) == 1
+
+    (tmp_path / "meta.json").write_text(
+        json.dumps({"T_max": 3, "loop_config": {"num_passes": 4, "T_max": 5}}),
+        encoding="utf-8",
+    )
+    cfg_nested = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_meta)}).model_config
+    )
+    assert cfg_nested.t_max == 5
+    assert cfg_nested.effective_max_slot() == 3
+
+    cfg_override = resolve_looped_qwen_config(
+        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_meta), "t_max": 6}).model_config
+    )
+    assert cfg_override.t_max == 6
+    assert cfg_override.effective_max_slot() == 4
+
+    # Within a single source, lowercase t_max takes precedence over T_max.
+    cfg_single = resolve_looped_qwen_config(
         _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "T_max": 3, "t_max": 5}).model_config
     )
-    assert cfg_inner_upper.t_max == 3
-    assert cfg_inner_upper.effective_max_slot() == 1
-    assert _clamp_slot(2, 3, cfg_inner_upper.effective_max_slot()) == 1
-
-    # 3. Lowercase t_max still works as fallback and env var overrides all.
-    cfg_lower = resolve_looped_qwen_config(
-        _make_qwen4_vllm_config(looped_qwen={"num_passes": 4, "t_max": 3}).model_config
-    )
-    assert cfg_lower.t_max == 3
-    assert cfg_lower.effective_max_slot() == 1
-
-    monkeypatch.setenv("VLLM_LOOPED_T_MAX", "4")
-    cfg_env = resolve_looped_qwen_config(
-        _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_outer)}).model_config
-    )
-    assert cfg_env.t_max == 4
-    assert cfg_env.effective_max_slot() == 2
+    assert cfg_single.t_max == 5
 
 
 def _stub_missing_torchvision(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -933,27 +975,49 @@ def test_sparse_mixer_preserves_fused_hc_until_active_slot(make_model, tmp_path)
 
 @pytest.mark.parametrize("control_t1", [False, True])
 def test_scheduler_and_model_share_config_precedence(tmp_path, monkeypatch, control_t1):
-    model_cfg = _make_qwen4_vllm_config(
-        looped_qwen={"num_passes": 4, "ckpt_path": "missing"}
-    ).model_config
     ckpt = tmp_path / "env.safetensors"
+    ckpt.write_bytes(b"")
     ckpt.with_suffix(".json").write_text(json.dumps({"num_passes": 2}))
-    monkeypatch.setenv("VLLM_LOOPED_CKPT", str(ckpt))
-    monkeypatch.setenv("VLLM_LOOPED_CONTROL_T1", str(int(control_t1)))
-    expected = 1 if control_t1 else 4
-    assert resolve_looped_qwen4_num_passes(model_cfg) == expected
-    assert resolve_looped_qwen_config(model_cfg).num_passes == expected
-    assert LoopLayout.from_model_config(model_cfg).num_loops == expected
+    # Removed VLLM_LOOPED_* env vars must be ignored.
+    for name, value in {
+        "VLLM_LOOPED_CKPT": str(ckpt),
+        "VLLM_LOOPED_NUM_PASSES": "5",
+        "VLLM_LOOPED_CONTROL_T1": "1",
+        "VLLM_LOOPED_CD_OMEGA": "0.9",
+        "VLLM_LOOPED_CD_REF": "first",
+        "VLLM_LOOPED_T_MAX": "7",
+        "VLLM_LOOPED_FP32_LORA": "1",
+        "VLLM_LOOPED_CLAMP_PASS_IDX": "1",
+        "VLLM_LOOPED_CD_RMS_MATCH": "0",
+        "VLLM_LOOPED_CD_THINKING": "0",
+    }.items():
+        monkeypatch.setenv(name, value)
 
-    monkeypatch.delenv("VLLM_LOOPED_CONTROL_T1", raising=False)
-    monkeypatch.setenv("VLLM_LOOPED_NUM_PASSES", "5")
-    cfg_override = _make_qwen4_vllm_config(
+    model_cfg = _make_qwen4_vllm_config(
         looped_qwen={"num_passes": 4, "control_t1": control_t1}
     ).model_config
-    expected_cfg = 1 if control_t1 else 5
-    assert resolve_looped_qwen4_num_passes(cfg_override) == expected_cfg
-    assert resolve_looped_qwen_config(cfg_override).num_passes == expected_cfg
-    assert LoopLayout.from_model_config(cfg_override).num_loops == expected_cfg
+    expected = 1 if control_t1 else 4
+    assert resolve_looped_qwen4_num_passes(model_cfg) == expected
+    resolved = resolve_looped_qwen_config(model_cfg)
+    assert resolved.num_passes == expected
+    assert resolved.ckpt_path is None
+    assert resolved.control_t1 is control_t1
+    assert resolved.loop_cd_omega == pytest.approx(0.0)
+    assert resolved.loop_cd_ref == "prev"
+    assert resolved.t_max is None
+    assert resolved.fp32_lora_eval is False
+    assert resolved.clamp_pass_idx is None
+    assert resolved.loop_cd_rms_match is True
+    assert resolved.loop_cd_thinking is True
+    assert LoopLayout.from_model_config(model_cfg).num_loops == expected
+
+    cfg_meta = _make_qwen4_vllm_config(
+        looped_qwen={"ckpt_path": str(ckpt), "control_t1": control_t1}
+    ).model_config
+    expected_meta = 1 if control_t1 else 2
+    assert resolve_looped_qwen4_num_passes(cfg_meta) == expected_meta
+    assert resolve_looped_qwen_config(cfg_meta).num_passes == expected_meta
+    assert LoopLayout.from_model_config(cfg_meta).num_loops == expected_meta
 
 
 def test_single_pass_control_attaches_core_lora(make_model, tmp_path):

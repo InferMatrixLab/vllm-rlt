@@ -251,14 +251,14 @@ hf download Qwen/Qwen4-35B-A3B-FP8 \
   --revision 4d35041fcd017a5608bd83bb65388757919d029c --local-dir ./qwen4-35b-base
 hf download sliderforthewin/Looped-Qwen4-35B-A3B \
   --revision 7b08957d6bf36562a825e3c248285c37f6c361b6 --local-dir ./qwen4-35b-adapter
-VLLM_LOOPED_NUM_PASSES=3 \
-VLLM_LOOPED_CKPT=./qwen4-35b-adapter/ckpt_best_alesha_v3.safetensors \
-VLLM_LOOPED_CD_OMEGA=0.0 \
-VLLM_LOOPED_CD_REF=first \
 vllm-rlt serve ./qwen4-35b-base --served-model-name looped-qwen4 \
-  --hf-overrides '{"architectures":["LoopedQwen4MoeForCausalLM"]}' \
+  --hf-overrides '{"architectures":["LoopedQwen4MoeForCausalLM"],"looped_qwen":{"ckpt_path":"./qwen4-35b-adapter/ckpt_best_alesha_v3.safetensors","num_passes":3,"loop_cd_omega":0.0,"loop_cd_ref":"first"}}' \
   --max-model-len 4096 --gpu-memory-utilization 0.92 --enforce-eager
 ```
+
+Configure adapter and loop fields under `looped_qwen` in `--hf-overrides` or
+the model's `config.json` (`--hf-overrides` merges per field so omitted
+`config.json` fields are preserved).
 
 Current support scope (stage-1 adapter and correctness scope; no performance
 recipe yet):

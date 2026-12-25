@@ -3,24 +3,24 @@
 from __future__ import annotations
 
 import json
-import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
+from vllm_rlt.models.looped_qwen35.config import _normalize_loop_fields, _read_model_overrides
 
 LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
 
 # Source: jasontitus/loopedqwen LoopedRuntimeConfig defaults.
 DEFAULT_NUM_PASSES = 3
-# Source: jasontitus/loopedqwen Qwen3.8-27B 64-layer prelude/core boundary (layers 0..23).
-DEFAULT_CORE_START = 24
-# Source: jasontitus/loopedqwen Qwen3.8-27B 64-layer core/coda boundary (layers 24..39).
-DEFAULT_CORE_END = 40
-# Source: jasontitus/loopedqwen LoopedRuntimeConfig default coda LoRA layer count.
-DEFAULT_CODA_LORA_LAYERS = 12
+# Source: jasontitus/loopedqwen Qwen4-35B-A3B 40-layer prelude/core boundary (layers 0..11).
+DEFAULT_CORE_START = 12
+# Source: jasontitus/loopedqwen Qwen4-35B-A3B 40-layer exclusive core/coda boundary (layers 12..27).
+DEFAULT_CORE_END = 28
+# Source: jasontitus/loopedqwen Qwen4-35B-A3B adapter coda LoRA layer count.
+DEFAULT_CODA_LORA_LAYERS = 8
 # Source: jasontitus/loopedqwen LoopedRuntimeConfig default low-rank mixer dim.
 DEFAULT_MIXER_RANK = 128
 # Source: jasontitus/loopedqwen LoopedRuntimeConfig default low-rank workspace entry dim.
@@ -90,34 +90,6 @@ def is_looped_qwen4_model_config(model_config: Any) -> bool:
     return arch in LOOPED_QWEN4_MODELS or any(item in LOOPED_QWEN4_MODELS for item in archs)
 
 
-def _read_mapping_or_attr(obj: object, key: str, default: Any = None) -> Any:
-    if isinstance(obj, Mapping):
-        return obj.get(key, default)
-    return getattr(obj, key, default)
-
-
-def _as_dict(raw: object) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if isinstance(raw, Mapping):
-        return dict(raw)
-    if hasattr(raw, "__dict__"):
-        return dict(vars(raw))
-    return {}
-
-
-def _parse_bool_env(name: str, default: bool) -> bool:
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return default
-    return raw in ("1", "true", "yes", "on")
-
-
-def _parse_optional_int_env(name: str, fallback: int | None) -> int | None:
-    raw = os.environ.get(name, "").strip()
-    return int(raw) if raw else fallback
-
-
 def resolve_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
     """Resolve local adapter checkpoint path without implicit network fetches."""
     raw = (ckpt_spec or "").strip()
@@ -150,105 +122,66 @@ def load_ckpt_metadata_json(ckpt_path: str | None) -> dict[str, Any]:
     return _extract_loop_config(_load_ckpt_metadata_raw(ckpt_path))
 
 
-def _read_merged_config(model_config: Any) -> tuple[str | None, dict[str, Any], dict[str, Any]]:
-    hf_cfg = getattr(model_config, "hf_config", None)
-    text_cfg = getattr(model_config, "hf_text_config", hf_cfg)
-
-    raw_cfg = _read_mapping_or_attr(text_cfg, "looped_qwen")
-    if raw_cfg is None and hf_cfg is not None:
-        raw_cfg = _read_mapping_or_attr(hf_cfg, "looped_qwen")
-    raw = _as_dict(raw_cfg)
-
-    raw_ckpt = os.environ.get("VLLM_LOOPED_CKPT") or raw.get("ckpt_path")
+def _read_merged_config(model_config: Any) -> tuple[str | None, dict[str, Any]]:
+    model_overrides = _read_model_overrides(model_config)
+    raw_ckpt = model_overrides.get("ckpt_path")
     ckpt_path = resolve_adapter_checkpoint(str(raw_ckpt)) if raw_ckpt else None
+    adapter_metadata = _load_ckpt_metadata_raw(ckpt_path)
 
-    meta = _load_ckpt_metadata_raw(ckpt_path)
-    merged = _extract_loop_config(meta)
-    merged.update({k: v for k, v in raw.items() if k != "ckpt_path"})
-    return ckpt_path, meta, merged
+    # Apply precedence once: top-level adapter metadata < nested loop_config < model overrides.
+    merged = _normalize_loop_fields(
+        {k: v for k, v in adapter_metadata.items() if k != "loop_config"}
+    )
+    nested = adapter_metadata.get("loop_config")
+    if isinstance(nested, Mapping):
+        merged.update(_normalize_loop_fields(nested))
+    merged.update({k: v for k, v in model_overrides.items() if k != "ckpt_path"})
+    return ckpt_path, merged
 
 
 def _resolve_pass_count(merged: Mapping[str, Any]) -> tuple[bool, int]:
-    control_t1 = _parse_bool_env("VLLM_LOOPED_CONTROL_T1", bool(merged.get("control_t1", False)))
-    env_passes = _parse_optional_int_env("VLLM_LOOPED_NUM_PASSES", None)
-    num_passes = (
-        1
-        if control_t1
-        else int(
-            env_passes if env_passes is not None else merged.get("num_passes", DEFAULT_NUM_PASSES)
-        )
-    )
+    control_t1 = bool(merged.get("control_t1", False))
+    num_passes = 1 if control_t1 else int(merged.get("num_passes", DEFAULT_NUM_PASSES))
     return control_t1, num_passes
 
 
 def resolve_looped_qwen4_num_passes(model_config: Any) -> int:
     """Resolve the effective recurrent pass count, including single-pass override."""
-    _, _, merged = _read_merged_config(model_config)
+    _, merged = _read_merged_config(model_config)
     _, num_passes = _resolve_pass_count(merged)
     return num_passes
 
 
-def resolve_looped_qwen_config(
-    model_config: Any,
-    *,
-    default_core_start: int = DEFAULT_CORE_START,
-    default_core_end: int = DEFAULT_CORE_END,
-    default_coda_lora_layers: int = DEFAULT_CODA_LORA_LAYERS,
-) -> LoopedQwenConfig:
-    """Merge `hf_config`/`hf_text_config.looped_qwen`, sibling `.json`, and env overrides."""
-    ckpt_path, meta, merged = _read_merged_config(model_config)
+def resolve_looped_qwen_config(model_config: Any) -> LoopedQwenConfig:
+    """Merge ``config.json``, ``--hf-overrides``, and sibling adapter metadata per field."""
+    ckpt_path, merged = _read_merged_config(model_config)
     control_t1, num_passes = _resolve_pass_count(merged)
 
-    core_start = int(merged.get("core_start", default_core_start))
-    core_end = int(merged.get("core_end", default_core_end))
-    coda_lora_layers = int(merged.get("coda_lora_layers", default_coda_lora_layers))
-
     default_omega = DEFAULT_LOOP_CD_OMEGA if ckpt_path else 0.0
-    env_omega = os.environ.get("VLLM_LOOPED_CD_OMEGA", "").strip()
-    loop_cd_omega = (
-        float(env_omega) if env_omega else float(merged.get("loop_cd_omega", default_omega))
-    )
+    loop_cd_omega = float(merged.get("loop_cd_omega", default_omega))
     if control_t1 or num_passes <= 1:
         loop_cd_omega = 0.0
 
-    loop_cd_ref = (
-        os.environ.get("VLLM_LOOPED_CD_REF", "").strip() or str(merged.get("loop_cd_ref", "prev"))
-    ).lower()
-
-    raw_tmax = next(
-        (v for v in (meta.get("T_max"), merged.get("T_max"), merged.get("t_max")) if v is not None),
-        None,
-    )
-    t_max = _parse_optional_int_env(
-        "VLLM_LOOPED_T_MAX", int(raw_tmax) if raw_tmax is not None else None
-    )
-
+    raw_tmax = merged.get("t_max")
+    raw_clamp = merged.get("clamp_pass_idx")
     return LoopedQwenConfig(
         ckpt_path=ckpt_path,
         num_passes=num_passes,
-        core_start=core_start,
-        core_end=core_end,
-        coda_lora_layers=coda_lora_layers,
+        core_start=int(merged.get("core_start", DEFAULT_CORE_START)),
+        core_end=int(merged.get("core_end", DEFAULT_CORE_END)),
+        coda_lora_layers=int(merged.get("coda_lora_layers", DEFAULT_CODA_LORA_LAYERS)),
         mixer_rank=int(merged.get("mixer_rank", DEFAULT_MIXER_RANK)),
         entry_rank=int(merged.get("entry_rank", DEFAULT_ENTRY_RANK)),
         lora_alpha=float(merged.get("lora_alpha", DEFAULT_LORA_ALPHA)),
         mode=str(merged.get("mode", "gated_workspace")),
         per_pass_conditioning=bool(merged.get("per_pass_conditioning", True)),
-        fp32_lora_eval=_parse_bool_env(
-            "VLLM_LOOPED_FP32_LORA", bool(merged.get("fp32_lora_eval", False))
-        ),
-        t_max=t_max,
-        clamp_pass_idx=_parse_optional_int_env(
-            "VLLM_LOOPED_CLAMP_PASS_IDX", merged.get("clamp_pass_idx")
-        ),
+        fp32_lora_eval=bool(merged.get("fp32_lora_eval", False)),
+        t_max=int(raw_tmax) if raw_tmax is not None else None,
+        clamp_pass_idx=int(raw_clamp) if raw_clamp is not None else None,
         loop_cd_omega=loop_cd_omega,
-        loop_cd_ref=loop_cd_ref,
-        loop_cd_rms_match=_parse_bool_env(
-            "VLLM_LOOPED_CD_RMS_MATCH", bool(merged.get("loop_cd_rms_match", True))
-        ),
-        loop_cd_thinking=_parse_bool_env(
-            "VLLM_LOOPED_CD_THINKING", bool(merged.get("loop_cd_thinking", True))
-        ),
+        loop_cd_ref=str(merged.get("loop_cd_ref", "prev")).lower(),
+        loop_cd_rms_match=bool(merged.get("loop_cd_rms_match", True)),
+        loop_cd_thinking=bool(merged.get("loop_cd_thinking", True)),
         loop_cd_outlier_thresh=float(merged.get("loop_cd_outlier_thresh", 0.0)),
         riccati_rho_guard=float(merged.get("riccati_rho_guard", 0.0)),
         delta_rms_match=bool(merged.get("delta_rms_match", False)),
