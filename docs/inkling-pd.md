@@ -1,8 +1,27 @@
 # Inkling prefill and decode disaggregation
 
-[Start one prefill engine (P) and one decode engine (D)](../examples/inkling_pd/README.md)
-with the pinned vLLM build. Both engines need identical weights, loop depth,
+Run one prefill engine (P) and one decode engine (D) with the pinned vLLM
+build and native NIXL. Both engines need identical weights, loop depth,
 TP degree and cache layout. They can have different numbers of KV blocks.
+
+## Engine configuration
+
+Use `vllm-rlt serve` on both sides with these options. This example sets up P.
+On D, replace `kv_producer` with `kv_consumer`. The pinned vLLM build resolves
+`NixlConnector` and `NixlPullConnector` to the same pull implementation.
+
+```bash
+vllm-rlt serve "$MODEL_DIR" --host "$HTTP_HOST" --port "$HTTP_PORT" \
+  --language-model-only --dtype bfloat16 --enforce-eager --no-async-scheduling \
+  --no-enable-prefix-caching --no-enable-extensible-kv-cache \
+  --scheduler-cls vllm_rlt.core.pd_nixl.InklingNixlScheduler \
+  --kv-transfer-config '{"kv_connector":"NixlConnector","kv_role":"kv_producer","kv_buffer_device":"cuda","kv_load_failure_policy":"fail"}'
+```
+
+Give each engine its own GPU set and HTTP endpoint. Set
+`VLLM_NIXL_SIDE_CHANNEL_HOST` and `VLLM_NIXL_SIDE_CHANNEL_PORT` on each
+engine to an address reachable by the peer. Use the same
+`VLLM_KV_CACHE_LAYOUT` on both sides.
 
 ## Request boundary
 
@@ -35,15 +54,22 @@ vLLM's NIXL connector registers the regions, maps TP ranks, clips sliding
 windows and builds the READ descriptors. D uses its own block IDs. The two
 engines handle the lifetimes independently.
 
-- **P** can retire the worker slot as soon as sampling finishes. When
-  `request_finished_all_groups()` grants a lease, the scheduler keeps the
-  source pages until the aggregate `finished_sending` notification, including
+- **P** can retire the worker slot as soon as sampling finishes. It returns
+  pages outside the final sliding window before exporting the live blocks.
+  When `request_finished_all_groups()` grants a lease, the scheduler keeps
+  those blocks until the aggregate `finished_sending` notification, including
   native lease expiry. If validation fails before publication, P returns an
   error and waits for the control step that discards the unpublished route.
 - **D** holds the request in `WAITING_FOR_REMOTE_KVS` until all ranks finish
   the READ. Only then does it mark L tokens computed and admit the request
   with full destination block tables. A failed load or an invalid page
   rejects the request.
+
+D respects `max_async_kv_loads_per_step` for new READs and
+`max_num_inflight_kv_loads` for outstanding loads. A completed import
+keeps its slot until installation, and a canceled READ keeps it until
+completion. `PAUSED_NEW` stops new READs while allowing requests that
+already hold KV to finish. `PAUSED_ALL` defers installation until resume.
 
 One logical loop step can issue several physical forwards. To avoid submitting
 the same transfer twice, the runner consumes connector metadata once in a
@@ -70,21 +96,20 @@ If the second timeout expires first, the engine stops and needs a restart.
 ## Execution limits
 
 Use greedy, full-depth text generation, independent BF16 pass caches, static
-device KV and the hybrid cache manager. The example ignores EOS to serve a
-fixed token budget. The scheduler requires synchronous dispatch because
-publication and page release rely on committed receipts. Async lookahead,
-prefix reuse, speculation and shared pass caches can change the committed
-frontier. LoRA, bidirectional transfer, host buffering, sleep, hot reload
-and mixed parallel topologies are outside this path. HTTP and NIXL addresses
-are independently configurable. Cross-host RDMA still needs validation.
+device KV and the hybrid cache manager. The scheduler requires synchronous
+dispatch because publication and page release rely on committed receipts.
+Async lookahead, prefix reuse, speculation and shared pass caches can
+change the committed frontier. LoRA, bidirectional transfer, host buffering,
+sleep, hot reload and mixed parallel topologies are outside this path.
+Cross-host RDMA still needs validation.
 
-Each role starts eager so a basic deployment needs no graph inventory.
-Opt in separately on P or D. The scheduler authorizes the whole logical
-step and each worker chooses a width from the common capture inventory.
-Exact replay is the default with graphs enabled. Set `"rlt_graph_padding": true`
-in that role's `kv_connector_extra_config` to allow the next larger capture.
-A missing width falls back to eager before selection. If a rank cannot honor
-a selected width, the engine stops to avoid mismatched collectives.
+The command above starts both engines eagerly. To enable CUDA Graphs on
+either role, replace `--enforce-eager` as shown below. The scheduler can
+require eager execution for the current dispatch. Otherwise, workers use
+the common RLT graph path to choose the smallest compatible capture from
+the shared inventory. If none fits, all ranks run eagerly. A rank that
+cannot bind its local rows after selection stops execution to avoid
+mismatched collectives.
 
 ### Decode graphs
 
@@ -101,8 +126,8 @@ installs the request and its block tables outside the graph. Only the
 forward for the last prompt token over a nonempty imported prefix can join
 existing decode rows. Recomputed requests and other prompt chunks stay eager.
 
-With padding enabled, three requests can use the four-row graph while
-only three rows get positions, KV slots and logits.
+With captures at 1, 2, 4 and 8, five requests use the eight-row graph.
+Only the five live rows receive positions, KV slots and logits.
 
 ### Prefill graphs
 
@@ -110,8 +135,8 @@ On P, replace `--enforce-eager` with
 `--compilation-config '{"mode":0,"cudagraph_mode":"PIECEWISE","use_breakable_cudagraph":true,"prefill_cudagraph_capture_token_sizes":[128,512]}'`.
 
 Choose token capacities within the scheduler budget. At a 512-token chunk
-limit, a 513-token prompt has a one-token tail. With padding enabled the
-tail can use the 128-token capture, but only one token advances the cache.
+limit, a 513-token prompt has a one-token tail. That tail can use the
+128-token capture, but only one token advances the cache.
 The transfer still covers 513 positions.
 
 Only remote-decode prefills at one depth with committed start positions can

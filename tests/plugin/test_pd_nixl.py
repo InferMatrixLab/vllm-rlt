@@ -1162,68 +1162,6 @@ def test_repeated_cancellation_and_page_reuse(pair):
     assert reused
 
 
-@pytest.mark.parametrize("model", [None, "my-inkling"])
-@pytest.mark.parametrize("count", [1, 4])
-def test_proxy_forwards_native_transfer_params(pair, monkeypatch, count, model):
-    import asyncio
-    from pathlib import Path
-
-    import httpx
-    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
-
-    from vllm_rlt.core.request import LoopRequest
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/inkling_pd"))
-    from proxy import generate
-
-    p, d = pair
-    tokens, params = export(pair)
-    calls = []
-
-    def handler(post):
-        call = CompletionRequest.model_validate_json(post.content)
-        assert call.model == (model or "inkling")
-        req = LoopRequest(
-            request_id="api",
-            prompt_token_ids=call.prompt,
-            sampling_params=call.to_sampling_params(call.max_tokens),
-            pooling_params=None,
-        )
-        calls.append(post.url.host)
-        if call.stream:
-            if count == 1:
-                assert req.kv_transfer_params is None
-                assert call.prompt == tokens[:-1]
-            else:
-                assert req.kv_transfer_params == params
-                assert call.prompt == tokens and call.max_tokens == count - 1
-                d.add_request(req)
-                assert d.schedule().kv_connector_metadata.reqs_to_recv["api"].awaiting_kvs
-            # JSON permits literal Unicode line separators. Only SSE framing ends the event.
-            choice = {"text": "x\u0085\u2028\u2029y", "token_ids": [42] * call.max_tokens}
-            data = json.dumps({"choices": [choice]}, ensure_ascii=False)
-            return httpx.Response(200, text=f"data: {data}\n\ndata: [DONE]\n\n")
-        assert call.prompt == tokens[:-1] and call.max_tokens == 1
-        assert req.kv_transfer_params == {"do_remote_decode": True}
-        p._validate_request(req)
-        return httpx.Response(
-            200,
-            json={
-                "choices": [{"token_ids": tokens[-1:]}],
-                "kv_transfer_params": params,
-            },
-        )
-
-    async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-            options = {} if model is None else {"model": model}
-            stream = generate(client, "http://p", "http://d", tokens[:-1], count, **options)
-            return [ids async for ids in stream]
-
-    assert asyncio.run(run()) == ([[42]] if count == 1 else [[42], [42] * 3])
-    assert calls == (["p"] if count == 1 else ["p", "d"])
-
-
 def test_producer_advances_under_continuous_arrivals(pair):
     p, _ = pair
     for i in range(16):
@@ -1272,38 +1210,3 @@ def test_ready_decode_gets_a_turn_before_the_next_pull(pair, outcome):
     else:
         assert not meta.reqs_to_recv["late"].awaiting_kvs
         assert not d.has_request("late")
-
-
-def test_benchmark_expires_idle_connections_before_vllm(monkeypatch, tmp_path):
-    import asyncio
-    import sys
-    from pathlib import Path
-
-    import httpx
-
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "examples/inkling_pd"))
-    import bench
-
-    async_client = httpx.AsyncClient
-    calls = []
-
-    def client(**kwargs):
-        # vLLM closes idle connections at five seconds by default.
-        assert 0 < kwargs.get("limits", httpx.Limits()).keepalive_expiry < 5
-        return async_client(**kwargs)
-
-    async def generate(client, prefill, decode, prompt, count, *, model):
-        calls.append((decode, model))
-        yield [42] * count
-
-    monkeypatch.setattr(httpx, "AsyncClient", client)
-    monkeypatch.setattr(bench, "generate", generate)
-    args = "bench --prefill http://p --decode http://d --cases 4/2 --concurrency 1".split()
-    output = tmp_path / "output.jsonl"
-    monkeypatch.setattr(sys, "argv", [*args, "--model", "served-loop", "--output", str(output)])
-    asyncio.run(bench.main())
-    assert calls == [(None, "served-loop"), ("http://d", "served-loop")]
-    assert [json.loads(line)["model"] for line in output.read_text().splitlines()] == [
-        "served-loop",
-        "served-loop",
-    ]
