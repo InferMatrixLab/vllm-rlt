@@ -16,7 +16,7 @@ from vllm.v1.worker.utils import groups_with_metadata_builders
 
 from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
-from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache
+from vllm_rlt.models.inkling2.kv_cache_view import PackedInklingCache, get_pass_cache_owners
 from vllm_rlt.models.inkling2.metadata import (
     configure_metadata_builders,
     step_metadata_cache,
@@ -80,6 +80,7 @@ class LoopInklingModelState(DefaultModelState):
             runner.kv_cache_config,
             runner.kv_caches_by_layer,
             runner.device,
+            runner.kernel_block_sizes,
         )
 
     def _splits_kv_storage_after_capture(self, runner: LoopModelRunner) -> bool:
@@ -210,11 +211,11 @@ class LoopInklingModelState(DefaultModelState):
             model = cast("Inkling2LoopModel", self.model.model)
             groups_by_depth = []
             for depth in range(layout.num_loops):
-                layer_names = set()
+                layer_names: set[str] = set()
                 for index in model.loop_core:
                     layer = cast("Inkling2LoopDecoderLayer", model.layers[index])
-                    layer_names.add(layer.attn._pass_cache(depth)[0])
-                    layer_names.add(layer.conv_states[depth].prefix)
+                    attention, _, conv = get_pass_cache_owners(layer, depth)
+                    layer_names.update((attention, conv.prefix))
                 groups = []
                 for kv_group, original in zip(
                     kv_cache_config.kv_cache_groups, attn_groups, strict=True

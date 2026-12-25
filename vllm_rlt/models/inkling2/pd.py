@@ -8,8 +8,10 @@ from typing import TYPE_CHECKING, cast
 import torch
 from vllm.logger import init_logger
 from vllm.models.inkling2.configs import Inkling2ModelConfig
-from vllm.v1.kv_cache_interface import create_kv_cache_views
 from vllm.v1.kv_cache_layout import KVCacheLayout
+from vllm.v1.worker.utils import allocate_kv_cache
+
+from vllm_rlt.models.inkling2.kv_cache_view import get_pass_cache_owners
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -52,9 +54,8 @@ def _cache_owners(model: Inkling2LoopModel, layout: LoopLayout) -> set[str]:
         passes = layout.num_loops if index in core else 1
         if len(layer.conv_states) != passes or len(layer.attn.pass_caches) + 1 != passes:
             raise ValueError(f"incomplete Inkling pass caches for layer {index}")
-        for depth, conv in enumerate(layer.conv_states):
-            # These are the keys used to build attention metadata for this pass.
-            attention, _ = layer.attn._pass_cache(depth)
+        for depth in range(passes):
+            attention, _, conv = get_pass_cache_owners(layer, depth)
             for name in (attention, conv.prefix):
                 if not name or name in owners:
                     raise ValueError(f"invalid or duplicate Inkling cache owner {name!r}")
@@ -68,6 +69,7 @@ def validate_inkling_pages(
     config: KVCacheConfig,
     caches: Mapping[str, torch.Tensor],
     device: torch.device,
+    kernel_block_sizes: list[int],
 ) -> None:
     """Check all per-pass device views before a worker accepts transfer work."""
     expected = _cache_owners(model, layout)
@@ -87,7 +89,6 @@ def validate_inkling_pages(
     if len(placed) != len(expected) or set(placed) != expected:
         raise ValueError("incomplete Inkling physical cache plan")
     first = caches[placed[0]].untyped_storage()
-    raw = torch.empty(first.nbytes(), device="meta", dtype=torch.int8)
     group_ids = config.transfer_group_index_by_layer
     for tensor in tensors:
         if not tensor.layers:
@@ -105,10 +106,18 @@ def validate_inkling_pages(
             )
         ):
             raise ValueError(f"invalid Inkling backing plan for group {group_id}: {tensor.layers}")
-        reference = create_kv_cache_views(
-            raw, spec, config.num_blocks, page_layout, tensor, kernel_block_size=group.block_size
-        )
-        for name, ref in zip(tensor.layers, reference, strict=True):
+    reference = allocate_kv_cache(
+        config,
+        device,
+        page_layout,
+        kernel_block_sizes,
+        allocate=lambda size: torch.empty(size, device="meta", dtype=torch.int8),
+    )
+    for tensor in tensors:
+        for name in tensor.layers:
+            group_id = group_ids[name]
+            spec = config.transfer_groups[group_id].kv_cache_specs[name]
+            ref = reference[name]
             view = caches[name]
             element = ref.element_size()
             offset = ref.storage_offset() * element

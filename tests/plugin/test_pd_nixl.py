@@ -947,6 +947,10 @@ def test_shutdown_stays_with_native_worker(control_runner, monkeypatch):
         "compressed",
         "unplanned",
         "out_of_range",
+        "split_kernel",
+        "wrong_kernel",
+        "mixed_group",
+        "different_capacity",
     ],
 )
 @pytest.mark.parametrize("order", ["LBNHC", "LBHNC"])
@@ -988,14 +992,25 @@ def test_registered_pages_follow_the_native_plan(fault, order):
         tensors.append(KVCacheTensor(3 * blocks * page, names, blocks * page, page))
     plan = KVCacheConfig(blocks, tensors, groups, kv_cache_layout=order)
     device = torch.device("cpu")
-    pages = allocate_kv_cache(plan, device, KVCacheLayout[order])
+    kernel_sizes = [2, 4] if fault in ("split_kernel", "wrong_kernel") else [4, 4]
+    pages = allocate_kv_cache(plan, device, KVCacheLayout[order], kernel_sizes)
     name, peer, _ = groups[0].layer_names
     view = pages[name]
     assert view.data_ptr() == pages[groups[1].layer_names[0]].data_ptr()
-    if fault == "none":
-        validate_inkling_pages(model, SimpleNamespace(num_loops=3), plan, pages, device)
+    if fault in ("none", "split_kernel"):
+        validate_inkling_pages(
+            model, SimpleNamespace(num_loops=3), plan, pages, device, kernel_sizes
+        )
         return
-    if fault == "same_group":
+    if fault == "wrong_kernel":
+        kernel_sizes = [4, 4]
+    elif fault == "mixed_group":
+        tensors[0].layers[-1], tensors[1].layers[-1] = tensors[1].layers[-1], tensors[0].layers[-1]
+    elif fault == "different_capacity":
+        from dataclasses import replace
+
+        tensors[1] = replace(tensors[1], size=tensors[1].size + 1)
+    elif fault == "same_group":
         pages[name] = pages[peer]
     elif fault == "offset":
         pages[name] = view.as_strided(view.shape, view.stride(), 1)
@@ -1039,7 +1054,9 @@ def test_registered_pages_follow_the_native_plan(fault, order):
     with pytest.raises(
         ValueError, match="geometry|backing plan|incomplete|duplicate|core layers|page layout"
     ):
-        validate_inkling_pages(model, SimpleNamespace(num_loops=3), plan, pages, device)
+        validate_inkling_pages(
+            model, SimpleNamespace(num_loops=3), plan, pages, device, kernel_sizes
+        )
 
 
 @pytest.mark.parametrize(
