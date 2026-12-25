@@ -21,6 +21,7 @@ class LoopLayout:
     prefer_running_core: bool = False
     full_input_admission: bool = False
     async_core_lookahead: bool = False
+    supports_dp_stage_lockstep: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -49,6 +50,8 @@ class LoopLayout:
                 has_prelude=stage_cfg.prelude_layers > 0,
                 has_coda=stage_cfg.coda_layers > 0,
                 variable_depth=False,
+                prefer_running_core=True,
+                supports_dp_stage_lockstep=True,
             )
         if text.model_type == "arloop":
             return cls(

@@ -18,7 +18,7 @@ chosen loop depth.
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
-| GLM-5.4 | [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`4×H20-3e`), `TP4+EP4` stage CUDA Graphs (`vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
+| GLM-5.4 | [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`4×H20-3e`), `TP4+EP4` & `DP4+EP4` stage CUDA Graphs (`vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
 
 ## Adaptive Computation
 
@@ -244,24 +244,29 @@ GLM-5.4 is a recurrent sparse-MLA MoE model (`26` Prelude + `28 × 2` Core +
 `4 × NVIDIA H20-3e` using `canada-quant/GLM-5.4-Hopper-W4A8` and the
 `vllm/vllm-openai:glm54` (`0.1.dev26450+g3f71d086c`) container. RLT executes
 `PRELUDE -> CORE[0] -> CORE[1] -> CODA` with `408` per-op `FULL_AND_PIECEWISE`
-stage CUDA Graphs on `TP4+EP4`.
+stage CUDA Graphs on `TP4+EP4` and 2-layer global stage lockstep on `DP4+EP4`.
 
 ```bash
+# DP4+EP4 (high concurrency; leave --gpu-memory-utilization unset for extensible KV cache)
 vllm-rlt serve /path/to/GLM-5.4-Hopper-W4A8 \
   --served-model-name glm54 \
-  --tensor-parallel-size 4 --enable-expert-parallel \
-  --max-model-len 8192 --no-enforce-eager \
+  --data-parallel-size 4 --enable-expert-parallel --api-server-count 1 \
+  --max-model-len 8192 --max-num-batched-tokens 2048 --no-enforce-eager \
   --no-enable-prefix-caching --limit-mm-per-prompt '{"image":0,"video":0}' \
   --generation-config vllm --async-scheduling --seed 0
 ```
 
 - **Loop depth:** Fixed `loop_cycles=2` (`variable_depth=False`,
   `early_exit=False`).
-- **Parallelism:** Qualified on `4×H20-3e` for `TP4+EP4` (`DP=1`, `PP=1`
-  enforced by `LoopWorker`; `DP4+EP4` stage lockstep is tracked as a follow-up).
-- **Qualification:** Paired same-4-GPU H20-3e `W1–W7` + `C=64` qualification,
-  frozen `GSM8K-256` (`236/256 = 92.19%` strict, `0.00 pp` vs native), and
-  forced mid-decode preemption.
+- **Parallelism:** Qualified on `4×H20-3e` for `TP4+EP4` and `DP4+EP4`
+  (internal LB only; `PP > 1`, hybrid `TP>1+DP>1`, FT, Elastic EP, DBO,
+  `ubatch_size > 1`, external/hybrid LB, and PCP/DCP are rejected at startup).
+- **Qualification:** Paired same-4-GPU H20-3e `W1–W7` + `C=64`/`C=128`
+  qualification (`DP4+EP4`: `+5.9%` on `W2_C64`, `+4.3%` on `W2_C128`,
+  `1.11×–1.46×` P95 TTFT gains across `W1/W2/W5/W6/W7/W2_C64/W7_C64/W2_C128`
+  and `1.47×` P50 TTFT on `W2_C128`; `W4` `0.922×` tok/s / `1.163×` TPOT50),
+  frozen `GSM8K-256` (`236/256 = 92.19%` strict on both `TP4+EP4` and
+  `DP4+EP4`), and forced mid-decode preemption.
   [Full GLM-5.4 CUDA recipe](recipes/glm54-cuda.md)
 
 ## Choosing a Runtime Configuration

@@ -163,6 +163,8 @@ def test_glm54_layout_and_config_validation() -> None:
         variable_depth=False,
         early_exit=False,
         self_speculation=False,
+        prefer_running_core=True,
+        supports_dp_stage_lockstep=True,
     )
 
     with pytest.raises(ValueError, match="out of range"):
@@ -1169,6 +1171,129 @@ def test_glm_loop_exec_resets_step_cache_between_warmup_and_capture(
     assert seen_window_tensors[0][1] == 1
     assert seen_window_tensors[2][1] == 2
     assert seen_window_tensors[0][0] != seen_window_tensors[2][0]
+
+
+def test_glm_loop_full_graph_metadata_interleaved_batch_restaging() -> None:
+    """Interleaving batch Y between batch X's stages re-stages X's metadata cleanly."""
+    from dataclasses import dataclass
+
+    from vllm_rlt.models.glm_loop.graph import GlmLoopFullGraphMetadata
+
+    @dataclass
+    class _Meta:
+        seq_lens: torch.Tensor
+        sched: torch.Tensor
+        num_decode_tokens: int = 2
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seq_buf = torch.zeros(2, dtype=torch.int32, device=device)
+    persistent = {seq_buf.untyped_storage().data_ptr()}
+
+    meta_cap = _Meta(seq_lens=seq_buf, sched=torch.tensor([1, 2], dtype=torch.int32, device=device))
+    stager = GlmLoopFullGraphMetadata.try_create({"l0": meta_cap}, persistent)
+    assert stager is not None
+
+    meta_x = _Meta(seq_lens=seq_buf, sched=torch.tensor([10, 20], dtype=torch.int32, device=device))
+    meta_y = _Meta(seq_lens=seq_buf, sched=torch.tensor([30, 40], dtype=torch.int32, device=device))
+
+    staged_x1 = stager.stage({"l0": meta_x})
+    assert staged_x1 is not None
+    if device.type == "cuda":
+        assert torch.equal(staged_x1["l0"].sched, meta_x.sched)
+
+    staged_y = stager.stage({"l0": meta_y})
+    assert staged_y is not None
+    if device.type == "cuda":
+        assert torch.equal(staged_y["l0"].sched, meta_y.sched)
+
+    # Returning to batch X must detect source switch (meta_y -> meta_x) and copy X back!
+    staged_x2 = stager.stage({"l0": meta_x})
+    assert staged_x2 is not None
+    if device.type == "cuda":
+        assert torch.equal(staged_x2["l0"].sched, meta_x.sched)
+
+
+def test_glm_loop_dp_dummy_forward_executes_stage_without_touching_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Idle DP ranks run PRELUDE / CORE[final] / CODA dummies without mutating loop state."""
+    pytest.importorskip("vllm.models.glm_loop")
+    import vllm_rlt.models.glm_loop.model as glm_model_mod
+    from vllm_rlt.models.glm_loop.model import LoopGlmModel
+
+    recorded_variants: list[tuple[Any, ...]] = []
+    anchor_buf = torch.full((4, 4), 99, dtype=torch.int32)
+    fake = SimpleNamespace()
+    fake._stage_cfg = GlmLoopStageConfig(
+        prelude_layers=1,
+        loop_layers=1,
+        cycles=2,
+        coda_layers=1,
+        loop_swa_window=4,
+        index_topk=4,
+    )
+    fake.config = SimpleNamespace(hidden_size=8, index_topk_pattern="FFSF")
+    fake._topk_plan = resolve_boundary_topk_anchors(fake._stage_cfg, fake.config.index_topk_pattern)
+    fake._anchor_topk_buffers = {1: anchor_buf}
+    fake.embed_tokens = SimpleNamespace(weight=torch.zeros((16, 8), dtype=torch.float32))
+    fake._step_cache = None
+    fake._next_norms_bound = True
+    fake._reset_step_cache = lambda: None
+    fake._reset_stage_transient_state = lambda: None
+
+    def _fake_run_stage_op(
+        step,
+        variant,
+        fn,
+        stack,
+        positions,
+        *extra_inputs,
+        stack_input_blocks,
+        stack_output_blocks,
+    ):
+        recorded_variants.append((variant, tuple(stack.shape), len(extra_inputs)))
+        return stack[0], False
+
+    fake._run_stage_op = _fake_run_stage_op
+    fake._exec_prelude_ids = lambda *a: None
+    fake._exec_prelude_embeds = lambda *a: None
+    fake._exec_core = lambda *a: None
+    fake._exec_coda = lambda *a: None
+    fake._forward_prelude = lambda *a: LoopGlmModel._forward_prelude(fake, *a)  # type: ignore[arg-type]
+    fake._forward_core = lambda *a: LoopGlmModel._forward_core(fake, *a)  # type: ignore[arg-type]
+    fake._forward_coda = lambda *a: LoopGlmModel._forward_coda(fake, *a)  # type: ignore[arg-type]
+    monkeypatch.setattr(glm_model_mod, "reset_glm_loop_normed_state", lambda: None)
+
+    states: LoopStateStore = {}
+    positions = torch.zeros(3, dtype=torch.long)
+    input_ids = torch.zeros(3, dtype=torch.long)
+
+    for op in (LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA):
+        anchor_buf.fill_(99)
+        step = LoopExecution(op, (), states, {}, None)
+        step.is_dp_dummy = True
+        out = (
+            LoopGlmModel._forward_prelude(fake, step, input_ids, positions, None, None)  # type: ignore[arg-type]
+            if op is LoopOp.PRELUDE
+            else (
+                LoopGlmModel._forward_core(fake, step, positions, None)  # type: ignore[arg-type]
+                if op is LoopOp.CORE
+                else LoopGlmModel._forward_coda(fake, step, positions, None)  # type: ignore[arg-type]
+            )
+        )
+        assert out.shape == (3, 8)
+        assert states == {}
+        if op is LoopOp.CORE:
+            # CORE dummy must fill rows [0:3) with empty topk (col 0 == 0, rest == -1).
+            assert torch.equal(anchor_buf[:3, 0], torch.zeros(3, dtype=torch.int32))
+            assert torch.equal(anchor_buf[:3, 1:], torch.full((3, 3), -1, dtype=torch.int32))
+            assert torch.equal(anchor_buf[3], torch.full((4,), 99, dtype=torch.int32))
+
+    assert recorded_variants == [
+        (("prelude_ids",), (1, 3, 8), 1),
+        (("core", 1, False), (1, 3, 8), 1),
+        (("coda",), (1, 3, 8), 0),
+    ]
 
 
 def test_glm_loop_non_rlt_native_path_allows_specialized_decode_boundaries(

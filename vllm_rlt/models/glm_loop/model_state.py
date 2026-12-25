@@ -61,6 +61,25 @@ class LoopGlmModelState(DefaultModelState):
             DeepseekV32IndexerBackend,
         }
 
+    def supports_dp_graph_padding(self, runner: LoopModelRunner) -> bool:
+        from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+        from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+
+        if self.supports_mm_inputs:
+            return False
+        parallel = runner.parallel_config
+        if (
+            parallel.data_parallel_size <= 1
+            or parallel.tensor_parallel_size != 1
+            or parallel.pipeline_parallel_size != 1
+        ):
+            return False
+        backends = {g.backend for groups in runner.attn_groups for g in groups}
+        return bool(backends) and backends <= {
+            FlashMLASparseBackend,
+            DeepseekV32IndexerBackend,
+        }
+
     def create_loop_graph_capture(
         self, runner: LoopModelRunner, *, has_prefill_shapes: bool
     ) -> LoopGraphCapture:
@@ -84,9 +103,15 @@ class LoopGlmModelState(DefaultModelState):
     ) -> dict[str, torch.Tensor | None]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
         step = loop_execution.get()
-        if step is not None and step.release_uva_inputs is not None:
-            step.release_uva_inputs()
-            step.release_uva_inputs = None
+        if step is not None:
+            if (
+                self.vllm_config.parallel_config.data_parallel_size > 1
+                and step.cudagraph_mode_override is CUDAGraphMode.FULL
+            ):
+                step.dp_full_extra_inputs = model_inputs
+            if step.release_uva_inputs is not None:
+                step.release_uva_inputs()
+                step.release_uva_inputs = None
         return model_inputs
 
     def prepare_attn(
@@ -101,8 +126,14 @@ class LoopGlmModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
-        return prepare_cached_attn_metadata(
-            loop_execution.get(),
+        step = loop_execution.get()
+        if step is not None and step.is_dp_dummy:
+            step.cudagraph_mode_override = cudagraph_mode
+            step.is_uniform_decode = cudagraph_mode is CUDAGraphMode.FULL
+            if cudagraph_mode is not CUDAGraphMode.NONE:
+                step.num_tokens_after_padding = input_batch.num_tokens_after_padding
+        metadata = prepare_cached_attn_metadata(
+            step,
             input_batch,
             cudagraph_mode,
             block_tables,
@@ -122,3 +153,13 @@ class LoopGlmModelState(DefaultModelState):
                 model_specific_attn_metadata,
             ),
         )
+        if (
+            step is not None
+            and self.vllm_config.parallel_config.data_parallel_size > 1
+            and (
+                step.cudagraph_mode_override is CUDAGraphMode.FULL
+                or cudagraph_mode is CUDAGraphMode.FULL
+            )
+        ):
+            step.dp_full_attn = (input_batch, metadata, slot_mappings)
+        return metadata

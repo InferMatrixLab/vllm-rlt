@@ -100,9 +100,11 @@ The direct path checks the following contracts.
 - The executor must propagate worker death even on a rank that does not
   return an RPC result. The pinned vLLM multiprocessing executor provides
   this monitor. External launchers keep their existing path.
-- LoopWorker requires DP=1 and PP=1. Once native DP dispatch synchronizes
-  token counts, a worker must preserve that descriptor. Any future DP
-  padding needs to participate in the original size agreement.
+- LoopWorker requires PP=1 globally and DP=1 for all models except GLM-5.4
+  CUDA (`LoopDPCudaGraphProxy` + `coordinate_dp_graphs` synchronize stage graph
+  modes and padded token widths across DP ranks when `TP=1`, `PP=1`). Once
+  native DP dispatch synchronizes token counts, a worker must preserve that
+  descriptor.
 
 The single-node checks use Inkling-2 Mini Fixed and Mini VarLoop with
 TP2 and TP4. This test matrix does not establish TP8, multi-node or Ray

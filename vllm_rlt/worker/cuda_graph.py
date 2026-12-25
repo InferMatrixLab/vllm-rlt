@@ -802,10 +802,19 @@ class LoopCudaGraphManager:
                     storage,
                 )
         try:
+            dp_size = getattr(getattr(runner, "parallel_config", None), "data_parallel_size", 1)
+            num_tokens_across_dp = (
+                torch.full((dp_size,), tokens, dtype=torch.int32, device="cpu")
+                if dp_size > 1
+                else None
+            )
+            if dp_size > 1:
+                inputs.is_padding[:tokens].fill_(True)
             with set_forward_context(
                 attn.attn_metadata,
                 runner.vllm_config,
                 num_tokens=tokens,
+                num_tokens_across_dp=num_tokens_across_dp,
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
@@ -879,7 +888,7 @@ class LoopCudaGraphManager:
         if uniform_decode:
             mode = self.mode.decode_mode()
             if mode is CUDAGraphMode.FULL and self.warmed_up:
-                query_len = spans[0].token_count
+                query_len = spans[0].token_count if spans else 1
                 resolved = tokens or step.num_tokens_after_padding or len(spans) * query_len
                 if not self._has_full_graph(query_len, resolved):
                     return CUDAGraphMode.NONE
@@ -960,15 +969,16 @@ class LoopCudaGraphManager:
         tokens = step.num_tokens_after_padding or (
             prepared.input_batch.num_tokens
             if prepared is not None
-            else sum(span.token_count for span in step.ordered_spans)
+            else (
+                sum(span.token_count for span in step.ordered_spans)
+                if step.ordered_spans
+                else int(inputs[positions_index].shape[-1])
+            )
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return self._fallback(step, "incompatible dispatch", function, inputs)
-        query_len = (
-            (step.ordered_spans or step.spans)[0].token_count
-            if mode is CUDAGraphMode.FULL
-            else None
-        )
+        spans = step.ordered_spans or step.spans
+        query_len = (spans[0].token_count if spans else 1) if mode is CUDAGraphMode.FULL else None
 
         padding = context.is_padding
         cache = entry = None

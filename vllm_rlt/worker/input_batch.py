@@ -385,6 +385,7 @@ class LoopInputBuilder:
     def __init__(self, *, self_speculation: bool = False) -> None:
         self.self_speculation = self_speculation
         self.tp_graph_padding = False
+        self.dp_graph_padding = False
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
 
@@ -760,8 +761,13 @@ class LoopInputBuilder:
     ) -> BatchExecutionDescriptor:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
-        # Native dispatch has already synchronized DP counts at this point.
-        if runner.dp_size > 1:
+        # Native dispatch has already synchronized DP counts and mode across ranks.
+        if getattr(getattr(runner, "parallel_config", None), "data_parallel_size", 1) > 1:
+            if self.dp_graph_padding:
+                step.cudagraph_mode_override = batch_desc.cg_mode
+                step.is_uniform_decode = batch_desc.cg_mode is CUDAGraphMode.FULL
+                if batch_desc.cg_mode is not CUDAGraphMode.NONE:
+                    step.num_tokens_after_padding = batch_desc.num_tokens
             return batch_desc
         tp = runner.parallel_config.tensor_parallel_size > 1
         if tp:

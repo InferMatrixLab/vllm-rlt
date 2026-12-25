@@ -413,6 +413,8 @@ class LoopGlmModel(GlmLoopModel):
                 stack_output_blocks=1,
             )
         out_stack = step.graph_stack if (used_graph and step.graph_stack is not None) else stack
+        if step.is_dp_dummy:
+            return out_stack[0]
         anchors = self._topk_plan.anchors_for_next_stage(LoopOp.PRELUDE, 0, self._stage_cfg.cycles)
         self._save_stage_state(
             step,
@@ -431,10 +433,39 @@ class LoopGlmModel(GlmLoopModel):
         positions: torch.Tensor,
         prepared: PreparedBatch | None,
     ) -> torch.Tensor:
+        total_rows = int(positions.shape[-1])
+        if step.is_dp_dummy:
+            # Run the final loop cycle on idle DP ranks: it executes the exact same
+            # shared MoE EP collectives (`slots 26..53`) as cycle 0 while skipping
+            # all 7 DSA indexers and reading empty `-1` Top-K rows.
+            depth = self._stage_cfg.cycles - 1
+            restore_anchors = self._topk_plan.anchors_consumed_by_stage(LoopOp.CORE, depth)
+            anchor_buffers = self._anchor_topk_buffers
+            if anchor_buffers is None:
+                anchor_buffers = self._anchor_topk_buffers = self._resolve_anchor_topk_buffers()
+            for anchor in restore_anchors:
+                fill_empty_topk(anchor_buffers[anchor], 0, total_rows)
+            dtype = cast(torch.Tensor, self.embed_tokens.weight).dtype
+            stack = torch.zeros(
+                (1, total_rows, self.config.hidden_size), dtype=dtype, device=positions.device
+            )
+            dummy_beta = torch.zeros((total_rows, 1), dtype=dtype, device=positions.device)
+            out, used_graph = self._run_stage_op(
+                step,
+                ("core", depth, False),
+                partial(self._exec_core, depth, False),
+                stack,
+                positions,
+                dummy_beta,
+                stack_input_blocks=1,
+                stack_output_blocks=1,
+            )
+            out_stack = step.graph_stack if (used_graph and step.graph_stack is not None) else stack
+            return out_stack[0]
+
         depth = step.ordered_spans[0].depth
         if any(span.depth != depth for span in step.ordered_spans[1:]):
             raise ValueError("GLM-5.4 CORE execution group must have a uniform loop depth")
-        total_rows = int(positions.shape[-1])
         restore_anchors = self._topk_plan.anchors_consumed_by_stage(LoopOp.CORE, depth)
         expected_source = (
             (LoopOp.PRELUDE.value, 0) if depth == 0 else (LoopOp.CORE.value, depth - 1)
@@ -485,14 +516,25 @@ class LoopGlmModel(GlmLoopModel):
     ) -> torch.Tensor:
         total_rows = int(positions.shape[-1])
         restore_anchors = self._topk_plan.anchors_consumed_by_stage(LoopOp.CODA, 0)
-        stack, _ = self._restore_stage_state(
-            step,
-            prepared,
-            total_rows,
-            restore_anchors,
-            expected_source_stage=(LoopOp.CORE.value, self._stage_cfg.cycles - 1),
-            expect_beta=False,
-        )
+        if step.is_dp_dummy:
+            anchor_buffers = self._anchor_topk_buffers
+            if anchor_buffers is None:
+                anchor_buffers = self._anchor_topk_buffers = self._resolve_anchor_topk_buffers()
+            for anchor in restore_anchors:
+                fill_empty_topk(anchor_buffers[anchor], 0, total_rows)
+            dtype = cast(torch.Tensor, self.embed_tokens.weight).dtype
+            stack = torch.zeros(
+                (1, total_rows, self.config.hidden_size), dtype=dtype, device=positions.device
+            )
+        else:
+            stack, _ = self._restore_stage_state(
+                step,
+                prepared,
+                total_rows,
+                restore_anchors,
+                expected_source_stage=(LoopOp.CORE.value, self._stage_cfg.cycles - 1),
+                expect_beta=False,
+            )
         out, _ = self._run_stage_op(
             step,
             ("coda",),
