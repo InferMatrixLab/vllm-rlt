@@ -353,7 +353,8 @@ def test_ouro_final_loop_adaptive_preserves_native_async_receipt_and_commits(
     runner._loop_cudagraph_manager = None
     runner._prefill_pipeline = runner._trace_steps = False
 
-    def _run_group(step, *args):
+    def _run_group(step, *args, single_group):
+        assert single_group
         step.ordered_spans = step.spans
         ctx = loop_execution.set(step)
         try:

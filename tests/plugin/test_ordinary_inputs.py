@@ -35,7 +35,7 @@ def test_core_sampling_forwards_native_receipt(monkeypatch, core_sampling_runner
 
     runner = core_sampling_runner
     runner.model.rlt_core_fast_path = cache_inputs
-    monkeypatch.setattr(runner, "_execute_loop_group", lambda *args: None)
+    monkeypatch.setattr(runner, "_execute_loop_group", lambda *args, single_group: None)
     receipt = MagicMock(spec=AsyncModelRunnerOutput)
     receipt.get_output.return_value = ModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[41]])
     monkeypatch.setattr(GPUModelRunner, "sample_tokens", lambda self, grammar: receipt)
@@ -68,7 +68,8 @@ def test_packed_terminal_subset_keeps_async_receipt(
     batch = InputBatch.make_dummy(2, 2, InputBuffers(2, 2, torch.device("cpu")), is_padding=False)
     batch.req_ids = ["fixed", "gate"]
 
-    def execute_group(step, *args):
+    def execute_group(step, *args, single_group):
+        assert single_group
         assert step.packed_core
         step.ordered_spans = tuple(sorted(step.spans, key=lambda span: span.request_id))
         step.exit_depths["gate"] = 3
@@ -109,7 +110,8 @@ def test_async_adaptive_gate_respects_packed_cross_depth_decode_flag(
     runner.model.can_pack_decode = lambda groups: True
     observed = []
 
-    def execute_group(step, *args):
+    def execute_group(step, *args, single_group):
+        assert single_group
         observed.append((step.packed_core, step.async_adaptive_gate))
 
     monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
@@ -129,7 +131,8 @@ def test_core_sampling_collects_group_receipts(monkeypatch, core_sampling_runner
     from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
     from vllm_rlt.worker.loop_execution import loop_execution
 
-    def execute_group(step, *args):
+    def execute_group(step, *args, single_group):
+        assert single_group is learned_exit
         if learned_exit:
             step.exit_depths["a"] = 0
 
@@ -215,7 +218,8 @@ def test_ouro_block_worker_lifecycle(monkeypatch, core_sampling_runner, target_d
     monkeypatch.setattr(speculative, "AsyncOutput", lambda res, *args: res)
     monkeypatch.setattr(GPUModelRunner, "sample_tokens", lambda *a, **kw: pytest.fail("native ran"))
 
-    def execute_group(step, *_):
+    def execute_group(step, *_, single_group):
+        assert single_group
         w = step.spans[0].token_count
         batch = _ordinary_state(slots=(1, 0), counts=(w, w), req_ids=("b", "a"))
         batch.num_reqs, batch.idx_mapping = 2, torch.from_numpy(batch.idx_mapping_np)
@@ -539,3 +543,95 @@ def test_ordinary_decode_pack_rebuilds_after_ineligible_inputs(
     )
     assert first.idx_mapping.tolist() == after.idx_mapping.tolist() == [3, 1]
     assert after.query_start_loc_np.tolist() == [0, 1, 2, 2, 2]
+
+
+@pytest.mark.parametrize("eplb", [False, True])
+@pytest.mark.parametrize("async_scheduling", [False, True])
+def test_decode_core_replay_follows_real_scheduler_plans(
+    scheduler_factory, ordinary_runner, async_scheduling, eplb
+):
+    """Use actual scheduler deltas, row preparation and forward context on CPU."""
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
+    from vllm.v1.worker.gpu.async_utils import StepTimingCollector
+    from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+    from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+    from vllm.v1.worker.gpu.model_runner import ExecuteModelState
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+
+    scheduler = scheduler_factory(async_scheduling=async_scheduling, decode_graph_sizes=(1, 4))
+    scheduler.add_request(request("a", prompt=[1, 2], max_tokens=8))
+    runner = ordinary_runner
+    runner.parallel_config.data_parallel_size = runner.parallel_config.tensor_parallel_size = 1
+    runner.block_tables.cp_size = 1
+    runner.block_tables.num_kv_cache_groups = 0
+    runner.uses_inputs_embeds = runner.use_aux_hidden_state_outputs = False
+    runner.kv_connector, runner.ec_connector = NO_OP_KV_CONNECTOR, NO_OP_EC_CONNECTOR
+    runner.aux_output_connector = None
+    runner.observability_config = SimpleNamespace(cudagraph_metrics=False)
+    runner.parallel_config.enable_eplb = eplb
+    runner.parallel_config.use_sequence_parallel_moe = False
+    runner.vllm_config = runner.model_state.vllm_config = SimpleNamespace(
+        parallel_config=runner.parallel_config,
+        model_config=SimpleNamespace(hf_text_config=SimpleNamespace(loop_share_cache=False)),
+        compilation_config=SimpleNamespace(fast_moe_cold_start=False, static_forward_context={}),
+    )
+    runner.model_state.rope_state = None
+    runner.attn_groups = [
+        [SimpleNamespace(backend=Inkling2AttentionBackend)],
+        [SimpleNamespace(backend=InklingSconvBackend)],
+    ]
+    runner.step_timing = StepTimingCollector()
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_DECODE_ONLY
+    graphs.full_decode_sizes = (1, 4)
+    prepare = runner._submit_forward
+    slots = {}
+
+    def forward(input_ids, positions):
+        ctx = get_forward_context()
+        assert ctx.slot_mapping is slots
+        assert ctx.attn_metadata is runner._loop_input_builder.prepared_batch.attn_metadata
+        assert ctx.batch_descriptor.num_tokens == len(input_ids)
+
+    runner.model = MagicMock(
+        rlt_loop_ops=True,
+        rlt_core_samples=False,
+        rlt_partition_core_variants=False,
+        side_effect=forward,
+    )
+    runner._loop_input_builder.configure_core_replay(runner)
+
+    def submit(output):
+        nonlocal slots
+        slots = {"kv": torch.tensor([len(output.spans)])}
+        _, prepared = prepare(output)
+        prepared.packed_state = MagicMock()
+        runner.execute_model_state = ExecuteModelState(
+            prepared.input_batch,
+            prepared.attn_metadata,
+            slots,
+            None,
+            None,
+            None,
+            set(),
+            None,
+            None,
+            0,
+        )
+
+    runner._submit_forward = MagicMock(side_effect=submit)
+    # A prompt, two ordinary decode tokens and a token requiring another KV page.
+    for _ in range(4 * (scheduler.layout.num_loops + 2)):
+        plan = scheduler.schedule()
+        assert runner.execute_model(plan) is None
+        if plan.op is not LoopOp.CODA:
+            assert runner.sample_tokens(None).req_ids == ["a"]
+        complete(scheduler, plan)
+        assert not is_forward_context_available()
+    replays = 0 if eplb else 3 * scheduler.layout.num_loops
+    assert runner.model.call_count == replays
+    assert runner._submit_forward.call_count == 4 * (scheduler.layout.num_loops + 2) - replays

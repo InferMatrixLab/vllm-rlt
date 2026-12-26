@@ -97,3 +97,16 @@ These bucket sizes are an example, with prefill measured in tokens and
 decode measured in requests. With `--tensor-parallel-size 2`, eligible
 Inkling execution groups automatically reuse compatible buckets across
 both ranks. Shapes outside the captured range can run eagerly. [Graph modes and fallback](cuda-graphs.md)
+
+Inkling can reuse inputs, attention metadata and slot mappings across
+consecutive FULL decode passes, even on one GPU or with native MP.
+Each pass still uses its own KV. Changes to request order, token
+positions or KV blocks bring back regular input preparation.
+
+## Async TP execution
+
+When vLLM selects local multiprocessing for async TP on CUDA,
+`vllm-rlt serve` can send a loop pass and its sampling call in one RPC.
+The scheduler still chooses each pass separately. Look for
+`Using LoopMultiprocExecutor for async TP` in the startup INFO log.
+To keep vLLM's usual dispatch, set `--distributed-executor-backend mp`.
