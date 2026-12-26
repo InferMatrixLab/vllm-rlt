@@ -2,7 +2,7 @@
 
 GLM-5.4 (`GlmLoopForConditionalGeneration` / `GlmLoopForCausalLM`) is a recurrent sparse-MLA MoE model with 26 Prelude layers, 28 shared Core layers executed for 2 cycles, and 24 Coda layers (`106` effective layers from `78` physical layers). vLLM-RLT executes GLM-5.4 one stage per forward (`PRELUDE -> CORE[0] -> CORE[1] -> CODA`) with per-operation `FULL_AND_PIECEWISE` stage CUDA Graphs on `TP4+EP4`.
 
-This recipe covers 4× NVIDIA H20-3e text-only W4A8 serving on `TP4+EP4`, verified launch commands, same-4-GPU paired qualification results, accuracy/preemption evidence, and known scope boundaries. `DP4+EP4` stage lockstep is tracked in a follow-up PR. [Getting Started](../getting-started.md)
+This recipe covers 4× NVIDIA H20-3e W4A8 serving on `TP4+EP4` (text-only with stage CUDA Graphs, plus Phase-1 image multimodal serving in eager mode via vLLM's Rust frontend), verified launch commands, same-4-GPU paired qualification results, accuracy/preemption evidence, and known scope boundaries. `DP4+EP4` stage lockstep is tracked in a follow-up PR. [Getting Started](../getting-started.md)
 
 ## Model Overview
 
@@ -93,13 +93,53 @@ Paired on the same 4 GPU UUIDs (`wall 1,834.0 ms` RLT vs `1,834.9 ms` Native; GP
 > [!NOTE]
 > **SM90a non-batch-invariant greedy drift**: On H20-3e (SM90a), `VLLM_BATCH_INVARIANT=1` is rejected at startup in **both** native vLLM and vLLM-RLT because upstream `FlashMLASparseBackend.supports_batch_invariance()` requires SM100. Without batch invariance, native vLLM itself exhibits small floating-point logprob jitter across waves and batches. Do not expect bit-identical token streams across independent concurrent waves on SM90a.
 
+## Multimodal Serving (Image, Rust Frontend, Eager)
+
+GLM-5.4 multimodal requests require vLLM's Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) to preprocess images into `mm_features` and `MRoPE` inputs before `EngineCore`. `vllm-rlt` reuses upstream `vllm-rs` directly, schedules vision encoding transactionally on `PRELUDE` via `LoopEncoderPlanner`, and releases encoder cache entries only after the final `CODA` span covering each multimodal item commits.
+
+### Verified Multimodal Launch Command (`TP4+EP4`, Eager)
+
+```bash
+VLLM_USE_RUST_FRONTEND=1 \
+VLLM_ENGINE_READY_TIMEOUT_S=1200 \
+VLLM_PLUGINS=rlt \
+vllm-rlt serve /path/to/GLM-5.4-Hopper-W4A8 \
+  --served-model-name glm54 \
+  --host 127.0.0.1 --port 8000 \
+  --tensor-parallel-size 4 --enable-expert-parallel \
+  --max-model-len 4096 \
+  --max-num-batched-tokens 2048 \
+  --limit-mm-per-prompt '{"image":2,"video":0}' \
+  --enforce-eager \
+  --no-enable-prefix-caching \
+  --generation-config vllm \
+  --async-scheduling \
+  --seed 0
+```
+
+> [!TIP]
+> On 4× H20-3e cold start with multimodal enabled, weight loading plus vision-encoder/KV profiling can take ~600–610 s, exceeding `vllm-rs`'s default 600 s ready timeout. Set `VLLM_ENGINE_READY_TIMEOUT_S=1200` on cold starts (warm cache starts in ~270 s).
+
+### Same-4-GPU Multimodal Qualification (`TP4+EP4`, Eager)
+
+Verified sequentially on the same 4 H20-3e GPU UUIDs against `VLLM_PLUGINS="" vllm serve` (`GLM-5.4-Hopper-W4A8`, `VLLM_USE_RUST_FRONTEND=1`, `--enforce-eager`, `--async-scheduling`, `temperature=0`, `seed=0`, `0` server tracebacks across all arms):
+
+| Gate | Scope | Result |
+| --- | --- | --- |
+| Render & Text | `vllm-rs` render + text-only chat with MM enabled | `2/2` exact match (`\|Δlogp0\| <= 0.0016`) |
+| Single & Multi-Image | 3 resolutions (`224²`, `280×196`, `336²`), `[A, B]` vs `[B, A]` order sensitivity, repeated `[A, A]`, cross-request reuse | `7/7` first-token match (`\|Δlogp0\| = 0.0001–0.0093` on distinct scenes), exact visual descriptions |
+| Concurrent Mixed | `C=8` concurrent text + image + 2-image batch | `8/8` succeeded, `7/8` top-1 match, `8/8` in Native top-5 |
+| Cross-Step Chunked MM | `--max-num-batched-tokens 40 --max-num-seqs 16` splitting right inside image placeholders `[11, 75)` | `4/4` first-token match vs unsplit RLT, zero encoder leaks or duplicate encoding |
+| Tight-KV & Mid-Flight Abort | `1.0 GiB` KV (`99.4%` peak, `preemptions: 0 -> 1` replayed to completion) and `512 MiB` KV (`100.0%` peak, active image abort mid-prefill, `10/10` survivors, `7/7` image visual pass) | Clean recovery to `running=0, waiting=0` and exact post-burst image reference |
+
 ## Supported Scope and Limitations
 
 - **Supported**:
   - Text-only serving (`--limit-mm-per-prompt '{"image":0,"video":0}'`) on NVIDIA CUDA (`TP4+EP4`, `DP=1`, `PP=1`) with eager or `FULL_AND_PIECEWISE` stage CUDA Graphs, `--async-scheduling`, and `--no-enable-prefix-caching`.
+  - Phase-1 image multimodal serving (`VLLM_USE_RUST_FRONTEND=1`, `--limit-mm-per-prompt '{"image":N,"video":0}'`) on `TP4+EP4` (`DP=1`, `PP=1`) in eager mode (`--enforce-eager`), including cross-step mid-image chunked prefill, `--async-scheduling`, tight-KV admission/preemption, and mid-flight cancellation.
   - Fixed depth (`loop_cycles=2`); preemption and mid-flight cancellation recovery.
 - **Explicitly rejected or unsupported**:
   - `data_parallel_size > 1` (rejected at RLT worker startup by `LoopModelRunner`; `DP4+EP4` global stage lockstep is planned in a follow-up PR), `pipeline_parallel_size > 1`, and upstream `specialized_decode` fused decode boundaries (rejected on RLT startup via `validate_rlt_runtime()` / `LoopGlmModel.forward()` without affecting non-RLT `vllm serve`).
-  - Multimodal CUDA Graphs (when multimodal inputs are enabled, `GlmLoopGraphCapture` disables stage graph capture and falls back to eager).
+  - Multimodal stage CUDA Graphs (when multimodal inputs are enabled, `GlmLoopGraphCapture` disables stage graph capture and falls back to eager; MRoPE multimodal CUDA graphs and video/DP multimodal serving are tracked as follow-up work).
   - FP8 KV cache `FULL` graphs (`fp8_extra_metadata` fails closed), `shardq` (`FULL` fails closed), and RLT + MTP3 speculative decoding.
   - Ascend NPU support for GLM-5.4 remains open.
