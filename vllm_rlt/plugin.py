@@ -28,3 +28,6 @@ def register() -> None:
         "ARLoopForCausalLM",
         "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
     )
+    ModelRegistry.register_model(
+        "NanbeigeForCausalLM", "vllm_rlt.models.nanbeige:LoopNanbeigeForCausalLM"
+    )

@@ -1,5 +1,6 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
+import os
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -64,6 +65,12 @@ class LoopLayout:
                 text.n_output_layers > 0,
                 False,
             )
+        if text.model_type == "nanbeige":
+            # VLLM_RLT_NANBEIGE_CODA=1 adds an Inkling-style CODA span: the
+            # last CORE pass stashes its hidden rows and CODA feeds them to
+            # the logits processor, enabling LoopAsyncScheduler lookahead.
+            has_coda = os.environ.get("VLLM_RLT_NANBEIGE_CODA", "0") == "1"
+            return cls(max(getattr(text, "num_loops", 1), 1), False, has_coda, False)
         loop = getattr(text, "loop_config", None)
         if loop and hasattr(text, "num_loop_passes"):
             return cls(

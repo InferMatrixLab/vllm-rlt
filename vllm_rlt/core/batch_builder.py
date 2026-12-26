@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property
@@ -216,11 +217,108 @@ class LoopBatchBuilder:
         self.max_num_spans = scheduler.max_num_seqs
         self.prefill_capacity = prefill_capacity
         self.packed_decode = self._plan_packed_decode()
+        # C-arm step semantics: bound each pack (prompt chunks + decode
+        # tokens) to one small prefill-cudagraph bucket. Packs sized between
+        # buckets pad up to the next captured size, so an 8190+decode-token
+        # mixed step costs the full 8192 graph (~680ms) while active decodes
+        # advance only one token per core+coda pair. A bucket-sized pack
+        # keeps the same prefill token rate at a fraction of the step
+        # latency: decodes ride every ~200ms step, completions spread with
+        # the admission ladder, and capacity-gated admissions queue behind a
+        # shallow standing backlog instead of a bunched completion burst
+        # (the W4 wave-2 TTFT failure mode). The cap applies from the first
+        # step: engaging it only after the first output token lets wave-1
+        # build full-width 8192 core packs whose coda entries then never fit
+        # the capped budget again (36s-stuck zombie requests). Unsplittable
+        # in-flight entries wider than the cap are still admitted whole via
+        # the starvation valves in _pack_in_order/pack. 0 (default) keeps
+        # the previous behaviour.
+        self.pack_token_cap = int(os.environ.get("VLLM_RLT_PACK_TOKEN_CAP", "0") or 0)
+        small_prefill_cap = int(os.environ.get("VLLM_RLT_SMALL_PREFILL_PACK_CAP", "0") or 0)
+        short_prefill_cap = int(os.environ.get("VLLM_RLT_SHORT_PREFILL_PACK_CAP", "0") or 0)
+        prefill_ready = (
+            [item for item in queues.ready_core_work if item.prefill]
+            if self.pack_token_cap and not self.packed_decode.enabled
+            else []
+        )
+        pack_cap_max_prompt = int(os.environ.get("VLLM_RLT_PACK_TOKEN_CAP_MAX_PROMPT", "0") or 0)
+        pack_cap_long = int(os.environ.get("VLLM_RLT_PACK_TOKEN_CAP_LONG", "0") or 0)
+        pack_cap_long_min_states = int(
+            os.environ.get("VLLM_RLT_PACK_TOKEN_CAP_LONG_MIN_STATES", "0") or 0
+        )
+        if (
+            self.pack_token_cap
+            and pack_cap_max_prompt
+            and prefill_ready
+            and any(
+                item.state.request.num_prompt_tokens >= pack_cap_max_prompt
+                for item in prefill_ready
+            )
+        ):
+            # Prompt length changes the best pack shape: bursts of short
+            # prompts benefit from balanced sub-packs, while long-prompt
+            # chunking should interleave decode rows between moderate chunks
+            # (W3d) or keep the full scheduled-token budget when configured.
+            if pack_cap_long and (
+                pack_cap_long_min_states <= 0
+                or len(scheduler._request_states) >= pack_cap_long_min_states
+            ):
+                self.pack_token_cap = pack_cap_long
+            else:
+                self.pack_token_cap = self.max_num_tokens
+        if (small_prefill_cap or short_prefill_cap) and self.pack_token_cap:
+            if prefill_ready and small_prefill_cap:
+                # Prefix-cache hits on long prompts leave a one-block prefill
+                # remainder. When several equal-length arrivals share a pack,
+                # splitting into balanced sub-packs keeps the tail wait and
+                # CUDA-graph padding low without touching full prefill packs.
+                block_size = int(
+                    getattr(scheduler._kv_cache_manager.block_pool, "block_size", 64) or 64
+                )
+                if len(
+                    {item.state.request.num_prompt_tokens for item in prefill_ready}
+                ) == 1 and all(
+                    item.token_count == block_size and (item.state.request.max_tokens or 0) >= 512
+                    for item in prefill_ready
+                ):
+                    self.pack_token_cap = min(self.pack_token_cap, small_prefill_cap)
+            if (
+                prefill_ready
+                and short_prefill_cap
+                and len(prefill_ready) > 1
+                and len(scheduler._request_states) <= 8
+                and all(0 < item.token_count < 1024 for item in prefill_ready)
+            ):
+                # Low-concurrency short prompts: cap a multi-arrival prefill
+                # pack so a burst is prefilled in balanced sub-packs instead
+                # of one long batch; total prefill work is unchanged while
+                # median first-token latency drops. A lone prompt keeps the
+                # full budget so a medium-length prompt is not split into a
+                # second dispatch just to satisfy the burst cap.
+                self.pack_token_cap = min(self.pack_token_cap, short_prefill_cap)
+        pressure_cap = int(os.environ.get("VLLM_RLT_PACK_TOKEN_CAP_PRESSURE", "4224") or 0)
+        pressure_full = os.environ.get("VLLM_RLT_PACK_TOKEN_CAP_PRESSURE_FULL", "") == "1"
+        if self.pack_token_cap and (pressure_cap or pressure_full):
+            under_pressure = getattr(scheduler, "_kv_under_pressure", None)
+            if under_pressure is not None and under_pressure():
+                if pressure_full:
+                    # A global pack cap tuned for high-concurrency variable-
+                    # length bursts can starve KV-saturated prefill admission
+                    # (W4): restore full token budget while pressure lasts.
+                    self.pack_token_cap = self.max_num_tokens
+                if pressure_cap:
+                    # Keep prefill packs in a small captured bucket when the KV
+                    # pool is saturated so blocked admissions and decode rows
+                    # still advance fairly (W4 concurrency above pool capacity).
+                    self.pack_token_cap = min(self.pack_token_cap, pressure_cap)
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
-            scheduler._mixed_prefill_core
-            or scheduler.decode_pipeline
-            or self.packed_decode.enabled
-            or self.packed_decode.interleave_prefill
+            os.environ.get("VLLM_RLT_NO_CROSS_DEPTH", "") != "1"
+            and (
+                scheduler._mixed_prefill_core
+                or scheduler.decode_pipeline
+                or self.packed_decode.enabled
+                or self.packed_decode.interleave_prefill
+            )
         )
         self.allow_cross_depth_best_effort = (
             self.allow_cross_depth and self.config.scheduler_enable_full_core
@@ -449,8 +547,16 @@ class LoopBatchBuilder:
     ) -> _PackedBatch:
         chosen: list[ReadyWork] = []
         prefill_capacity = self.prefill_capacity
-        budget = self.max_num_tokens
+        budget = self.pack_token_cap or self.max_num_tokens
+        used_tokens = 0
+        if self.pack_token_cap:
+            # C-arm order: running decodes claim their one token per step
+            # before prompt chunks fill the small bucket budget. Candidates
+            # within each class keep their queue order.
+            candidates = [*candidates]
+            candidates.sort(key=lambda i: i.prefill)  # stable: decodes first
         keys: set[tuple[str, int]] = set()
+        packed_prefill = False
         for item in candidates:
             if not budget or len(chosen) == self.max_num_spans:
                 break
@@ -473,17 +579,33 @@ class LoopBatchBuilder:
                     else min(num_tokens, budget)
                 )
             if not 0 < num_tokens <= budget:
-                continue
+                if not (
+                    self.pack_token_cap
+                    and item.progress is not None
+                    and not packed_prefill
+                    and 0 < item.token_count <= self.max_num_tokens - used_tokens
+                ):
+                    continue
+                # Starvation valve: an in-flight (unsplittable) entry wider
+                # than the pack cap can never fit a capped budget and would
+                # be skipped forever (observed as coda packs wedged in the
+                # queue for an entire benchmark rep). Admit it whole while
+                # no prompt work is packed yet; splittable prefills go back
+                # to chunk-capping once the wide entry drains.
+                num_tokens = item.token_count
             keys.add(key)
             chosen.append(
                 item if num_tokens == item.token_count else replace(item, token_count=num_tokens)
             )
             budget -= num_tokens
+            used_tokens += num_tokens
+            if item.prefill:
+                packed_prefill = True
             if item.progress is None and item.prefill:
                 prefill_capacity -= num_tokens
         return _PackedBatch(
             chosen,
-            self.max_num_tokens - budget,
+            used_tokens,
             budget == 0 or len(chosen) == self.max_num_spans,
             False,
         )
@@ -565,6 +687,8 @@ class LoopBatchBuilder:
         if not s._mixed_prefill_core or not any(i.prefill for i in work):
             return
         tokens, slots, _ = self.get_decode_reserved_batch_limits(work, required_work)
+        if self.pack_token_cap:
+            tokens = min(tokens, self.pack_token_cap)
         budget = min(
             prefill_capacity, tokens - (total_tokens(work) if work_tokens is None else work_tokens)
         )
@@ -623,6 +747,12 @@ class LoopBatchBuilder:
         items = candidates if isinstance(candidates, list) else list(candidates)
         if not items:
             return _PackedBatch([], 0, False, False)
+        if self.pack_token_cap and required_work is None:
+            # Same decode-first order as _pack_in_order. required_work (an
+            # aging/retry entry that must be scheduled) keeps its head
+            # position, so decodes cannot starve it out of the pack.
+            if any(not i.prefill for i in items):
+                items = [i for i in items if not i.prefill] + [i for i in items if i.prefill]
         s = self.scheduler
         if limits is not None:
             budget, slots, local = limits
@@ -630,10 +760,17 @@ class LoopBatchBuilder:
             budget, slots, local = self.get_decode_reserved_batch_limits(items, required_work)
         else:
             budget, slots, local = self.max_num_tokens, self.max_num_spans, 0
+        raw_budget = budget
+        if self.pack_token_cap:
+            # Bound prompt chunks and riding decode tokens together so the
+            # step lands in one small prefill-cudagraph bucket.
+            budget = min(budget, self.pack_token_cap)
         prefill_tokens, prefill_slots = budget - local, slots - local
         entry_capacity = self.prefill_capacity
         chosen: list[ReadyWork] = []
         chosen_tokens = 0
+        used_tokens = 0
+        used_decode_tokens = 0
         owners: dict[str, ReadyWork] = {}
         keys = set()
         anchor = items[0]
@@ -664,9 +801,33 @@ class LoopBatchBuilder:
                     if item.progress is None:
                         count = min(count, budget, prefill_tokens, entry_capacity)
                     if count > prefill_tokens:
-                        continue
+                        if not (
+                            self.pack_token_cap
+                            and item.progress is not None
+                            and not contains_prefill
+                            and 0
+                            < count
+                            <= raw_budget - used_tokens - max(0, local - used_decode_tokens)
+                        ):
+                            continue
+                        # Starvation valve: an in-flight (unsplittable)
+                        # entry wider than the pack cap can never fit a
+                        # capped budget and would be skipped forever
+                        # (observed as coda packs wedged in the queue for an
+                        # entire benchmark rep). Admit it whole while no
+                        # prompt work is packed yet; splittable prefills go
+                        # back to chunk-capping once it drains.
                 if not 0 < count <= budget:
-                    continue
+                    if not (
+                        self.pack_token_cap
+                        and item.progress is not None
+                        and not contains_prefill
+                        and 0
+                        < count
+                        <= raw_budget - used_tokens - max(0, local - used_decode_tokens)
+                    ):
+                        continue
+                    # Starvation valve, non-prefill variant of the check above.
                 different = item.depth != anchor.depth
                 if stage is LoopOp.CORE:
                     if blockwise and self._block_key(item) != block:
@@ -747,12 +908,15 @@ class LoopBatchBuilder:
                 keys.add(key)
                 owners[owner] = item
                 budget -= count
+                used_tokens += count
                 if item.prefill:
                     contains_prefill = True
                     prefill_tokens -= count
                     prefill_slots -= 1
                     if item.progress is None:
                         entry_capacity -= count
+                else:
+                    used_decode_tokens += count
                 mixed_depth |= different
                 ordinary = ordinary and is_ordinary_decode(item)
             if not budget or len(chosen) == slots:

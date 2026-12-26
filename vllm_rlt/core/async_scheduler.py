@@ -32,6 +32,19 @@ class LoopAsyncScheduler(LoopScheduler):
                 and work.token_start + work.token_count < request.num_prompt_tokens
             ):
                 return work
+            if (
+                layout.has_coda
+                and not layout.has_prelude
+                and work.produces_token
+                and not work.adaptive
+                and not work.draft_coda
+                and self._can_lookahead_decode(request, work)
+            ):
+                # A completed CODA-layout prefill keeps its work entry in the
+                # prefill state until the CODA receipt commits; allow the next
+                # decode CORE span to be planned as a placeholder lookahead so
+                # it can ride the following prefill pack instead of missing it.
+                return work
             if not layout.async_core_lookahead:
                 return None
         if not self._can_lookahead_decode(request, work):
@@ -88,7 +101,13 @@ class LoopAsyncScheduler(LoopScheduler):
         ):
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
-        if op is LoopOp.CORE and span.last_core and not span.check_exit and self.layout.has_coda:
+        if (
+            op is LoopOp.CORE
+            and span.last_core
+            and not span.check_exit
+            and self.layout.has_coda
+            and not span.sample
+        ):
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
         return super()._update_span_after_schedule(state, work, op, span)

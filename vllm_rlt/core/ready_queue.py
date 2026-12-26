@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -12,6 +13,51 @@ from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 if TYPE_CHECKING:
     from vllm_rlt.core.scheduler import LoopScheduler
+
+_CACHE_FIRST = bool(os.environ.get("VLLM_RLT_CACHE_FIRST"))
+
+
+def cache_first_order(ready: list[ReadyWork], *, core_fcfs: bool = False) -> list[ReadyWork]:
+    """FCFS order, but waiting entries with prefix-cache hits go first.
+
+    The fresh-entry slots of the arrival-sorted list keep their positions, so
+    in-flight spans and zero-hit waiters keep today's relative order; only the
+    highest-hit waiting entries move into the earliest waiting slots, ahead of
+    older cold prompts, so they reserve (and pin) cached blocks before a cold
+    admission's allocation evicts them.
+
+    With ``core_fcfs``, running requests keep priority over waiters (the native
+    FCFS rule) both in the overall order and within the fresh-entry slots.
+    """
+    if core_fcfs:
+        ordered = sorted(
+            ready,
+            key=lambda item: (
+                item.state.request.status != RequestStatus.RUNNING,
+                item.request_sort_key(),
+            ),
+        )
+    else:
+        ordered = sorted(ready, key=ReadyWork.request_sort_key)
+    if _CACHE_FIRST:
+        fresh_slots = [i for i, item in enumerate(ordered) if item.progress is None]
+        if len(fresh_slots) > 1:
+            fresh = [ordered[i] for i in fresh_slots]
+            if core_fcfs:
+                fresh.sort(
+                    key=lambda w: (
+                        w.state.request.status != RequestStatus.RUNNING,
+                        -w.state.entry_prefix_hits,
+                        ReadyWork.request_sort_key(w),
+                    )
+                )
+            else:
+                fresh.sort(
+                    key=lambda w: (-w.state.entry_prefix_hits, ReadyWork.request_sort_key(w))
+                )
+            for slot, item in zip(fresh_slots, fresh):
+                ordered[slot] = item
+    return ordered
 
 
 @dataclass(slots=True)
@@ -237,19 +283,8 @@ class ReadyQueueView:
         prio_policy = scheduler._priority_policy
         base_cutoff, block_cutoff = scheduler.aging_cutoffs()
         fcfs_entries = scheduler._core_fcfs and all(item.progress is None for item in ready)
-        if scheduler._core_fcfs:
-            # Native FCFS services running requests before
-            # admitting waiters, including a running request's next prefill chunk.
-            ready = sorted(
-                ready,
-                key=lambda item: (
-                    item.state.request.status != RequestStatus.RUNNING,
-                    item.request_sort_key(),
-                ),
-            )
-        else:
-            ready = sorted(ready, key=ReadyWork.request_sort_key)
-        for item in ready:
+        # Insertion order breaks exact FCFS ties. Aging never reorders a queue.
+        for item in cache_first_order(ready, core_fcfs=scheduler._core_fcfs):
             work = item.progress
             if item.op is LoopOp.CORE:
                 queue = self.core_by_depth[item.depth]

@@ -23,7 +23,7 @@ def main() -> None:
     command = ServeSubcommand()
     serve_parser = command.subparser_init(subparsers)
     serve_parser.usage = "vllm-rlt serve [model_tag] [options]"
-    serve_parser.set_defaults(async_scheduling=True, enforce_eager=None, generation_config="vllm")
+    serve_parser.set_defaults(enforce_eager=None, generation_config="vllm")
     add_runtime_args(serve_parser)
 
     args = parser.parse_args()

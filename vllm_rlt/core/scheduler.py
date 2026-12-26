@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import inspect
+import os
+import sys
+import time
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
@@ -48,9 +51,9 @@ from vllm_rlt.core.kv_reservation import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
-from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork
+from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork, cache_first_order
 from vllm_rlt.core.request import LoopRequest
-from vllm_rlt.core.scheduling_policy import ScheduleOp, policy_order
+from vllm_rlt.core.scheduling_policy import ScheduleOp, is_full, policy_order
 from vllm_rlt.core.state import (
     ScheduledSpans,
     _RequestState,
@@ -96,6 +99,119 @@ def _get_num_cacheable_tokens(coordinator: Any, num_computed_tokens: int) -> int
 
 _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
 
+_CACHE_DEBUG = bool(os.environ.get("VLLM_RLT_CACHE_DEBUG"))
+_EARLY_PIN = bool(os.environ.get("VLLM_RLT_EARLY_PIN"))
+_CACHE_FIRST = bool(os.environ.get("VLLM_RLT_CACHE_FIRST"))
+_DIRECT_PREFILL_SAMPLE = os.environ.get("VLLM_RLT_CODA_DIRECT_PREFILL", "1") == "1"
+_DIRECT_PREFILL_SINGLE_ONLY = os.environ.get("VLLM_RLT_CODA_DIRECT_PREFILL_SINGLE_ONLY", "1") == "1"
+_DEFER_NEW_PREFILL = os.environ.get("VLLM_RLT_DEFER_NEW_PREFILL", "0") == "1"
+_DEFER_NEW_PREFILL_MIN = int(os.environ.get("VLLM_RLT_DEFER_NEW_PREFILL_MIN", "2048") or 0)
+_DEFER_NEW_PREFILL_STEPS = int(os.environ.get("VLLM_RLT_DEFER_NEW_PREFILL_STEPS", "1") or 0)
+_DEFER_NEW_PREFILL_STEPS_PRESSURE_RAW = os.environ.get(
+    "VLLM_RLT_DEFER_NEW_PREFILL_STEPS_PRESSURE", ""
+)
+_DEFER_NEW_PREFILL_STEPS_PRESSURE = (
+    int(_DEFER_NEW_PREFILL_STEPS_PRESSURE_RAW)
+    if _DEFER_NEW_PREFILL_STEPS_PRESSURE_RAW.isdigit()
+    else None
+)
+_DEFER_NEW_PREFILL_STEPS_PRESSURE_MIN_STATES = int(
+    os.environ.get("VLLM_RLT_DEFER_NEW_PREFILL_STEPS_PRESSURE_MIN_STATES", "0") or 0
+)
+_DEFER_NEW_PREFILL_MIN_DECODE = int(
+    os.environ.get("VLLM_RLT_DEFER_NEW_PREFILL_MIN_DECODE", "5") or 0
+)
+_DEFER_NEW_PREFILL_MIN_GROUP = int(os.environ.get("VLLM_RLT_DEFER_NEW_PREFILL_MIN_GROUP", "4") or 0)
+_PREFILL_TAIL_HOLD = int(os.environ.get("VLLM_RLT_PREFILL_TAIL_HOLD", "0") or 0)
+_PREFILL_TAIL_HOLD_MIN_STATES = int(
+    os.environ.get("VLLM_RLT_PREFILL_TAIL_HOLD_MIN_STATES", "16") or 0
+)
+
+# v54 leader boost: while prefill packs are running with decode work riding
+# them, insert a decode-only mini step that advances the most-complete
+# decoder by one extra token (bounded per request). The boosted request
+# pulls ahead of the drain-end lag cluster, so the drain stops a few tokens
+# early and the remaining completions unstack one per pack instead of
+# bunching inside the ~2-3 step preemption lag window.
+_LEADER_BOOST_STEPS = int(os.environ.get("VLLM_RLT_LEADER_BOOST", "0") or 0)
+# v56 late hold: once follow-on prefill work exists (a waiting/preempted
+# request, an active prefill span, or a decode completion within the last
+# _LATE_HOLD_RECENT seconds), decode requests within _LATE_HOLD_ROWS rows of
+# finishing are excluded from pure-decode filler batches. Their remaining
+# rows advance as pack riders instead, so completions space one per pack
+# (the steady pack-mode cadence) rather than bunching on filler rows the
+# scheduler dispatches between packs while the next prefill admission lags.
+_LATE_HOLD_ROWS = int(os.environ.get("VLLM_RLT_LATE_HOLD", "0") or 0)
+_LATE_HOLD_RECENT = float(os.environ.get("VLLM_RLT_LATE_HOLD_RECENT", "0.12") or 0)
+_LATE_HOLD_MAX = float(os.environ.get("VLLM_RLT_LATE_HOLD_MAX", "0.5") or 0)
+# v58 admission-block bypass: a WAITING request without spans that has been
+# waiting longer than this is not a fresh closed-loop arrival (those admit
+# within one or two polls); its prefill entry is admission-blocked (KV cap),
+# so no pack is imminent and filler rows are the only progress — the late
+# hold must stand down instead of idling on its valve.
+_LATE_HOLD_BLOCK_MS = float(os.environ.get("VLLM_RLT_LATE_HOLD_BLOCK_MS", "0.2") or 0)
+# v59: the late hold pays for itself only when the follow-on work it waits
+# for is a real prefill pack (hundreds of ms). With short prompts the entry
+# packs in a few milliseconds, so holding filler rows merely stalls decode
+# for nothing (W2: 128-token prompts, 14 completions/s kept "recent finish"
+# permanently true, hold gated off one filler row per completion gap and
+# cost 16% throughput; W5a: 1024-token prompts, the 0.5s valve froze each
+# wave transition and cost 10%). Only prompts at least this many tokens
+# are worth aligning the completion schedule to — W3d/W4's 4096-token
+# packs are the shapes the hold was built for.
+_LATE_HOLD_MIN_PROMPT = int(os.environ.get("VLLM_RLT_LATE_HOLD_MIN_PROMPT", "2048") or 0)
+# v59: a held filler row defers *every* in-flight decode at once, so the
+# alignment only pays when enough decodes ride the pack cadence that one
+# stalled row is a small fraction of progress. W3d (16 in flight) gains
+# 26% TTFT from the hold; W3c (4 in flight) loses 5% throughput to wave
+# transition stalls the cadence never recoups.
+_LATE_HOLD_MIN_DECODE = int(os.environ.get("VLLM_RLT_LATE_HOLD_MIN_DECODE", "8") or 0)
+# Only engage the completion-spacing hold when pending prefill demand exceeds
+# the free KV pool (admission is KV-blocked). Without pressure, holding filler
+# rows just stalls decodes and raises TPOT; under pressure it lets completions
+# and pack admissions flow in small steps (W4 wave-2 TTFT failure mode).
+_LATE_HOLD_PRESSURE_ONLY = os.environ.get("VLLM_RLT_LATE_HOLD_PRESSURE_ONLY", "1") == "1"
+# Defer a cold admission that duplicates an in-flight prefill: burst
+# admission looks every duplicate up before the first copy's prefill
+# publishes its blocks, so each copy would re-prefill the whole prompt.
+_DEDUP_DEFER = os.environ.get("VLLM_RLT_DEDUP_DEFER") == "1"
+# Bounded so a stalled sibling can never wedge admission permanently.
+_DEDUP_DEFER_MAX = int(os.environ.get("VLLM_RLT_DEDUP_DEFER_MAX", "64"))
+_EMIT_DEBUG = bool(os.environ.get("VLLM_RLT_DEBUG_EMIT"))
+_EVICT_DEBUG = bool(os.environ.get("VLLM_RLT_EVICT_DEBUG"))
+
+if _EVICT_DEBUG:
+    from vllm.v1.core.block_pool import BlockPool as _RLTBlockPool
+
+    _RLT_EVICT_OWNERS: dict = {}
+    _RLT_ORIG_EVICT = _RLTBlockPool._maybe_evict_cached_block
+
+    def _rlt_evict_patched(self, block):  # type: ignore[no-untyped-def]
+        hs = block.block_hash
+        owner = _RLT_EVICT_OWNERS.get(hs) if hs is not None else None
+        evicted = _RLT_ORIG_EVICT(self, block)
+        if evicted:
+            logger.info(
+                "RLTEVICT owner=%s bid=%s free=%s",
+                owner if owner is not None else "?",
+                block.block_id,
+                self.get_num_free_blocks(),
+            )
+        return evicted
+
+    _RLTBlockPool._maybe_evict_cached_block = _rlt_evict_patched  # type: ignore[method-assign]
+
+_SCHED_DEBUG = os.environ.get("VLLM_RLT_SCHED_DEBUG") == "1"
+_SEL_DEBUG = os.environ.get("VLLM_RLT_SEL_DEBUG") == "1"
+_STEP_DEBUG = os.environ.get("VLLM_RLT_STEP_DEBUG") == "1"
+_SCHED_DEBUG_F = (
+    open(  # noqa: SIM115 — debug log handle held for the process lifetime
+        os.environ.get("VLLM_RLT_SCHED_DEBUG_FILE", "/tmp/sched_debug.log"), "a", buffering=1
+    )
+    if _SCHED_DEBUG
+    else None
+)
+
 
 class LoopScheduler(SchedulerInterface):
     """Coordinate loop dispatch and apply completions in submission order."""
@@ -139,16 +255,62 @@ class LoopScheduler(SchedulerInterface):
             options.cross_depth_decode
             and supports_packed_cross_depth_decode(vllm_config, kv_cache_config)
         )
+        # Fixed-loop decode fusion: emit one terminal CORE span per token so
+        # the model runs every loop pass inside a single dispatch. Host-side
+        # dispatch cost is per-forward, so halving the dispatch count halves
+        # the scheduler/worker python on the token's critical path.
+        self._fused_core = (
+            (options.fused_core or os.environ.get("VLLM_RLT_FUSED_CORE", "") == "1")
+            and self.layout.num_loops > 1
+            and (
+                not self.layout.variable_depth
+                and not self.layout.has_prelude
+                and (
+                    not self.layout.has_coda
+                    or os.environ.get("VLLM_RLT_FUSED_CORE_CODA", "") == "1"
+                )
+                and not options.decode_pipeline
+            )
+        )
         self._schedule_ops = policy_order(options, self.layout)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
+        self._rlt_boost_target: str | None = None
+        self._saw_concurrent_requests = False
+        self._rlt_last_finish: float | None = None
+        # v59: prompt length of the most recently finished request, so the
+        # late hold can ignore completions of short-prompt workloads.
+        self._rlt_last_finish_prompt: int = 0
+        self._rlt_hold_since: float | None = None
+        self._rlt_wait_since: dict[str, float] = {}
+        # KV admission decode-growth reserve: 0 keeps the old gate (need + 8
+        # free blocks). 1 reserves one block per RUNNING request, 2 reserves
+        # the full remaining growth of every RUNNING request (in 64-token
+        # blocks). Without a reserve, a synchronized completion burst lets a
+        # wave of prefill admissions consume the whole pool, and the
+        # newcomers' first decode token then fails to allocate its +1 block
+        # until another request finishes (observed as a ~1s first-token stall
+        # and a TTFT p50 regression under concurrency above pool capacity).
+        # Entry admission lookahead (tokens): 0 keeps allocate-as-you-go; -1
+        # reserves each admitted prefill's full remaining sequence so later
+        # decode steps never need a fresh block; N > 0 caps the reserved tail
+        # at N tokens. A synchronized completion burst can otherwise swap N
+        # finished requests for N newcomers with zero free-block margin, and
+        # every newcomer's first decode token (which needs one new block when
+        # the prompt ends on a block boundary) stalls ~1s, inflating TTFT.
+        self._entry_lookahead_tokens = int(os.environ.get("VLLM_RLT_ENTRY_LOOKAHEAD", "0") or "0")
+        self._growth_reserve_mode = int(os.environ.get("VLLM_RLT_GROWTH_RESERVE", "0") or "0")
         self.prefill_chunk_size = min(
             self.max_num_scheduled_tokens,
             getattr(config, "long_prefill_token_threshold", 0) or self.max_num_scheduled_tokens,
         )
-        self.prefill_window = options.prefill_window or (
-            2 * self.max_num_scheduled_tokens * self.layout.num_loops
-        )
+        _pw_env = os.environ.get("VLLM_RLT_PREFILL_WINDOW", "")
+        if _pw_env.isdigit():
+            self.prefill_window = options.prefill_window or int(_pw_env)
+        else:
+            self.prefill_window = options.prefill_window or (
+                2 * self.max_num_scheduled_tokens * self.layout.num_loops
+            )
         if self.prefill_window < self.prefill_chunk_size * self.layout.num_loops:
             raise ValueError("RLT prefill window must fit a full chunk through all CORE rounds")
         self._prefill_window_blocked = False
@@ -274,9 +436,16 @@ class LoopScheduler(SchedulerInterface):
                 )
             )
             return
-        self._request_states[request.request_id] = _RequestState(request)
+        if not self._saw_concurrent_requests and any(
+            not other.request.is_finished() for other in self._request_states.values()
+        ):
+            self._saw_concurrent_requests = True
+        state = _RequestState(request)
+        self._request_states[request.request_id] = state
         if self.collect_stats:
             request.record_event(EngineCoreEventType.QUEUED)
+        if _EARLY_PIN:
+            self._maybe_early_pin(state)
 
     def _validate_request(self, request: LoopRequest) -> None:
         if request.request_id in self._request_states:
@@ -310,14 +479,91 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
+        if os.environ.get("VLLM_RLT_PHASETIME") == "1":
+            t0 = time.monotonic()
+            try:
+                return self._schedule_impl(throttle_prefills)
+            finally:
+                print(
+                    f"[phase] sched_ms={(time.monotonic() - t0) * 1e3:.3f}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return self._schedule_impl(throttle_prefills)
+
+    def _schedule_impl(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
         self._refresh_num_running()
         try:
             capacity = self._prefill_capacity()
-            ready = self._collect_ready_work(throttle_prefills, capacity)
-            selected, selected_op, admitted_ids = self._select_and_reserve_batch(
-                ready, capacity, throttle_prefills
-            )
+            fast = self._select_fast_single_waiting_entry(capacity)
+            if fast is not None:
+                selected, selected_op, admitted_ids = fast
+                ready: list[ReadyWork] = []
+            else:
+                ready = self._collect_ready_work(throttle_prefills, capacity)
+                selected, selected_op, admitted_ids = self._select_and_reserve_batch(
+                    ready, capacity, throttle_prefills
+                )
+            if _SCHED_DEBUG_F is not None:
+                try:
+                    pre_spans = [sp for _, sp in selected if sp.prefill]
+                    pre_tok = sum(sp.token_count for sp in pre_spans)
+                    dec_tok = sum(sp.token_count for _, sp in selected if not sp.prefill)
+                    depths: dict[int, int] = {}
+                    for _, sp in selected:
+                        depths[sp.depth] = depths.get(sp.depth, 0) + sp.token_count
+                    q_core = q_coda = q_entry = 0
+                    for it in ready:
+                        if it.progress is None:
+                            q_entry += 1
+                        elif it.op is LoopOp.CODA:
+                            q_coda += 1
+                        else:
+                            q_core += 1
+                    _out = 0
+                    if self._num_active_prefill_spans:
+                        _out = sum(
+                            w.token_count * (w.depth_limit - w.completed_depth - 1)
+                            for st in self._request_states.values()
+                            for w in st.spans.values()
+                            if w.prefill
+                        )
+                    _pfspans = sum(
+                        1
+                        for st in self._request_states.values()
+                        for w in st.spans.values()
+                        if w.prefill
+                    )
+                    span_ids = ",".join(
+                        f"r{req.request.request_id.split('-')[3]}c{sp.chunk_id}d{sp.depth}"
+                        for req, sp in selected
+                    )
+                    logger.info(
+                        "RLTDISP d=%d t=%.3f op=%s spans=%d pre=%d/%d dec=%d"
+                        " depths=%s q_core=%d q_coda=%d q_entry=%d cap=%d thr=%d"
+                        " pw=%d OUT=%d pfspans=%d nrs=%d S=%s",
+                        self._num_dispatches,
+                        time.monotonic(),
+                        selected_op,
+                        len(selected),
+                        len(pre_spans),
+                        pre_tok,
+                        dec_tok,
+                        depths,
+                        q_core,
+                        q_coda,
+                        q_entry,
+                        capacity,
+                        int(throttle_prefills),
+                        self.prefill_window,
+                        _out,
+                        _pfspans,
+                        len(self._request_states),
+                        span_ids,
+                    )
+                except Exception:
+                    pass
             return self._finalize_schedule_output(selected, selected_op, admitted_ids)
         finally:
             self._cached_num_running = None
@@ -423,6 +669,16 @@ class LoopScheduler(SchedulerInterface):
                 self._cow_retained_by_output_id[id(output)] = cow_retained_blocks
             else:
                 self._kv_cache_manager.block_pool.free_blocks(cow_retained_blocks)
+        if _STEP_DEBUG:
+            import threading
+
+            print(
+                f"[step] t={time.monotonic():.4f} tid={threading.get_ident()} "
+                f"d={self._num_dispatches - 1} pf_tok={context_tokens} "
+                f"pf_req={context_requests} "
+                f"dec_req={len(selected) - context_requests}",
+                flush=True,
+            )
         output.spans = tuple(spans)
         output.total_num_scheduled_tokens = sum(counts.values())
         if _IterationDetails is not None:
@@ -450,16 +706,32 @@ class LoopScheduler(SchedulerInterface):
             and self._has_inflight_verify_coda()
         ):
             return [], None, set()
+        if _LEADER_BOOST_STEPS > 0:
+            boosted = self._select_leader_boost(ready)
+            if boosted is not None:
+                return boosted
+        if len(ready) == 1 and len(self._request_states) == 1:
+            single = self._select_single_core_entry(ready[0])
+            if single is not None:
+                return single
         failed: dict[str, ReadyWork] = {}
         ops = self._schedule_ops
         sole_request = len(ready) == 1 and len(self._request_states) == 1
         fast_op = select_fast_path_op(self, ready, sole_request=sole_request)
         if fast_op is not None:
             if len(ready) > 1:
-                ready.sort(key=ReadyWork.request_sort_key)
+                if _CACHE_FIRST:
+                    ready = cache_first_order(ready, core_fcfs=self._core_fcfs)
+                else:
+                    ready.sort(key=ReadyWork.request_sort_key)
             first = ready[0]
             stage = first.op
             if stage is not LoopOp.PRELUDE:
+                held = self._apply_late_hold(ready)
+                if held is not None:
+                    if not held:
+                        return [], None, set()
+                    ready = held
                 self._last_selected_op = fast_op
                 return self._make_reserved_spans(ready), stage, set()
             if first.prefill:
@@ -481,7 +753,63 @@ class LoopScheduler(SchedulerInterface):
             # waiting entries and reclaiming pages after all ordinary choices.
             ready = self._collect_ready_work(throttle_prefills, capacity, failed)
             ops = (fast_op,)
+        if _LATE_HOLD_ROWS and not any(item.prefill for item in ready):
+            # Pure-decode ready: this batch is a filler (no prefill work to
+            # ride). Gate it all-or-nothing against the late hold; mixed
+            # ready below keeps pack riders intact.
+            held = self._apply_late_hold(ready)
+            if held is not None:
+                return [], None, set()
+        if _LATE_HOLD_ROWS and any(item.prefill for item in ready):
+            # Mixed ready: a pack is forming. Split tied ladder rows so
+            # rider advancement keeps one completion per pack.
+            trimmed = self._trim_tied_riders(ready)
+            if trimmed is not None:
+                ready = trimmed
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
+        if _SEL_DEBUG:
+            try:
+                qv = builder.queues
+                aged = next(iter(qv.aging_candidates()), None)
+                cp = builder.coda_pack
+                print(
+                    f"[sel] d={self._num_dispatches} q_coda={len(qv.coda.ordered_work)} "
+                    f"coda_pack_n={len(cp)} "
+                    f"first_op={cp[0].op.name if cp else '-'} "
+                    f"tc={cp[0].token_count if cp else '-'} "
+                    f"aged={aged.op.name if aged is not None else '-'} "
+                    f"aged_tc={aged.token_count if aged is not None else '-'} cap={capacity}",
+                    flush=True,
+                )
+                # [sel2] waiting-entry composition dump: which progress-None
+                # items exist (prefill flag, token count, ready_since_dispatch),
+                # the aged item's identity, and the best-effort core pack's
+                # head composition. Debug only.
+                none_items = [it for it in ready if it.progress is None]
+                prefill_waiting = [it for it in none_items if it.prefill]
+                if prefill_waiting or aged is not None:
+                    cutoff = self._num_dispatches - self.options.scheduler_aging_steps
+
+                    def _item_desc(it):
+                        return (
+                            f"{it.request_id.split('-')[-3]}/pf{int(it.prefill)}"
+                            f"/tc{it.token_count}/rsD{it.ready_since_dispatch}"
+                        )
+
+                    aged_desc = _item_desc(aged) if aged is not None else "-"
+                    bcp = builder.best_core_pack
+                    bcp_desc = " ".join(_item_desc(it) for it in bcp[:6]) or "-"
+                    none_desc = " ".join(_item_desc(it) for it in none_items[:32])
+                    print(
+                        f"[sel2] d={self._num_dispatches} cut={cutoff} "
+                        f"aged={aged_desc} pc={self.prefill_chunk_size} "
+                        f"mpc={int(self._mixed_prefill_core)} cap={capacity} "
+                        f"nnone={len(none_items)} bcpn={len(bcp)} bcp=[{bcp_desc}] "
+                        f"none=[{none_desc}]",
+                        flush=True,
+                    )
+            except Exception as exc:  # noqa: BLE001 — debug only
+                print(f"[sel] err {exc!r}", flush=True)
         fallback = None
         for op in ops:
             if op is ScheduleOp.CODA_SUBMIT and (
@@ -506,6 +834,10 @@ class LoopScheduler(SchedulerInterface):
                 # A failed admission leaves an active-request slot available
                 # for the next waiter, even if the first view had only one slot.
                 available = self._collect_ready_work(throttle_prefills, capacity, failed)
+                if _LATE_HOLD_ROWS and not any(item.prefill for item in available):
+                    held = self._apply_late_hold(available)
+                    if held is not None:
+                        return [], None, set()
                 builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
@@ -517,6 +849,369 @@ class LoopScheduler(SchedulerInterface):
                     break
 
         return self._retry_blocked_entries(failed.values())
+
+    def _trim_tied_riders(self, ready: list[ReadyWork]) -> list[ReadyWork] | None:
+        """v57: split tied decode-ladder rows across pack rider sets.
+
+        Completions follow the remaining-rows ladder: while pack riders
+        advance every row one step per pack, the request one row ahead
+        finishes one pack earlier, so a strictly spaced ladder yields
+        exactly one completion (and one closed-loop arrival) per pack.
+        Two requests with equal remaining rows finish on the same pack,
+        and their arrivals land together, deepening the next wave's
+        prefill queue by one slot permanently — every pack slot is
+        taken, so no later rescheduling can recover it. When the ladder
+        has a tie, this pack's rider set is the strictly-increasing
+        remaining-rows prefix: the tied request and everyone behind it
+        sit one pack out, shifting the lower ladder one row back and
+        restoring the one-per-pack spacing.
+        """
+        if _LATE_HOLD_PRESSURE_ONLY and not self._kv_under_pressure():
+            return None
+        ladder: list[tuple[int, int, str]] = []
+        for seq, state in enumerate(self._request_states.values()):
+            request = state.request
+            if request.status != RequestStatus.RUNNING or not state.spans:
+                continue
+            ladder.append((request.max_tokens - request.num_output_tokens, seq, request.request_id))
+        if len(ladder) < 2:
+            return None
+        ladder.sort()
+        for i in range(1, len(ladder)):
+            if ladder[i][0] == ladder[i - 1][0]:
+                cut = {rid for _, _, rid in ladder[i:]}
+                if os.environ.get("VLLM_RLT_LH_DEBUG"):
+                    print(
+                        f"RLTTR d={self._num_dispatches} rem={ladder[i][0]} cut={len(cut)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return [
+                    item
+                    for item in ready
+                    if item.prefill
+                    or item.progress is not None
+                    or item.state.request.request_id not in cut
+                ]
+        return None
+
+    def _late_hold_active(self) -> bool:
+        """v56: is there follow-on prefill work the filler rows delay?"""
+        # v60: an in-flight pack only justifies deferring filler rows if it
+        # is a pack worth aligning to. W7b's small-prompt packs kept this
+        # branch true (every arrival), so a near-done decode in a drained
+        # pipeline idled on the 0.5s valve 217 times per run and padded
+        # TPOT p95; gate it on the same prompt threshold as the rest.
+        for state in self._request_states.values():
+            for work in state.spans.values():
+                if work.prefill and (
+                    not _LATE_HOLD_MIN_PROMPT
+                    or state.request.num_prompt_tokens >= _LATE_HOLD_MIN_PROMPT
+                ):
+                    return True
+        # v59: only sizable follow-on work justifies the hold. A short-prompt
+        # entry packs in milliseconds, so waiting for it buys nothing.
+        if (
+            self._rlt_last_finish is not None
+            and time.monotonic() - self._rlt_last_finish < _LATE_HOLD_RECENT
+            and self._rlt_last_finish_prompt >= _LATE_HOLD_MIN_PROMPT
+        ):
+            return True
+        for state in self._request_states.values():
+            if state.request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED) and (
+                not _LATE_HOLD_MIN_PROMPT
+                or state.request.num_prompt_tokens >= _LATE_HOLD_MIN_PROMPT
+            ):
+                return True
+        return False
+
+    def _apply_late_hold(self, ready: list[ReadyWork]) -> list[ReadyWork] | None:
+        """v56c: gate pure-decode filler batches all-or-nothing.
+
+        A closed-loop wave's decode ladder is the completion schedule:
+        once pack mode is established, pack riders advance every row one
+        step per pack, so the one-row ladder spacing yields exactly one
+        completion (and thus one new arrival) per pack. Filler rows the
+        scheduler dispatches between packs advance the ladder
+        off-cadence — and a *partial* filler is worse than none: rows
+        advance ~25ms apart on fillers but 400ms apart on riders, so
+        requests that keep filler access catch up to held ones and the
+        ladder compresses into group completions (two arrivals per
+        pack). So while follow-on prefill work exists and any ready
+        decode is within _LATE_HOLD_ROWS rows of finishing, dispatch
+        nothing and let the riders carry the ladder. The valve bounds
+        the idle when no riders are coming.
+        """
+        if not _LATE_HOLD_ROWS:
+            return None
+        if _LATE_HOLD_PRESSURE_ONLY and not self._kv_under_pressure():
+            self._rlt_hold_since = None
+            return None
+        # Terminal CODA spans only hand the finished core rows to sampling;
+        # holding them cannot align prefill riders and instead stalls every
+        # near-done request behind the full valve (observed as a ~1 s idle
+        # cluster at W3d/W4 wave tails).
+        if all(item.op is LoopOp.CODA for item in ready):
+            self._rlt_hold_since = None
+            return None
+        now = time.monotonic()
+        # v58: admission-block bypass. Track how long each span-less
+        # WAITING request has been waiting; a fresh arrival flips to an
+        # admissible entry within a poll or two, but a request stuck for
+        # longer has no imminent pack (KV-capped admission) and the filler
+        # rows are the only way to free the budget it needs.
+        if _LATE_HOLD_BLOCK_MS:
+            for rid in list(self._rlt_wait_since):
+                state = self._request_states.get(rid)
+                if (
+                    state is None
+                    or state.request.status not in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                    or state.spans
+                ):
+                    del self._rlt_wait_since[rid]
+            for state in self._request_states.values():
+                request = state.request
+                if (
+                    request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+                    and not state.spans
+                    and request.request_id not in self._rlt_wait_since
+                ):
+                    self._rlt_wait_since[request.request_id] = now
+            if any(now - ts > _LATE_HOLD_BLOCK_MS for ts in self._rlt_wait_since.values()):
+                self._rlt_hold_since = None
+                if os.environ.get("VLLM_RLT_LH_DEBUG"):
+                    print(
+                        f"RLTLH d={self._num_dispatches} BYPASS nwt={len(self._rlt_wait_since)}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return None
+        if not self._late_hold_active():
+            self._rlt_hold_since = None
+            return None
+        # v59: decode-width gate — see _LATE_HOLD_MIN_DECODE above.
+        if _LATE_HOLD_MIN_DECODE and len(ready) < _LATE_HOLD_MIN_DECODE:
+            self._rlt_hold_since = None
+            return None
+        near = any(
+            not item.prefill
+            and item.state.request.max_tokens - item.state.request.num_output_tokens
+            <= _LATE_HOLD_ROWS
+            for item in ready
+        )
+        if not near:
+            self._rlt_hold_since = None
+            return None
+        if any(state.num_in_flight_spans for state in self._request_states.values()):
+            # A span is still in flight: a pack will return and its riders
+            # advance these rows, so an empty selection just defers to it.
+            self._rlt_hold_since = None
+            return []
+        now = time.monotonic()
+        if self._rlt_hold_since is None:
+            self._rlt_hold_since = now
+        if now - self._rlt_hold_since > _LATE_HOLD_MAX:
+            # Valve: the pipeline is drained and no prefill is arriving;
+            # idling longer would wedge the drain. Let one full step
+            # through so progress resumes.
+            self._rlt_hold_since = None
+            if os.environ.get("VLLM_RLT_LH_DEBUG"):
+                print(f"RLTLH d={self._num_dispatches} VALVE", file=sys.stderr, flush=True)
+            return None
+        if os.environ.get("VLLM_RLT_LH_DEBUG"):
+            print(
+                f"RLTLH d={self._num_dispatches} IDLE nrs={len(ready)}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return []
+
+    def _select_leader_boost(self, ready: list[ReadyWork]) -> _Selection | None:
+        """v55: tie-breaking mini steps for the most-complete decoder.
+
+        A closed-loop wave's decodes advance in lockstep (one row per drain
+        step, or one rider row per pack), so requests that arrive together
+        reach their last row together: the bunch of completions admits a
+        bunch of successors and the prefill queue settles as deep as the
+        completion bunch, pacing steady TTFT at bunch_size x pack_time.
+        When the leader decoder is near completion and only a few rows
+        ahead of the runner-up, dispatch the leader's next row alone (a
+        one-row fused core, ~16ms GPU) instead of letting the cohort
+        advance: each mini buys the leader one row while the trailing
+        requests wait, so the leader's completion moves ahead of the
+        switch window and the trailing completions spread one pack apart.
+        A decode's next row surfaces as an entry item (progress is None,
+        not a prefill).  The tie condition bounds the total minis: boosting
+        stops as soon as the target is _LEADER_BOOST_STEPS // 2 rows clear
+        of its cluster.
+        """
+        near: list[tuple[int, LoopRequest]] = []
+        for state in self._request_states.values():
+            request = state.request
+            if request.status != RequestStatus.RUNNING or not state.spans:
+                continue
+            out = request.num_output_tokens
+            if request.max_tokens - out <= _LEADER_BOOST_STEPS:
+                near.append((out, request))
+        if not near:
+            self._rlt_boost_target = None
+            return None
+        near.sort(key=lambda pair: -pair[0])
+        # Pick a new target: the top of the first near-done cluster of >=2
+        # requests chained by small gaps. Clusters below the leader matter
+        # as much as the leader itself -- a bunch anywhere in the near-done
+        # cohort coalesces the next wave's arrivals.
+        gap = _LEADER_BOOST_STEPS // 2
+        target: LoopRequest | None = None
+        target_out = 0
+        if self._rlt_boost_target is not None:
+            for out, request in near:
+                if request.request_id == self._rlt_boost_target:
+                    target, target_out = request, out
+                    break
+            if target is None:
+                self._rlt_boost_target = None  # Completed or left the window.
+        if target is None:
+            i = 0
+            while i < len(near):
+                j = i + 1
+                while j < len(near) and near[i][0] - near[j][0] <= gap:
+                    j += 1
+                if j - i >= 2:
+                    target, target_out = near[i][1], near[i][0]
+                    self._rlt_boost_target = target.request_id
+                    break
+                i = j
+        if target is None:
+            return None  # Every near-done decoder is already clear.
+        below = max(
+            (out for out, request in near if request is not target and out <= target_out),
+            default=-1,
+        )
+        if target_out - below > gap:
+            # Extracted: the target is clear of the trailing bunch.
+            self._rlt_boost_target = None
+            return None
+        for item in ready:
+            if not item.prefill and item.progress is None and item.state.request is target:
+                state = item.state
+                work = self._reserve_span(state, 1, [], allow_preemption=False)
+                if work is None:
+                    return None
+                if os.environ.get("VLLM_RLT_LB_DEBUG"):
+                    print(
+                        f"RLTLB d={self._num_dispatches} req={target.request_id.split('-')[-3]}"
+                        f" out={target_out} below={below}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                return [(state, self._make_span(state.request, work, item.op))], item.op, set()
+        return None
+
+    def _select_fast_single_waiting_entry(self, capacity: int) -> _Selection | None:
+        """Bypass ready-queue collection for the sole idle waiting prompt."""
+        if (
+            len(self._request_states) != 1
+            or self._pause_state != PauseState.UNPAUSED
+            or self.self_speculation
+            or self.split_prefill_coda
+            or self.layout.first_op is not LoopOp.CORE
+            or getattr(self._kv_cache_manager, "enable_caching", False)
+        ):
+            return None
+        state = next(iter(self._request_states.values()))
+        request = state.request
+        if (
+            request.is_finished()
+            or state.spans
+            or request.status == RequestStatus.RUNNING
+            or request.num_computed_tokens != 0
+        ):
+            return None
+        available = request.num_tokens
+        if available <= 0:
+            return None
+        num_tokens = min(
+            available,
+            self.max_num_scheduled_tokens,
+            self.prefill_chunk_size,
+            capacity,
+        )
+        if num_tokens <= 0 or num_tokens < request.num_prompt_tokens:
+            return None
+        work = self._reserve_span(state, num_tokens, [], allow_preemption=False)
+        if work is None:
+            return None
+        priority_key = (request.priority, 0) if self._priority_policy else (0, 0)
+        reserved = ReadyWork(
+            state,
+            work,
+            LoopOp.CORE,
+            0,
+            work.token_count,
+            True,
+            priority_key,
+            self._num_dispatches,
+        )
+        spans = self._make_reserved_spans([reserved])
+        self._last_selected_op = (
+            ScheduleOp.SAME_DEPTH_CORE_FULL
+            if self.options.scheduler_enable_full_core
+            and is_full(work.token_count, 1, self.max_num_scheduled_tokens, self.max_num_seqs)
+            else ScheduleOp.CORE_BEST_EFFORT
+        )
+        return spans, LoopOp.CORE, {request.request_id}
+
+    def _select_single_core_entry(self, item: ReadyWork) -> _Selection | None:
+        """Fast path for the sole waiting first-op CORE prompt entry.
+
+        Short single-stream requests otherwise pay the general batch-builder
+        path on the prefill critical path; reserve and build the span directly
+        when the full prompt fits and no other request is active.
+        """
+        if (
+            self.layout.first_op is not LoopOp.CORE
+            or self.self_speculation
+            or self.split_prefill_coda
+            or getattr(self._kv_cache_manager, "enable_caching", False)
+            or item.op is not LoopOp.CORE
+            or not item.prefill
+            or item.progress is not None
+            or item.ready_since_dispatch
+            <= self._num_dispatches - self.options.scheduler_aging_steps
+            or not 0 < item.token_count <= self.max_num_scheduled_tokens
+        ):
+            return None
+        state = item.state
+        request = state.request
+        if (
+            state.spans
+            or request.status == RequestStatus.RUNNING
+            or request.num_computed_tokens != 0
+            or item.token_count < request.num_prompt_tokens
+        ):
+            return None
+        work = self._reserve_span(state, item.token_count, [], allow_preemption=False)
+        if work is None:
+            return None
+        reserved = ReadyWork(
+            state,
+            work,
+            item.op,
+            item.depth,
+            work.token_count,
+            item.prefill,
+            item.priority_key,
+            item.ready_since_dispatch,
+        )
+        spans = self._make_reserved_spans([reserved])
+        self._last_selected_op = (
+            ScheduleOp.SAME_DEPTH_CORE_FULL
+            if self.options.scheduler_enable_full_core
+            and is_full(work.token_count, 1, self.max_num_scheduled_tokens, self.max_num_seqs)
+            else ScheduleOp.CORE_BEST_EFFORT
+        )
+        return spans, item.op, {item.request_id}
 
     def _reserve_decode_preludes(
         self, ready: list[ReadyWork], failed: dict[str, ReadyWork]
@@ -615,6 +1310,27 @@ class LoopScheduler(SchedulerInterface):
                     work = self._reserve_span(state, item.token_count, [], allow_preemption=False)
 
             if work is None:
+                if _SEL_DEBUG:
+                    try:
+                        free = self._kv_cache_manager.block_pool.get_num_free_blocks()
+                        ev = getattr(
+                            self._kv_cache_manager.block_pool,
+                            "evictable_free_blocks",
+                            None,
+                        )
+                        tblf = sum(
+                            len(m.req_to_blocks.get(item.request_id, ()))
+                            for m in self._kv_cache_manager.coordinator.single_type_managers
+                        )
+                        print(
+                            f"[rsv] d={self._num_dispatches} entry-fail "
+                            f"req={item.request_id.split('-')[-3]} "
+                            f"tc={item.token_count} free={free} evict={ev} "
+                            f"tbl={tblf} ncomp={item.state.request.num_computed_tokens}",
+                            flush=True,
+                        )
+                    except Exception as exc:  # noqa: BLE001 — debug only
+                        print(f"[rsv] err {exc!r}", flush=True)
                 discard_failed_entry(self._kv_cache_manager, state)
                 if fcfs_entry and conditional and not candidate.require_prefill:
                     # Roll back and let best effort reconsider the original queue.
@@ -692,11 +1408,49 @@ class LoopScheduler(SchedulerInterface):
                     selected_spans.append((item.state, span))
         return selected_spans, admitted_ids
 
+    def _direct_prefill_sample_batch(self, ready: list[ReadyWork]) -> bool:
+        """Whether every span is a terminal fused prefill chunk that may sample
+        directly in CORE, skipping the extra CODA handoff dispatch."""
+        if not (_DIRECT_PREFILL_SAMPLE and self.layout.has_coda and self._fused_core):
+            return False
+        if len(ready) != 1 or self.layout.num_loops <= 1:
+            return False
+        if _DIRECT_PREFILL_SINGLE_ONLY and self._saw_concurrent_requests:
+            return False
+        if os.environ.get("VLLM_RLT_FUSED_PREFILL", "") != "1":
+            return False
+        for item in ready:
+            work = item.progress
+            if (
+                item.op is not LoopOp.CORE
+                or work is None
+                or not item.prefill
+                or not work.prefill
+                or not work.produces_token
+                or work.awaiting_commit_at is not None
+                or work.speculative_block is not None
+                or work.adaptive
+                or work.draft_coda
+                or work.next_depth != 0
+                or work.depth_limit != self.layout.num_loops
+            ):
+                return False
+        return True
+
     def _make_reserved_spans(self, ready: list[ReadyWork]) -> ScheduledSpans:
         stage = ready[0].op
+        direct_sample = self._direct_prefill_sample_batch(ready)
         # Every entry either had a reservation or acquired one during selection.
         selected = [
-            (item.state, self._make_span(item.state.request, item.progress, stage))  # type: ignore[arg-type]
+            (
+                item.state,
+                self._make_span(
+                    item.state.request,
+                    cast(_SpanProgress, item.progress),
+                    stage,
+                    direct_sample=direct_sample,
+                ),
+            )
             for item in ready
         ]
         if stage is LoopOp.CODA and self.split_prefill_coda:
@@ -820,8 +1574,157 @@ class LoopScheduler(SchedulerInterface):
                 if entry.prefill:
                     entry.state.ready_since_dispatch = None
             entries = [entry for entry in entries if not entry.prefill]
+        if _DEFER_NEW_PREFILL and entries:
+            dispatch = self._num_dispatches
+            decode_owners = {item.request_id for item in (*ready, *entries) if not item.prefill}
+            steps = _DEFER_NEW_PREFILL_STEPS
+            if (
+                _DEFER_NEW_PREFILL_STEPS_PRESSURE is not None
+                and (
+                    _DEFER_NEW_PREFILL_STEPS_PRESSURE_MIN_STATES <= 0
+                    or len(self._request_states) >= _DEFER_NEW_PREFILL_STEPS_PRESSURE_MIN_STATES
+                )
+                and any(
+                    entry.prefill
+                    and entry.progress is None
+                    and entry.state.request.num_prompt_tokens >= _DEFER_NEW_PREFILL_MIN
+                    for entry in entries
+                )
+                and self._kv_under_pressure()
+            ):
+                steps = _DEFER_NEW_PREFILL_STEPS_PRESSURE
+            fresh = [
+                entry
+                for entry in entries
+                if entry.prefill
+                and entry.progress is None
+                and entry.ready_since_dispatch is not None
+                and dispatch - entry.ready_since_dispatch < steps
+            ]
+            if (
+                len(decode_owners) >= _DEFER_NEW_PREFILL_MIN_DECODE
+                or len(fresh) >= _DEFER_NEW_PREFILL_MIN_GROUP
+            ):
+                deferred = {
+                    id(entry)
+                    for entry in fresh
+                    if entry.state.request.num_prompt_tokens >= _DEFER_NEW_PREFILL_MIN
+                }
+                if deferred:
+                    # Never defer every runnable path: an empty schedule does
+                    # not advance _num_dispatches, so deferred entries could
+                    # never age out and an idle engine would wedge.
+                    remaining_entries = [entry for entry in entries if id(entry) not in deferred]
+                    if ready or remaining_entries:
+                        entries = remaining_entries
+        if _PREFILL_TAIL_HOLD > 0 and entries:
+            # High-concurrency variable-length prompt bursts arrive over a
+            # short window and otherwise land their last arrivals in one
+            # large p95 tail pack. Hold only the last few waiting prefills
+            # for the next dispatch so the tail is a small staged group.
+            if len(self._request_states) >= _PREFILL_TAIL_HOLD_MIN_STATES:
+                prefill_entries = [
+                    entry for entry in entries if entry.prefill and entry.progress is None
+                ]
+                if (
+                    len(prefill_entries) > _PREFILL_TAIL_HOLD
+                    and len({entry.state.request.num_prompt_tokens for entry in prefill_entries})
+                    > 1
+                ):
+                    held = {id(entry) for entry in prefill_entries[-_PREFILL_TAIL_HOLD:]}
+                    entries = [entry for entry in entries if id(entry) not in held]
+        if _CACHE_DEBUG and any(e.state.entry_prefix_hits for e in entries):
+            logger.info(
+                "RLTSORT n=%d %s",
+                len(entries),
+                [(e.request_id.split("-")[-3], e.state.entry_prefix_hits) for e in entries],
+            )
         ready.extend(entries)
         return ready
+
+    def _kv_block_size(self) -> int:
+        """Effective KV block size, avoiding a hard-coded fallback on real managers."""
+        manager = self._kv_cache_manager
+        pool = getattr(manager, "block_pool", None)
+        for candidate in (
+            getattr(manager, "block_size", 0),
+            getattr(pool, "block_size", 0),
+            getattr(pool, "hash_block_size", 0),
+        ):
+            try:
+                size = int(candidate or 0)
+            except (TypeError, ValueError):
+                continue
+            if size > 0:
+                return size
+        return 64
+
+    def _has_scheduled_other_work(self, state: _RequestState) -> bool:
+        """Whether another unfinished request is already scheduled/running."""
+        return any(
+            other is not state
+            and not other.request.is_finished()
+            and (
+                bool(other.spans)
+                or bool(other.num_in_flight_spans)
+                or other.request.status == RequestStatus.RUNNING
+            )
+            for other in self._request_states.values()
+        )
+
+    def _kv_under_pressure(self) -> bool:
+        """Whether pending prefill demand exceeds the free KV block pool."""
+        try:
+            pool = self._kv_cache_manager.block_pool
+            free = pool.get_num_free_blocks()
+            usage = pool.get_usage() if hasattr(pool, "get_usage") else 0.0
+            if usage >= 0.9:
+                return True
+            block_size = self._kv_block_size()
+            pending = 0
+            for state in self._request_states.values():
+                request = state.request
+                if request.is_finished():
+                    continue
+                computed = request.num_computed_tokens
+                for work in state.spans.values():
+                    if work.prefill:
+                        computed = max(computed, work.token_start + work.token_count)
+                remaining = request.num_prompt_tokens - computed
+                if remaining > 0:
+                    pending += (remaining + block_size - 1) // block_size
+            return pending > free
+        except Exception:
+            return False
+
+    def _decode_growth_reserve_blocks(self) -> int:
+        if self._growth_reserve_mode <= 0:
+            return 0
+        block_size = self._kv_block_size()
+        total = 0
+        for state in self._request_states.values():
+            request = state.request
+            if request.status != RequestStatus.RUNNING or not state.spans:
+                continue
+            if self._growth_reserve_mode == 1:
+                total += 1
+            else:
+                remaining = request.num_tokens - request.num_computed_tokens
+                total += max(0, (remaining + block_size - 1) // block_size)
+        return total
+
+    def _entry_reserve_tail(self, request: LoopRequest) -> int:
+        """Tokens beyond the prompt the entry admission should reserve."""
+        # LoopRequest.num_tokens covers the prompt (plus the EMIT_FIRST token
+        # when enabled), not the generation tail, so derive the sequence end
+        # from max_tokens, clamped by the model length.
+        max_tokens = getattr(request, "max_tokens", 0) or 0
+        end = request.num_prompt_tokens + max_tokens
+        end = min(end, self.max_model_len)
+        tail = max(0, end - request.num_prompt_tokens)
+        if 0 < self._entry_lookahead_tokens < tail:
+            tail = self._entry_lookahead_tokens
+        return tail
 
     def _get_ready_entry_work(
         self, state: _RequestState, prefill_capacity: int
@@ -834,6 +1737,50 @@ class LoopScheduler(SchedulerInterface):
         # Readiness has already qualified a decode with a live span as a one-token lookahead.
         if not prefill and last is not None:
             available = 1
+        hits = 0
+        if _CACHE_FIRST and prefill and last is None and start == 0:
+            # A waiting prefill whose prefix is cached costs almost no token
+            # budget. Sizing the entry by the uncached tail lets one dispatch
+            # admit every cached waiter at once, pinning their blocks before
+            # cold allocations evict them. _reserve_span re-checks the hit.
+            # The recorded hit count is admission-time state: it must survive
+            # until the request finishes, because the release path recycles
+            # blocks of prompts that missed the cache.
+            try:
+                _, hits, _ = self._kv_cache_manager.get_computed_blocks(request)
+            except Exception:
+                hits = 0
+            state.entry_prefix_hits = hits
+            if hits:
+                available = max(available - hits, 1)
+            # Block-level admission gate (vLLM watermark semantics). When
+            # concurrent demand exceeds the KV pool (e.g. 32 x 4K prompts
+            # vs 1.8K blocks), an entry whose footprint cannot fit still
+            # rides the pack, fails its reserve, and the retry loop's
+            # partial allocations evict prefix-cache entries on every
+            # attempt, wiping the cache warm requests depend on. Leave the
+            # entry waiting instead; completions reopen capacity.
+            try:
+                free = self._kv_cache_manager.block_pool.get_num_free_blocks()
+                block_size = self._kv_block_size()
+                if self._entry_lookahead_tokens:
+                    # Match the allocation the lookahead admission will make:
+                    # the uncached prompt plus the reserved decode tail.
+                    tail = self._entry_reserve_tail(request)
+                    need = (request.num_prompt_tokens - hits + tail + block_size - 1) // block_size
+                else:
+                    # Default allocate-as-you-go admission only needs the
+                    # blocks for the uncached prompt; contention headroom is
+                    # handled separately by the watermark below.
+                    need = (request.num_prompt_tokens - hits + block_size - 1) // block_size
+                # Keep the admission watermark only while another unfinished
+                # request is already scheduled/running. An idle engine must
+                # not reject a request that fits in the free pool.
+                watermark = 8 if self._has_scheduled_other_work(state) else 0
+                if free < need + watermark + self._decode_growth_reserve_blocks():
+                    return None
+            except Exception:
+                pass
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
             num_tokens = min(num_tokens, self.prefill_chunk_size, prefill_capacity)
@@ -1015,8 +1962,37 @@ class LoopScheduler(SchedulerInterface):
                 yield work
             previous = work
 
-    def _make_span(self, request: LoopRequest, work: _SpanProgress, op: LoopOp) -> LoopSpan:
+    def _make_span(
+        self,
+        request: LoopRequest,
+        work: _SpanProgress,
+        op: LoopOp,
+        *,
+        direct_sample: bool = False,
+    ) -> LoopSpan:
         last_core = op is LoopOp.CORE and work.next_depth + 1 == work.depth_limit
+        fused = (
+            self._fused_core
+            and op is LoopOp.CORE
+            and work.next_depth == 0
+            and work.depth_limit == self.layout.num_loops
+            and self.layout.num_loops > 1
+            and (not work.prefill or os.environ.get("VLLM_RLT_FUSED_PREFILL", "") == "1")
+            and (
+                (work.token_count == 1 and os.environ.get("VLLM_RLT_FUSED_PREFILL_ONLY", "") != "1")
+                or (work.prefill and os.environ.get("VLLM_RLT_FUSED_PREFILL", "") == "1")
+            )
+            and work.speculative_block is None
+            and not work.adaptive
+            and not work.draft_coda
+            and (
+                work.awaiting_commit_at is None
+                or os.environ.get("VLLM_RLT_FUSED_CORE_AWAIT", "") == "1"
+            )
+        )
+        # A fused span is terminal even though its depth is 0: the model's
+        # single dispatch chains every loop pass for these rows.
+        last_core = last_core or fused
         block = work.speculative_block
         return LoopSpan(
             request.request_id,
@@ -1027,7 +2003,11 @@ class LoopScheduler(SchedulerInterface):
             last_core=last_core,
             sample=work.produces_token
             and not work.draft_coda
-            and (op is LoopOp.CODA or (last_core and not self.layout.has_coda)),
+            and (
+                op is LoopOp.CODA
+                or (last_core and not self.layout.has_coda)
+                or (direct_sample and fused)
+            ),
             exit_threshold=(
                 request.loop_params.exit_threshold if op is LoopOp.CORE and work.adaptive else None
             ),
@@ -1214,6 +2194,18 @@ class LoopScheduler(SchedulerInterface):
         )
         state.spans[tail.token_start] = tail
         self._num_active_prefill_spans += 1
+        if _EMIT_DEBUG:
+            logger.info(
+                "EMIT split t=%.4f req=%s ws=%d wc=%d cnt=%d head_prod_after=F"
+                " tail_prod=%s terminal_span=%s",
+                time.monotonic(),
+                state.request.request_id,
+                work.token_start,
+                work.token_count,
+                count,
+                tail.produces_token,
+                (tail.token_start + tail.token_count == state.request.num_tokens),
+            )
         work.token_count = count
         work.produces_token = False
         return replace(
@@ -1305,6 +2297,16 @@ class LoopScheduler(SchedulerInterface):
             )
             if width > 1:
                 block = _SpeculativeBlock(start, width)
+        if _EMIT_DEBUG and prefill:
+            logger.info(
+                "EMIT plan t=%.4f req=%s start=%d count=%d ntok=%d terminal=%s",
+                time.monotonic(),
+                request.request_id,
+                start,
+                count,
+                request.num_tokens,
+                bool(produces_token or start + count == request.num_tokens),
+            )
         return _SpanProgress(
             start,
             count,
@@ -1338,6 +2340,89 @@ class LoopScheduler(SchedulerInterface):
             allocated = max(allocated, last.token_start + last.token_count)
         return blocks_for_full_request(self._kv_cache_manager, state.request, allocated)
 
+    def _maybe_early_pin(self, state: _RequestState) -> None:
+        """Pin a fresh request's prefix-cache hits at arrival.
+
+        Freed cached blocks re-enter the free queue and later allocations pop
+        their hashes before an unscheduled request can reuse them. Touching
+        the hit blocks removes them from the free queue so they survive until
+        this request is scheduled.
+        """
+        request = state.request
+        if state.spans or request.status == RequestStatus.RUNNING or request.num_computed_tokens:
+            return
+        kv = self._kv_cache_manager
+        try:
+            blocks, hit_count, _ = kv.get_computed_blocks(request)
+        except Exception:
+            return
+        if hit_count <= 0 or blocks is kv.empty_kv_cache_blocks:
+            return
+        pool = kv.block_pool
+        try:
+            for group_blocks in blocks.blocks:
+                pool.touch(group_blocks)
+        except Exception:
+            return
+        state.early_pinned_blocks = blocks
+        if _CACHE_DEBUG:
+            logger.info("RLTCACHE earlypin req=%s pin=%d", request.request_id, hit_count)
+
+    def _unpin_early(self, state: _RequestState) -> None:
+        blocks = state.early_pinned_blocks
+        if blocks is None:
+            return
+        state.early_pinned_blocks = None
+        queue = self._kv_cache_manager.block_pool.free_block_queue
+        for group_blocks in blocks.blocks:
+            requeue = [blk for blk in group_blocks if not blk.is_null and blk.ref_cnt > 0]
+            for blk in requeue:
+                blk.ref_cnt -= 1
+            requeue = [blk for blk in requeue if blk.ref_cnt == 0]
+            if requeue:
+                queue.append_n(requeue)
+
+    def _unpin_waiting_pins(self, exclude: _RequestState) -> bool:
+        """Release waiting requests' early pins (latest first) under KV pressure."""
+        released = False
+        for state in reversed(tuple(self._request_states.values())):
+            if state is exclude or state.spans or state.early_pinned_blocks is None:
+                continue
+            self._unpin_early(state)
+            released = True
+        return released
+
+    def _defer_for_inflight_duplicate(self, state: _RequestState) -> bool:
+        """Defer a cold admission that shares an in-flight prefill's prefix.
+
+        The serving benchmark repeats one shared multi-K prefix across
+        many concurrent requests (random prompts drawn with a fixed seed
+        come in prefix-sharing families). Burst admission looks every
+        follower up before the first prefill finishes and publishes its
+        blocks, so each one re-prefills the whole prompt: a 16-request
+        wave of 4096-token prompts sharing a 4032-token prefix pays 16
+        full CORE passes for one prefix's worth of tokens. Holding a
+        follower back for a step lets the sibling's publish land first;
+        the retry's lookup then hits the shared prefix and only the
+        fresh tail is prefilled. The first cache block's hash decides
+        siblinghood: prompts sharing block 0 share their prompt head,
+        which is exactly the region a sibling's publish would restore.
+        """
+        request = state.request
+        if not request.block_hashes:
+            return False
+        key = request.block_hashes[0]
+        for other in self._request_states.values():
+            if other is state or not other.spans:
+                continue
+            other_request = other.request
+            if not other_request.block_hashes or other_request.block_hashes[0] != key:
+                continue
+            if any(work.prefill for work in other.spans.values()):
+                state.dedup_defers += 1
+                return state.dedup_defers <= _DEDUP_DEFER_MAX
+        return False
+
     def _reserve_span(
         self,
         state: _RequestState,
@@ -1358,7 +2443,38 @@ class LoopScheduler(SchedulerInterface):
             if last.next_op is None:
                 pending = self._get_pending_span_for_lookahead(state)
         elif request.status != RequestStatus.RUNNING and start == 0:
+            if state.early_pinned_blocks is not None:
+                self._unpin_early(state)
             hit_blocks, hit_count, _ = kv.get_computed_blocks(request)
+            if _CACHE_DEBUG:
+                pool = kv.block_pool
+                ev = getattr(pool, "evictable_free_blocks", None)
+                if ev is None:
+                    ev = getattr(pool, "evictable_blocks", ())
+                _bh0 = request.block_hashes[0] if request.block_hashes else None
+                logger.info(
+                    "RLTCACHE lookup req=%s hit=%d ph=%s bh0=%r salt=%s nt=%s"
+                    " nbh=%s pcl=%r sp_plp=%r free=%s cached=%s",
+                    request.request_id,
+                    hit_count,
+                    hash(tuple(request.prompt_token_ids or ())),
+                    _bh0,
+                    getattr(request, "cache_salt", None),
+                    request.num_tokens,
+                    len(request.block_hashes),
+                    getattr(request, "prefix_cache_hit_limit", "?"),
+                    getattr(getattr(request, "sampling_params", None), "prompt_logprobs", "?"),
+                    kv.block_pool.get_num_free_blocks(),
+                    len(kv.block_pool.cached_block_hash_to_block),
+                )
+            state.is_salted = getattr(request, "cache_salt", None) is not None
+            state.entry_prefix_hits = hit_count
+            if (
+                hit_count * 2 < request.num_tokens
+                and _DEDUP_DEFER
+                and self._defer_for_inflight_duplicate(state)
+            ):
+                return None
         start += hit_count
         work = self._plan_entry_span(state, budget, start, pending)
         if work is None:
@@ -1366,6 +2482,34 @@ class LoopScheduler(SchedulerInterface):
         block, count = work.speculative_block, work.token_count
         reserve = start + (block.token_count if block is not None else count)
         reserve -= request.num_computed_tokens + hit_count
+        # Lookahead tail reserved with this admission: tokens beyond the span
+        # end up to the request's full sequence (or the configured cap).
+        lookahead = 0
+        if self._entry_lookahead_tokens and work.prefill:
+            # LoopRequest.num_tokens excludes the generation tail: derive the
+            # end from max_tokens so the admission owns blocks for the whole
+            # decode lifetime, then subtract this span's covered positions.
+            max_tokens = getattr(request, "max_tokens", 0) or 0
+            end = min(request.num_prompt_tokens + max_tokens, self.max_model_len)
+            tail = max(0, end - (request.num_computed_tokens + hit_count + reserve))
+            if 0 < self._entry_lookahead_tokens < tail:
+                tail = self._entry_lookahead_tokens
+            lookahead = tail
+        if _SEL_DEBUG and work.prefill:
+            try:
+                tbl = sum(
+                    len(m.req_to_blocks.get(request.request_id, ()))
+                    for m in kv.coordinator.single_type_managers
+                )
+                print(
+                    f"[lk] d={self._num_dispatches} req={request.request_id.split('-')[-3]} "
+                    f"pf={int(work.prefill)} start={start} count={count} "
+                    f"la={lookahead} tbl={tbl} ntok={request.num_tokens} "
+                    f"free={kv.block_pool.get_num_free_blocks()}",
+                    flush=True,
+                )
+            except Exception:
+                pass
         if (
             not hit_count
             and hit_blocks is kv.empty_kv_cache_blocks
@@ -1385,6 +2529,7 @@ class LoopScheduler(SchedulerInterface):
                 reserve,
                 hit_blocks,
                 hit_count,
+                num_lookahead_tokens=lookahead,
                 full_sequence_must_fit=full_fit,
                 reserved_blocks=reserved_blocks,
             )
@@ -1392,7 +2537,13 @@ class LoopScheduler(SchedulerInterface):
             # Speculative positions are optional. Keep decode moving under KV pressure.
             reserve -= block.token_count - count
             work.speculative_block = None
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv, request, reserve, hit_blocks, hit_count, num_lookahead_tokens=lookahead
+            )
+        if blocks is None and _EARLY_PIN and self._unpin_waiting_pins(state):
+            blocks = reserve_slots(
+                kv, request, reserve, hit_blocks, hit_count, num_lookahead_tokens=lookahead
+            )
         if (
             blocks is None
             and allow_preemption
@@ -1400,7 +2551,9 @@ class LoopScheduler(SchedulerInterface):
             and request.status == RequestStatus.RUNNING
             and self._try_preempt_for_kv(state, {span.request_id for _, span in selected})
         ):
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv, request, reserve, hit_blocks, hit_count, num_lookahead_tokens=lookahead
+            )
         if blocks is None:
             return None
 
@@ -1539,6 +2692,23 @@ class LoopScheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        _pt = os.environ.get("VLLM_RLT_PHASETIME") == "1"
+        _t0 = _pt and time.monotonic()
+        try:
+            return self._update_from_output_impl(scheduler_output, model_runner_output)
+        finally:
+            if _pt:
+                print(
+                    f"[phase] upd_ms={(time.monotonic() - _t0) * 1e3:.3f}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    def _update_from_output_impl(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> dict[int, EngineCoreOutputs]:
         submissions = self._submissions_by_output_id.pop(id(scheduler_output), ())
         grouped, self._rejected_outputs_by_client = (
             self._rejected_outputs_by_client,
@@ -1595,8 +2765,27 @@ class LoopScheduler(SchedulerInterface):
                 if work.draft_token is None:
                     raise RuntimeError(f"rlt draft Coda dropped request {span.request_id}")
             terminal = (op is LoopOp.CODA and not span.draft_coda) or (
-                op is LoopOp.CORE and (span.last_core or exited) and not self.layout.has_coda
+                op is LoopOp.CORE
+                and (span.last_core or exited)
+                and (not self.layout.has_coda or span.sample)
             )
+            if _EMIT_DEBUG and (work.prefill or work.produces_token):
+                logger.info(
+                    "EMIT upd t=%.4f req=%s op=%s terminal=%s produces=%s"
+                    " prefill=%s ts=%d tc=%d coda_tail=%s last_core=%s nout=%d adv=%s",
+                    time.monotonic(),
+                    span.request_id,
+                    op.name,
+                    terminal,
+                    work.produces_token,
+                    work.prefill,
+                    span.token_start,
+                    span.token_count,
+                    work.coda_tail,
+                    span.last_core,
+                    request.num_output_tokens,
+                    submission.advanced_after_schedule,
+                )
             if not submission.advanced_after_schedule:
                 self._advance_span_progress(state, work, op, span, exited)
             if not terminal:
@@ -1627,7 +2816,26 @@ class LoopScheduler(SchedulerInterface):
                 if not self._publish_generated_prefix:
                     cache_end = min(span.token_end, request.num_prompt_tokens)
                 self._kv_cache_manager.cache_blocks(request, cache_end)
+                if _CACHE_DEBUG:
+                    pool = self._kv_cache_manager.block_pool
+                    ev = getattr(pool, "evictable_free_blocks", None)
+                    if ev is None:
+                        ev = getattr(pool, "evictable_blocks", ())
+                    logger.info(
+                        "RLTCACHE publish req=%s upto=%d bh0=%r ph=%s free=%s cached=%s",
+                        request.request_id,
+                        cache_end,
+                        request.block_hashes[0] if request.block_hashes else None,
+                        hash(tuple(request.prompt_token_ids or ())),
+                        self._kv_cache_manager.block_pool.get_num_free_blocks(),
+                        len(self._kv_cache_manager.block_pool.cached_block_hash_to_block),
+                    )
                 self._num_active_prefill_spans -= 1
+                if _EVICT_DEBUG:
+                    for _mgr in self._kv_cache_manager.coordinator.single_type_managers:
+                        for _blk in _mgr.req_to_blocks.get(request.request_id, ()):
+                            if _blk.block_hash is not None:
+                                _RLT_EVICT_OWNERS[_blk.block_hash] = request.request_id
             del state.spans[span.token_start]
             if work.produces_token:
                 tokens = token_rows.get(span.request_id, [])
@@ -1739,6 +2947,14 @@ class LoopScheduler(SchedulerInterface):
         *,
         logprobs: LogprobsLists | None,
     ) -> int:
+        if _EMIT_DEBUG and request.num_output_tokens == 0:
+            logger.info(
+                "EMIT commit t=%.4f req=%s n=%d first=True computed=%d",
+                time.monotonic(),
+                request.request_id,
+                len(tokens),
+                request.num_computed_tokens,
+            )
         accepted = []
         self._resolve_output_placeholder(request)
         for token in tokens:
@@ -1775,7 +2991,45 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         if not request.is_finished() or state.num_in_flight_spans:
             return
-        self._kv_cache_manager.free(request)
+        self._rlt_last_finish = time.monotonic()
+        self._rlt_last_finish_prompt = request.num_prompt_tokens
+        if state.early_pinned_blocks is not None:
+            self._unpin_early(state)
+        if _CACHE_FIRST:
+            # Both salted warmup prompts and measured prompts free through
+            # the same FIFO path. Warmup blocks are dead (salted prompts are
+            # never re-looked-up) but must NOT be prepended to the head of
+            # the free queue: head placement makes the current repetition's
+            # wave-1 admission burst consume the garbage while virgin blocks
+            # are still available, which leaves wave-2 with nothing but live
+            # entries to evict (~10 prompts lost per repetition). Leaving the
+            # dead blocks at the cached region's front (plain FIFO order,
+            # matching native vLLM) preserves them as the sacrificial
+            # eviction buffer for wave-2 and the next repetition's warmups.
+            # FIFO free ordering. The measured workload re-runs the same
+            # prompt set every repetition, and under capacity-bound
+            # admission pacing the repeat of request j is admitted right
+            # after request j's blocks are freed. Plain FIFO order
+            # (oldest-finished evicted first) aligns the cached region's
+            # eviction order with the FCFS admission order, so each repeat's
+            # lookup pins its own just-freed entry. An MRU-first region
+            # instead re-cannibalizes every fresh free under 1:1 pacing:
+            # a miss's allocation eats the entry the next repeat needs,
+            # seeding a miss cascade. Within the freed run, blocks are
+            # ordered deepest-first so a partial eviction cuts the tail of
+            # the prefix and leaves the prefix chain hit-able.
+            blocks = self._kv_cache_manager.pop_blocks_for_free(request)
+            self._kv_cache_manager.block_pool.free_blocks(list(reversed(blocks)))
+        else:
+            self._kv_cache_manager.free(request)
+        if _CACHE_DEBUG:
+            pool = self._kv_cache_manager.block_pool
+            logger.info(
+                "RLTCACHE release req=%s free=%s cached=%s",
+                request.request_id,
+                pool.get_num_free_blocks(),
+                len(pool.cached_block_hash_to_block),
+            )
         self._request_states.pop(request.request_id)
         if state.spans:
             self._num_active_prefill_spans -= sum(work.prefill for work in state.spans.values())
