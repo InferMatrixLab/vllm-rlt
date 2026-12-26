@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable
+from contextlib import nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, replace
 from functools import cache, cached_property
@@ -23,11 +24,16 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import LoopRuntimeConfig, PrefillCapacity
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
-from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-from vllm_rlt.worker.parallel_graph import check_graph_fallback
+from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
+from vllm_rlt.worker.parallel_graph import check_graph_fallback, validate_capacity_prefill
+from vllm_rlt.worker.prefill import (
+    CapacityPrefill,
+    CapacityPrefillPlan,
+    CapacityVariant,
+)
 
 logger = init_logger("vllm.rlt.loop_graph")
 _capturing_full_graph: ContextVar[bool] = ContextVar("rlt_capturing_full_graph", default=False)
@@ -76,6 +82,9 @@ class LoopGraphCapture:
     def core_graph(self, tokens: int) -> CoreGraphCapture | None:
         return None
 
+    def capacity_prefill(self) -> CapacityPrefill | None:
+        return None
+
     def supports_verify(self, requests: int, query_len: int) -> bool:
         return False
 
@@ -87,8 +96,11 @@ def _copy_field(dst, src, index, n, tile: tl.constexpr):
     tl.store(dst + offset, data, offset < n)
 
 
+GRAPH_COPY_TILE = 1024
+
+
 @triton.jit
-def _copy_graph_inputs(DstA, SrcA, DstB, SrcB, DstC, SrcC, a, b, c, tile: tl.constexpr):
+def copy_graph_inputs(DstA, SrcA, DstB, SrcB, DstC, SrcC, a, b, c, tile: tl.constexpr):
     block = tl.program_id(0)
     end_a = tl.cdiv(a, tile)
     end_b = end_a + tl.cdiv(b, tile)
@@ -254,7 +266,7 @@ def _metadata_field_names(metadata_type):
 
 
 def _metadata_fields(metadata):
-    for name in _metadata_field_names(type(metadata)):
+    for name in _metadata_field_names(metadata.__class__):
         tensor = getattr(metadata, name)
         if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
             yield name, tensor
@@ -301,7 +313,7 @@ class _FullGraphMetadata:
             if layer != original_layer:
                 self.aliases.append((layer, original_layer))
         self.source = metadata
-        self.staged = self.metadata
+        self.staged: dict[str, Any] | None = self.metadata
 
     def stage(self, metadata):
         if metadata is not self.source:
@@ -332,6 +344,9 @@ class _FullGraphMetadata:
 
 
 class _GraphEntry:
+    batch_descriptor: BatchDescriptor
+    forward: CUDAGraphWrapper | BreakableCUDAGraphWrapper
+
     def __init__(
         self,
         config,
@@ -397,14 +412,14 @@ class _GraphEntry:
         if 2 <= len(copies) <= 3 and all(
             dst.is_cuda and dst.is_contiguous() and src.is_contiguous() for dst, src in copies
         ):
-            tile = 1024
+            tile = GRAPH_COPY_TILE
             lengths = [dst.numel() for dst, _ in copies]
             grid = sum(cdiv(n, tile) for n in lengths)
             if len(copies) == 2:
                 copies.append(copies[0])
                 lengths.append(0)
             tensors = [tensor for pair in copies for tensor in pair]
-            _copy_graph_inputs[(grid,)](*tensors, *lengths, tile)
+            copy_graph_inputs[(grid,)](*tensors, *lengths, tile)
         else:
             for target, source in copies:
                 target.copy_(source)
@@ -447,9 +462,13 @@ class _PreparedGraphCache:
 
 
 class LoopCudaGraphManager:
+    captured_prefill_capacities: tuple[PrefillCapacity, ...] = ()
+    prefill_provider: CapacityPrefill | None = None
+
     def __init__(self, config, mode):
         self.config = config
         self._configure_mode(mode)
+        self.prefill_plans: dict[PrefillCapacity, CapacityPrefillPlan] = {}
         self.entries = {}
         self._full_layout_ids = {}
         self.compact_core_graphs = {}
@@ -489,6 +508,22 @@ class LoopCudaGraphManager:
         options = LoopRuntimeConfig.from_additional_config(
             getattr(self.config, "additional_config", None)
         )
+        self.requested_prefill_capacities = options.prefill_capacities
+        if self.requested_prefill_capacities:
+            if mode is not CUDAGraphMode.FULL_AND_PIECEWISE or options.self_speculation:
+                raise ValueError(
+                    "Incompatible capacity prefill: requires FULL_AND_PIECEWISE without speculation"
+                )
+            for capacity in self.requested_prefill_capacities:
+                if capacity.tokens > max(self.prefill_sizes, default=0):
+                    raise ValueError(f"Incompatible capacity {capacity}: no PIECEWISE fallback")
+                if (
+                    capacity.tokens > self.config.model_config.max_model_len
+                    or capacity.slots > scheduler.max_num_seqs
+                ):
+                    raise ValueError(
+                        f"Incompatible capacity {capacity}: exceeds model or request limit"
+                    )
         verify_sizes: dict[int, list[int]] = {}
         verify_tokens: list[int] = []
         if options.self_speculation and not options.decode_pipeline and full_decode:
@@ -505,9 +540,12 @@ class LoopCudaGraphManager:
         self.verify_sizes = {
             width: tuple(sizes) for width, sizes in sorted(verify_sizes.items(), reverse=True)
         }
-        full_tokens = (*self.decode_sizes, *verify_tokens) if full_decode else ()
+        capacity_tokens = tuple(c.tokens for c in self.requested_prefill_capacities)
+        full_tokens = (*self.decode_sizes, *verify_tokens, *capacity_tokens) if full_decode else ()
         self._max_full_tokens = max(full_tokens, default=0)
-        self.sizes = frozenset((*self.prefill_sizes, *self.decode_sizes, *verify_tokens))
+        self.sizes = frozenset(
+            (*self.prefill_sizes, *self.decode_sizes, *verify_tokens, *capacity_tokens)
+        )
 
     def warmup(self, runner, layout: LoopLayout, *, profile_only=False):
         depth = layout.num_loops
@@ -520,6 +558,10 @@ class LoopCudaGraphManager:
             capture: LoopGraphCapture = runner.model_state.create_loop_graph_capture(
                 runner, has_prefill_shapes=bool(self.prefill_sizes)
             )
+            if self.requested_prefill_capacities:
+                self.prefill_provider = validate_capacity_prefill(
+                    runner, capture, self.requested_prefill_capacities, self.prefill_sizes
+                )
             if not capture.supports_piecewise:
                 self._configure_mode(self.mode.without_piecewise())
             full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
@@ -567,6 +609,20 @@ class LoopCudaGraphManager:
                                 self.compact_core_graphs[tokens] = entry, core_capture.workspaces
                             else:
                                 self.packed_core_graphs[tokens] = entry, core_capture.packed_replay
+                    for capacity in reversed(self.requested_prefill_capacities):
+                        before = len(self.entries)
+                        ok = self._warm_shape(
+                            runner,
+                            capture,
+                            layout,
+                            capacity.slots,
+                            capacity.tokens,
+                            True,
+                            (depth,),
+                            capacity=capacity,
+                        )
+                        if not ok or len(self.entries) - before != graphs_per_size:
+                            raise RuntimeError(f"Incomplete FULL prefill capture for {capacity}")
                     captured_verify_sizes: dict[int, tuple[int, ...]] = {}
                     if self.verify_sizes and depth > 1:
                         verify_targets = (
@@ -619,7 +675,13 @@ class LoopCudaGraphManager:
             if self.warmed_up:
                 self.full_decode_sizes = tuple(sorted(captured_decode_sizes))
                 self.full_verify_sizes = captured_verify_sizes
+                self.captured_prefill_capacities = self.requested_prefill_capacities
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
+        except BaseException:
+            # Even a failed capture can own KV views. Release them after leaving
+            # graph_capture and ordering the caller stream behind the capture stream.
+            self.clear_captures()
+            raise
         finally:
             self.warming_up = False
             self._capture_stacks.clear()
@@ -643,11 +705,19 @@ class LoopCudaGraphManager:
             _,
             padding,
         ), entry in self.entries.items():
-            sizes = self.full_decode_sizes if mode is CUDAGraphMode.FULL else self.piecewise_sizes
-            if (mode is not CUDAGraphMode.FULL or query_len == 1) and num_tokens in sizes:
-                buckets[mode, num_tokens].add(
-                    (entry.operation, variant, inputs, padding, entry.metadata_layout)
-                )
+            bucket: int | PrefillCapacity = num_tokens
+            if isinstance(variant, CapacityVariant):
+                bucket = variant.capacity
+                if bucket not in self.captured_prefill_capacities:
+                    continue
+            elif mode is CUDAGraphMode.FULL:
+                if query_len != 1 or num_tokens not in self.full_decode_sizes:
+                    continue
+            elif num_tokens not in self.piecewise_sizes:
+                continue
+            buckets[mode, bucket].add(
+                (entry.operation, variant, inputs, padding, entry.metadata_layout)
+            )
         return {
             key: signatures
             for key, signatures in buckets.items()
@@ -655,10 +725,52 @@ class LoopCudaGraphManager:
         }
 
     def discard_profile_captures(self) -> None:
+        self.clear_captures()
+
+    def clear_captures(self) -> None:
+        """Drop every graph and plan borrowing the previous KV allocation."""
+        self._capture_inputs = None
+        self._capture_metadata = None
+        self._capture_stacks.clear()
         self.entries.clear()
+        self.prefill_plans.clear()
+        self.captured_prefill_capacities = ()
+        self.prefill_provider = None
+        self.warmed_up = False
+        self.full_decode_sizes = ()
+        self.full_verify_sizes = {}
+        self.piecewise_sizes = ()
         self._full_layout_ids.clear()
         self.compact_core_graphs.clear()
         self.packed_core_graphs.clear()
+
+    def retain_prefill_capacities(self, shared: tuple[PrefillCapacity, ...]) -> None:
+        """Release rejected TP captures before the first prepared batch can borrow them."""
+        if shared == self.captured_prefill_capacities:
+            return
+        # Entries retain staged tensors independently of the plan. Other graph
+        # variants may use exactly the same physical token width.
+        for key in tuple(self.entries):
+            variant = key[1]
+            if isinstance(variant, CapacityVariant) and variant.capacity not in shared:
+                del self.entries[key]
+        for capacity in self.prefill_plans.keys() - set(shared):
+            del self.prefill_plans[capacity]
+        self.captured_prefill_capacities = shared
+        if not shared:
+            self.prefill_provider = None
+
+    def select_prefill(self, spans: tuple[LoopSpan, ...], tokens: int) -> PrefillCapacity | None:
+        if not self.captured_prefill_capacities or not spans or not all(s.prefill for s in spans):
+            return None
+        if self.prefill_provider is None or not self.prefill_provider.supports_batch(spans):
+            return None
+        return self.prefill_provider.policy.select(
+            self.captured_prefill_capacities,
+            tokens=tokens,
+            requests=len(spans),
+            piecewise_size=self.padded_piecewise_size(tokens),
+        )
 
     def _full_sizes(self, query_len: int) -> tuple[int, ...]:
         return (
@@ -740,9 +852,13 @@ class LoopCudaGraphManager:
         tokens,
         prefill,
         targets,
+        *,
+        capacity: PrefillCapacity | None = None,
     ):
         model = runner.get_model()
         mode = self.mode.mixed_mode() if prefill else self.mode.decode_mode()
+        if capacity is not None:
+            mode = CUDAGraphMode.FULL
         query_len, extra = divmod(tokens, requests)
         token = _capturing_full_graph.set(mode is CUDAGraphMode.FULL)
         try:
@@ -755,11 +871,20 @@ class LoopCudaGraphManager:
                 runner.attn_groups,
                 runner.kv_cache_config,
                 full_cudagraph=mode is CUDAGraphMode.FULL,
-                max_query_len=query_len + bool(extra),
+                # A single live request can occupy the whole capacity, even
+                # though MRv2 distributes dummy tokens across all slots.
+                max_query_len=capacity.tokens if capacity is not None else query_len + bool(extra),
                 pcp_manager=runner.pcp_manager,
             )
         finally:
             _capturing_full_graph.reset(token)
+        fixed = None
+        if capacity is not None:
+            assert self.prefill_provider is not None
+            if attn.attn_metadata is None:
+                raise ValueError(f"No attention metadata available for {capacity}")
+            fixed = self.prefill_provider.create_plan(runner, capacity, attn.attn_metadata)
+            attn = attn._replace(attn_metadata=fixed.metadata)
         inputs = runner.input_buffers
         # Match MRv2 InputBatch.make_dummy's distribution, including the remainder.
         rows = [
@@ -775,6 +900,8 @@ class LoopCudaGraphManager:
                 self._capture_inputs = inputs
                 storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
+                if fixed is not None:
+                    storage.update(fixed.persistent_storage())
                 if not _supports_full_graph_metadata(attn.attn_metadata, storage):
                     self._capture_inputs = None
                     return False
@@ -786,18 +913,21 @@ class LoopCudaGraphManager:
                     storage,
                 )
         try:
-            with set_forward_context(
-                attn.attn_metadata,
-                runner.vllm_config,
-                num_tokens=tokens,
-                slot_mapping=attn.slot_mappings,
-                is_padding=inputs.is_padding[:tokens],
+            with (
+                fixed.capture_scope(model) if fixed is not None else nullcontext(),
+                set_forward_context(
+                    attn.attn_metadata,
+                    runner.vllm_config,
+                    num_tokens=tokens,
+                    slot_mapping=attn.slot_mappings,
+                    is_padding=inputs.is_padding[:tokens],
+                ),
             ):
                 tail_moe = getattr(runner, "_coda_tail_moe", False)
                 verify_shape = not prefill and query_len > 1 and mode is CUDAGraphMode.FULL
                 for num_loops in targets:
                     coda_tail_moe = tail_moe
-                    states = {}
+                    states: LoopStateStore = {}
                     plan = (
                         ([(LoopOp.PRELUDE, 0)] if layout.has_prelude else [])
                         + [(LoopOp.CORE, depth) for depth in range(num_loops)]
@@ -814,6 +944,9 @@ class LoopCudaGraphManager:
                         )
                         step = LoopExecution(op, spans, states, {}, self)
                         step.max_model_len = self.config.model_config.max_model_len
+                        if capacity is not None:
+                            step.prefill_capacity = capacity
+                            step.cudagraph_mode_override = CUDAGraphMode.FULL
                         if verify_shape:
                             step.is_uniform_decode = True
                             if op is LoopOp.PRELUDE or (op is LoopOp.CORE and depth == 0):
@@ -848,6 +981,8 @@ class LoopCudaGraphManager:
         finally:
             self._capture_metadata = None
             self._capture_inputs = None
+        if capacity is not None and fixed is not None:
+            self.prefill_plans[capacity] = fixed
         return True
 
     def _has_full_graph(self, query_len: int, tokens: int) -> bool:
@@ -948,11 +1083,13 @@ class LoopCudaGraphManager:
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return self._fallback(step, "incompatible dispatch", function, inputs)
-        query_len = (
-            (step.ordered_spans or step.spans)[0].token_count
-            if mode is CUDAGraphMode.FULL
-            else None
-        )
+        # Both the prepared cache and global entries use this identity. A
+        # capacity capture's synthetic first row is not a replay constraint.
+        query_len = None
+        if step.prefill_capacity is not None:
+            variant = CapacityVariant(step.prefill_capacity, variant)
+        elif mode is CUDAGraphMode.FULL:
+            query_len = (step.ordered_spans or step.spans)[0].token_count
 
         padding = context.is_padding
         cache = entry = None
@@ -978,6 +1115,7 @@ class LoopCudaGraphManager:
                 )
             if not entry.matches_borrowed_inputs(inputs, padding):
                 return self._fallback(step, "borrowed input mismatch", function, inputs)
+        assert entry is not None
         # Even a cached entry can share metadata buffers with an intervening forward.
         # The model's stager reuses the current source or restores the displaced one.
         staged_metadata = entry.metadata.stage(metadata)

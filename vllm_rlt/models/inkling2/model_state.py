@@ -47,6 +47,32 @@ class LoopInklingModelState(DefaultModelState):
 
     _packed_loop_cache: PackedInklingCache | None = None
 
+    def register_loop_warmup(self, runner: LoopModelRunner) -> None:
+        """Warm the BF16 Triton path only after local KV owners have been bound."""
+        from vllm_rlt.models.inkling2.attention_adapter import supports_triton_attention
+
+        config = self.vllm_config
+        parallel = config.parallel_config
+        text = self.model_config.hf_text_config
+        if (
+            not runner.loop_options.self_speculation
+            and parallel.tensor_parallel_size == parallel.world_size
+            and parallel.data_parallel_size == 1
+            and not parallel.enable_expert_parallel
+            and parallel.decode_context_parallel_size == 1
+            and parallel.prefill_context_parallel_size == 1
+            and not parallel.use_ubatching
+            and not text.loop_share_cache
+            and self.dtype == torch.bfloat16
+            and config.kv_transfer_config is None
+            and config.speculative_config is None
+            and config.lora_config is None
+            and supports_triton_attention(self.device)
+        ):
+            from vllm_rlt.models.inkling2.attention_warmup import register_attention_warmup
+
+            register_attention_warmup(runner)
+
     def supports_tp_graph_padding(self, runner: LoopModelRunner) -> bool:
         from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
         from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
@@ -171,6 +197,8 @@ class LoopInklingModelState(DefaultModelState):
             cudagraph_mode,
             block_tables,
             slot_mappings,
+            attn_groups=attn_groups,
+            kv_cache_config=kv_cache_config,
             for_capture=for_capture,
             ubatch_idx=ubatch_idx,
             model_specific_attn_metadata=model_specific_attn_metadata,

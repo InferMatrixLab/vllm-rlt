@@ -11,6 +11,37 @@ POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
 
 
 @dataclass(frozen=True, slots=True)
+class PrefillCapacity:
+    """Physical tokens and request slots shared by capture and replay."""
+
+    tokens: int
+    slots: int
+
+    def fits(self, tokens: int, requests: int) -> bool:
+        return tokens <= self.tokens and requests <= self.slots
+
+
+def _parse_prefill_capacities(value: object) -> tuple[PrefillCapacity, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError("rlt_prefill_capacities requires a nonempty list of [tokens, slots]")
+    by_tokens: dict[int, PrefillCapacity] = {}
+    for pair in value:
+        if (
+            not isinstance(pair, list)
+            or len(pair) != 2
+            or any(type(n) is not int or n <= 0 for n in pair)
+        ):
+            raise ValueError(f"Invalid prefill capacity {pair!r}: expected two positive integers")
+        tokens, slots = pair
+        if tokens in by_tokens or slots > tokens:
+            raise ValueError(
+                f"Duplicate width or more slots than tokens in prefill capacity {pair}"
+            )
+        by_tokens[tokens] = PrefillCapacity(tokens, slots)
+    return tuple(by_tokens[n] for n in sorted(by_tokens))
+
+
+@dataclass(frozen=True, slots=True)
 class LoopRuntimeConfig:
     """RLT runtime settings shared by the scheduler and worker."""
 
@@ -18,6 +49,7 @@ class LoopRuntimeConfig:
     self_speculation: bool = False
     speculative_tokens: int = 1
     piggyback_draft_coda: bool = False
+    prefill_capacities: tuple[PrefillCapacity, ...] = ()
 
     # Internal execution choices. The public parser accepts only the settings above.
     # Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
@@ -46,10 +78,19 @@ class LoopRuntimeConfig:
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
         trace_steps = self_speculation = piggyback_draft_coda = False
         speculative_tokens = 1
+        capacities: tuple[PrefillCapacity, ...] = ()
+        backend: str | None = None
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
                 continue
-            if key == "rlt_speculative_tokens":
+            if key == "rlt_prefill_capacities":
+                capacities = _parse_prefill_capacities(value)
+            elif key == "rlt_prefill_backend":
+                # Accept older launch files without exposing a second runtime switch.
+                if not isinstance(value, str) or value not in ("piecewise", "auto"):
+                    raise ValueError("rlt_prefill_backend must be piecewise or auto")
+                backend = value
+            elif key == "rlt_speculative_tokens":
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
@@ -70,7 +111,10 @@ class LoopRuntimeConfig:
             raise ValueError("rlt_piggyback_draft_coda requires rlt_self_speculation=True")
         if piggyback_draft_coda and speculative_tokens != 1:
             raise ValueError("rlt_piggyback_draft_coda currently requires rlt_speculative_tokens=1")
+        if backend is not None and (backend == "auto") != bool(capacities):
+            raise ValueError("rlt_prefill_backend conflicts with rlt_prefill_capacities")
         return cls(
+            prefill_capacities=capacities,
             trace_steps=trace_steps,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,

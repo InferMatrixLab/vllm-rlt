@@ -21,7 +21,7 @@ support.
 | Eager / NONE | Execute the operation directly. Serves as the reference when checking graph behavior. |
 | FULL | Captures supported uniform decode shapes. Block verification has a separate fixed query-width path when eligible. |
 | PIECEWISE | Captures supported pieces, including compatible prefill and Core compute. Attention that needs live metadata can run around the captured sections. |
-| FULL_AND_PIECEWISE | Combines FULL uniform decode and PIECEWISE mixed/prefill coverage. |
+| FULL_AND_PIECEWISE | Combines FULL uniform decode and PIECEWISE mixed/prefill coverage. Eligible models may opt into FULL prefill capacities. |
 
 FULL capture requires compatible metadata and input storage. Prefill
 attention can depend on live sequence lengths. Direct entries are keyed by
@@ -107,3 +107,72 @@ The direct path checks the following contracts.
 The single-node checks use Inkling-2 Mini Fixed and Mini VarLoop with
 TP2 and TP4. This test matrix does not establish TP8, multi-node or Ray
 coverage.
+
+## Optional FULL prefill capacities
+
+To let eligible prefill batches use FULL graphs, set `FULL_AND_PIECEWISE`
+and add `[tokens, slots]` pairs to `additional_config`. For example, a
+worker with PIECEWISE sizes `[64, 136, 264]` can request these capacities.
+
+```json
+{"rlt_prefill_capacities": [[64, 1], [128, 2], [256, 2]]}
+```
+
+Each pair reserves a token budget and a number of request slots. Choose
+unique token widths within the model length, scheduler token budget and
+largest configured PIECEWISE size. The slot count must fit both the token
+width and the scheduler request limit. This path requires TP ≥ 2 and the
+[direct graph contracts](#tensor-parallel-execution).
+
+Omit the list to keep the existing prefill path. The parser also accepts
+the experimental `rlt_prefill_backend` option for compatibility with #293
+configurations (`auto` with a list or `piecewise` without one).
+
+By default, the worker selects the smallest shared capacity that fits all
+live tokens and requests, limits padding to twice the live token count and
+prefers a smaller PIECEWISE bucket. A pair of 43- and 73-token prompts and
+a single 123-token prompt can therefore replay the same `[128, 2]` graph.
+A 129-token prompt uses PIECEWISE 136. The graph key includes the physical
+capacity and operation so a decode graph of the same width stays distinct.
+
+### Inkling eligibility
+
+Inkling requires BF16 generation without early exit or routed expert
+outputs, separate fixed KV storage for each pass and prefix caching
+disabled. It uses Triton relative attention on SM80+ with SM100 kernels
+disabled. The pinned backend needs equal dummy queries of at least 33
+tokens each. Live queries may have different lengths as long as each
+starts at zero, each contains at least two tokens and at least one reaches
+33 tokens. Mixed batches, continuation chunks and coda remainders keep the
+existing fallback path.
+
+### Adding a model
+
+1. Implement `supports_tp_graph_padding(runner)` on the model state and
+   return true only for layouts that safely mask padded slots. The model's
+   `create_loop_graph_capture` must return a `LoopGraphCapture` with
+   `supports_piecewise=True` and a working PIECEWISE fallback.
+2. Override `capacity_prefill()` on that capture to return a
+   [provider](../vllm_rlt/worker/prefill.py). Inherit from `CapacityPrefill`
+   for the default policy or declare a constant `PrefillPolicy` with the
+   desired `max_padding_ratio` and `prefer_smaller_piecewise` values. Report
+   local restrictions in `validate`. Before capture, the TP group checks the
+   policy, capacities, fallback sizes, device capability and local errors.
+3. Use only the shared scheduled spans in `supports_batch`. The worker
+   filters out mixed and decode batches, then applies the policy to the
+   capacities that all ranks captured successfully.
+4. Return a plan from `create_plan` for each capacity. Declare persistent
+   storage and scope any capture-only changes to `capture_scope`. Capture
+   and replay both use the token capacity as `max_query_len`, while query
+   offsets describe the actual rows. Pass `attn_groups` and `kv_cache_config`
+   to `prepare_cached_attn_metadata` so the plan's `bind` can refresh borrowed
+   views or call `build()` for native FULL metadata.
+
+Each prepared batch reuses its binding across operations. Failed captures,
+discarded profiles, TP pruning and KV replacement release the affected plans.
+[Inkling](../vllm_rlt/models/inkling2/capacity_prefill.py) keeps its short
+convolution row maps and attention tail guard inside the model adapter.
+
+Kernel warmup is independent of this opt-in. With JIT warmup enabled, the
+CUDA runner calls the model's optional `register_loop_warmup` after binding
+KV. Inkling skips registration for self-speculation and SM100 kernels.
