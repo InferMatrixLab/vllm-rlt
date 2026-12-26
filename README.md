@@ -84,6 +84,7 @@ adapters execute the planned spans.
 | Nemotron-Labs-Dory1.0-4B | [CUDA](docs/model-recipes.md#nemotron-labs-dory10-4b) | Fixed configured depth (`per_loop` or `last_loop` KV); eager loop execution. |
 | Looped Qwen3.8-27B (v3.1) | [CUDA](docs/model-recipes.md#looped-qwen38-27b-v31) | Full-depth prefill and request-level decode depth (`1..T`, default `T=3`) with per-op `FULL_DECODE_ONLY` CUDA Graphs. |
 | ARLoop (0.6B / 1.2B) | [CUDA](docs/model-recipes.md#arloop-06b--12b) | Fixed configured depth (`loop_count`, 3 by default) with AttnRes routing and FULL-decode loop CUDA Graphs. |
+| GLM-5.4 | [CUDA 4×H20-3e](docs/recipes/glm54-cuda.md) | Fixed two-cycle sparse-MLA MoE (`26` Prelude + `28×2` Core + `24` Coda) with `TP4+EP4` & `DP4+EP4` stage CUDA Graphs. |
 
 <p align="center">
   <picture>

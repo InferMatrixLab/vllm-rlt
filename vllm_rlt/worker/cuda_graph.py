@@ -4,7 +4,7 @@ from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Callable
 from contextvars import ContextVar
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache, cached_property
 from typing import Any, Protocol
 
@@ -66,6 +66,13 @@ class LoopGraphCapture:
 
     def persistent_metadata_storage(self) -> set[int]:
         return set()
+
+    def full_metadata(
+        self, metadata: dict[str, Any], persistent_storage: set[int]
+    ) -> GraphMetadata | None:
+        if not _supports_full_graph_metadata(metadata, persistent_storage):
+            return None
+        return _FullGraphMetadata(metadata, persistent_storage)
 
     def piecewise_metadata(
         self, metadata: dict[str, Any], max_reqs: int, persistent_storage: set[int]
@@ -167,10 +174,25 @@ def _persistent_metadata_storage(runner, capture):
 
 
 def _nested_sub_metadata(value):
-    for attr in ("decode", "prefill"):
+    for attr in ("decode", "prefill", "fp8_extra_metadata", "kernel_metadata"):
         sub = getattr(value, attr, None)
         if sub is not None:
             yield attr, sub
+
+
+def _nested_metadata_layout(value):
+    nested = []
+    for attr, sub in _nested_sub_metadata(value):
+        if is_dataclass(sub) and not isinstance(sub, type):
+            nested.append(
+                (
+                    attr,
+                    type(sub),
+                    tuple((name, _tensor_layout(t)) for name, t in _metadata_fields(sub)),
+                    _nested_metadata_layout(sub),
+                )
+            )
+    return tuple(nested)
 
 
 def _supports_full_graph_metadata(metadata, persistent_storage=None) -> bool:
@@ -264,10 +286,13 @@ def _metadata_layout(metadata):
     layout = {}
     for value in metadata.values():
         if id(value) not in layout:
-            layout[id(value)] = (
-                type(value),
-                tuple((name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)),
+            top_fields = tuple(
+                (name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)
             )
+            nested = _nested_metadata_layout(value)
+            fp8_mixed = getattr(value, "fp8_use_mixed_batch", None)
+            extra = (("fp8_use_mixed_batch", fp8_mixed),) if fp8_mixed is not None else ()
+            layout[id(value)] = (type(value), top_fields + nested + extra)
     return tuple(layout.values())
 
 
@@ -370,6 +395,7 @@ class _GraphEntry:
         self.padding = padding if self.borrowed_padding else None
         self.positions_view = _view_signature(positions) if self.borrowed_positions else None
         self.padding_view = _view_signature(self.padding)
+        self.runnable = function
         if mode is CUDAGraphMode.FULL:
             self.forward = CUDAGraphWrapper(
                 function, config, mode, CUDAGraphOptions(gc_disable=True)
@@ -775,10 +801,10 @@ class LoopCudaGraphManager:
                 self._capture_inputs = inputs
                 storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
-                if not _supports_full_graph_metadata(attn.attn_metadata, storage):
+                self._capture_metadata = capture.full_metadata(attn.attn_metadata, storage)
+                if self._capture_metadata is None:
                     self._capture_inputs = None
                     return False
-                self._capture_metadata = _FullGraphMetadata(attn.attn_metadata, storage)
             else:
                 self._capture_metadata = capture.piecewise_metadata(
                     attn.attn_metadata,
@@ -786,10 +812,19 @@ class LoopCudaGraphManager:
                     storage,
                 )
         try:
+            dp_size = getattr(getattr(runner, "parallel_config", None), "data_parallel_size", 1)
+            num_tokens_across_dp = (
+                torch.full((dp_size,), tokens, dtype=torch.int32, device="cpu")
+                if dp_size > 1
+                else None
+            )
+            if dp_size > 1:
+                inputs.is_padding[:tokens].fill_(True)
             with set_forward_context(
                 attn.attn_metadata,
                 runner.vllm_config,
                 num_tokens=tokens,
+                num_tokens_across_dp=num_tokens_across_dp,
                 slot_mapping=attn.slot_mappings,
                 is_padding=inputs.is_padding[:tokens],
             ):
@@ -863,7 +898,7 @@ class LoopCudaGraphManager:
         if uniform_decode:
             mode = self.mode.decode_mode()
             if mode is CUDAGraphMode.FULL and self.warmed_up:
-                query_len = spans[0].token_count
+                query_len = spans[0].token_count if spans else 1
                 resolved = tokens or step.num_tokens_after_padding or len(spans) * query_len
                 if not self._has_full_graph(query_len, resolved):
                     return CUDAGraphMode.NONE
@@ -944,15 +979,16 @@ class LoopCudaGraphManager:
         tokens = step.num_tokens_after_padding or (
             prepared.input_batch.num_tokens
             if prepared is not None
-            else sum(span.token_count for span in step.ordered_spans)
+            else (
+                sum(span.token_count for span in step.ordered_spans)
+                if step.ordered_spans
+                else int(inputs[positions_index].shape[-1])
+            )
         )
         if tokens not in self.sizes or mode is CUDAGraphMode.NONE or not isinstance(metadata, dict):
             return self._fallback(step, "incompatible dispatch", function, inputs)
-        query_len = (
-            (step.ordered_spans or step.spans)[0].token_count
-            if mode is CUDAGraphMode.FULL
-            else None
-        )
+        spans = step.ordered_spans or step.spans
+        query_len = (spans[0].token_count if spans else 1) if mode is CUDAGraphMode.FULL else None
 
         padding = context.is_padding
         cache = entry = None
@@ -997,8 +1033,16 @@ class LoopCudaGraphManager:
         context.batch_descriptor = entry.batch_descriptor
         try:
             if is_new:
-                context.cudagraph_runtime_mode = CUDAGraphMode.NONE
-                entry.forward(*entry.inputs)
+                if mode is CUDAGraphMode.FULL:
+                    # Warm up under FULL runtime mode without entering graph capture so
+                    # FULL-only branches (e.g. GLM-5.4 FP8 `_query_buffer`, lazy
+                    # `FlashMLASchedMeta` & `bank_scheduler_metadata`) initialize before
+                    # `torch.cuda.graph` recording begins.
+                    context.cudagraph_runtime_mode = mode
+                    entry.runnable(*entry.inputs)
+                else:
+                    context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+                    entry.forward(*entry.inputs)
                 entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 output = entry.forward(*entry.inputs)

@@ -46,8 +46,12 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   points) are excluded by the scheduler's checks.
 - Shared KV is a checkpoint layout choice. Packed mixed batches and block
   verification require per-pass KV.
-- The worker rejects DP or PP above one even when an upstream vLLM
-  configuration accepts the same flags.
+- The worker rejects PP above one globally and rejects DP above one for all
+  models except GLM-5.4 CUDA (`GlmLoopForCausalLM` /
+  `GlmLoopForConditionalGeneration`, which supports `DP > 1` stage lockstep
+  when `TP=1`, `PP=1`, internal LB, and no FT/Elastic EP/DBO/ubatching/PCP/DCP). Ascend
+  NPU and all other models require `DP=1` even when upstream vLLM accepts the
+  flags.
 - `DoryForCausalLM` (`Nemotron-Labs-Dory1.0-4B`) runs at fixed configured
   depth (`variable_depth=False`, `early_exit=False`), inherits native
   `DoryAttention` `per_loop` (default) or `last_loop` KV semantics, and is

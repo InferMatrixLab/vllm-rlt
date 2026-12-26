@@ -385,6 +385,7 @@ class LoopInputBuilder:
     def __init__(self, *, self_speculation: bool = False) -> None:
         self.self_speculation = self_speculation
         self.tp_graph_padding = False
+        self.dp_graph_padding = False
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
 
@@ -520,12 +521,22 @@ class LoopInputBuilder:
             row_keys = None
         reuse_draft_coda = block_draft_coda or piggyback_coda
         prepared = self.prepared_batch
+        promote_keep_state = (
+            prepared is not None
+            and not prepared.keep_model_state
+            and keep_model_state
+            and prepared.packed_state is None
+        )
         if (
             step is not None
             and row_keys is not None
             and prepared is not None
             and prepared.descriptor == batch_desc
-            and (reuse_draft_coda or prepared.keep_model_state == keep_model_state)
+            and (
+                reuse_draft_coda
+                or prepared.keep_model_state == keep_model_state
+                or promote_keep_state
+            )
             and (not (all_block or piggyback_entry) or step.op is not LoopOp.PRELUDE)
             and (
                 prepared.row_keys == row_keys
@@ -539,6 +550,12 @@ class LoopInputBuilder:
             if reuse_draft_coda:
                 # Publish the target continuation before reading the shallow state.
                 prepared.unpack_state()
+            elif promote_keep_state:
+                # Lookahead PRELUDE (`explicit_positions=True`) persisted its output in
+                # `states_by_request` while building the exact same physical InputBatch
+                # and attention metadata; promote so CORE[0] can reuse inputs and keep
+                # subsequent cross-stage state (`CORE[0] -> CORE[1] -> CODA`) zero-copy.
+                prepared.keep_model_state = True
             if prepared.row_keys == row_keys:
                 assert ordered_spans is not None
                 step.ordered_spans = ordered_spans
@@ -760,8 +777,13 @@ class LoopInputBuilder:
     ) -> BatchExecutionDescriptor:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
-        # Native dispatch has already synchronized DP counts at this point.
-        if runner.dp_size > 1:
+        # Native dispatch has already synchronized DP counts and mode across ranks.
+        if getattr(getattr(runner, "parallel_config", None), "data_parallel_size", 1) > 1:
+            if self.dp_graph_padding:
+                step.cudagraph_mode_override = batch_desc.cg_mode
+                step.is_uniform_decode = batch_desc.cg_mode is CUDAGraphMode.FULL
+                if batch_desc.cg_mode is not CUDAGraphMode.NONE:
+                    step.num_tokens_after_padding = batch_desc.num_tokens
             return batch_desc
         tp = runner.parallel_config.tensor_parallel_size > 1
         if tp:

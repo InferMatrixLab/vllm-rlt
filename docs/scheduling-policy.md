@@ -567,7 +567,13 @@ is $A_0 + L_d(K-1) + (L-1)$. Here $L_d$ counts the draft stages
 (one Core plus Prelude and Coda where present) and $L$ is the configured
 Core depth. With $K=4$ and a three-pass Inkling layout, that gives 15
 dispatches for decode while prefill keeps the base of four. Aging
-still requires legal packing and resources.
+still requires legal packing and resources. For layouts with
+`prefer_running_core=True` under FCFS (Ouro and GLM-5.4), only already
+admitted `RUNNING` work enters aging so unadmitted `WAITING` prompts do
+not preempt in-flight chunked prefills or ready `CODA`; under `DP > 1`
+stage lockstep, `_dp_stage_proposal` mirrors that filter and backs off
+locally stalled aged ops so a reservation-blocked rank cannot starve
+waiting peers.
 
 ### KV Reservation and Preemption
 
