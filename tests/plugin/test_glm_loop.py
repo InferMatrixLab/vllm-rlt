@@ -1317,7 +1317,7 @@ def test_glm_loop_run_stage_op_transient_cleanup_modes(
             return self._values[key]
 
     step_cache = _FakeStepCache()
-    seen_window_tensors: list[tuple[int, int]] = []
+    seen_window_tensors: list[tuple[torch.Tensor, int]] = []
     alloc_counter = 0
     reset_count = 0
 
@@ -1331,7 +1331,7 @@ def test_glm_loop_run_stage_op_transient_cleanup_modes(
                 return torch.full((positions.shape[0], 4), alloc_counter, dtype=torch.int32)
 
             win = step_cache.get("window", _make_window)
-            seen_window_tensors.append((id(win), int(win[0, 0].item())))
+            seen_window_tensors.append((win, int(win[0, 0].item())))
             return hidden_states, torch.zeros_like(hidden_states)
 
     fake = SimpleNamespace()
@@ -1420,10 +1420,10 @@ def test_glm_loop_run_stage_op_transient_cleanup_modes(
     assert reset_count == 4  # 2 for warmup + 2 for capture
     assert step_cache._context is None and step_cache._values == {}
     assert len(seen_window_tensors) == 4
-    assert seen_window_tensors[0] == seen_window_tensors[1]
-    assert seen_window_tensors[2] == seen_window_tensors[3]
+    assert seen_window_tensors[0][0] is seen_window_tensors[1][0]
+    assert seen_window_tensors[2][0] is seen_window_tensors[3][0]
     assert seen_window_tensors[0][1] == 1 and seen_window_tensors[2][1] == 2
-    assert seen_window_tensors[0][0] != seen_window_tensors[2][0]
+    assert seen_window_tensors[0][0] is not seen_window_tensors[2][0]
 
     # 3. FULL replay performs 0 Python resets.
     reset_count = 0

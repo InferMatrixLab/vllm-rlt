@@ -22,6 +22,7 @@ from vllm_rlt.models.inkling2.metadata import (
     step_metadata_cache,
 )
 from vllm_rlt.worker.loop_execution import (
+    EarlyUvaReleaseMixin,
     LoopExecution,
     loop_execution,
     prepare_cached_attn_metadata,
@@ -33,7 +34,6 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.block_table import BlockTables
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
-    from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_rlt.worker.cuda_graph import LoopGraphCapture
@@ -42,7 +42,7 @@ if TYPE_CHECKING:
 logger = init_logger("vllm_rlt.models.inkling2.model")
 
 
-class LoopInklingModelState(DefaultModelState):
+class LoopInklingModelState(EarlyUvaReleaseMixin, DefaultModelState):
     """Prepare per-operation state while preserving MRv2 buffer ownership."""
 
     _packed_loop_cache: PackedInklingCache | None = None
@@ -120,16 +120,6 @@ class LoopInklingModelState(DefaultModelState):
             if not cache.available:
                 logger.warning("WCPB uses grouped CORE for this KV cache layout")
         return cache.available
-
-    def prepare_inputs(
-        self, input_batch: InputBatch, req_states: RequestState
-    ) -> dict[str, torch.Tensor | None]:
-        model_inputs = super().prepare_inputs(input_batch, req_states)
-        step = loop_execution.get()
-        if step is not None and step.release_uva_inputs is not None:
-            step.release_uva_inputs()
-            step.release_uva_inputs = None
-        return model_inputs
 
     def prepare_attn(
         self,

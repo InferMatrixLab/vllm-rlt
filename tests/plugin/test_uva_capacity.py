@@ -376,3 +376,80 @@ def test_submit_forward_installs_early_uva_release_only_on_prelude_and_core(monk
     assert seen[0] == (LoopOp.PRELUDE, runner._record_uva_completion)
     assert seen[1] == (LoopOp.CORE, runner._record_uva_completion)
     assert seen[2] == (LoopOp.CODA, None)
+
+
+def test_model_state_mixins_share_uva_release_and_cached_attn() -> None:
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.models.arloop.model_state import LoopARLoopModelState
+    from vllm_rlt.models.glm_loop.model_state import LoopGlmModelState
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
+    from vllm_rlt.models.looped_qwen35.model_state import LoopQwen3_5ModelState
+    from vllm_rlt.worker.loop_execution import (
+        CachedAttnMetadataMixin,
+        EarlyUvaReleaseMixin,
+        LoopExecution,
+        PreparedBatch,
+        loop_execution,
+    )
+
+    assert issubclass(LoopGlmModelState, (EarlyUvaReleaseMixin, CachedAttnMetadataMixin))
+    assert issubclass(LoopQwen3_5ModelState, (EarlyUvaReleaseMixin, CachedAttnMetadataMixin))
+    assert issubclass(LoopInklingModelState, EarlyUvaReleaseMixin)
+    assert not issubclass(LoopInklingModelState, CachedAttnMetadataMixin)
+    assert issubclass(LoopARLoopModelState, CachedAttnMetadataMixin)
+    assert not issubclass(LoopARLoopModelState, EarlyUvaReleaseMixin)
+
+    events: list[str] = []
+
+    class _Base:
+        def prepare_inputs(self, input_batch, req_states):
+            events.append("super_inputs")
+            return {"positions": input_batch}
+
+        def prepare_attn(
+            self,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=False,
+            ubatch_idx=0,
+            model_specific_attn_metadata=None,
+        ):
+            events.append(f"super_attn:{cudagraph_mode.name}")
+            return {"mode": cudagraph_mode}
+
+    class _Combined(EarlyUvaReleaseMixin, CachedAttnMetadataMixin, _Base):
+        pass
+
+    state = _Combined()
+    batch, tables, slots = object(), (object(),), object()
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {}, None)
+    step.release_uva_inputs = lambda: events.append("release_uva")
+    step.prepared_batch = PreparedBatch(
+        row_keys=(),
+        descriptor=SimpleNamespace(cg_mode=CUDAGraphMode.FULL),
+        input_batch=batch,
+        attn_inputs=(tables, slots),
+    )
+
+    tok = loop_execution.set(step)
+    try:
+        out = state.prepare_inputs(batch, None)
+        assert out == {"positions": batch}
+        assert step.release_uva_inputs is None
+        # Second call does not fire UVA release again.
+        state.prepare_inputs(batch, None)
+
+        first = state.prepare_attn(batch, CUDAGraphMode.FULL, tables, slots, [], None)
+        second = state.prepare_attn(batch, CUDAGraphMode.FULL, tables, slots, [], None)
+        assert first is second
+    finally:
+        loop_execution.reset(tok)
+
+    assert events == ["super_inputs", "release_uva", "super_inputs", "super_attn:FULL"]
