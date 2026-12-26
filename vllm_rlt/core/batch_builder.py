@@ -894,6 +894,12 @@ class LoopBatchBuilder:
                 tokens = spans = self.packed_decode.eligible_decode_count
             else:
                 tokens, spans = q.core_stats.num_ready_tokens, q.core_stats.num_ready_spans
+                summary = q.packed_core_summary
+                if self.scheduler._core_fcfs and summary is not None:
+                    # Waiting prefill entries are each clipped against the same
+                    # shared capacity. Remove the excess from the token upper
+                    # bound before deciding whether a full pack is possible.
+                    tokens -= max(0, summary.waiting_prefill_tokens - self.prefill_capacity)
             if not is_full(tokens, spans, self.max_num_tokens, self.max_num_spans):
                 return
         preferred = {id(i) for i in prefer} if prefer else None
