@@ -14,6 +14,8 @@ from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 class LoopSchedulerOutput(SchedulerOutput):
     op: LoopOp | None = None
     spans: tuple[LoopSpan, ...] = ()
+    # A veto applies to every execution group. Only workers know the captures.
+    force_eager: bool = False
     discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     if TYPE_CHECKING:
@@ -33,6 +35,15 @@ class LoopSchedulerOutput(SchedulerOutput):
             counts[span.request_id] = counts.get(span.request_id, 0) + span.token_count
         output.total_num_scheduled_tokens = sum(counts.values())
         return output
+
+
+def can_run_transfer_only(output: SchedulerOutput) -> bool:
+    """A transfer-only dispatch bypasses all model and worker state updates."""
+    empty = LoopSchedulerOutput.make_empty()
+    empty.kv_connector_metadata = output.kv_connector_metadata
+    empty.has_pending_kv_transfers = output.has_pending_kv_transfers
+    empty.iteration_details = output.iteration_details
+    return output == empty
 
 
 @dataclass(slots=True)

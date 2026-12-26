@@ -29,6 +29,7 @@ from vllm.v1.worker.gpu.async_utils import AsyncOutput
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool, set_default_max_concurrency
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
@@ -44,6 +45,7 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
+from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
 from vllm_rlt.worker.speculative import (
@@ -278,6 +280,14 @@ class LoopModelRunner(GPUModelRunner):
                 self.vllm_config, getattr(self, "kv_cache_config", None)
             )
         )
+        if self.kv_connector is not NO_OP_KV_CONNECTOR:
+            scheduler = self.vllm_config.scheduler_config.get_scheduler_cls()
+            if getattr(scheduler, "isolated_kv_transfer", False):
+                validate = getattr(self.model_state, "validate_kv_transfer", None)
+                if validate is None:
+                    raise ValueError("this model adapter does not support isolated KV transfer")
+                validate(self)
+                self.kv_connector = TransferOnlyKVConnector(self.kv_connector)
 
     def _needs_loop_graph_capture(self) -> bool:
         graphs = self._loop_cudagraph_manager
@@ -444,6 +454,10 @@ class LoopModelRunner(GPUModelRunner):
             self._loop_input_builder.clear_prepared_batch()
             return self._submit_forward(scheduler_output, *args, **kwargs)
 
+        if scheduler_output.kv_connector_metadata is not None:
+            if not isinstance(self.kv_connector, TransferOnlyKVConnector):
+                raise RuntimeError("KV transfer requires an isolated control step")
+            return self.kv_connector.no_forward(scheduler_output)
         self._update_loop_requests(scheduler_output)
         op = scheduler_output.op
         if op is None:
@@ -606,6 +620,12 @@ class LoopModelRunner(GPUModelRunner):
         sampled: dict[str, list[int]] = {}
         drafts: dict[str, int] = {}
         logprobs: dict[str, LogprobsLists] = {}
+        graphs = self._loop_cudagraph_manager
+        force_eager = scheduler_output.force_eager or (
+            graphs is not None
+            and len(groups) != 1
+            and isinstance(self.kv_connector, TransferOnlyKVConnector)
+        )
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
@@ -617,8 +637,10 @@ class LoopModelRunner(GPUModelRunner):
                 tuple(spans),
                 self._loop_states,
                 self._draft_states,
-                self._loop_cudagraph_manager,
+                None if force_eager else graphs,
             )
+            if force_eager:
+                step.cudagraph_mode_override = CUDAGraphMode.NONE
             step.explicit_positions = (
                 mixed_prefill
                 or (compact_core and mixed_decode)
@@ -819,8 +841,10 @@ class LoopModelRunner(GPUModelRunner):
         try:
             return self._submit_forward(output, *args, **kwargs)
         except Exception as error:
-            # Covers exceptions while staging local inputs or launching the graph.
-            check_graph_fallback(self.vllm_config, step, str(error))
+            # Only TP peers may be waiting in a collective. A forward exception
+            # on one GPU already stops execution and must keep its original type.
+            if self.vllm_config.parallel_config.tensor_parallel_size > 1:
+                check_graph_fallback(self.vllm_config, step, str(error))
             raise
         finally:
             loop_execution.reset(context)
