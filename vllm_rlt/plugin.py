@@ -1,5 +1,7 @@
 """vLLM general plugin entry point."""
 
+from __future__ import annotations
+
 
 def register() -> None:
     from transformers import AutoConfig
@@ -8,6 +10,7 @@ def register() -> None:
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
+    from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
     from vllm_rlt.models.ouro_config import OuroConfig
 
     patch_ascend_additional_config()
@@ -28,3 +31,4 @@ def register() -> None:
         "ARLoopForCausalLM",
         "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
     )
+    register_looped_qwen4()

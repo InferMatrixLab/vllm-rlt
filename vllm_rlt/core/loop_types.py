@@ -73,6 +73,14 @@ class LoopLayout:
                 loop["is_varloop"],
                 self_speculation=True,
             )
+        from vllm_rlt.models.looped_qwen4.config import (
+            is_looped_qwen4_model_config,
+            resolve_looped_qwen4_num_passes,
+        )
+
+        if is_looped_qwen4_model_config(model_config):
+            num_passes = resolve_looped_qwen4_num_passes(model_config)
+            return cls(num_passes, True, True, False)
         raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
 
 
