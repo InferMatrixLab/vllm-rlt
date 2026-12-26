@@ -1649,7 +1649,9 @@ class LoopScheduler(SchedulerInterface):
                     else:
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
-                committed = self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                committed = self._commit_tokens(
+                    request, tokens, grouped, depth=work.completed_depth + 1, logprobs=logprobs
+                )
                 if self.trace_steps and not self.layout.has_coda:
                     first_position = span.token_start + 1 if span.verifies_block else span.token_end
                     for offset in range(committed):
@@ -1722,6 +1724,7 @@ class LoopScheduler(SchedulerInterface):
         tokens: list[int],
         grouped: dict[int, list[EngineCoreOutput]],
         *,
+        depth: int,
         logprobs: LogprobsLists | None,
     ) -> int:
         accepted = []
@@ -1736,6 +1739,12 @@ class LoopScheduler(SchedulerInterface):
         if prefill_stats is not None and self._kv_cache_manager.enable_caching:
             prefill_stats.finalize(self._kv_cache_manager.estimate_cached_tokens(request))
         output_kwargs: dict[str, Any] = {}
+        if request.committed_depths is not None:
+            # Align with the same post-stop slice used for IDs and logprobs.
+            request.committed_depths.extend([depth] * len(accepted))
+            if request.is_finished():
+                # vLLM 0.35.0rc0 forwards this final mapping to RequestOutput.
+                output_kwargs["kv_transfer_params"] = {"rlt_exit_depths": request.committed_depths}
         if _ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS:
             output_kwargs["prefill_stats"] = prefill_stats
         grouped[request.client_index].append(

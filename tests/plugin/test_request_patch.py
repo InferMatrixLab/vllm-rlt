@@ -85,6 +85,7 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
 @pytest.mark.parametrize(
     "args,expected_error",
     [
+        ({"rlt_return_exit_depths": 1}, "rlt_return_exit_depths"),
         ({"rlt_target_loops": 0}, "rlt_target_loops"),
         ({"rlt_target_loops": True}, "rlt_target_loops"),
         ({"rlt_exit_threshold": float("nan")}, "rlt_exit_threshold"),
