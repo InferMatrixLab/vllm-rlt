@@ -1,4 +1,4 @@
-"""Looped Qwen4-35B-A3B / Qwen3.8-Flash-Next model adapter for vllm-rlt."""
+"""Looped Qwen4-35B-A3B model adapter for vllm-rlt."""
 
 from __future__ import annotations
 
@@ -170,7 +170,7 @@ def _plan_qwen4_layer_loras(
     ) -> None:
         mod = getattr(owner, attr)
         if isinstance(mod, SlicedLoRALinear):
-            mod.validate_slices(slices, allow_partial=True)
+            mod.validate_slices(slices)
 
             def _update(
                 m: SlicedLoRALinear = mod,

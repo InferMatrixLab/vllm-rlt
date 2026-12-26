@@ -14,21 +14,14 @@ from vllm_rlt.models.looped_qwen35.config import _normalize_loop_fields, _read_m
 
 LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
 
-# Source: jasontitus/loopedqwen LoopedRuntimeConfig defaults.
+# Defaults from jasontitus/loopedqwen for Qwen4-35B-A3B (Core layers [12, 28)).
 DEFAULT_NUM_PASSES = 3
-# Source: jasontitus/loopedqwen Qwen4-35B-A3B 40-layer prelude/core boundary (layers 0..11).
 DEFAULT_CORE_START = 12
-# Source: jasontitus/loopedqwen Qwen4-35B-A3B 40-layer exclusive core/coda boundary (layers 12..27).
 DEFAULT_CORE_END = 28
-# Source: jasontitus/loopedqwen Qwen4-35B-A3B adapter coda LoRA layer count.
 DEFAULT_CODA_LORA_LAYERS = 8
-# Source: jasontitus/loopedqwen LoopedRuntimeConfig default low-rank mixer dim.
 DEFAULT_MIXER_RANK = 128
-# Source: jasontitus/loopedqwen LoopedRuntimeConfig default low-rank workspace entry dim.
 DEFAULT_ENTRY_RANK = 128
-# Source: jasontitus/loopedqwen LoopedRuntimeConfig default LoRA alpha.
 DEFAULT_LORA_ALPHA = 32.0
-# Source: jasontitus/loopedqwen LoopCD-Hidden default extrapolation coefficient.
 DEFAULT_LOOP_CD_OMEGA = 0.15
 # Source: Golden ratio contraction limit (phi - 1) in loop_guards.riccati_damp_step.
 _RICCATI_RHO_MAX = 0.6180339887498949

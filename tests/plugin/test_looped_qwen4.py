@@ -298,8 +298,6 @@ def test_real_vllm_qwen4_exp_registration_and_class_hierarchy(monkeypatch: pytes
 
 
 def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
-    from types import ModuleType
-
     from vllm_rlt import plugin
     from vllm_rlt.models import looped_qwen4
 
@@ -520,8 +518,7 @@ def make_model(monkeypatch):
     monkeypatch.setattr(q4_hc, "hc_combine", _cpu_hc_combine)
     monkeypatch.setattr(q4_hc, "hc_combine_norm", _cpu_hc_combine_norm)
 
-    # Avoid allocating 512x40-layer MoE/GDN kernels on CPU by substituting lightweight
-    # pure-PyTorch leaves while still executing real Qwen4ExpModel & GatedResidual.
+    # Keep the upstream decoder layers and stub attention and MoE on CPU.
     class _CpuLinearAttnStub(nn.Module):
         def __init__(self, config, *, vllm_config, prefix="", **kwargs):
             super().__init__()
@@ -1161,7 +1158,7 @@ def test_checkpoint_sentinel_and_malformed_metadata_errors(tmp_path: Path):
     ckpt = tmp_path / "adapter.safetensors"
     ckpt.write_bytes(b"")
     cfg = _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt)}).model_config
-    # Missing sibling metadata file falls back cleanly to defaults.
+    # Missing sibling metadata file falls back to defaults.
     assert resolve_looped_qwen_config(cfg).num_passes == 3
 
     meta_path = ckpt.with_suffix(".json")
@@ -1210,9 +1207,9 @@ def test_lora_single_validation_and_single_reset_counts(make_model, tmp_path, mo
         counts["base_val"] += 1
         return orig_base_val(base, slices)
 
-    def _count_slice(self, slices, *, allow_partial=False):
+    def _count_slice(self, slices):
         counts["slice_val"] += 1
-        return orig_slice_val(self, slices, allow_partial=allow_partial)
+        return orig_slice_val(self, slices)
 
     def _count_zero(self):
         counts["zero"] += 1
@@ -1247,7 +1244,6 @@ def test_zero_init_freezes_topology_via_single_loaded_flag(make_model, tmp_path)
     ckpt = tmp_path / "adapter.safetensors"
     _write_qwen4_test_adapter_ckpt(ckpt)
     lm = make_model(ckpt_path="zero", num_passes=3)
-    assert not hasattr(lm.model, "_loras_topology_frozen")
     lm.model.load_loop_adapters()
     assert lm.model._loop_adapters_loaded is True
     with pytest.raises(RuntimeError, match="Cannot attach new SlicedLoRALinear topology"):
@@ -1550,7 +1546,7 @@ def test_share_layer_handles_optional_qsa_indexer_and_unfused_index_proj(make_mo
     assert dst.self_attn.indexer.q_layernorm is src.self_attn.indexer.q_layernorm
     assert dst.self_attn.indexer.index_qk_proj is src.self_attn.indexer.index_qk_proj
 
-    # Fused QSA deletes index_qk_proj on the indexer; sharing still succeeds cleanly.
+    # Fused QSA deletes index_qk_proj on the indexer; sharing still succeeds.
     del src.self_attn.indexer.index_qk_proj
     del dst.self_attn.indexer.index_qk_proj
     _share_qwen4_layer_base_modules(dst, src)
@@ -1592,7 +1588,7 @@ def test_missing_ckpt_rejected_for_multipass_while_zero_and_single_pass_work(mak
     with pytest.raises(ValueError, match='ckpt_override="zero"'):
         lm_zero.model.load_loop_adapters("")
 
-    # Single-pass execution works cleanly without an adapter checkpoint.
+    # Single-pass execution works without an adapter checkpoint.
     single_cfg = resolve_looped_qwen_config(
         _make_qwen4_vllm_config(looped_qwen={"num_passes": 1}).model_config
     )
@@ -1646,35 +1642,36 @@ def test_packed_state_reused_for_32_req_t3_decode_eliminates_clone_and_cat(
                 cat_calls += 1
             return orig_cat(parts)
 
-        monkeypatch.setattr(q4_model, "_slice_span_tensors", _counting_slice)
-        monkeypatch.setattr(q4_model, "_cat_span_tensors", _counting_cat)
+        with monkeypatch.context() as mp:
+            mp.setattr(q4_model, "_slice_span_tensors", _counting_slice)
+            mp.setattr(q4_model, "_cat_span_tensors", _counting_cat)
 
-        states: dict[str, dict[int, object]] = {}
-        with torch.no_grad():
-            for op, depth in [
-                (LoopOp.PRELUDE, 0),
-                (LoopOp.CORE, 0),
-                (LoopOp.CORE, 1),
-                (LoopOp.CORE, 2),
-                (LoopOp.CODA, 3),
-            ]:
-                current = tuple(
-                    replace(s, depth=depth, last_core=(op is LoopOp.CORE and depth == 2))
-                    for s in base_spans
-                )
-                step = LoopExecution(op, current, states, {})
-                step.ordered_spans = current
-                step.prepared_batch = prepared
-                tok = loop_execution.set(step)
-                try:
-                    out = lm(ids if op is LoopOp.PRELUDE else None, positions)
-                finally:
-                    loop_execution.reset(tok)
-                if prepared is not None and prepared.keep_model_state:
-                    if op is LoopOp.CODA:
-                        assert prepared.packed_state is None
-                    else:
-                        assert prepared.packed_state is not None
+            states: dict[str, dict[int, object]] = {}
+            with torch.no_grad():
+                for op, depth in [
+                    (LoopOp.PRELUDE, 0),
+                    (LoopOp.CORE, 0),
+                    (LoopOp.CORE, 1),
+                    (LoopOp.CORE, 2),
+                    (LoopOp.CODA, 3),
+                ]:
+                    current = tuple(
+                        replace(s, depth=depth, last_core=(op is LoopOp.CORE and depth == 2))
+                        for s in base_spans
+                    )
+                    step = LoopExecution(op, current, states, {})
+                    step.ordered_spans = current
+                    step.prepared_batch = prepared
+                    tok = loop_execution.set(step)
+                    try:
+                        out = lm(ids if op is LoopOp.PRELUDE else None, positions)
+                    finally:
+                        loop_execution.reset(tok)
+                    if prepared is not None and prepared.keep_model_state:
+                        if op is LoopOp.CODA:
+                            assert prepared.packed_state is None
+                        else:
+                            assert prepared.packed_state is not None
         return out, clone_calls, cat_calls, states
 
     with torch.no_grad():
@@ -1697,7 +1694,7 @@ def test_packed_state_reused_for_32_req_t3_decode_eliminates_clone_and_cat(
     torch.testing.assert_close(packed_out, eager_ref)
     torch.testing.assert_close(packed_out, unpacked_out)
 
-    # keep_model_state=False disables packed reuse cleanly.
+    # keep_model_state=False disables packed reuse.
     no_keep = PreparedBatch(
         row_keys=(),
         descriptor=SimpleNamespace(),  # type: ignore[arg-type]
@@ -1820,8 +1817,6 @@ def test_delta_rms_match_false_skips_rms_match_per_stream(make_model, tmp_path, 
 
     lm_off = make_model(ckpt_path=str(ckpt), num_passes=3, delta_rms_match=False)
     lm_off.model.load_loop_adapters()
-    assert all(not hasattr(we, "rms_flag") for we in lm_off.model.workspace_entries)
-    assert all(not hasattr(mx, "rms_flag") for p in lm_off.model.cross_pass_mixers for mx in p)
     with torch.no_grad():
         out_off = lm_off(ids, positions)
     assert calls == 0

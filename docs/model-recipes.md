@@ -18,7 +18,7 @@ chosen loop depth.
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
-| Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager correctness scope | Three by default, fixed configured depth |
+| Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager | Three by default, fixed configured depth |
 
 ## Adaptive Computation
 
@@ -239,12 +239,9 @@ vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 
 
 ## Looped Qwen4-35B-A3B
 
-Looped Qwen4 wraps upstream `Qwen4Exp` with a fixed `num_passes` Core block
-between Prelude and Coda (`12` Prelude, `16` Core, and `12` Coda layers by
-default for the 40-layer 35B checkpoint, sharing base weights while keeping
-per-pass attention and GDN owners separate). It has no per-request variable
-depth or learned early-exit gate, and inherits PLE host offloading from
-`EngramConfig`.
+Looped Qwen4 shares base weights across a fixed number of Core passes. Each
+pass has its own attention and GDN state. The 40-layer checkpoint uses 12
+Prelude, 16 Core and 12 Coda layers.
 
 ```bash
 hf download Qwen/Qwen4-35B-A3B-FP8 \
@@ -253,23 +250,14 @@ hf download sliderforthewin/Looped-Qwen4-35B-A3B \
   --revision 7b08957d6bf36562a825e3c248285c37f6c361b6 --local-dir ./qwen4-35b-adapter
 vllm-rlt serve ./qwen4-35b-base --served-model-name looped-qwen4 \
   --hf-overrides '{"architectures":["LoopedQwen4MoeForCausalLM"],"looped_qwen":{"ckpt_path":"./qwen4-35b-adapter/ckpt_best_alesha_v3.safetensors","num_passes":3,"loop_cd_omega":0.0,"loop_cd_ref":"first"}}' \
-  --max-model-len 4096 --gpu-memory-utilization 0.92 --enforce-eager
+  --max-model-len 4096 --gpu-memory-utilization 0.92 --no-enable-prefix-caching --enforce-eager
 ```
 
-Configure adapter and loop fields under `looped_qwen` in `--hf-overrides` or
-the model's `config.json` (`--hf-overrides` merges per field so omitted
-`config.json` fields are preserved).
-
-Current support scope (stage-1 adapter and correctness scope; no performance
-recipe yet):
-
-- **Parallelism:** Single-GPU only (`TP=1` and `PP=1` enforced by
-  `LoopedQwen4ExpModel`; `DP=1` enforced by `LoopWorker`).
-- **Serving and batching:** Text-only `vllm-rlt serve` at fixed `num_passes`
-  (A100-80G checks cover `T=1` offline generation and `T=3` `vllm-rlt serve`
-  serial and concurrent requests).
-- **Not yet qualified:** Multimodal image inputs, prefix caching parity,
-  RLT loop CUDA Graph capture, and throughput/latency benchmarks.
+Set `looped_qwen` in `config.json` or pass `--hf-overrides` to override
+individual fields. For multiple passes, set `ckpt_path` to a local adapter
+checkpoint. Use `"zero"` only to test zero initialization. This recipe covers
+text-only eager serving on one GPU (TP=PP=DP=1). See
+[compatibility](compatibility.md) for details.
 
 ## Choosing a Runtime Configuration
 

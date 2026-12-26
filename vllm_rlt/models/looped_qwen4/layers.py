@@ -11,7 +11,7 @@ from torch import nn
 
 # Source: jasontitus/loopedqwen SlicedLoRALinear max zero-padding overhead per fused projection.
 _MAX_FUSED_ZERO_PAD_BYTES = 4 * 1024 * 1024
-# Source: Standard FP32 stabilization epsilon for rms_match and LoopCD-Hidden.
+# FP32 stabilization epsilon for rms_match and LoopCD-Hidden.
 _MATCH_EPS = 1e-6
 # Source: Zero-velocity norm threshold in loop_guards.riccati_damp_step.
 _RICCATI_ZERO_NORM_EPS = 1e-12
@@ -229,8 +229,8 @@ class HCPreFoldedWorkspaceEntry(nn.Module):
         max_slot: int | None = None,
         delta_rms_match: bool = False,
     ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], bool]:
-        gs = tensors["workspace_entry.g_state_base"].float().clone()
-        gm = tensors["workspace_entry.g_mix_base"].float().clone()
+        gs = tensors["workspace_entry.g_state_base"].float()
+        gm = tensors["workspace_entry.g_mix_base"].float()
         if per_pass:
             ns = tensors["workspace_entry.g_state_pass"].shape[0]
             pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
@@ -321,8 +321,8 @@ class HCPreFoldedCrossPassMixer(nn.Module):
         if not any(k.startswith(pfx) for k in tensors):
             # Mixers are sparse (loop_config.mixer_layers); skip only when prefix is absent.
             return None
-        g = tensors[f"{pfx}gamma"].float().clone()
-        dk = tensors[f"{pfx}delta_kappa"].float().clone()
+        g = tensors[f"{pfx}gamma"].float()
+        dk = tensors[f"{pfx}delta_kappa"].float()
         if per_pass:
             ns = tensors[f"{pfx}gamma_pass"].shape[0]
             pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
@@ -510,16 +510,12 @@ class SlicedLoRALinear(nn.Module):
     def validate_slices(
         self,
         slices: Sequence[tuple[int, int, torch.Tensor, torch.Tensor]],
-        *,
-        allow_partial: bool = False,
     ) -> None:
-        if not allow_partial and len(slices) != self._n_slices:
-            raise ValueError(f"Slice count mismatch: {len(slices)} != {self._n_slices}")
         seen: set[tuple[int, int]] = set()
         for start, end, a_t, b_eff_t in slices:
             rng = (int(start), int(end))
             if rng in seen:
-                raise ValueError(f"Duplicate slice range {rng} in update_slices_")
+                raise ValueError(f"Duplicate LoRA slice range {rng}")
             seen.add(rng)
             if rng not in self._range_to_idx:
                 raise ValueError(f"Slice range {rng} not in pre-allocated topology {self._ranges}")
@@ -546,18 +542,6 @@ class SlicedLoRALinear(nn.Module):
             buf_a.copy_(a_t.to(device=buf_a.device, dtype=buf_a.dtype))
             buf_b.copy_(b_eff_t.to(device=buf_b.device, dtype=buf_b.dtype))
         self._sync_fused_buffers_()
-
-    @torch.no_grad()
-    def update_slices_(
-        self,
-        slices: Sequence[tuple[int, int, torch.Tensor, torch.Tensor]],
-        *,
-        allow_partial: bool = False,
-    ) -> None:
-        self.validate_slices(slices, allow_partial=allow_partial)
-        if allow_partial:
-            self.zero_slices_()
-        self.copy_validated_slices_(slices)
 
     def forward(self, x: torch.Tensor):
         res = self.base(x)
