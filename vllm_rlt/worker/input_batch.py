@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
 from vllm_rlt.worker.loop_execution import InputRowKey, LoopExecution, PreparedBatch, loop_execution
-from vllm_rlt.worker.parallel_graph import check_graph_fallback
+from vllm_rlt.worker.parallel_graph import check_graph_fallback, log_tp_graph_fallback_once
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -351,8 +351,8 @@ def _prepare_base_attn(
     return GPUModelRunner.prepare_attn(runner, input_batch)
 
 
-def _direct_group(step: LoopExecution) -> bool:
-    """One MRv2 row per request. CORE execution groups share a pass."""
+def _direct_group_ineligibility_reason(step: LoopExecution) -> str | None:
+    """Return why `step` cannot use a direct shared graph, or None if eligible."""
     # Async prefill can submit the next chunk before the previous receipt.
     # update_requests() has installed its start position. The graph needs
     # one contiguous query per request, regardless of the cursor source.
@@ -360,24 +360,28 @@ def _direct_group(step: LoopExecution) -> bool:
         not any(s.prefill for s in step.spans)
         or len({s.request_id for s in step.spans}) != len(step.spans)
     ):
-        return False
-    return not (
-        step.compact_core
-        or step.packed_core
-        or step.merged_core
-        or any(
-            s.input_token is not None
-            or s.check_exit
-            or s.block_start is not None
-            or s.propose_draft
-            or s.draft_coda
-            or (
-                step.op is LoopOp.CORE
-                and (s.depth != step.spans[0].depth or s.last_core != step.spans[0].last_core)
-            )
-            for s in step.spans
-        )
-    )
+        return "explicit_positions_layout"
+    if step.compact_core or step.packed_core or step.merged_core:
+        return "packed_or_merged_core"
+    if any(
+        s.input_token is not None
+        or s.check_exit
+        or s.block_start is not None
+        or s.propose_draft
+        or s.draft_coda
+        for s in step.spans
+    ):
+        return "speculation_or_early_exit"
+    if step.op is LoopOp.CORE and any(
+        s.depth != step.spans[0].depth or s.last_core != step.spans[0].last_core for s in step.spans
+    ):
+        return "mixed_core_depth"
+    return None
+
+
+def _direct_group(step: LoopExecution) -> bool:
+    """One MRv2 row per request. CORE execution groups share a pass."""
+    return _direct_group_ineligibility_reason(step) is None
 
 
 class LoopInputBuilder:
@@ -386,6 +390,7 @@ class LoopInputBuilder:
     def __init__(self, *, self_speculation: bool = False) -> None:
         self.self_speculation = self_speculation
         self.tp_graph_padding = False
+        self._tp_graph_fallback_causes: set[str] = set()
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
 
@@ -820,14 +825,33 @@ class LoopInputBuilder:
         assert graphs is not None
         tp = runner.parallel_config.tensor_parallel_size > 1
         shared = transfer or tp
+        non_direct_reason = _direct_group_ineligibility_reason(step) if shared else None
         if (
             runner.dp_size > 1
             or (tp and not self.tp_graph_padding)
-            or (shared and not _direct_group(step))
+            or non_direct_reason is not None
         ):
+            if shared:
+                step.cudagraph_mode_override = CUDAGraphMode.NONE
+                if tp and "startup_disabled" not in self._tp_graph_fallback_causes:
+                    if runner.dp_size > 1:
+                        cause = "dp_gt_1"
+                        detail = "DP > 1 is not supported for shared TP graph padding"
+                    elif not self.tp_graph_padding:
+                        cause = "tp_padding_disabled"
+                        detail = "shared TP graph padding is disabled"
+                    else:
+                        assert non_direct_reason is not None
+                        cause = f"non_direct_group:{non_direct_reason}"
+                        detail = f"group is not eligible for shared TP graphs ({non_direct_reason})"
+                    log_tp_graph_fallback_once(
+                        self._tp_graph_fallback_causes,
+                        cause,
+                        "RLT TP graph dispatch falling back to eager before dispatch: %s.",
+                        detail,
+                    )
             if transfer:
                 step.cudagraph_manager = None
-                step.cudagraph_mode_override = CUDAGraphMode.NONE
             return batch_desc
         if not shared and rows is None:
             return batch_desc
@@ -870,6 +894,27 @@ class LoopInputBuilder:
         if tokens is None:
             if shared:
                 step.cudagraph_mode_override = CUDAGraphMode.NONE
+                if tp and "startup_disabled" not in self._tp_graph_fallback_causes:
+                    if mode is CUDAGraphMode.NONE:
+                        kind = "decode" if uniform_decode else "mixed"
+                        log_tp_graph_fallback_once(
+                            self._tp_graph_fallback_causes,
+                            f"mode_none:{kind}",
+                            "RLT TP graph dispatch falling back to eager before dispatch: "
+                            "graph mode %s does not capture %s steps.",
+                            graphs.mode.name,
+                            kind,
+                        )
+                    else:
+                        log_tp_graph_fallback_once(
+                            self._tp_graph_fallback_causes,
+                            f"no_matching_bucket:{mode.name}",
+                            "RLT TP graph dispatch falling back to eager before dispatch: "
+                            "no matching %s graph bucket (first seen for %s, %d tokens).",
+                            mode.name,
+                            step.op.value,
+                            real_tokens,
+                        )
             if transfer:
                 step.cudagraph_manager = None
             return batch_desc

@@ -812,7 +812,8 @@ def test_local_rows_do_not_select_the_tp_bucket(case):
             else None
         )
         assert builder._pad_graph_inputs(runner, step, batch, desc, rows) is desc
-        assert step.cudagraph_mode_override is None
+        expected_override = None if case in ("tp1", "dp") else CUDAGraphMode.NONE
+        assert step.cudagraph_mode_override is expected_override
 
 
 @pytest.mark.parametrize("case", ["last_token", "mixed", "duplicate", "decode"])
@@ -849,4 +850,52 @@ def test_tp_explicit_prefill_positions_need_one_query_per_request(case):
         assert actual.cg_mode is CUDAGraphMode.PIECEWISE
         assert actual.num_tokens == 8 and not step.is_uniform_decode
     else:
-        assert actual is desc and step.cudagraph_mode_override is None
+        assert actual is desc and step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+
+def test_tp_pre_dispatch_fallback_logs_once_per_distinct_cause(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    logged: list[str] = []
+    monkeypatch.setattr(
+        parallel_graph.logger,
+        "info",
+        lambda msg, *args: logged.append(msg % args if args else msg),
+    )
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1)
+    builder = runner._loop_input_builder
+    builder.tp_graph_padding = True
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.full_decode_sizes = (1, 2, 4)
+    graphs.piecewise_sizes = (8, 16)
+
+    # Repeated oversized prefill batches log only once for the same cause.
+    for tokens in (17, 24):
+        span = LoopSpan("a", 0, tokens, 0, prefill=True)
+        step = LoopExecution(LoopOp.PRELUDE, (span,), {}, {})
+        state = SimpleNamespace(num_tokens=tokens, has_prefill=True)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, 1)
+        assert builder._pad_graph_inputs(runner, step, state, desc) is desc
+        assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+    # A distinct cause (mixed-depth CORE) logs once more, not on repeats.
+    for _ in range(2):
+        spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 9, 1, 1))
+        step = LoopExecution(LoopOp.CORE, spans, {}, {})
+        state = SimpleNamespace(num_tokens=2, has_prefill=False)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2)
+        assert builder._pad_graph_inputs(runner, step, state, desc) is desc
+        assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+    assert len(logged) == 2
+    assert "no matching PIECEWISE graph bucket" in logged[0]
+    assert "mixed_core_depth" in logged[1]

@@ -161,13 +161,7 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_current_event: Any | None = None
         self._uva_current_event_recorded = False
         self._early_uva_release = self._use_early_uva_release(vllm_config, options)
-        self._coda_tail_moe = (
-            envs.VLLM_MOE_SKIP_PADDING
-            and self._early_uva_release
-            and not vllm_config.cache_config.enable_prefix_caching
-            and not getattr(self.model_config, "enable_return_routed_experts", False)
-            and not options.decode_pipeline
-        )
+        self._coda_tail_moe = self._use_coda_tail_moe(vllm_config, options)
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
         self._piggyback_draft_coda = options.piggyback_draft_coda
@@ -219,9 +213,24 @@ class LoopModelRunner(GPUModelRunner):
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
 
-    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+    def _use_coda_tail_moe(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
         return (
-            self.parallel_config.world_size == 1
+            envs.VLLM_MOE_SKIP_PADDING
+            and self.parallel_config.world_size == 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.speculative_config is None
+            and vllm_config.lora_config is None
+            and (not options.self_speculation or options.block_speculation)
+            and not vllm_config.cache_config.enable_prefix_caching
+            and not getattr(self.model_config, "enable_return_routed_experts", False)
+            and not options.decode_pipeline
+        )
+
+    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+        parallel = self.parallel_config
+        return (
+            parallel.world_size == parallel.tensor_parallel_size
+            and parallel.data_parallel_size == 1
             and vllm_config.kv_transfer_config is None
             and vllm_config.speculative_config is None
             and vllm_config.lora_config is None
@@ -246,7 +255,11 @@ class LoopModelRunner(GPUModelRunner):
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().load_model(*args, **kwargs)
+            result = super().load_model(*args, **kwargs)
+        validate = getattr(getattr(self, "model", None), "validate_rlt_runtime", None)
+        if callable(validate):
+            validate()
+        return result
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
         if (
@@ -442,7 +455,7 @@ class LoopModelRunner(GPUModelRunner):
                 and self.ubatch_runner is None
                 and not getattr(self.model, "rlt_core_samples", False)
             ):
-                # The Inkling model state signals after enqueuing the input readers.
+                # Model states signal after enqueuing the local input readers on main_stream.
                 step.release_uva_inputs = self._record_uva_completion
         return super().execute_model(scheduler_output, *args, **kwargs)
 

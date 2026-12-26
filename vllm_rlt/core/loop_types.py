@@ -37,6 +37,19 @@ class LoopLayout:
             num_passes = resolve_looped_qwen_num_passes(model_config)
             return cls(num_passes, True, True, num_passes > 1)
         text = model_config.hf_text_config
+        from vllm_rlt.models.glm_loop.config import (
+            is_glm_loop_text_config,
+            resolve_rlt_glm_loop_layout,
+        )
+
+        if is_glm_loop_text_config(text):
+            glm_layout = resolve_rlt_glm_loop_layout(text)
+            return cls(
+                num_loops=glm_layout.cycles,
+                has_prelude=glm_layout.prelude_layers > 0,
+                has_coda=glm_layout.coda_layers > 0,
+                variable_depth=False,
+            )
         if text.model_type == "arloop":
             return cls(
                 text.loop_count,
