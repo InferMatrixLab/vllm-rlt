@@ -197,4 +197,12 @@ def coalesce_adaptive_batches(config, kv_cache_config=None) -> bool:
 
 def supports_packed_cross_depth_decode(config, kv_cache_config=None) -> bool:
     """Return whether the model and KV cache support packed cross-depth decode."""
+    text = getattr(config.model_config, "hf_text_config", None)
+    if text is None:
+        return False
+    if getattr(text, "model_type", None) == "arloop":
+        from vllm_rlt.models.arloop.config import supports_packed_decode
+
+        groups = getattr(kv_cache_config, "kv_cache_groups", None)
+        return (groups is None or len(groups) == 1) and supports_packed_decode(config)
     return coalesce_adaptive_batches(config, kv_cache_config)

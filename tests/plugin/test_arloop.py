@@ -295,6 +295,31 @@ def test_loop_arloop_batched_spans_and_state_cleanup(monkeypatch):
     torch.testing.assert_close(actual[4:], expected_b, atol=2e-5, rtol=2e-4)
 
 
+@torch.inference_mode()
+def test_arloop_eager_shares_projection_weights_but_not_kv(monkeypatch):
+    model, _ = _arloop_model(monkeypatch, loop_count=3)
+    blocks = model.transformer["h"]
+    projections = [block.attn.qkv_proj for block in blocks]
+    caches = [attn.history for block in blocks for attn in block.attn.pass_attns]
+    assert len({id(cache) for cache in caches}) == model.config.physical_layers * 3
+    assert model.lm_head.weight is model.transformer["wte"].weight
+
+    visits = []
+
+    def record(module, args):
+        visits.append(id(module.weight))
+
+    for projection in projections:
+        projection.register_forward_pre_hook(record)
+    states = {}
+    _run_span(model, states, "a", 0, torch.tensor([2, 3]), 0, prefill=True)
+    assert visits == [id(projection.weight) for projection in projections] * 3
+    assert all(cache[0][0].shape[1] == 2 for cache in caches)
+    _run_span(model, states, "a", 0, torch.tensor([5]), 2, prefill=False)
+    assert all(cache[0][0].shape[1] == 3 for cache in caches)
+    assert states == {"a": {}}
+
+
 def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
@@ -761,6 +786,32 @@ def test_loop_model_runner_arloop_core_receipt_contract(monkeypatch):
     assert isinstance(runner._pending_loop_output, LoopModelRunnerOutput)
     assert runner._pending_loop_output.sampled_token_ids == [[]]
     assert sample_calls == []
+
+    # 3. Two depth groups: only the terminal group may sample. Its token
+    # must still map to r1, including when its forward runs before r2.
+    def fake_group(self, output, *args, **kwargs):
+        step = loop_execution.get()
+        step.ordered_spans = step.spans
+        groups.append((step.spans, output.num_scheduled_tokens, output.finished_req_ids))
+        self.execute_model_state = "live"
+
+    monkeypatch.setattr(LoopModelRunner, "_submit_forward", fake_group)
+    second = LoopSpan("r2", 0, 4, depth=0, prefill=True)
+    for order in ((terminal_span, second), (second, terminal_span)):
+        runner = _make_runner()
+        runner.device = SimpleNamespace(type="npu")
+        groups = []
+        sample_calls.clear()
+        plan = LoopSchedulerOutput.for_step(LoopOp.CORE, order)
+        plan.finished_req_ids = {"old"}
+        assert runner.execute_model(plan) is None
+        assert groups == [
+            ((span,), {span.request_id: span.token_count}, {"old"} if i == 0 else set())
+            for i, span in enumerate(order)
+        ]
+        receipt = runner.sample_tokens(None)
+        assert sample_calls == [None]
+        assert dict(zip(receipt.req_ids, receipt.sampled_token_ids)) == {"r1": [7], "r2": []}
 
 
 @pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])

@@ -1,9 +1,9 @@
 # Model Recipes
 
-Use these commands as reproducible starting configurations. The recipes use
-the pinned vLLM environment, one NVIDIA GPU, and text input. Tune capacity
-and execution mode for the actual workload after checking output at the
-chosen loop depth.
+Use these commands as reproducible starting configurations. Unless specified
+otherwise, the recipes use the pinned vLLM environment, one NVIDIA GPU,
+and text input. Tune capacity and execution mode for the actual workload
+after checking output at the chosen loop depth.
 [Setup](getting-started.md) · [Compatibility](compatibility.md)
 
 | Model | Checkpoint | Startup scope | Decode policy |
@@ -17,6 +17,7 @@ chosen loop depth.
 | Ouro (Ascend NPU) | ByteDance/Ouro-{1.4B,2.6B}{,-Thinking} | Ascend 910B3 (A2), FULL ACLGraph + async scheduling | Four by default, fixed budget or learned exit on decode ([Ascend recipe](recipes/ouro-ascend.md)) |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
+| [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device BF16 eager and ACLGraph decode with async scheduling | Three fixed passes with independent per-pass KV |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 
 ## Adaptive Computation
@@ -206,6 +207,9 @@ table used vLLM dev (`0.35.0rc1.dev316`).
 [Compatibility](compatibility.md#feature-gates)
 
 ## ARLoop (0.6B / 1.2B)
+
+For eager and ACLGraph decode with async scheduling on Ascend A5, see the
+[Ascend recipe](recipes/arloop-ascend.md). The command below targets CUDA.
 
 ARLoop repeats a shared physical transformer stack `loop_count` times (`3` by
 default: `18` physical / `54` effective layers on `ARLoop-0.6B`, `24` physical /
