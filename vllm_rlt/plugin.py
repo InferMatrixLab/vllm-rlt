@@ -6,11 +6,13 @@ def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
+    from vllm_rlt.compat.dp_patch import patch_dp_engine_core
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
     from vllm_rlt.models.ouro_config import OuroConfig
 
     patch_ascend_additional_config()
+    patch_dp_engine_core()
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
@@ -27,4 +29,12 @@ def register() -> None:
     ModelRegistry.register_model(
         "ARLoopForCausalLM",
         "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "GlmLoopForCausalLM",
+        "vllm_rlt.models.glm_loop.model:LoopGlmForCausalLM",
+    )
+    ModelRegistry.register_model(
+        "GlmLoopForConditionalGeneration",
+        "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
     )

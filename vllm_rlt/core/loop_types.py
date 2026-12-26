@@ -21,6 +21,7 @@ class LoopLayout:
     prefer_running_core: bool = False
     full_input_admission: bool = False
     async_core_lookahead: bool = False
+    supports_dp_stage_lockstep: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -37,6 +38,21 @@ class LoopLayout:
             num_passes = resolve_looped_qwen_num_passes(model_config)
             return cls(num_passes, True, True, num_passes > 1)
         text = model_config.hf_text_config
+        from vllm_rlt.models.glm_loop.config import (
+            is_glm_loop_text_config,
+            resolve_glm_loop_stage_config,
+        )
+
+        if is_glm_loop_text_config(text):
+            stage_cfg = resolve_glm_loop_stage_config(text)
+            return cls(
+                num_loops=stage_cfg.cycles,
+                has_prelude=stage_cfg.prelude_layers > 0,
+                has_coda=stage_cfg.coda_layers > 0,
+                variable_depth=False,
+                prefer_running_core=True,
+                supports_dp_stage_lockstep=True,
+            )
         if text.model_type == "arloop":
             return cls(
                 text.loop_count,

@@ -42,10 +42,16 @@ from vllm_rlt.config import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+from vllm_rlt.parallel import validate_dp_parallel_config
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
-from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
+from vllm_rlt.worker.parallel_graph import (
+    LoopDPCudaGraphProxy,
+    check_graph_fallback,
+    coordinate_dp_graphs,
+    coordinate_tp_graphs,
+)
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
     profile_block_verification,
@@ -112,11 +118,30 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
         _runner_uva_capacity.reset(token)
 
 
-def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> LoopModelRunner:
+def _supports_dp_loop_runner(worker: Any) -> bool:
+    vllm_config = getattr(worker, "vllm_config", None)
+    model_config = getattr(vllm_config, "model_config", None)
+    if model_config is None:
+        return False
+    try:
+        layout = LoopLayout.from_model_config(model_config)
+    except Exception:
+        return False
+    return layout.supports_dp_stage_lockstep
+
+
+def create_loop_model_runner(
+    worker: Any, runner_cls: type[LoopModelRunner], *, allow_dp: bool = False
+) -> LoopModelRunner:
     """Create a loop model runner with native worker-level graphs disabled."""
     parallel = worker.parallel_config
-    if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
+    if parallel.pipeline_parallel_size > 1:
         raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
+    if parallel.data_parallel_size > 1:
+        tp_size = getattr(parallel, "tensor_parallel_size", 1)
+        if not allow_dp or tp_size != 1 or not _supports_dp_loop_runner(worker):
+            raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
+        validate_dp_parallel_config(parallel)
 
     # UniProc shares the engine config with its worker. Keep the selected
     # loop graph mode available to the scheduler when disabling native graphs.
@@ -244,7 +269,11 @@ class LoopModelRunner(GPUModelRunner):
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().load_model(*args, **kwargs)
+            result = super().load_model(*args, **kwargs)
+        validate = getattr(getattr(self, "model", None), "validate_rlt_runtime", None)
+        if callable(validate):
+            validate()
+        return result
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
         if (
@@ -313,9 +342,16 @@ class LoopModelRunner(GPUModelRunner):
                     # vLLM releases the temporary KV cache and graph pool next.
                     self._loop_cudagraph_manager.discard_profile_captures()
         if not profile_only:
-            self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
-                self, self._loop_cudagraph_manager, layout
-            )
+            if getattr(getattr(self, "parallel_config", None), "data_parallel_size", 1) > 1:
+                if coordinate_dp_graphs(self, self._loop_cudagraph_manager, layout):
+                    self._loop_input_builder.dp_graph_padding = True
+                    self.cudagraph_manager = LoopDPCudaGraphProxy(  # type: ignore[assignment]
+                        self, self._loop_cudagraph_manager
+                    )
+            else:
+                self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
+                    self, self._loop_cudagraph_manager, layout
+                )
             lock_workspace()
         return memory
 
@@ -601,6 +637,14 @@ class LoopModelRunner(GPUModelRunner):
             merge_core_same_depth=merge_core_same_depth,
             mixed_block_coda=mixed_block_coda,
         )
+        if (
+            getattr(getattr(self, "parallel_config", None), "data_parallel_size", 1) > 1
+            and len(groups) != 1
+        ):
+            raise RuntimeError(
+                f"DP loop execution requires one physical forward per step, "
+                f"got {len(groups)} groups for op={op.value}"
+            )
         # Worker request/block deltas apply once even when several groups execute.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
@@ -708,6 +752,26 @@ class LoopModelRunner(GPUModelRunner):
                 logprobs_by_request=logprobs,
             )
         return None
+
+    def execute_dp_dummy_batch(self, op: LoopOp, *, run_dummy: Callable[[], Any]) -> Any:
+        """Execute a stage-aligned dummy forward on an idle or stage-mismatched DP rank."""
+        self._loop_input_builder.clear_prepared_batch()
+        step = LoopExecution(
+            op,
+            (),
+            self._loop_states,
+            self._draft_states,
+            self._loop_cudagraph_manager,
+        )
+        step.is_dp_dummy = True
+        step.max_model_len = getattr(self, "max_model_len", None)
+        context = loop_execution.set(step)
+        try:
+            return run_dummy()
+        finally:
+            step.dp_full_attn = None
+            step.dp_full_extra_inputs = None
+            loop_execution.reset(context)
 
     def _update_loop_requests(self, scheduler_output: LoopSchedulerOutput) -> None:
         if (
@@ -823,6 +887,8 @@ class LoopModelRunner(GPUModelRunner):
             check_graph_fallback(self.vllm_config, step, str(error))
             raise
         finally:
+            step.dp_full_attn = None
+            step.dp_full_extra_inputs = None
             loop_execution.reset(context)
 
     @staticmethod
