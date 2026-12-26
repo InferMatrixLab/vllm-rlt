@@ -291,7 +291,7 @@ def test_register_platform_compat_returns_none_and_patches_when_present(monkeypa
 def test_ouro_can_replay_decode_graph_covers_fixed_and_adaptive():
     pytest.importorskip("vllm")
     from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
     from vllm_rlt.worker.loop_execution import LoopExecution
 
     model = object.__new__(LoopOuroForCausalLM)
@@ -423,8 +423,8 @@ def test_ouro_unified_per_depth_aclgraph_and_backfill_fallback(monkeypatch, has_
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-    from vllm_rlt.models import ouro as ouro_mod
-    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.models.ouro import model as ouro_mod
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     total_ut_steps = 4
@@ -787,7 +787,7 @@ def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_rlt.core.loop_types import LoopLayout
-    from vllm_rlt.models import ouro as ouro_mod
+    from vllm_rlt.models.ouro import model as ouro_mod
     from vllm_rlt.worker import npu_graph
 
     extra_ctx = SimpleNamespace(capturing=False)
@@ -897,7 +897,7 @@ def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
 
 def test_ascend_warmup_cleanup_scopes_and_profile_only(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro as ouro_mod
+    from vllm_rlt.models.ouro import model as ouro_mod
 
     # 1. Backfill stream limit preserves per-depth forward graphs & publishes batch_size.
     mgr, runner, _, layout, extra_ctx, _ = _make_ascend_warmup_harness(

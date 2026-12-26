@@ -387,7 +387,7 @@ class LoopAscendGraphManager:
         )
 
     def _backfill_layers(self, model: Any, cache_idx: int, batch_size: int) -> None:
-        from vllm_rlt.models.ouro import _backfill_kv
+        from vllm_rlt.models.ouro.model import _backfill_kv
 
         assert self.static_k is not None and self.static_v is not None
         for layer_idx, layer in enumerate(model.model.layers):

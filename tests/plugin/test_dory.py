@@ -62,7 +62,7 @@ def _dory_model(monkeypatch, **overrides):
     from vllm.model_executor.models import dory as upstream_dory
     from vllm.transformers_utils.configs.dory import DoryConfig
 
-    from vllm_rlt.models.dory import LoopDoryForCausalLM
+    from vllm_rlt.models.dory.model import LoopDoryForCausalLM
 
     monkeypatch.setattr(parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0))
     monkeypatch.setattr(upstream_dory, "Attention", _ReferenceAttention)
@@ -262,7 +262,7 @@ def test_loop_dory_batched_spans_and_edge_stages(monkeypatch):
 
 @torch.inference_mode()
 def test_dory_pop_core_states_reuses_first_pass_injection(monkeypatch):
-    from vllm_rlt.models.dory import _DoryState
+    from vllm_rlt.models.dory.model import _DoryState
 
     model = _dory_model(monkeypatch, n_recurrent_loops=2)
     spans = (
@@ -361,7 +361,7 @@ def test_dory_pop_core_states_reuses_first_pass_injection(monkeypatch):
 
 @torch.inference_mode()
 def test_dory_pop_core_states_handoff_and_missing_state(monkeypatch):
-    from vllm_rlt.models.dory import _DoryState
+    from vllm_rlt.models.dory.model import _DoryState
 
     # No-prelude model: depth == 0 embeds inputs_embeds at the span's offset; depth > 0 pops state.
     no_prelude = _dory_model(
@@ -490,7 +490,7 @@ def test_plugin_registers_dory(monkeypatch):
         lambda name, target: registered.__setitem__(name, target),
     )
     plugin.register()
-    assert registered["DoryForCausalLM"] == "vllm_rlt.models.dory:LoopDoryForCausalLM"
+    assert registered["DoryForCausalLM"] == "vllm_rlt.models.dory.model:LoopDoryForCausalLM"
 
 
 @pytest.mark.parametrize("async_flag", ["--no-async-scheduling", "--async-scheduling"])

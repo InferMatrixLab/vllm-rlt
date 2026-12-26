@@ -64,12 +64,12 @@ files = [
     "vllm_rlt/models/arloop/layout.py",
     "vllm_rlt/models/arloop/model.py",
     "vllm_rlt/models/arloop/model_state.py",
-    "vllm_rlt/models/dory_layout.py",
+    "vllm_rlt/models/dory/layout.py",
     "vllm_rlt/models/inkling2/layout.py",
     "vllm_rlt/models/inkling2/metadata.py",
     "vllm_rlt/models/inkling2/model_state.py",
     "vllm_rlt/models/inkling2/state.py",
-    "vllm_rlt/models/ouro_layout.py",
+    "vllm_rlt/models/ouro/layout.py",
     "vllm_rlt/models/looped_qwen35",
 ]
 

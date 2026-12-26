@@ -171,7 +171,7 @@ def test_ouro_block_worker_lifecycle(monkeypatch, core_sampling_runner, target_d
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from vllm_rlt.core.output import LoopSchedulerOutput
-    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
     from vllm_rlt.worker import speculative
     from vllm_rlt.worker.loop_execution import loop_execution
 

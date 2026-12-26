@@ -1,6 +1,6 @@
 """Lightweight Hugging Face configuration for Ouro.
 
-Kept separate from ``vllm_rlt.models.ouro`` so ``vllm_rlt.plugin.register``
+Kept separate from ``vllm_rlt.models.ouro.model`` so ``vllm_rlt.plugin.register``
 can register ``model_type="ouro"`` without importing ``torch`` or vLLM model
 layers during plugin discovery.
 """

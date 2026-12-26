@@ -152,15 +152,19 @@ def test_plugin_registers_matching_models_and_layouts():
                 from unittest.mock import patch
                 from vllm.model_executor.models import ModelRegistry
                 from vllm_rlt.core import loop_types
-                from vllm_rlt.plugin import register
+                from vllm_rlt.plugin import LOOP_MODELS, register
 
                 loop_types._LOOP_LAYOUT_BUILDERS.clear()
                 with patch.object(ModelRegistry, "register_model") as register_model:
                     register()
                     register()
-                architectures = {call.args[0] for call in register_model.call_args_list}
-                assert architectures
-                assert architectures == set(loop_types._LOOP_LAYOUT_BUILDERS)
+                registered = dict(call.args for call in register_model.call_args_list)
+                builders = loop_types._LOOP_LAYOUT_BUILDERS
+                assert LOOP_MODELS
+                assert registered.keys() == LOOP_MODELS.keys() == builders.keys()
+                for architecture, (path, builder) in LOOP_MODELS.items():
+                    assert registered[architecture] == path
+                    assert builders[architecture] is builder
             """),
         ],
         check=True,
@@ -176,15 +180,19 @@ def test_layout_registration_is_lightweight():
             dedent("""\
                 import sys
                 from types import SimpleNamespace
-                from vllm_rlt.core.loop_types import LoopLayout
-                from vllm_rlt.plugin import register_loop_layouts
+                import vllm_rlt.plugin
 
-                register_loop_layouts()
+                heavy = {"torch", "transformers", "vllm"}
+                assert heavy.isdisjoint(sys.modules)
+                vllm_rlt.plugin.register_loop_layouts()
+                assert heavy.isdisjoint(sys.modules)
+
+                from vllm_rlt.core.loop_types import LoopLayout
                 config = SimpleNamespace(
                     architecture="ARLoopForCausalLM", hf_text_config=SimpleNamespace(loop_count=2)
                 )
                 assert LoopLayout.from_model_config(config).num_loops == 2
-                assert not {"torch", "transformers", "vllm"}.intersection(sys.modules)
+                assert heavy.isdisjoint(sys.modules)
             """),
         ],
         check=True,

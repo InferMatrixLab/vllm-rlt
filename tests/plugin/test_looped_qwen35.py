@@ -17,7 +17,6 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.looped_qwen35.config import (
     LOOPED_QWEN_ARCH,
     LoopedQwen3_5Config,
-    is_looped_qwen_model_config,
     resolve_local_adapter_checkpoint,
     resolve_looped_qwen_config,
 )
@@ -73,7 +72,6 @@ def _make_model_config(
 
 def test_loop_layout_recognizes_looped_qwen(tmp_path: Path):
     cfg = _make_model_config(looped_qwen={"num_passes": 3})
-    assert is_looped_qwen_model_config(cfg)
     layout = LoopLayout.from_model_config(cfg)
     assert layout == LoopLayout(
         num_loops=3,
@@ -82,9 +80,16 @@ def test_loop_layout_recognizes_looped_qwen(tmp_path: Path):
         variable_depth=True,
     )
 
-    # Empty top-level architectures falls back to hf_config.architectures.
-    cfg_empty_arch = _make_model_config(architectures=[], hf_architectures=[LOOPED_QWEN_ARCH])
-    assert is_looped_qwen_model_config(cfg_empty_arch)
+    # Only vLLM's selected architecture determines which layout to use.
+    base = "Qwen3_5ForConditionalGeneration"
+    cfg_mixed = _make_model_config(
+        architectures=[], hf_architectures=[base, LOOPED_QWEN_ARCH], looped_qwen={"num_passes": 3}
+    )
+    cfg_mixed.architecture = base
+    with pytest.raises(ValueError, match=base):
+        LoopLayout.from_model_config(cfg_mixed)
+    cfg_mixed.architecture = LOOPED_QWEN_ARCH
+    assert LoopLayout.from_model_config(cfg_mixed) == layout
 
     cfg_t1 = _make_model_config(looped_qwen={"num_passes": 1})
     layout_t1 = LoopLayout.from_model_config(cfg_t1)

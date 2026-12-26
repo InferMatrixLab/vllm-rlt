@@ -7,12 +7,7 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
-
-from vllm_rlt.core.loop_types import LoopLayout
-
-if TYPE_CHECKING:
-    from vllm.config import ModelConfig
+from typing import Any
 
 LOOPED_QWEN_ARCH = "LoopedQwen3_5ForCausalLM"
 DEFAULT_NUM_PASSES = 3
@@ -46,15 +41,6 @@ class LoopedQwen3_5Config:
         if self.t_max is not None and int(self.t_max) >= 2:
             return max(0, int(self.t_max) - 2)
         return None
-
-
-def is_looped_qwen_model_config(model_config: Any) -> bool:
-    """Return True when ``model_config`` targets ``LoopedQwen3_5ForCausalLM``."""
-    architectures = getattr(model_config, "architectures", None)
-    if not isinstance(architectures, (list, tuple)) or not architectures:
-        hf_cfg = getattr(model_config, "hf_config", None)
-        architectures = getattr(hf_cfg, "architectures", None)
-    return isinstance(architectures, (list, tuple)) and LOOPED_QWEN_ARCH in architectures
 
 
 def resolve_local_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
@@ -200,16 +186,6 @@ def _resolve_num_passes_from_overrides(model_overrides: Mapping[str, Any]) -> in
 def resolve_looped_qwen_num_passes(model_config: Any) -> int:
     """Resolve the configured maximum recurrent pass count ``1 <= T <= 8``."""
     return _resolve_num_passes_from_overrides(_read_model_overrides(model_config))
-
-
-def looped_qwen35_layout(model_config: ModelConfig) -> LoopLayout:
-    passes = resolve_looped_qwen_num_passes(model_config)
-    return LoopLayout(
-        num_loops=passes,
-        has_prelude=True,
-        has_coda=True,
-        variable_depth=passes > 1,
-    )
 
 
 def resolve_looped_qwen_config(model_config: Any) -> LoopedQwen3_5Config:

@@ -15,7 +15,7 @@ at which sampling is valid. Compare prompt chunks with sequential decode.
 ## 2. Define the Loop Layout
 
 Define a function such as [`arloop_layout`](../vllm_rlt/models/arloop/layout.py)
-in a lightweight module under `vllm_rlt/models/`. It takes the full
+in `vllm_rlt/models/<adapter>/layout.py`. It takes the full
 `ModelConfig` and returns a [`LoopLayout`](../vllm_rlt/core/loop_types.py)
 describing the checkpoint's depth, Prelude/Coda stages and supported loop
 capabilities. Keep model-specific configuration reads in the adapter.
@@ -24,9 +24,13 @@ torch, Transformers and GPU layer imports.
 
 ## 3. Register the Adapter
 
-In [`plugin.py`](../vllm_rlt/plugin.py), register the model in `register()`
-and its builder in `register_loop_layouts()` under the same architecture name,
-for example `register_loop_layout("ARLoopForCausalLM", arloop_layout)`.
+Add the architecture to `LOOP_MODELS` in [`plugin.py`](../vllm_rlt/plugin.py)
+with a tuple of the model import path and layout builder, for example
+`("vllm_rlt.models.arloop.model:LoopARLoopForCausalLM", arloop_layout)`.
+`register()` and `register_loop_layouts()` use this table to register the
+model and its layout. Keep the import path as a string so loading layouts
+does not import model layers.
+
 The scheduler and worker call `LoopLayout.from_model_config()` using the
 architecture selected by vLLM (`model_config.architecture`). Missing or
 unregistered architectures raise `ValueError`. Models using existing loop
@@ -41,7 +45,7 @@ Dispatch the planned operation from the loop execution context and resume
 the appropriate forward state. The adapter can choose a direct path first.
 Cover non-sampling prompt completion, first token, and later decode.
 [Inkling forward](../vllm_rlt/models/inkling2/model.py) ·
-[Ouro forward](../vllm_rlt/models/ouro.py)
+[Ouro forward](../vllm_rlt/models/ouro/model.py)
 
 ## 5. Define KV Cache Semantics
 

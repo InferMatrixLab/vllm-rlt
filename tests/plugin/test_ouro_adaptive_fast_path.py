@@ -227,7 +227,7 @@ def test_ouro_async_scheduler_continues_running_prefill_and_skips_held_head_for_
 
 def test_ouro_vectorized_adaptive_exits_and_final_loop_early_return():
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro
+    from vllm_rlt.models.ouro import model as ouro
 
     hidden_size = 4
 
@@ -318,7 +318,7 @@ def test_ouro_final_loop_adaptive_preserves_native_async_receipt_and_commits(
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     from tests.plugin._runner_helpers import _make_runner
-    from vllm_rlt.models import ouro
+    from vllm_rlt.models.ouro import model as ouro
 
     hidden_size = 4
 
@@ -417,7 +417,7 @@ def test_shared_kv_cache_view_route_clamp(monkeypatch):
 
 def test_backfill_kv_pages_supports_scalar_and_tensor_depths(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro_packed
+    from vllm_rlt.models.ouro import packed as ouro_packed
     from vllm_rlt.worker import kv_cache_view
 
     calls: list[tuple[tuple[int, ...], tuple[object, ...]]] = []
