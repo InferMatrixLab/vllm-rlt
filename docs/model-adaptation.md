@@ -14,17 +14,26 @@ at which sampling is valid. Compare prompt chunks with sequential decode.
 
 ## 2. Define the Loop Layout
 
-Use the existing `LoopLayout` contract to describe the configured depth,
-Prelude/Coda presence, variable depth, and learned exit. Extend its
-configuration resolution only as required for the new model.
-[Loop types](../vllm_rlt/core/loop_types.py)
+Define a function such as [`arloop_layout`](../vllm_rlt/models/arloop/layout.py)
+in a lightweight module under `vllm_rlt/models/`. It takes the full
+`ModelConfig` and returns a [`LoopLayout`](../vllm_rlt/core/loop_types.py)
+describing the checkpoint's depth, Prelude/Coda stages and supported loop
+capabilities. Keep model-specific configuration reads in the adapter.
+Import `ModelConfig` only under `TYPE_CHECKING` and keep the module free of
+torch, Transformers and GPU layer imports.
 
 ## 3. Register the Adapter
 
-Register the matching upstream architecture name in the RLT plugin. Reuse
-vLLM model loading, layers, and operators where they preserve the checkpoint
+In [`plugin.py`](../vllm_rlt/plugin.py), register the model in `register()`
+and its builder in `register_loop_layouts()` under the same architecture name,
+for example `register_loop_layout("ARLoopForCausalLM", arloop_layout)`.
+The scheduler and worker call `LoopLayout.from_model_config()` using the
+architecture selected by vLLM (`model_config.architecture`). Missing or
+unregistered architectures raise `ValueError`. Models using existing loop
+capabilities need no changes to the shared layout, scheduler or worker.
+
+Reuse vLLM model loading, layers, and operators where they preserve the checkpoint
 semantics. Add only the model-specific hooks the runner requires.
-[Registration](../vllm_rlt/plugin.py)
 
 ## 4. Implement Loop Forward
 

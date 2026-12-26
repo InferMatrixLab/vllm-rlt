@@ -30,6 +30,7 @@ def test_full_input_admission_preserves_chunk_admission_by_layout(
     scheduler = scheduler_factory(
         ouro=model == "ouro",
         text_config=text_config,
+        architecture="DoryForCausalLM" if model == "dory" else None,
         max_num_batched_tokens=4,
         block_size=4,
         num_kv_blocks=2,  # One usable page fits the first chunk only.

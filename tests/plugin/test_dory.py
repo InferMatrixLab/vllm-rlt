@@ -159,24 +159,28 @@ def _dory_text_config(*, loops=2, input_layers=16, output_layers=16):
 
 def test_dory_loop_layout():
     dory_with_coda = LoopLayout.from_model_config(
-        SimpleNamespace(hf_text_config=_dory_text_config())
+        SimpleNamespace(architecture="DoryForCausalLM", hf_text_config=_dory_text_config())
     )
     assert dory_with_coda == LoopLayout(2, True, True, False, False, False)
     assert dory_with_coda.self_speculation is False
 
     dory_core_only = LoopLayout.from_model_config(
-        SimpleNamespace(hf_text_config=_dory_text_config(loops=4, input_layers=0, output_layers=0))
+        SimpleNamespace(
+            architecture="DoryForCausalLM",
+            hf_text_config=_dory_text_config(loops=4, input_layers=0, output_layers=0),
+        )
     )
     assert dory_core_only == LoopLayout(4, False, False, False, False, False)
     assert dory_core_only.self_speculation is False
 
     inkling = LoopLayout.from_model_config(
         SimpleNamespace(
+            architecture="Inkling2LoopForConditionalGeneration",
             hf_text_config=SimpleNamespace(
                 model_type="inkling2",
                 num_loop_passes=3,
                 loop_config={"is_varloop": True},
-            )
+            ),
         )
     )
     assert inkling.self_speculation is True
@@ -443,7 +447,9 @@ def test_dory_pop_core_states_handoff_and_missing_state(monkeypatch):
 def test_dory_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
-    scheduler = scheduler_factory(text_config=_dory_text_config(), sliding_window=4)
+    scheduler = scheduler_factory(
+        architecture="DoryForCausalLM", text_config=_dory_text_config(), sliding_window=4
+    )
     assert scheduler.layout == LoopLayout(2, True, True, False, False, False)
     assert not scheduler._mixed_prefill_core
 
@@ -511,6 +517,7 @@ def test_dory_cli_rejects_self_speculation(
         scheduler_cls = getattr(import_module(module_name), cls_name)
         config, kv_cache_config = scheduler_config_factory(
             async_scheduling=args.async_scheduling,
+            architecture="DoryForCausalLM",
             text_config=_dory_text_config(),
             num_kv_blocks=16,
             additional_config=args.additional_config,

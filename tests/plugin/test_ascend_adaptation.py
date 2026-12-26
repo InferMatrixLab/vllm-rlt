@@ -242,6 +242,7 @@ def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_fa
                 scheduler_reserve_full_isl=True,
             ),
             model_config=SimpleNamespace(
+                architecture="OuroForCausalLM",
                 hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
                 max_model_len=64,
                 return_sampling_mask=False,

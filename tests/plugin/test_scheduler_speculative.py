@@ -396,7 +396,8 @@ def test_ouro_block_keeps_packed_cross_depth_decode_and_excludes_spec_work(
 
     cfg = SimpleNamespace(
         model_config=SimpleNamespace(
-            hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4)
+            architecture="OuroForCausalLM",
+            hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
         ),
         parallel_config=SimpleNamespace(
             world_size=1,
