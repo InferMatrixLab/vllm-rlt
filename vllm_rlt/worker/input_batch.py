@@ -875,6 +875,16 @@ class LoopInputBuilder:
             if not shared and batch_req_state.has_prefill:
                 return batch_desc
             tokens = graphs.get_padded_num_reqs(real_tokens)
+            # A lookup miss is still before the TP replay commitment. The
+            # ordinary decode rows can use a common mixed-mode capture.
+            if (
+                tokens is None
+                and tp
+                and not transfer
+                and graphs.mode is CUDAGraphMode.FULL_AND_PIECEWISE
+            ):
+                mode = CUDAGraphMode.PIECEWISE
+                tokens = graphs.padded_piecewise_size(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
             # Packed Ouro decode only replays FULL graphs.
             tokens = graphs.padded_piecewise_size(real_tokens)

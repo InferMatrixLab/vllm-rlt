@@ -21,7 +21,7 @@ support.
 | Eager / NONE | Execute the operation directly. Serves as the reference when checking graph behavior. |
 | FULL | Captures supported uniform decode shapes. Block verification has a separate fixed query-width path when eligible. |
 | PIECEWISE | Captures supported pieces, including compatible prefill and Core compute. Attention that needs live metadata can run around the captured sections. |
-| FULL_AND_PIECEWISE | Combines FULL uniform decode and PIECEWISE mixed/prefill coverage. |
+| FULL_AND_PIECEWISE | Prefers FULL for uniform decode and uses PIECEWISE for compatible prefill and mixed batches. Ordinary TP decode can also use PIECEWISE when no FULL bucket fits. |
 
 FULL capture requires compatible metadata and input storage. Prefill
 attention can depend on live sequence lengths. Direct entries are keyed by
@@ -77,12 +77,22 @@ query. Verification and packed Core retain their own dispatch rules.
 
 ### Tensor parallel execution
 
-After startup capture, the workers exchange completed FULL and PIECEWISE
-inventories and graph modes once on the TP CPU group. A bucket must cover every operation
-and Core pass with compatible variants and layouts on every rank. Profile
-captures do not count. The shared schedule selects the smallest compatible
-bucket without a per-step collective. A missing common bucket keeps the
-group eager. Check the `RLT shared TP graphs` startup message for coverage.
+At startup, TP workers exchange their completed FULL and PIECEWISE
+captures and graph modes once on the CPU group. Only buckets with compatible
+variants and layouts for every operation and Core pass on every rank survive.
+Profile captures do not count. Check the `RLT shared TP graphs` startup log
+for the common buckets. Selection needs no per-step collective.
+
+With `FULL_AND_PIECEWISE`, ordinary TP decode first looks for the smallest
+shared FULL bucket that fits the request count. If none fits, it tries the
+smallest shared PIECEWISE bucket that fits the live tokens. For example, with
+FULL sizes `[1, 2, 4]` and PIECEWISE sizes `[8, 16]`, five one-token requests
+use PIECEWISE 8, twelve use PIECEWISE 16, and seventeen run eagerly. Adding
+FULL 8 makes the five-request batch use FULL 8 again.
+
+Keep FULL buckets for common decode widths. Only FULL decode can reuse
+prepared inputs across Core passes. The extra lookup does not capture new
+graphs or change TP1, KV transfer, packed Core or verification dispatch.
 
 Once workers select a graph, a local row, input or metadata binding failure
 stops the worker so its executor can tear down the group. A peer may already
