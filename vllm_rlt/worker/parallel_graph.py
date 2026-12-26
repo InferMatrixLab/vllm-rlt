@@ -27,10 +27,12 @@ def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
     from vllm.v1.executor.abstract import Executor
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
+    from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
+
     config = runner.vllm_config
     parallel = config.parallel_config
     supports = getattr(runner.model_state, "supports_tp_graph_padding", None)
-    # One scheduled row per request, one TP group and no external state owner.
+    # One row per request, one TP group, no connector in a model forward.
     # A worker exit must be observed even when only rank zero returns the RPC.
     return (
         supports is not None
@@ -40,7 +42,10 @@ def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
             not parallel.enable_expert_parallel
             or bool(getattr(runner.model_state, "supports_tp_ep_graph_padding", False))
         )
-        and config.kv_transfer_config is None
+        and (
+            config.kv_transfer_config is None
+            or isinstance(getattr(runner, "kv_connector", None), TransferOnlyKVConnector)
+        )
         and config.lora_config is None
         and config.speculative_config is None
         and not LoopRuntimeConfig.from_additional_config(
@@ -101,3 +106,5 @@ def check_graph_fallback(config: VllmConfig, step: LoopExecution, reason: str) -
         # response. SystemExit reaches the executor's worker monitor instead.
         width = step.num_tokens_after_padding or sum(s.token_count for s in step.spans)
         raise SystemExit(f"TP graph replay failed for {step.op.value} at width {width}: {reason}")
+    if config.kv_transfer_config is not None:
+        raise RuntimeError(f"Required transfer graph replay failed: {reason}")
