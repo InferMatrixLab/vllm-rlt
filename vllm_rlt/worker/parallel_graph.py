@@ -23,7 +23,15 @@ if TYPE_CHECKING:
 logger = init_logger("vllm.rlt.parallel_graph")
 
 
-def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
+def log_tp_graph_fallback_once(seen: set[str], cause: str, message: str, *args: object) -> None:
+    """Log a pre-dispatch TP eager fallback once per distinct cause."""
+    if cause in seen:
+        return
+    seen.add(cause)
+    logger.info(message, *args)
+
+
+def _tp_graph_ineligibility_reason(runner: LoopModelRunner) -> str | None:
     from vllm.v1.executor.abstract import Executor
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
 
@@ -31,31 +39,38 @@ def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
 
     config = runner.vllm_config
     parallel = config.parallel_config
-    supports = getattr(runner.model_state, "supports_tp_graph_padding", None)
+    supports = getattr(runner.model_state, "supports_graph_padding", None)
     # One row per request, one TP group, no connector in a model forward.
     # A worker exit must be observed even when only rank zero returns the RPC.
-    return (
-        supports is not None
-        and parallel.world_size == parallel.tensor_parallel_size
-        and parallel.data_parallel_size == 1
-        and (
-            not parallel.enable_expert_parallel
-            or bool(getattr(runner.model_state, "supports_tp_ep_graph_padding", False))
-        )
-        and (
-            config.kv_transfer_config is None
-            or isinstance(getattr(runner, "kv_connector", None), TransferOnlyKVConnector)
-        )
-        and config.lora_config is None
-        and config.speculative_config is None
-        and not LoopRuntimeConfig.from_additional_config(
-            cast(Mapping[str, object], config.additional_config)
-        ).self_speculation
-        and runner.fast_prefill is None
-        and runner._supports_input_layout(())
-        and issubclass(Executor.get_class(config), MultiprocExecutor)
-        and supports(runner)
-    )
+    if supports is None:
+        return "model state does not implement supports_graph_padding"
+    if parallel.world_size != parallel.tensor_parallel_size or parallel.data_parallel_size != 1:
+        return "unsupported parallel topology (requires world_size == tp and dp == 1)"
+    if config.kv_transfer_config is not None and not isinstance(
+        getattr(runner, "kv_connector", None), TransferOnlyKVConnector
+    ):
+        return "unsupported kv_transfer_config"
+    if config.lora_config is not None:
+        return "LoRA is enabled"
+    if config.speculative_config is not None:
+        return "speculative decoding is enabled"
+    if LoopRuntimeConfig.from_additional_config(
+        cast(Mapping[str, object], config.additional_config)
+    ).self_speculation:
+        return "self-speculation is enabled"
+    if runner.fast_prefill is not None:
+        return "fast_prefill is enabled"
+    if not runner._supports_input_layout(()):
+        return "unsupported input layout"
+    if not issubclass(Executor.get_class(config), MultiprocExecutor):
+        return "executor is not MultiprocExecutor"
+    if not supports(runner):
+        return "model state rejected graph padding"
+    return None
+
+
+def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
+    return _tp_graph_ineligibility_reason(runner) is None
 
 
 def coordinate_tp_graphs(
@@ -65,12 +80,25 @@ def coordinate_tp_graphs(
     tp = runner.parallel_config.tensor_parallel_size
     if tp == 1:
         return False
+    builder = getattr(runner, "_loop_input_builder", None)
+    seen: set[str] = getattr(builder, "_tp_graph_fallback_causes", set())
+    reason = _tp_graph_ineligibility_reason(runner)
     # Equal inventories alone do not imply equal dispatch. For example,
     # PIECEWISE and FULL_AND_PIECEWISE route uniform decode differently.
-    local = (graphs.mode, graphs.capture_inventory(layout)) if _supports_tp_graphs(runner) else None
+    local = (graphs.mode, graphs.capture_inventory(layout)) if reason is None else None
     inventories: list[tuple[CUDAGraphMode, dict] | None] = [None] * tp
     torch.distributed.all_gather_object(inventories, local, group=get_tp_group().cpu_group)
     if all(inventory is None for inventory in inventories):
+        graphs.full_decode_sizes = ()
+        graphs.piecewise_sizes = ()
+        graphs.sizes = frozenset()
+        log_tp_graph_fallback_once(
+            seen,
+            f"startup:{reason}",
+            "RLT shared TP graphs disabled (%s); falling back to eager before dispatch.",
+            reason,
+        )
+        seen.add("startup_disabled")
         return False
 
     # Retain only buckets with the same complete operation and layout signatures.
@@ -89,11 +117,32 @@ def coordinate_tp_graphs(
     graphs.piecewise_sizes = tuple(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
-    logger.info(
-        "RLT shared TP graphs: FULL=%s PIECEWISE=%s",
-        graphs.full_decode_sizes,
-        graphs.piecewise_sizes,
-    )
+    graphs.sizes = frozenset((*graphs.full_decode_sizes, *graphs.piecewise_sizes))
+    if not graphs.full_decode_sizes and not graphs.piecewise_sizes:
+        if reason is not None:
+            cause, detail = f"startup:local_veto:{reason}", f"local rank ineligible: {reason}"
+        elif any(other is None for other in inventories):
+            cause, detail = "startup:peer_veto", "peer rank ineligible"
+        elif any(other[0] != graphs.mode for other in inventories if other is not None):
+            cause, detail = "startup:mode_mismatch", "TP ranks disagree on CUDA graph mode"
+        else:
+            cause, detail = (
+                "startup:empty_intersection",
+                "no complete capture buckets shared across TP ranks",
+            )
+        log_tp_graph_fallback_once(
+            seen,
+            cause,
+            "RLT shared TP graphs disabled (%s); falling back to eager before dispatch.",
+            detail,
+        )
+        seen.add("startup_disabled")
+    else:
+        logger.info(
+            "RLT shared TP graphs: FULL=%s PIECEWISE=%s",
+            graphs.full_decode_sizes,
+            graphs.piecewise_sizes,
+        )
     return True
 
 

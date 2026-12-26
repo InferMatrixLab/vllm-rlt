@@ -28,8 +28,6 @@ if TYPE_CHECKING:
 class LoopGlmModelState(DefaultModelState):
     """Prepare GLM-5.4 MRv2 inputs, stage CUDA Graphs, and cached attention metadata."""
 
-    supports_tp_ep_graph_padding: bool = True
-
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -46,14 +44,11 @@ class LoopGlmModelState(DefaultModelState):
             self.rope_state = None
             self.positions_depend_on_encoder = False
 
-    def supports_tp_graph_padding(self, runner: LoopModelRunner) -> bool:
+    def supports_graph_padding(self, runner: LoopModelRunner) -> bool:
         from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
         from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
 
         if self.supports_mm_inputs:
-            return False
-        parallel = runner.parallel_config
-        if parallel.data_parallel_size != 1 or parallel.world_size != parallel.tensor_parallel_size:
             return False
         backends = {g.backend for groups in runner.attn_groups for g in groups}
         return bool(backends) and backends <= {

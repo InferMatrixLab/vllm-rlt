@@ -47,7 +47,7 @@ class LoopInklingModelState(DefaultModelState):
 
     _packed_loop_cache: PackedInklingCache | None = None
 
-    def supports_tp_graph_padding(self, runner: LoopModelRunner) -> bool:
+    def supports_graph_padding(self, runner: LoopModelRunner) -> bool:
         from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
         from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
 
@@ -70,9 +70,7 @@ class LoopInklingModelState(DefaultModelState):
         from vllm_rlt.models.inkling2.pd import validate_inkling_pages
 
         model = self.vllm_config.model_config
-        if runner._loop_cudagraph_manager is not None and not self.supports_tp_graph_padding(
-            runner
-        ):
+        if runner._loop_cudagraph_manager is not None and not self.supports_graph_padding(runner):
             raise ValueError("Inkling transfer graphs require compatible attention and Short Conv")
         validate_inkling_pages(
             cast("Inkling2LoopModel", self.model.model),

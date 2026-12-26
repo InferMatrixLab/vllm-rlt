@@ -49,27 +49,53 @@ def store_stage_states(
     clone: bool,
 ) -> None:
     """Slice and persist per-span stage states into `states_by_request`."""
-    single_exact = not clone and len(spans) == 1 and hidden.shape[0] == spans[0].token_count
-    offset = 0
-    for span in spans:
-        end = offset + span.token_count
-        part_hidden = hidden if single_exact else hidden[offset:end].clone()
+    if not spans:
+        return
+
+    if len(spans) == 1:
+        span = spans[0]
+        live_rows = span.token_count
+        single_exact = not clone and hidden.shape[0] == live_rows
+        part_hidden = hidden if single_exact else hidden[:live_rows].clone()
         part_beta: torch.Tensor | None = None
         if beta is not None:
-            part_beta = beta if single_exact else beta[offset:end].clone()
-        part_topk: dict[int, torch.Tensor] | None = None
-        if anchor_ids:
-            # Anchor Top-K buffers belong to the model and are overwritten by the
-            # next CORE[0] step, so always clone when persisting into the store.
-            part_topk = {
-                anchor: anchor_buffers[anchor][offset:end].clone() for anchor in anchor_ids
-            }
+            part_beta = (
+                beta if (single_exact and beta.shape[0] == live_rows) else beta[:live_rows].clone()
+            )
+        part_topk: dict[int, torch.Tensor] | None = (
+            {anchor: anchor_buffers[anchor][:live_rows].clone() for anchor in anchor_ids}
+            if anchor_ids
+            else None
+        )
         states_by_request.setdefault(span.request_id, {})[span.token_start] = GlmLoopSpanState(
             hidden=part_hidden,
             beta=part_beta,
             topk=part_topk,
         )
-        offset = end
+        return
+
+    lengths = [span.token_count for span in spans]
+    live_rows = sum(lengths)
+    # Clone each live slice once into an owned snapshot so multi-span unpacking
+    # issues O(1 + len(anchor_ids)) copies instead of O(len(spans) * anchors),
+    # and no stored view points into a reusable graph or anchor buffer.
+    hidden_parts = hidden[:live_rows].clone().split(lengths, dim=0)
+    beta_parts = beta[:live_rows].clone().split(lengths, dim=0) if beta is not None else None
+    topk_by_anchor = {
+        anchor: anchor_buffers[anchor][:live_rows].clone().split(lengths, dim=0)
+        for anchor in anchor_ids
+    }
+    for idx, span in enumerate(spans):
+        part_topk = (
+            {anchor: parts[idx] for anchor, parts in topk_by_anchor.items()}
+            if topk_by_anchor
+            else None
+        )
+        states_by_request.setdefault(span.request_id, {})[span.token_start] = GlmLoopSpanState(
+            hidden=hidden_parts[idx],
+            beta=None if beta_parts is None else beta_parts[idx],
+            topk=part_topk,
+        )
 
 
 def pop_and_pack_stage_states(
@@ -82,6 +108,9 @@ def pop_and_pack_stage_states(
     expect_beta: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Pop per-span states in `spans` order, pack hidden/beta, and restore Top-K buffers."""
+    if not spans:
+        raise ValueError("GLM-5.4 stage restore requires at least one span")
+
     saved_states: list[GlmLoopSpanState] = []
     for span in spans:
         req_states = states_by_request.get(span.request_id)
@@ -112,9 +141,8 @@ def pop_and_pack_stage_states(
     first = saved_states[0]
     if len(saved_states) == 1 and live_rows == total_rows:
         hidden = first.hidden
-        beta = first.beta if expect_beta else None
     else:
-        hidden = first.hidden.new_empty((total_rows, first.hidden.shape[-1]))
+        hidden = first.hidden.new_empty((total_rows, *first.hidden.shape[1:]))
         if len(saved_states) == 1:
             hidden[:live_rows].copy_(first.hidden)
         else:
@@ -122,45 +150,31 @@ def pop_and_pack_stage_states(
         if live_rows < total_rows:
             hidden[live_rows:].zero_()
 
-        beta = None
-        if expect_beta:
-            if first.beta is None:
+    beta: torch.Tensor | None = None
+    if expect_beta:
+        beta_parts: list[torch.Tensor] = []
+        for span, s in zip(spans, saved_states, strict=True):
+            if s.beta is None:
                 raise ValueError(
-                    f"Missing GLM-5.4 beta damp gate state for request={spans[0].request_id!r} "
-                    f"token_start={spans[0].token_start}"
+                    f"Missing GLM-5.4 beta damp gate state for request={span.request_id!r} "
+                    f"token_start={span.token_start}"
                 )
-            beta = first.beta.new_empty((total_rows, first.beta.shape[-1]))
-            if len(saved_states) == 1:
-                if first.beta.shape[0] != spans[0].token_count:
-                    raise ValueError(
-                        f"GLM-5.4 beta row mismatch for request={spans[0].request_id!r}: "
-                        f"expected {spans[0].token_count}, got {first.beta.shape[0]}"
-                    )
-                beta[:live_rows].copy_(first.beta)
+            if s.beta.shape[0] != span.token_count:
+                raise ValueError(
+                    f"GLM-5.4 beta row mismatch for request={span.request_id!r}: "
+                    f"expected {span.token_count}, got {s.beta.shape[0]}"
+                )
+            beta_parts.append(s.beta)
+        if len(beta_parts) == 1 and live_rows == total_rows:
+            beta = beta_parts[0]
+        else:
+            beta = beta_parts[0].new_empty((total_rows, *beta_parts[0].shape[1:]))
+            if len(beta_parts) == 1:
+                beta[:live_rows].copy_(beta_parts[0])
             else:
-                parts_beta: list[torch.Tensor] = []
-                for span, s in zip(spans, saved_states, strict=True):
-                    if s.beta is None:
-                        raise ValueError(
-                            f"Missing GLM-5.4 beta damp gate state for request={span.request_id!r} "
-                            f"token_start={span.token_start}"
-                        )
-                    if s.beta.shape[0] != span.token_count:
-                        raise ValueError(
-                            f"GLM-5.4 beta row mismatch for request={span.request_id!r}: "
-                            f"expected {span.token_count}, got {s.beta.shape[0]}"
-                        )
-                    parts_beta.append(s.beta)
-                torch.cat(parts_beta, dim=0, out=beta[:live_rows])
+                torch.cat(beta_parts, dim=0, out=beta[:live_rows])
             if live_rows < total_rows:
                 beta[live_rows:].zero_()
-
-    if expect_beta and beta is None:
-        raise ValueError("GLM-5.4 CORE stage requires saved beta damp gate state")
-    if expect_beta and beta is not None and beta.shape[0] != total_rows:
-        raise ValueError(
-            f"GLM-5.4 packed beta row count ({beta.shape[0]}) != total_rows ({total_rows})"
-        )
 
     for anchor in restore_anchor_ids:
         buf = anchor_buffers[anchor]
@@ -169,7 +183,7 @@ def pop_and_pack_stage_states(
                 f"GLM-5.4 Top-K buffer for anchor {anchor} has {buf.shape[0]} rows, "
                 f"need at least {total_rows}"
             )
-        offset = 0
+        topk_parts: list[torch.Tensor] = []
         for span, s in zip(spans, saved_states, strict=True):
             if s.topk is None or anchor not in s.topk:
                 raise KeyError(
@@ -183,9 +197,11 @@ def pop_and_pack_stage_states(
                     f"request={span.request_id!r}: expected {(span.token_count, *buf.shape[1:])}, "
                     f"got {tuple(topk_part.shape)}"
                 )
-            end = offset + span.token_count
-            buf[offset:end].copy_(topk_part)
-            offset = end
+            topk_parts.append(topk_part)
+        if len(topk_parts) == 1:
+            buf[:live_rows].copy_(topk_parts[0])
+        else:
+            torch.cat(topk_parts, dim=0, out=buf[:live_rows])
         if live_rows < total_rows:
             fill_empty_topk(buf, live_rows, total_rows)
 

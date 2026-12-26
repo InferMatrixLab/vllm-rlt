@@ -39,15 +39,15 @@ class LoopLayout:
         text = model_config.hf_text_config
         from vllm_rlt.models.glm_loop.config import (
             is_glm_loop_text_config,
-            resolve_glm_loop_stage_config,
+            resolve_rlt_glm_loop_layout,
         )
 
         if is_glm_loop_text_config(text):
-            stage_cfg = resolve_glm_loop_stage_config(text)
+            glm_layout = resolve_rlt_glm_loop_layout(text)
             return cls(
-                num_loops=stage_cfg.cycles,
-                has_prelude=stage_cfg.prelude_layers > 0,
-                has_coda=stage_cfg.coda_layers > 0,
+                num_loops=glm_layout.cycles,
+                has_prelude=glm_layout.prelude_layers > 0,
+                has_coda=glm_layout.coda_layers > 0,
                 variable_depth=False,
             )
         if text.model_type == "arloop":

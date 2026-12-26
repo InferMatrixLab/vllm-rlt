@@ -11,10 +11,11 @@ import torch.nn as nn
 
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.glm_loop.config import (
-    GlmLoopStageConfig,
     is_glm_loop_text_config,
     resolve_boundary_topk_anchors,
-    resolve_glm_loop_stage_config,
+    resolve_rlt_glm_loop_layout,
+    slot_range_for_op,
+    validate_rlt_glm_loop_layout,
 )
 from vllm_rlt.models.glm_loop.layers import (
     apply_final_norm,
@@ -144,16 +145,48 @@ def _glm54_model_config(
     return SimpleNamespace(hf_text_config=text)
 
 
+def _make_layout(
+    *,
+    prelude_layers: int = 26,
+    loop_layers: int = 28,
+    cycles: int = 2,
+    coda_layers: int = 24,
+) -> Any:
+    """Build an upstream-compatible layout object for pure-Python tests."""
+    cycle_starts = tuple(prelude_layers + k * loop_layers for k in range(cycles))
+    first_coda_slot = prelude_layers + cycles * loop_layers
+    return SimpleNamespace(
+        prelude_layers=prelude_layers,
+        loop_layers=loop_layers,
+        cycles=cycles,
+        coda_layers=coda_layers,
+        physical_layers=prelude_layers + loop_layers + coda_layers,
+        effective_layers=first_coda_slot + coda_layers,
+        first_cycle_start=prelude_layers,
+        first_loop_end=prelude_layers + loop_layers,
+        cycle_starts=cycle_starts,
+        first_coda_slot=first_coda_slot,
+        alias_pairs=tuple(
+            (cycle_starts[cycle] + offset, prelude_layers + offset)
+            for cycle in range(1, cycles)
+            for offset in range(loop_layers)
+        ),
+    )
+
+
 def test_glm54_layout_and_config_validation() -> None:
+    pytest.importorskip("vllm.models.glm_loop")
+    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
+
     cfg = _glm54_model_config()
     assert is_glm_loop_text_config(cfg.hf_text_config)
-    stage_cfg = resolve_glm_loop_stage_config(cfg.hf_text_config)
-    assert stage_cfg.physical_layers == 78
-    assert stage_cfg.effective_layers == 106
-    assert stage_cfg.slot_range_for_op(LoopOp.PRELUDE) == (0, 26)
-    assert stage_cfg.slot_range_for_op(LoopOp.CORE, 0) == (26, 54)
-    assert stage_cfg.slot_range_for_op(LoopOp.CORE, 1) == (54, 82)
-    assert stage_cfg.slot_range_for_op(LoopOp.CODA) == (82, 106)
+    glm_layout = resolve_rlt_glm_loop_layout(cfg.hf_text_config)
+    assert glm_layout.physical_layers == 78
+    assert glm_layout.effective_layers == 106
+    assert slot_range_for_op(glm_layout, LoopOp.PRELUDE) == (0, 26)
+    assert slot_range_for_op(glm_layout, LoopOp.CORE, 0) == (26, 54)
+    assert slot_range_for_op(glm_layout, LoopOp.CORE, 1) == (54, 82)
+    assert slot_range_for_op(glm_layout, LoopOp.CODA) == (82, 106)
 
     layout = LoopLayout.from_model_config(cfg)
     assert layout == LoopLayout(
@@ -166,29 +199,33 @@ def test_glm54_layout_and_config_validation() -> None:
     )
 
     with pytest.raises(ValueError, match="out of range"):
-        stage_cfg.slot_range_for_op(LoopOp.CORE, 2)
+        slot_range_for_op(glm_layout, LoopOp.CORE, 2)
     with pytest.raises(ValueError, match="loop_cycles"):
-        resolve_glm_loop_stage_config(_glm54_model_config(cycles=1).hf_text_config)
-    with pytest.raises(ValueError, match="loop_coda_layers"):
-        resolve_glm_loop_stage_config(_glm54_model_config(coda=0).hf_text_config)
+        resolve_rlt_glm_loop_layout(_glm54_model_config(cycles=1).hf_text_config)
+    with pytest.raises(ValueError, match="index_topk"):
+        resolve_rlt_glm_loop_layout(_glm54_model_config(index_topk=1024).hf_text_config)
+    # Upstream allows empty Prelude/Coda; RLT explicitly rejects them.
+    empty_prelude = resolve_glm_loop_layout(_glm54_model_config(prelude=0).hf_text_config)
     with pytest.raises(ValueError, match="loop_prelude_layers"):
-        resolve_glm_loop_stage_config(_glm54_model_config(prelude=0).hf_text_config)
+        validate_rlt_glm_loop_layout(empty_prelude)
+    empty_coda = resolve_glm_loop_layout(_glm54_model_config(coda=0).hf_text_config)
+    with pytest.raises(ValueError, match="loop_coda_layers"):
+        validate_rlt_glm_loop_layout(empty_coda)
 
 
 def test_glm54_boundary_topk_plan_matches_checkpoint() -> None:
-    stage_cfg = resolve_glm_loop_stage_config(_glm54_model_config().hf_text_config)
+    glm_layout = _make_layout()
     pattern = _glm54_expanded_pattern()
-    plan = resolve_boundary_topk_anchors(stage_cfg, pattern)
+    plan = resolve_boundary_topk_anchors(glm_layout, pattern)
 
     assert plan.prelude_to_core0_anchor is None
     assert plan.cycle0_anchors == (26, 30, 34, 38, 42, 46, 50)
     assert plan.cycle0_to_coda_anchor is None
-    assert plan.all_boundary_anchors == (26, 30, 34, 38, 42, 46, 50)
 
     assert plan.anchors_for_next_stage(LoopOp.PRELUDE, 0, 2) == ()
     assert plan.anchors_consumed_by_stage(LoopOp.CORE, 0) == ()
-    assert plan.anchors_for_next_stage(LoopOp.CORE, 0, 2) == (26, 30, 34, 38, 42, 46, 50)
-    assert plan.anchors_consumed_by_stage(LoopOp.CORE, 1) == (26, 30, 34, 38, 42, 46, 50)
+    assert plan.anchors_for_next_stage(LoopOp.CORE, 0, 2) is plan.cycle0_anchors
+    assert plan.anchors_consumed_by_stage(LoopOp.CORE, 1) is plan.cycle0_anchors
     assert plan.anchors_for_next_stage(LoopOp.CORE, 1, 2) == ()
     assert plan.anchors_consumed_by_stage(LoopOp.CODA, 0) == ()
 
@@ -196,24 +233,17 @@ def test_glm54_boundary_topk_plan_matches_checkpoint() -> None:
 def test_boundary_topk_plan_handles_cross_boundary_shared_slots() -> None:
     # P=2, L=4, K=2, C=2 -> 12 effective slots:
     # prelude: 0=F, 1=S | cycle0: 2=S, 3=F, 4=S, 5=S | cycle1: 6..9=S | coda: 10=S, 11=F
-    stage_cfg = GlmLoopStageConfig(
-        prelude_layers=2,
-        loop_layers=4,
-        cycles=2,
-        coda_layers=2,
-        loop_swa_window=4,
-        index_topk=8,
-    )
+    glm_layout = _make_layout(prelude_layers=2, loop_layers=4, cycles=2, coda_layers=2)
     pattern = "FS" + "SFSS" + "SSSS" + "SF"
-    plan = resolve_boundary_topk_anchors(stage_cfg, pattern)
+    plan = resolve_boundary_topk_anchors(glm_layout, pattern)
 
     assert plan.prelude_to_core0_anchor == 0
     assert plan.cycle0_anchors == (0, 3)
     assert plan.cycle0_to_coda_anchor == 3
     assert plan.anchors_for_next_stage(LoopOp.PRELUDE, 0, 2) == (0,)
     assert plan.anchors_consumed_by_stage(LoopOp.CORE, 0) == (0,)
-    assert plan.anchors_for_next_stage(LoopOp.CORE, 0, 2) == (0, 3)
-    assert plan.anchors_consumed_by_stage(LoopOp.CORE, 1) == (0, 3)
+    assert plan.anchors_for_next_stage(LoopOp.CORE, 0, 2) is plan.cycle0_anchors
+    assert plan.anchors_consumed_by_stage(LoopOp.CORE, 1) is plan.cycle0_anchors
     assert plan.anchors_for_next_stage(LoopOp.CORE, 1, 2) == (3,)
     assert plan.anchors_consumed_by_stage(LoopOp.CODA, 0) == (3,)
 
@@ -230,10 +260,14 @@ def test_state_store_permutation_padding_and_unpack_isolation() -> None:
     span_b = LoopSpan("req-b", token_start=5, token_count=3, depth=0, prefill=False)
     hidden_ab = torch.randn(5, 16)
     beta_ab = torch.rand(5, 1)
+    expected_hidden_ab = hidden_ab.clone()
+    expected_beta_ab = beta_ab.clone()
     topk_26_ab = torch.arange(20, dtype=torch.int32).view(5, 4)
     topk_30_ab = (torch.arange(20, dtype=torch.int32) + 100).view(5, 4)
     anchor_bufs[26][:5].copy_(topk_26_ab)
     anchor_bufs[30][:5].copy_(topk_30_ab)
+    orig_26_ptr = anchor_bufs[26].data_ptr()
+    orig_30_ptr = anchor_bufs[30].data_ptr()
 
     # Simulate PreparedBatch holding live refs and unpacking before mutation.
     batch_state = GlmLoopBatchState(
@@ -246,6 +280,27 @@ def test_state_store_permutation_padding_and_unpack_isolation() -> None:
         from_graph=False,
     )
     batch_state.unpack()
+
+    # Multi-span unpack stores views of one owned snapshot per field, never
+    # pointing into reusable source or anchor buffers.
+    st_a = store["req-a"][0]
+    st_b = store["req-b"][5]
+    assert isinstance(st_a, GlmLoopSpanState) and isinstance(st_b, GlmLoopSpanState)
+    assert st_a.hidden.untyped_storage().data_ptr() == st_b.hidden.untyped_storage().data_ptr()
+    assert st_a.hidden.untyped_storage().data_ptr() != hidden_ab.untyped_storage().data_ptr()
+    assert st_a.beta is not None and st_b.beta is not None
+    assert st_a.beta.untyped_storage().data_ptr() == st_b.beta.untyped_storage().data_ptr()
+    assert st_a.beta.untyped_storage().data_ptr() != beta_ab.untyped_storage().data_ptr()
+    assert st_a.topk is not None and st_b.topk is not None
+    for anchor in (26, 30):
+        assert (
+            st_a.topk[anchor].untyped_storage().data_ptr()
+            == st_b.topk[anchor].untyped_storage().data_ptr()
+        )
+        assert (
+            st_a.topk[anchor].untyped_storage().data_ptr()
+            != anchor_bufs[anchor].untyped_storage().data_ptr()
+        )
 
     # Overwrite live buffers with poison values (as if another CORE[0] batch ran in between).
     hidden_ab.fill_(-123.0)
@@ -266,8 +321,15 @@ def test_state_store_permutation_padding_and_unpack_isolation() -> None:
     assert packed_b is not None
     assert packed_h.shape == (8, 16)
     assert packed_b.shape == (8, 1)
+    # Batched torch.cat(..., out=buf[:live_rows]) writes directly in place.
+    assert anchor_bufs[26].data_ptr() == orig_26_ptr
+    assert anchor_bufs[30].data_ptr() == orig_30_ptr
 
     # Padding rows 5..7 must be zeroed for hidden/beta and set to empty_topk [0, -1, -1, -1].
+    assert torch.equal(packed_h[:3], expected_hidden_ab[2:5])
+    assert torch.equal(packed_h[3:5], expected_hidden_ab[0:2])
+    assert torch.equal(packed_b[:3], expected_beta_ab[2:5])
+    assert torch.equal(packed_b[3:5], expected_beta_ab[0:2])
     assert torch.equal(packed_h[5:], torch.zeros(3, 16))
     assert torch.equal(packed_b[5:], torch.zeros(3, 1))
     expected_pad_topk = torch.tensor([[0, -1, -1, -1]] * 3, dtype=torch.int32)
@@ -279,6 +341,45 @@ def test_state_store_permutation_padding_and_unpack_isolation() -> None:
     assert torch.equal(anchor_bufs[26][3:5], topk_26_ab[0:2])
     assert torch.equal(anchor_bufs[30][:3], topk_30_ab[2:5])
     assert torch.equal(anchor_bufs[30][3:5], topk_30_ab[0:2])
+
+    # Single-span exact non-cloned fast path avoids copying hidden/beta, while
+    # single-span padded restore uses copy_ + fill_empty_topk.
+    single_span = LoopSpan("req-single", token_start=0, token_count=2, depth=0, prefill=False)
+    single_h = torch.randn(2, 16)
+    single_b = torch.rand(2, 1)
+    store_single: LoopStateStore = {}
+    store_stage_states(
+        store_single, (single_span,), single_h, single_b, anchor_bufs, (), clone=False
+    )
+    saved_single = store_single["req-single"][0]
+    assert isinstance(saved_single, GlmLoopSpanState)
+    assert saved_single.hidden is single_h
+    assert saved_single.beta is single_b
+
+    anchor_bufs[26][:2].copy_(topk_26_ab[:2])
+    store_single_topk: LoopStateStore = {}
+    store_stage_states(
+        store_single_topk,
+        (single_span,),
+        single_h,
+        single_b,
+        anchor_bufs,
+        (26,),
+        clone=True,
+    )
+    anchor_bufs[26].fill_(555)
+    ph, pb = pop_and_pack_stage_states(
+        store_single_topk,
+        (single_span,),
+        total_rows=4,
+        anchor_buffers=anchor_bufs,
+        restore_anchor_ids=(26,),
+        expect_beta=True,
+    )
+    assert torch.equal(ph[:2], single_h) and torch.equal(ph[2:], torch.zeros(2, 16))
+    assert pb is not None and torch.equal(pb[:2], single_b)
+    assert torch.equal(anchor_bufs[26][:2], topk_26_ab[:2])
+    assert torch.equal(anchor_bufs[26][2:4], torch.tensor([[0, -1, -1, -1]] * 2, dtype=torch.int32))
 
 
 class _MockGlmSlotLayer(nn.Module):
@@ -342,17 +443,15 @@ class _MockGlmBackbone(nn.Module):
 
     def __init__(self, *, hidden_size: int = 16, cycles: int = 2, mlp_reduced: bool = True) -> None:
         super().__init__()
-        self.stage_cfg = GlmLoopStageConfig(
+        self.layout = _make_layout(
             prelude_layers=2,
             loop_layers=4,
             cycles=cycles,
             coda_layers=2,
-            loop_swa_window=4,
-            index_topk=4,
         )
         # P=2 (F,S), L=4 (F,S,F,S), K-1 later cycles (all S), C=2 (F,S)
         self.pattern = "FS" + "FSFS" + ("SSSS" * (cycles - 1)) + "FS"
-        self.topk_plan = resolve_boundary_topk_anchors(self.stage_cfg, self.pattern)
+        self.topk_plan = resolve_boundary_topk_anchors(self.layout, self.pattern)
         self.embed = nn.Embedding(64, hidden_size)
         self.norm = nn.RMSNorm(hidden_size, eps=1e-5)
         self.loop_damp_gates = nn.ModuleList(nn.Linear(hidden_size, 1) for _ in range(cycles))
@@ -364,9 +463,9 @@ class _MockGlmBackbone(nn.Module):
         cycle0_bufs: dict[int, torch.Tensor] = {}
 
         cur_buf = shared_buf
-        for slot in range(self.stage_cfg.effective_layers):
+        for slot in range(self.layout.effective_layers):
             is_f = self.pattern[slot] == "F"
-            if slot < self.stage_cfg.first_cycle_start:
+            if slot < self.layout.first_cycle_start:
                 if is_f:
                     cur_buf = shared_buf
                 layers.append(
@@ -379,7 +478,7 @@ class _MockGlmBackbone(nn.Module):
                         mlp_output_reduced=mlp_reduced,
                     )
                 )
-            elif slot < self.stage_cfg.first_loop_end:
+            elif slot < self.layout.first_loop_end:
                 if is_f:
                     cur_buf = torch.zeros(16, 4, dtype=torch.int32)
                     self.anchor_buffers[slot] = cur_buf
@@ -394,9 +493,9 @@ class _MockGlmBackbone(nn.Module):
                 cycle0_projs[slot] = layer.proj
                 cycle0_bufs[slot] = cur_buf
                 layers.append(layer)
-            elif slot < self.stage_cfg.first_coda_slot:
-                offset = (slot - self.stage_cfg.first_cycle_start) % self.stage_cfg.loop_layers
-                src = self.stage_cfg.first_cycle_start + offset
+            elif slot < self.layout.first_coda_slot:
+                offset = (slot - self.layout.first_cycle_start) % self.layout.loop_layers
+                src = self.layout.first_cycle_start + offset
                 layers.append(
                     _MockGlmSlotLayer(
                         hidden_size,
@@ -429,8 +528,8 @@ class _MockGlmBackbone(nn.Module):
 
     def forward_native(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """Exact monolithic upstream GlmLoopModel.forward reference."""
-        cfg = self.stage_cfg
-        boundaries = {cfg.first_cycle_start + k * cfg.loop_layers for k in range(cfg.cycles)}
+        cfg = self.layout
+        boundaries = set(cfg.cycle_starts)
         boundaries.add(cfg.first_coda_slot)
 
         h = self.embed(input_ids)
@@ -469,7 +568,7 @@ class _MockGlmBackbone(nn.Module):
         use_prepared: bool = False,
     ) -> torch.Tensor:
         """Run one stage using the exact production GLM-5.4 state + layer helpers."""
-        cfg = self.stage_cfg
+        cfg = self.layout
         prepared = step.prepared_batch if use_prepared else None
         total_rows = int(positions.shape[-1])
         live_rows = sum(s.token_count for s in step.ordered_spans)
@@ -479,7 +578,7 @@ class _MockGlmBackbone(nn.Module):
                 prepared.unpack_state()
             assert input_ids is not None
             h = self.embed(input_ids)
-            start, end = cfg.slot_range_for_op(LoopOp.PRELUDE)
+            start, end = slot_range_for_op(cfg, LoopOp.PRELUDE)
             h, res, mlp_red = run_stage_slots(self.layers, start, end, positions, h)
             x0 = materialize_residual_stream(h, res, mlp_red)
             beta0 = self._beta(self.loop_damp_gates[0], x0)
@@ -526,7 +625,7 @@ class _MockGlmBackbone(nn.Module):
                     expect_beta=True,
                 )
             assert beta is not None
-            start, end = cfg.slot_range_for_op(LoopOp.CORE, depth)
+            start, end = slot_range_for_op(cfg, LoopOp.CORE, depth)
             h, res, mlp_red = run_stage_slots(
                 self.layers, start, end, positions, cycle_input.clone()
             )
@@ -575,7 +674,7 @@ class _MockGlmBackbone(nn.Module):
                 restore,
                 expect_beta=False,
             )
-        start, end = cfg.slot_range_for_op(LoopOp.CODA)
+        start, end = slot_range_for_op(cfg, LoopOp.CODA)
         h, res, mlp_red = run_stage_slots(self.layers, start, end, positions, hidden)
         if res is not None and mlp_red:
             return self.norm(h + res)
@@ -678,6 +777,7 @@ def test_glm54_scheduler_stage_progression_and_num_computed_tokens(
 ) -> None:
     """Verify LoopScheduler drives PRELUDE -> CORE[0] -> CORE[1] -> CODA and only
     commits num_computed_tokens upon CODA completion."""
+    pytest.importorskip("vllm.models.glm_loop")
     from tests.plugin._scheduler_helpers import complete, request
 
     scheduler = scheduler_factory(
@@ -731,6 +831,7 @@ def test_glm54_scheduler_chunked_prefill_advances_only_on_coda(
     scheduler_factory,
 ) -> None:
     """Verify chunked prefill keeps token_start fixed across all 4 stages per chunk."""
+    pytest.importorskip("vllm.models.glm_loop")
     from tests.plugin._scheduler_helpers import complete, request
 
     scheduler = scheduler_factory(
@@ -762,8 +863,8 @@ def test_glm54_scheduler_chunked_prefill_advances_only_on_coda(
         assert req.num_computed_tokens == expected_start + expected_count
 
 
-def test_glm_loop_state_validation_and_anchor_aliasing_guards() -> None:
-    """Explicit ValueError on bad beta/topk shapes and strict later-cycle aliasing check."""
+def test_glm_loop_state_validation_and_anchor_buffer_binding() -> None:
+    """Explicit ValueError on bad beta/topk shapes and direct anchor buffer binding."""
     span = LoopSpan("req-a", 0, 2, 0, prefill=True)
     buf = torch.zeros((4, 4), dtype=torch.int32)
     # Missing beta raises ValueError (not AssertionError)
@@ -786,50 +887,160 @@ def test_glm_loop_state_validation_and_anchor_aliasing_guards() -> None:
     with pytest.raises(ValueError, match="Top-K shape mismatch"):
         pop_and_pack_stage_states(store2, (span,), 2, {26: buf}, (26,), expect_beta=True)
 
-    # Strict later-cycle aliasing check rejects missing or non-aliased buffers
+    # Anchor lookup reads `self.layers[anchor].self_attn.topk_indices_buffer` directly
+    # without falling back to nested `self_attn.impl`.
     pytest.importorskip("vllm.models.glm_loop")
     from vllm_rlt.models.glm_loop.model import LoopGlmModel
 
+    layout = _make_layout(prelude_layers=1, loop_layers=1, cycles=2, coda_layers=1)
     fake = SimpleNamespace()
-    fake._stage_cfg = GlmLoopStageConfig(
-        prelude_layers=1,
-        loop_layers=1,
-        cycles=2,
-        coda_layers=1,
-        loop_swa_window=128,
-        index_topk=2048,
-    )
-    fake.config = SimpleNamespace(index_topk_pattern="FFSF")
-    fake._topk_plan = resolve_boundary_topk_anchors(fake._stage_cfg, fake.config.index_topk_pattern)
-    fake.loop_layout = SimpleNamespace(alias_pairs=((2, 1),))
+    fake.loop_layout = layout
+    fake._topk_plan = resolve_boundary_topk_anchors(layout, "FFSF")
     anchor_buf = torch.zeros((4, 4), dtype=torch.int32)
-    other_buf = torch.zeros((4, 4), dtype=torch.int32)
 
-    # Missing buffer on later-cycle slot raises RuntimeError
     fake.layers = [
-        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None, impl=None)),
-        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=anchor_buf, impl=None)),
-        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None, impl=None)),
-        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None, impl=None)),
+        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None)),
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                topk_indices_buffer=None, impl=SimpleNamespace(topk_indices_buffer=anchor_buf)
+            )
+        ),
+        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=anchor_buf)),
+        SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None)),
     ]
     with pytest.raises(RuntimeError, match="does not expose topk_indices_buffer"):
         LoopGlmModel._resolve_anchor_topk_buffers(fake)  # type: ignore[arg-type]
 
-    # Non-aliased buffer on later-cycle slot raises RuntimeError
-    fake.layers[2] = SimpleNamespace(
-        self_attn=SimpleNamespace(topk_indices_buffer=other_buf, impl=None)
-    )
-    with pytest.raises(RuntimeError, match="does not alias cycle-0 anchor slot 1"):
-        LoopGlmModel._resolve_anchor_topk_buffers(fake)  # type: ignore[arg-type]
-
-    # Matching alias succeeds
-    fake.layers[2] = SimpleNamespace(
-        self_attn=SimpleNamespace(
-            topk_indices_buffer=anchor_buf, impl=SimpleNamespace(topk_indices_buffer=anchor_buf)
-        )
-    )
+    fake.layers[1] = SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=anchor_buf))
     resolved = LoopGlmModel._resolve_anchor_topk_buffers(fake)  # type: ignore[arg-type]
     assert resolved == {1: anchor_buf}
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [
+        "FS" + "FSFS" + "SSSS" + "FS",
+        "FS" + "SFSS" + "SSSS" + "SF",
+    ],
+)
+def test_glm_loop_upstream_slot_builder_shares_anchor_topk_buffers(
+    monkeypatch: pytest.MonkeyPatch,
+    pattern: str,
+) -> None:
+    """Verify upstream `_GlmLoopSlotBuilder` + `GlmLoopLaterCycleDecoderLayer` share each
+    cycle-0 anchor Top-K tensor with every paired later-cycle layer and its backend impl."""
+    pytest.importorskip("vllm.models.glm_loop")
+    import vllm.models.glm_loop.nvidia.model as upstream_model_mod
+    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
+    from vllm.v1.attention.backends.mla.index_group import SparseMLAIndexGroupBuilder
+
+    from vllm_rlt.models.glm_loop.model import LoopGlmModel
+
+    text_cfg = _glm54_model_config(prelude=2, loop_layers=4, cycles=2, coda=2).hf_text_config
+    text_cfg.index_topk_pattern = pattern
+    layout = resolve_glm_loop_layout(text_cfg)
+    shared_buffer = torch.empty((4, 8), dtype=torch.int32)
+    monkeypatch.setattr(torch, "Stream", lambda **_kwargs: object())
+    monkeypatch.setattr(torch, "Event", lambda **_kwargs: object())
+    index_group_builder = SparseMLAIndexGroupBuilder(shared_buffer, max_decode_rows=4)
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=text_cfg))
+
+    class _FakeAttn(nn.Module):
+        def __init__(
+            self,
+            *,
+            vllm_config: Any,
+            config: Any,
+            prefix: str,
+            topk_indices_buffer: torch.Tensor,
+            index_group_builder: SparseMLAIndexGroupBuilder,
+        ) -> None:
+            del vllm_config, config
+            super().__init__()
+            self.layer_name = prefix
+            self.topk_indices_buffer = topk_indices_buffer
+            slot = int(prefix.split(".")[-2])
+            is_anchor = pattern[slot] == "F"
+            group, _ = index_group_builder.register_layer(is_anchor)
+            self.impl = SimpleNamespace(
+                topk_indices_buffer=topk_indices_buffer,
+                index_group=group,
+            )
+
+        def share_glm_loop_source(self, source: Any, window: int) -> None:
+            self.loop_source_layer_name = source.layer_name
+            self.loop_window = window
+
+    class _FakeDecoderLayer(nn.Module):
+        def __init__(
+            self,
+            *,
+            vllm_config: Any,
+            prefix: str,
+            topk_indices_buffer: torch.Tensor,
+            index_group_builder: SparseMLAIndexGroupBuilder,
+        ) -> None:
+            super().__init__()
+            self.hidden_size = 16
+            self.use_sequence_parallel = False
+            self.routed_scaling_factor = 1.0
+            self.self_attn = _FakeAttn(
+                vllm_config=vllm_config,
+                config=vllm_config.model_config.hf_config,
+                prefix=f"{prefix}.self_attn",
+                topk_indices_buffer=topk_indices_buffer,
+                index_group_builder=index_group_builder,
+            )
+            self.input_layernorm = nn.Identity()
+            self.post_attention_layernorm = nn.Identity()
+            self.mlp = nn.Identity()
+            self.mlp_output_reduced = False
+
+    monkeypatch.setattr(upstream_model_mod, "GlmLoopDecoderLayer", _FakeDecoderLayer)
+    monkeypatch.setattr(upstream_model_mod, "GlmLoopLaterCycleAttention", _FakeAttn)
+
+    slot_builder = upstream_model_mod._GlmLoopSlotBuilder(
+        vllm_config, layout, shared_buffer, index_group_builder
+    )
+    layers = [slot_builder.build(f"model.layers.{slot}") for slot in range(layout.effective_layers)]
+
+    plan = resolve_boundary_topk_anchors(layout, pattern)
+    fake_model = SimpleNamespace(layers=layers, _topk_plan=plan)
+    resolved = LoopGlmModel._resolve_anchor_topk_buffers(fake_model)  # type: ignore[arg-type]
+    assert tuple(resolved) == plan.cycle0_anchors
+
+    # Every later-cycle slot must share the exact cycle-0 anchor buffer object
+    # on both `self_attn` and `self_attn.impl` (and its index group).
+    for later_slot, src_slot in layout.alias_pairs:
+        anchor = src_slot
+        while pattern[anchor] != "F":
+            anchor -= 1
+        expected = resolved[anchor]
+        later_attn = layers[later_slot].self_attn
+        assert later_attn.topk_indices_buffer is expected
+        assert later_attn.impl.topk_indices_buffer is expected
+        if later_attn.impl.index_group is not None:
+            assert later_attn.impl.index_group.logical_topk_indices is expected
+
+    # When coda starts on a shared ('S') slot, it must inherit cycle-0's final anchor buffer.
+    if plan.cycle0_to_coda_anchor is not None:
+        coda_attn = layers[layout.first_coda_slot].self_attn
+        expected_coda = resolved[plan.cycle0_to_coda_anchor]
+        assert coda_attn.topk_indices_buffer is expected_coda
+        assert coda_attn.impl.topk_indices_buffer is expected_coda
+
+    # Verify upstream DeepseekV32Attention -> parent MLA -> SparseMLACommonImpl
+    # still accept and wire the shared `topk_indices_buffer` and `index_group_builder`.
+    import inspect
+
+    from vllm.model_executor.layers.attention.sparse_mla_attention import SparseMLACommonImpl
+    from vllm.models.deepseek_v32.attention import DeepseekV32Attention
+
+    mla_base = DeepseekV32Attention.__bases__[0]
+    for cls in (DeepseekV32Attention, mla_base, SparseMLACommonImpl):
+        params = inspect.signature(cls.__init__).parameters
+        assert "topk_indices_buffer" in params
+        assert "index_group_builder" in params
 
 
 def test_glm_loop_prepared_batch_mismatch_unpacks_safely() -> None:
@@ -1079,17 +1290,14 @@ def test_glm_loop_zero_copy_graph_stack_identity() -> None:
     assert restored_beta is beta
 
 
-def test_glm_loop_exec_resets_step_cache_between_warmup_and_capture(
+def test_glm_loop_run_stage_op_transient_cleanup_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two consecutive _exec_core calls under one ForwardContext must not share step_cache.
-
-    Simulates LoopCudaGraphManager.run() invoking warmup (NONE) then capture (FULL)
-    inside the same ForwardContext; without per-_exec reset, GlmLoopLaterCycleAttention's
-    cached `"window"` tensor from warmup leaks into the captured graph and becomes a
-    use-after-free once the outer forward exits.
-    """
+    """Verify `_run_stage_op` consolidates transient-state resets across eager,
+    warmup+capture, FULL replay, PIECEWISE replay, and exception paths."""
     pytest.importorskip("vllm.models.glm_loop")
+    from vllm.config.compilation import CUDAGraphMode
+
     import vllm_rlt.models.glm_loop.model as glm_model_mod
     from vllm_rlt.models.glm_loop.model import LoopGlmModel
 
@@ -1111,6 +1319,7 @@ def test_glm_loop_exec_resets_step_cache_between_warmup_and_capture(
     step_cache = _FakeStepCache()
     seen_window_tensors: list[tuple[int, int]] = []
     alloc_counter = 0
+    reset_count = 0
 
     class _FakeLaterCycleLayer:
         mlp_output_reduced = True
@@ -1127,14 +1336,7 @@ def test_glm_loop_exec_resets_step_cache_between_warmup_and_capture(
 
     fake = SimpleNamespace()
     fake._step_cache = step_cache
-    fake._stage_cfg = GlmLoopStageConfig(
-        prelude_layers=1,
-        loop_layers=2,
-        cycles=2,
-        coda_layers=1,
-        loop_swa_window=4,
-        index_topk=4,
-    )
+    fake.loop_layout = _make_layout(prelude_layers=1, loop_layers=2, cycles=2, coda_layers=1)
     fake.layers = [
         None,  # slot 0 (prelude)
         None,
@@ -1144,31 +1346,305 @@ def test_glm_loop_exec_resets_step_cache_between_warmup_and_capture(
         None,  # slot 5 (coda)
     ]
     fake._reset_step_cache = lambda: LoopGlmModel._reset_step_cache(fake)  # type: ignore[arg-type]
-    fake._reset_stage_transient_state = lambda: LoopGlmModel._reset_stage_transient_state(fake)  # type: ignore[arg-type]
+
+    def _counting_reset() -> None:
+        nonlocal reset_count
+        reset_count += 1
+        LoopGlmModel._reset_stage_transient_state(fake)  # type: ignore[arg-type]
+
+    fake._reset_stage_transient_state = _counting_reset
     monkeypatch.setattr(glm_model_mod, "reset_glm_loop_normed_state", lambda: None)
 
     stack = torch.ones((1, 2, 4), dtype=torch.float32)
     positions = torch.tensor([16, 17], dtype=torch.long)
     beta = torch.full((2, 1), 0.5, dtype=torch.float32)
+    span = LoopSpan("req-0", 0, 2, 1, prefill=False)
 
-    # Call 1: simulates warmup under shared_ctx -> slots 3 & 4 share window #1, cleared on exit.
-    LoopGlmModel._exec_core(fake, 1, False, stack, positions, beta)  # type: ignore[arg-type]
-    assert step_cache._context is None
-    assert step_cache._values == {}
+    # 1. Eager execution runs exactly 2 resets (pre + post), not 4.
+    eager_step = LoopExecution(LoopOp.CORE, (span,), {}, {}, None)
+    eager_step.ordered_spans = (span,)
+    _, used = LoopGlmModel._run_stage_op(
+        fake,  # type: ignore[arg-type]
+        eager_step,
+        ("core", 1, False),
+        lambda s, p, b: LoopGlmModel._exec_core(fake, 1, False, s, p, b),  # type: ignore[arg-type]
+        stack,
+        positions,
+        beta,
+        stack_input_blocks=1,
+        stack_output_blocks=1,
+    )
+    assert not used
+    assert reset_count == 2
+    assert step_cache._context is None and step_cache._values == {}
 
-    # Call 2: simulates FULL capture under the SAME shared_ctx -> must allocate fresh window #2!
-    LoopGlmModel._exec_core(fake, 1, False, stack, positions, beta)  # type: ignore[arg-type]
-    assert step_cache._context is None
-    assert step_cache._values == {}
+    # 2. Warmup + capture under one shared ForwardContext isolates warmup vs capture.
+    seen_window_tensors.clear()
+    alloc_counter = 0
+    reset_count = 0
 
+    class _FakeGraphManager:
+        def __init__(self, mode: CUDAGraphMode, *, warming_up: bool, replay_populates: bool):
+            self._mode = mode
+            self.warming_up = warming_up
+            self.sizes = frozenset({2})
+            self._replay_populates = replay_populates
+
+        def mode_for(self, _step: LoopExecution, _tokens: int) -> CUDAGraphMode:
+            return self._mode
+
+        def run(self, _variant, _step, fn, *inputs, **_kwargs):
+            if self.warming_up:
+                fn(*inputs)  # Warmup pass under shared_ctx
+                return fn(*inputs), True  # Capture pass under SAME shared_ctx
+            if self._replay_populates:
+                # PIECEWISE replay runs eager attention breaks without re-entering `fn`.
+                step_cache.get("window", lambda: torch.zeros((2, 4), dtype=torch.int32))
+            return inputs[0][0], True
+
+    cap_mgr = _FakeGraphManager(CUDAGraphMode.FULL, warming_up=True, replay_populates=False)
+    cap_step = LoopExecution(LoopOp.CORE, (span,), {}, {}, cap_mgr)
+    cap_step.ordered_spans = (span,)
+    _, used = LoopGlmModel._run_stage_op(
+        fake,  # type: ignore[arg-type]
+        cap_step,
+        ("core", 1, False),
+        lambda s, p, b: LoopGlmModel._exec_core(fake, 1, False, s, p, b),  # type: ignore[arg-type]
+        stack,
+        positions,
+        beta,
+        stack_input_blocks=1,
+        stack_output_blocks=1,
+    )
+    assert used
+    assert reset_count == 4  # 2 for warmup + 2 for capture
+    assert step_cache._context is None and step_cache._values == {}
     assert len(seen_window_tensors) == 4
-    # Within each call, slots 3 and 4 share the same window tensor:
     assert seen_window_tensors[0] == seen_window_tensors[1]
     assert seen_window_tensors[2] == seen_window_tensors[3]
-    # Across warmup vs capture, they MUST be distinct tensors (no leaked warmup window!):
-    assert seen_window_tensors[0][1] == 1
-    assert seen_window_tensors[2][1] == 2
+    assert seen_window_tensors[0][1] == 1 and seen_window_tensors[2][1] == 2
     assert seen_window_tensors[0][0] != seen_window_tensors[2][0]
+
+    # 3. FULL replay performs 0 Python resets.
+    reset_count = 0
+    full_mgr = _FakeGraphManager(CUDAGraphMode.FULL, warming_up=False, replay_populates=False)
+    full_step = LoopExecution(LoopOp.CORE, (span,), {}, {}, full_mgr)
+    full_step.ordered_spans = (span,)
+    _, used = LoopGlmModel._run_stage_op(
+        fake,  # type: ignore[arg-type]
+        full_step,
+        ("core", 1, False),
+        lambda s, p, b: s[0],
+        stack,
+        positions,
+        beta,
+        stack_input_blocks=1,
+        stack_output_blocks=1,
+    )
+    assert used
+    assert reset_count == 0
+
+    # 4. PIECEWISE replay resets before & after so eager attention cache is cleared.
+    reset_count = 0
+    pw_mgr = _FakeGraphManager(CUDAGraphMode.PIECEWISE, warming_up=False, replay_populates=True)
+    pw_step = LoopExecution(LoopOp.CORE, (span,), {}, {}, pw_mgr)
+    pw_step.ordered_spans = (span,)
+    _, used = LoopGlmModel._run_stage_op(
+        fake,  # type: ignore[arg-type]
+        pw_step,
+        ("core", 1, False),
+        lambda s, p, b: s[0],
+        stack,
+        positions,
+        beta,
+        stack_input_blocks=1,
+        stack_output_blocks=1,
+    )
+    assert used
+    assert reset_count == 2
+    assert step_cache._context is None and step_cache._values == {}
+
+    # 5. Exceptions clean up transient state on both eager and PIECEWISE replay paths.
+    def _failing_eager(s, p, b):
+        del s, p, b
+        step_cache.get("window", lambda: torch.zeros((2, 4), dtype=torch.int32))
+        raise RuntimeError("boom eager")
+
+    with pytest.raises(RuntimeError, match="boom eager"):
+        LoopGlmModel._run_stage_op(
+            fake,  # type: ignore[arg-type]
+            eager_step,
+            ("core", 1, False),
+            _failing_eager,
+            stack,
+            positions,
+            beta,
+            stack_input_blocks=1,
+            stack_output_blocks=1,
+        )
+    assert step_cache._context is None and step_cache._values == {}
+
+    class _FailingPiecewiseManager(_FakeGraphManager):
+        def run(self, _variant, _step, _fn, *_inputs, **_kwargs):
+            step_cache.get("window", lambda: torch.zeros((2, 4), dtype=torch.int32))
+            raise RuntimeError("boom piecewise")
+
+    pw_fail_step = LoopExecution(
+        LoopOp.CORE,
+        (span,),
+        {},
+        {},
+        _FailingPiecewiseManager(CUDAGraphMode.PIECEWISE, warming_up=False, replay_populates=True),
+    )
+    pw_fail_step.ordered_spans = (span,)
+    with pytest.raises(RuntimeError, match="boom piecewise"):
+        LoopGlmModel._run_stage_op(
+            fake,  # type: ignore[arg-type]
+            pw_fail_step,
+            ("core", 1, False),
+            lambda s, p, b: s[0],
+            stack,
+            positions,
+            beta,
+            stack_input_blocks=1,
+            stack_output_blocks=1,
+        )
+    assert step_cache._context is None and step_cache._values == {}
+
+
+def test_glm_loop_forward_prelude_single_exec_both_variants(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`_forward_prelude` calls `_run_stage_op` once with `_exec_prelude` for both
+    `input_ids` and `inputs_embeds`, preserving both graph variant keys."""
+    pytest.importorskip("vllm.models.glm_loop")
+    from vllm.models.glm_loop.nvidia.model import GlmLoopModel
+
+    import vllm_rlt.models.glm_loop.model as glm_model_mod
+    from vllm_rlt.models.glm_loop.model import LoopGlmModel
+
+    layout = _make_layout(prelude_layers=1, loop_layers=1, cycles=2, coda_layers=1)
+    anchor_buf = torch.zeros((4, 4), dtype=torch.int32)
+
+    class _SimpleLayer(nn.Module):
+        mlp_output_reduced = True
+
+        def forward(self, positions, hidden_states, residual, attn_in=None):
+            del positions
+            x = attn_in if attn_in is not None else hidden_states
+            return x * 0.5, hidden_states if residual is None else residual
+
+    def _fake_parent_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
+        del vllm_config, prefix
+        nn.Module.__init__(self)
+        self.config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-5, index_topk_pattern="FFSF")
+        self.loop_layout = layout
+        self.replicated_embed = False
+        self.embed_tokens = nn.Embedding(16, 4)
+        self.embed_input_ids = self.embed_tokens
+        self.loop_damp_gates = nn.ModuleList([nn.Linear(4, 1), nn.Linear(4, 1)])
+        self.layers = nn.ModuleList([_SimpleLayer() for _ in range(4)])
+        self.layers[1].self_attn = SimpleNamespace(topk_indices_buffer=anchor_buf)  # type: ignore[assignment]
+        self.decode_boundaries = None
+
+    monkeypatch.setattr(GlmLoopModel, "__init__", _fake_parent_init)
+    monkeypatch.setattr(glm_model_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(glm_model_mod, "reset_glm_loop_normed_state", lambda: None)
+
+    model = LoopGlmModel(vllm_config=SimpleNamespace())  # type: ignore[arg-type]
+    model.validate_rlt_runtime()
+
+    recorded: list[tuple[tuple[Any, ...], Any, tuple[Any, ...]]] = []
+    orig_run = model._run_stage_op
+
+    def _spy_run(step, variant, fn, stack, positions, *extra_inputs, **kwargs):
+        recorded.append((variant, fn, extra_inputs))
+        return orig_run(step, variant, fn, stack, positions, *extra_inputs, **kwargs)
+
+    monkeypatch.setattr(model, "_run_stage_op", _spy_run)
+
+    span = LoopSpan("req-p", 0, 2, 0, prefill=True)
+    positions = torch.tensor([0, 1], dtype=torch.long)
+
+    store_ids: LoopStateStore = {}
+    step_ids = LoopExecution(LoopOp.PRELUDE, (span,), store_ids, {}, None)
+    step_ids.ordered_spans = (span,)
+    ids = torch.tensor([1, 2], dtype=torch.long)
+    out_ids = model._forward_prelude(step_ids, ids, positions, None, None)
+
+    store_emb: LoopStateStore = {}
+    step_emb = LoopExecution(LoopOp.PRELUDE, (span,), store_emb, {}, None)
+    step_emb.ordered_spans = (span,)
+    embeds = model.embed_tokens(ids)
+    out_emb = model._forward_prelude(step_emb, None, positions, embeds, None)
+
+    assert len(recorded) == 2
+    assert recorded[0][0] == ("prelude_ids",)
+    assert recorded[0][1] == model._exec_prelude
+    assert recorded[0][2] == (ids, None)
+    assert recorded[1][0] == ("prelude_embeds",)
+    assert recorded[1][1] == model._exec_prelude
+    assert recorded[1][2] == (None, embeds)
+    torch.testing.assert_close(out_ids, out_emb)
+
+
+def test_glm_loop_forward_skips_revalidation_after_startup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once `validate_rlt_runtime()` binds buffers at startup, `forward()` skips
+    per-stage validation; direct calls without startup lazily validate once."""
+    pytest.importorskip("vllm.models.glm_loop")
+    from vllm.models.glm_loop.nvidia.model import GlmLoopModel
+
+    import vllm_rlt.models.glm_loop.model as glm_model_mod
+    from vllm_rlt.models.glm_loop.model import LoopGlmModel
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    layout = _make_layout(prelude_layers=1, loop_layers=1, cycles=2, coda_layers=1)
+    anchor_buf = torch.zeros((4, 4), dtype=torch.int32)
+
+    def _fake_parent_init(self: Any, *, vllm_config: Any, prefix: str = "") -> None:
+        del vllm_config, prefix
+        nn.Module.__init__(self)
+        self.config = SimpleNamespace(hidden_size=4, rms_norm_eps=1e-5, index_topk_pattern="FFSF")
+        self.loop_layout = layout
+        self.layers = [
+            SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None)),
+            SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=anchor_buf)),
+            SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=anchor_buf)),
+            SimpleNamespace(self_attn=SimpleNamespace(topk_indices_buffer=None)),
+        ]
+        self.decode_boundaries = None
+        self.aux_hidden_state_layers = ()
+        self._next_norms_bound = True
+
+    monkeypatch.setattr(GlmLoopModel, "__init__", _fake_parent_init)
+    monkeypatch.setattr(glm_model_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1))
+
+    model = LoopGlmModel(vllm_config=SimpleNamespace())  # type: ignore[arg-type]
+    validate_calls = 0
+    orig_validate = model.validate_rlt_runtime
+
+    def _counting_validate() -> None:
+        nonlocal validate_calls
+        validate_calls += 1
+        orig_validate()
+
+    monkeypatch.setattr(model, "validate_rlt_runtime", _counting_validate)
+    monkeypatch.setattr(model, "_forward_prelude", lambda *args: torch.zeros((2, 4)))
+
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {}, None)
+    tok = loop_execution.set(step)
+    try:
+        # First direct forward lazily validates once.
+        model.forward(torch.tensor([1, 2]), torch.tensor([0, 1]))
+        assert validate_calls == 1
+        # Subsequent stage forwards reuse bound buffers without re-validating.
+        model.forward(torch.tensor([1, 2]), torch.tensor([0, 1]))
+        model.forward(torch.tensor([1, 2]), torch.tensor([0, 1]))
+        assert validate_calls == 1
+    finally:
+        loop_execution.reset(tok)
 
 
 def test_glm_loop_non_rlt_native_path_allows_specialized_decode_boundaries(
@@ -1176,6 +1652,7 @@ def test_glm_loop_non_rlt_native_path_allows_specialized_decode_boundaries(
 ) -> None:
     """Non-RLT `vllm serve` with `vllm-rlt` installed must not fail on SM100 specialized_decode."""
     pytest.importorskip("vllm.models.glm_loop")
+    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
     from vllm.models.glm_loop.nvidia.model import GlmLoopModel
 
     import vllm_rlt.models.glm_loop.model as glm_model_mod
@@ -1195,6 +1672,7 @@ def test_glm_loop_non_rlt_native_path_allows_specialized_decode_boundaries(
             index_topk=2048,
             index_topk_pattern="FFSF",
         )
+        self.loop_layout = resolve_glm_loop_layout(self.config)
         self.layers = []
         self.decode_boundaries = object()  # Simulates SM100 specialized_decode active.
 
@@ -1238,6 +1716,7 @@ def test_glm_loop_non_rlt_native_path_allows_non_glm54_geometry(
 ) -> None:
     """Non-RLT `vllm serve` must construct and forward non-GLM-5.4 geometries cleanly."""
     pytest.importorskip("vllm.models.glm_loop")
+    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
     from vllm.models.glm_loop.nvidia.model import GlmLoopModel
 
     import vllm_rlt.models.glm_loop.model as glm_model_mod
@@ -1251,12 +1730,13 @@ def test_glm_loop_non_rlt_native_path_allows_non_glm54_geometry(
         self.config = SimpleNamespace(
             loop_prelude_layers=0,
             loop_layers=4,
-            loop_cycles=1,
+            loop_cycles=2,
             loop_coda_layers=0,
             loop_swa_window=128,
             index_topk=2048,
             index_topk_pattern=None,
         )
+        self.loop_layout = resolve_glm_loop_layout(self.config)
         self.layers = []
         self.decode_boundaries = None
 
@@ -1275,9 +1755,9 @@ def test_glm_loop_non_rlt_native_path_allows_non_glm54_geometry(
     monkeypatch.setattr(GlmLoopModel, "forward", _fake_parent_forward)
     monkeypatch.setattr(glm_model_mod, "get_pp_group", lambda: SimpleNamespace(world_size=1))
 
-    # 1. Construction succeeds for non-GLM-5.4 geometry with missing index_topk_pattern.
+    # 1. Construction succeeds for non-GLM-5.4 geometry (empty Prelude/Coda).
     model = LoopGlmModel(vllm_config=SimpleNamespace())  # type: ignore[arg-type]
-    assert model._rlt_stage_cfg is None and model._rlt_topk_plan is None
+    assert model._topk_plan is None and model._anchor_topk_buffers is None
 
     # 2. Native non-RLT forward delegates cleanly to upstream without triggering RLT checks.
     out = model.forward(torch.tensor([1, 2]), torch.tensor([0, 1]))
@@ -1294,3 +1774,46 @@ def test_glm_loop_non_rlt_native_path_allows_non_glm54_geometry(
             model.forward(torch.tensor([1, 2]), torch.tensor([0, 1]))
     finally:
         loop_execution.reset(tok)
+
+
+def test_glm_loop_supports_graph_padding_is_model_specific() -> None:
+    """`LoopGlmModelState.supports_graph_padding` checks only model-specific constraints
+    while `parallel_graph` handles TP/EP/DP/PP topology automatically."""
+    pytest.importorskip("vllm.models.glm_loop")
+    from vllm.v1.attention.backends.mla.flashmla_sparse import FlashMLASparseBackend
+    from vllm.v1.attention.backends.mla.indexer import DeepseekV32IndexerBackend
+
+    from tests.plugin.test_cuda_graph_execution import _tp_runner
+    from vllm_rlt.models.glm_loop.model_state import LoopGlmModelState
+    from vllm_rlt.worker.parallel_graph import _supports_tp_graphs
+
+    assert not hasattr(LoopGlmModelState, "supports_tp_ep_graph_padding")
+
+    model_state = object.__new__(LoopGlmModelState)
+    model_state.supports_mm_inputs = False
+
+    runner = _tp_runner(tp=4)
+    runner.parallel_config.enable_expert_parallel = True
+    runner.model_state = model_state
+    runner.attn_groups = [
+        [SimpleNamespace(backend=FlashMLASparseBackend)],
+        [SimpleNamespace(backend=DeepseekV32IndexerBackend)],
+    ]
+    assert model_state.supports_graph_padding(runner)
+    assert _supports_tp_graphs(runner)
+
+    # Topology restrictions stay in parallel_graph.py, not LoopGlmModelState.
+    runner.parallel_config.data_parallel_size = 2
+    assert model_state.supports_graph_padding(runner)
+    assert not _supports_tp_graphs(runner)
+    runner.parallel_config.data_parallel_size = 1
+
+    # Model-specific constraints (multimodal or unsupported backend) reject directly.
+    model_state.supports_mm_inputs = True
+    assert not model_state.supports_graph_padding(runner)
+    assert not _supports_tp_graphs(runner)
+    model_state.supports_mm_inputs = False
+
+    runner.attn_groups = [[SimpleNamespace(backend=object)]]
+    assert not model_state.supports_graph_padding(runner)
+    assert not _supports_tp_graphs(runner)
