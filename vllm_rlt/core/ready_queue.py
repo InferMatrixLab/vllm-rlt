@@ -215,7 +215,9 @@ class ReadyQueueView:
 
     def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]) -> None:
         self_speculation = scheduler.self_speculation
-        build_coda_exits = scheduler.layout.has_coda and scheduler.options.scheduler_enable_merge
+        build_coda_exits = (
+            scheduler.layout.separate_coda and scheduler.options.scheduler_enable_merge
+        )
         self.prelude = PrefillDecodeQueue()
         self.core_by_depth = [PrefillDecodeQueue() for _ in range(scheduler.layout.num_loops)]
         self.nonempty_core_queues: list[PrefillDecodeQueue] = []

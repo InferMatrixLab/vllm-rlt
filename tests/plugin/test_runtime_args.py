@@ -86,6 +86,18 @@ def test_cli_selects_worker_cls_for_platform(monkeypatch, device_type, expected_
     assert args.worker_cls == expected_worker
 
 
+def test_cli_sensenova_full_forward_is_opt_in():
+    parser = ArgumentParser()
+    parser.set_defaults(
+        additional_config=None, async_scheduling=True, scheduler_cls=None, worker_cls="auto"
+    )
+    add_runtime_args(parser)
+    args = parser.parse_args(["--rlt-sensenova-full-forward"])
+    apply_runtime_args(args)
+    assert args.additional_config == {"rlt_sensenova_full_forward": True}
+    assert args.scheduler_cls == "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
+
+
 @pytest.mark.parametrize("policy", ["fcfs", "priority"])
 def test_serve_accepts_vllm_scheduling_policy(monkeypatch, policy):
     pytest.importorskip("vllm")

@@ -88,7 +88,12 @@ class LoopAsyncScheduler(LoopScheduler):
         ):
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
-        if op is LoopOp.CORE and span.last_core and not span.check_exit and self.layout.has_coda:
+        if (
+            op is LoopOp.CORE
+            and span.last_core
+            and not span.check_exit
+            and self.layout.separate_coda
+        ):
             self._advance_span_progress(state, work, op, span, exited=False)
             return True
         return super()._update_span_after_schedule(state, work, op, span)

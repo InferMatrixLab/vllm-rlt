@@ -72,6 +72,7 @@ files = [
     "vllm_rlt/models/inkling2/model_state.py",
     "vllm_rlt/models/inkling2/state.py",
     "vllm_rlt/models/looped_qwen35",
+    "vllm_rlt/models/sensenova",
 ]
 
 [[tool.mypy.overrides]]

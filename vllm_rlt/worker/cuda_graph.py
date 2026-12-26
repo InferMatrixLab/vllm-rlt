@@ -62,7 +62,11 @@ class LoopGraphCapture:
     """Model-owned inputs and capabilities for one KV cache generation."""
 
     supports_piecewise: bool = True
+    supports_decode_padding: bool = True
     full_packed_decode: Callable[[LoopExecution, torch.Tensor, torch.Tensor], None] | None = None
+
+    def capture_positions(self, runner, requests, tokens):
+        return runner.input_buffers.positions[:tokens]
 
     def persistent_metadata_storage(self) -> set[int]:
         return set()
@@ -447,6 +451,8 @@ class _PreparedGraphCache:
 
 
 class LoopCudaGraphManager:
+    supports_decode_padding: bool = True
+
     def __init__(self, config, mode):
         self.config = config
         self._configure_mode(mode)
@@ -520,6 +526,7 @@ class LoopCudaGraphManager:
             capture: LoopGraphCapture = runner.model_state.create_loop_graph_capture(
                 runner, has_prefill_shapes=bool(self.prefill_sizes)
             )
+            self.supports_decode_padding = capture.supports_decode_padding
             if not capture.supports_piecewise:
                 self._configure_mode(self.mode.without_piecewise())
             full_decode = self.mode.decode_mode() is CUDAGraphMode.FULL
@@ -666,7 +673,10 @@ class LoopCudaGraphManager:
         )
 
     def get_padded_num_reqs(self, num_reqs: int, query_len: int = 1) -> int | None:
-        return get_padded_size(self._full_sizes(query_len), num_reqs)
+        sizes = self._full_sizes(query_len)
+        if not self.supports_decode_padding:
+            return num_reqs if num_reqs in sizes else None
+        return get_padded_size(sizes, num_reqs)
 
     def padded_piecewise_size(self, tokens):
         return get_padded_size(self.piecewise_sizes, tokens)
@@ -761,6 +771,7 @@ class LoopCudaGraphManager:
         finally:
             _capturing_full_graph.reset(token)
         inputs = runner.input_buffers
+        positions = capture.capture_positions(runner, requests, tokens)
         # Match MRv2 InputBatch.make_dummy's distribution, including the remainder.
         rows = [
             LoopSpan(str(index), 0, query_len + (index >= requests - extra), 0, prefill=prefill)
@@ -825,7 +836,7 @@ class LoopCudaGraphManager:
                         try:
                             model(
                                 input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
+                                positions=positions,
                             )
                         finally:
                             loop_execution.reset(context)
