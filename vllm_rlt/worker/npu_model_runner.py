@@ -42,6 +42,10 @@ class LoopNPUModelRunner(LoopModelRunner, NPUModelRunner):
                 kwargs[key] = _inference_views(kwargs.get(key))
         super().initialize_kv_cache(*args, **kwargs)
 
+    def _use_coda_tail_moe(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+        del vllm_config, options
+        return False
+
     def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
         del vllm_config, options
         return False

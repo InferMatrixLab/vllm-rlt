@@ -293,3 +293,163 @@ def test_runner_update_requests_writes_explicit_position_pools(monkeypatch):
     assert runner.req_states.num_computed_tokens_np[1] == 4
     assert runner.req_states.num_computed_prefill_tokens[1] == 4
     assert int(runner.req_states.num_computed_tokens.gpu[1]) == 4
+
+
+@pytest.mark.parametrize(
+    ("tp", "world", "dp", "ep", "expect_uva", "expect_coda_moe"),
+    [
+        (1, 1, 1, False, True, True),
+        (4, 4, 1, False, True, False),
+        (4, 4, 1, True, True, False),
+        (2, 2, 2, True, False, False),
+        (2, 4, 1, False, False, False),
+    ],
+    ids=["single-gpu", "tp4", "tp4-ep4", "dp2-tp2", "pp2-tp2"],
+)
+def test_early_uva_release_tp_decoupled_from_coda_tail_moe(
+    monkeypatch, tp, world, dp, ep, expect_uva, expect_coda_moe
+):
+    pytest.importorskip("vllm")
+    from vllm import envs
+
+    from vllm_rlt.config import LoopRuntimeConfig
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    monkeypatch.setattr(envs, "VLLM_MOE_SKIP_PADDING", True)
+    config = _config(INKLING, 2, optional_pools=False, async_scheduling=True)
+    config.parallel_config.tensor_parallel_size = tp
+    config.parallel_config.world_size = world
+    config.parallel_config.data_parallel_size = dp
+    config.parallel_config.enable_expert_parallel = ep
+    config.cache_config.enable_prefix_caching = False
+
+    runner = object.__new__(LoopModelRunner)
+    runner.parallel_config = config.parallel_config
+    runner.model_config = config.model_config
+    options = LoopRuntimeConfig.from_additional_config({})
+
+    assert runner._use_early_uva_release(config, options) is expect_uva
+    assert runner._use_coda_tail_moe(config, options) is expect_coda_moe
+
+
+def test_submit_forward_installs_early_uva_release_only_on_prelude_and_core(monkeypatch):
+    pytest.importorskip("vllm")
+    from collections import deque
+
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    seen: list[tuple[LoopOp, object]] = []
+
+    def _fake_super_execute(self, _output, *_args, **_kwargs):
+        step = loop_execution.get()
+        assert step is not None
+        seen.append((step.op, step.release_uva_inputs))
+        return None
+
+    monkeypatch.setattr(GPUModelRunner, "execute_model", _fake_super_execute)
+
+    runner = object.__new__(LoopModelRunner)
+    runner._uva_capacity = 4
+    runner._uva_pending_events = deque()
+    runner._uva_current_event = None
+    runner._uva_current_event_recorded = False
+    runner._early_uva_release = True
+    runner.ubatch_runner = None
+    runner.model = SimpleNamespace(rlt_core_samples=False)
+    runner.main_stream = object()
+    runner._make_device_event = lambda: SimpleNamespace(
+        record=lambda _s: None, synchronize=lambda: None
+    )
+
+    for op in (LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA):
+        step = LoopExecution(op, (), {}, {}, None)
+        tok = loop_execution.set(step)
+        try:
+            runner._submit_forward(SimpleNamespace())
+        finally:
+            loop_execution.reset(tok)
+
+    assert seen[0] == (LoopOp.PRELUDE, runner._record_uva_completion)
+    assert seen[1] == (LoopOp.CORE, runner._record_uva_completion)
+    assert seen[2] == (LoopOp.CODA, None)
+
+
+def test_model_state_mixins_share_uva_release_and_cached_attn() -> None:
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import LoopOp
+    from vllm_rlt.models.arloop.model_state import LoopARLoopModelState
+    from vllm_rlt.models.glm_loop.model_state import LoopGlmModelState
+    from vllm_rlt.models.inkling2.model_state import LoopInklingModelState
+    from vllm_rlt.models.looped_qwen35.model_state import LoopQwen3_5ModelState
+    from vllm_rlt.worker.loop_execution import (
+        CachedAttnMetadataMixin,
+        EarlyUvaReleaseMixin,
+        LoopExecution,
+        PreparedBatch,
+        loop_execution,
+    )
+
+    assert issubclass(LoopGlmModelState, (EarlyUvaReleaseMixin, CachedAttnMetadataMixin))
+    assert issubclass(LoopQwen3_5ModelState, (EarlyUvaReleaseMixin, CachedAttnMetadataMixin))
+    assert issubclass(LoopInklingModelState, EarlyUvaReleaseMixin)
+    assert not issubclass(LoopInklingModelState, CachedAttnMetadataMixin)
+    assert issubclass(LoopARLoopModelState, CachedAttnMetadataMixin)
+    assert not issubclass(LoopARLoopModelState, EarlyUvaReleaseMixin)
+
+    events: list[str] = []
+
+    class _Base:
+        def prepare_inputs(self, input_batch, req_states):
+            events.append("super_inputs")
+            return {"positions": input_batch}
+
+        def prepare_attn(
+            self,
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            attn_groups,
+            kv_cache_config,
+            for_capture=False,
+            ubatch_idx=0,
+            model_specific_attn_metadata=None,
+        ):
+            events.append(f"super_attn:{cudagraph_mode.name}")
+            return {"mode": cudagraph_mode}
+
+    class _Combined(EarlyUvaReleaseMixin, CachedAttnMetadataMixin, _Base):
+        pass
+
+    state = _Combined()
+    batch, tables, slots = object(), (object(),), object()
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {}, None)
+    step.release_uva_inputs = lambda: events.append("release_uva")
+    step.prepared_batch = PreparedBatch(
+        row_keys=(),
+        descriptor=SimpleNamespace(cg_mode=CUDAGraphMode.FULL),
+        input_batch=batch,
+        attn_inputs=(tables, slots),
+    )
+
+    tok = loop_execution.set(step)
+    try:
+        out = state.prepare_inputs(batch, None)
+        assert out == {"positions": batch}
+        assert step.release_uva_inputs is None
+        # Second call does not fire UVA release again.
+        state.prepare_inputs(batch, None)
+
+        first = state.prepare_attn(batch, CUDAGraphMode.FULL, tables, slots, [], None)
+        second = state.prepare_attn(batch, CUDAGraphMode.FULL, tables, slots, [], None)
+        assert first is second
+    finally:
+        loop_execution.reset(tok)
+
+    assert events == ["super_inputs", "release_uva", "super_inputs", "super_attn:FULL"]

@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import wraps
 from threading import RLock
 from typing import Any, ParamSpec, TypeAlias, cast
@@ -57,6 +57,7 @@ from vllm_rlt.worker.speculative import (
 )
 
 logger = init_logger("vllm.rlt.loop_model_runner")
+_SCHEDULER_OUTPUT_FIELDS = frozenset(f.name for f in fields(LoopSchedulerOutput))
 
 
 ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
@@ -161,13 +162,7 @@ class LoopModelRunner(GPUModelRunner):
         self._uva_current_event: Any | None = None
         self._uva_current_event_recorded = False
         self._early_uva_release = self._use_early_uva_release(vllm_config, options)
-        self._coda_tail_moe = (
-            envs.VLLM_MOE_SKIP_PADDING
-            and self._early_uva_release
-            and not vllm_config.cache_config.enable_prefix_caching
-            and not getattr(self.model_config, "enable_return_routed_experts", False)
-            and not options.decode_pipeline
-        )
+        self._coda_tail_moe = self._use_coda_tail_moe(vllm_config, options)
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
         self._piggyback_draft_coda = options.piggyback_draft_coda
@@ -219,9 +214,24 @@ class LoopModelRunner(GPUModelRunner):
             )
             self._loop_positions = UvaBufferPool(self.max_num_reqs, torch.int32, self._uva_capacity)
 
-    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+    def _use_coda_tail_moe(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
         return (
-            self.parallel_config.world_size == 1
+            envs.VLLM_MOE_SKIP_PADDING
+            and self.parallel_config.world_size == 1
+            and vllm_config.kv_transfer_config is None
+            and vllm_config.speculative_config is None
+            and vllm_config.lora_config is None
+            and (not options.self_speculation or options.block_speculation)
+            and not vllm_config.cache_config.enable_prefix_caching
+            and not getattr(self.model_config, "enable_return_routed_experts", False)
+            and not options.decode_pipeline
+        )
+
+    def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
+        parallel = self.parallel_config
+        return (
+            parallel.world_size == parallel.tensor_parallel_size
+            and parallel.data_parallel_size == 1
             and vllm_config.kv_transfer_config is None
             and vllm_config.speculative_config is None
             and vllm_config.lora_config is None
@@ -246,7 +256,11 @@ class LoopModelRunner(GPUModelRunner):
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
-            return super().load_model(*args, **kwargs)
+            result = super().load_model(*args, **kwargs)
+        validate = getattr(getattr(self, "model", None), "validate_rlt_runtime", None)
+        if callable(validate):
+            validate()
+        return result
 
     def profile_run(self, randomize_inputs: bool = False) -> None:
         if (
@@ -442,7 +456,7 @@ class LoopModelRunner(GPUModelRunner):
                 and self.ubatch_runner is None
                 and not getattr(self.model, "rlt_core_samples", False)
             ):
-                # The Inkling model state signals after enqueuing the input readers.
+                # Model states signal after enqueuing the local input readers on main_stream.
                 step.release_uva_inputs = self._record_uva_completion
         return super().execute_model(scheduler_output, *args, **kwargs)
 
@@ -626,6 +640,8 @@ class LoopModelRunner(GPUModelRunner):
             and len(groups) != 1
             and isinstance(self.kv_connector, TransferOnlyKVConnector)
         )
+        if op is not LoopOp.PRELUDE and scheduler_output.scheduled_encoder_inputs:
+            raise RuntimeError(f"rlt {op.value} dispatch must not carry scheduled_encoder_inputs")
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
@@ -824,10 +840,32 @@ class LoopModelRunner(GPUModelRunner):
     def _build_group_scheduler_output(
         scheduler_output: LoopSchedulerOutput, spans: Sequence[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
-        """Apply request and block deltas only on the dispatch's first forward."""
+        """Apply request, block, and encoder lifecycle deltas once per dispatch."""
         counts: dict[str, int] = defaultdict(int)
         for span in spans:
             counts[span.request_id] += span.token_count
+        scheduled_encoder_inputs = (
+            {
+                req_id: input_ids
+                for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items()
+                if req_id in counts
+            }
+            if scheduler_output.op is LoopOp.PRELUDE
+            else {}
+        )
+        extra_fields: dict[str, Any] = {}
+        if "encoder_input_updates" in _SCHEDULER_OUTPUT_FIELDS:
+            extra_fields["encoder_input_updates"] = (
+                scheduler_output.encoder_input_updates if first else {}
+            )
+        if "preempted_req_ids" in _SCHEDULER_OUTPUT_FIELDS:
+            extra_fields["preempted_req_ids"] = (
+                scheduler_output.preempted_req_ids if first else None
+            )
+        if "encoder_cache_events" in _SCHEDULER_OUTPUT_FIELDS:
+            extra_fields["encoder_cache_events"] = (
+                scheduler_output.encoder_cache_events if first else None
+            )
         return replace(
             scheduler_output,
             spans=tuple(spans),
@@ -837,9 +875,12 @@ class LoopModelRunner(GPUModelRunner):
             scheduled_cached_reqs=(
                 scheduler_output.scheduled_cached_reqs if first else CachedRequestData.make_empty()
             ),
+            scheduled_encoder_inputs=scheduled_encoder_inputs,
             finished_req_ids=scheduler_output.finished_req_ids if first else set(),
+            free_encoder_mm_hashes=scheduler_output.free_encoder_mm_hashes if first else [],
             new_block_ids_to_zero=(scheduler_output.new_block_ids_to_zero if first else None),
             kv_cache_block_copies=(scheduler_output.kv_cache_block_copies if first else None),
+            **extra_fields,
         )
 
     def _execute_loop_group(

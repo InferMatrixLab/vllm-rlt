@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -13,8 +13,12 @@ if TYPE_CHECKING:
     import torch
     from numpy.typing import NDArray
     from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
     from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+    from vllm.v1.worker.gpu.states import RequestState
+    from vllm.v1.worker.utils import AttentionGroup
 
     from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, _PreparedGraphCache
@@ -127,3 +131,58 @@ class LoopExecution:
 
 
 loop_execution: ContextVar[LoopExecution | None] = ContextVar("loop_execution", default=None)
+
+
+class EarlyUvaReleaseMixin:
+    """Release MRv2 UVA staging buffers once upstream `prepare_inputs()` returns."""
+
+    def prepare_inputs(
+        self, input_batch: InputBatch, req_states: RequestState
+    ) -> dict[str, torch.Tensor | None]:
+        model_inputs: dict[str, torch.Tensor | None] = cast(Any, super()).prepare_inputs(
+            input_batch, req_states
+        )
+        step = loop_execution.get()
+        if step is not None and step.release_uva_inputs is not None:
+            step.release_uva_inputs()
+            step.release_uva_inputs = None
+        return model_inputs
+
+
+class CachedAttnMetadataMixin:
+    """Reuse prepared MRv2 attention metadata across loop ops sharing a PreparedBatch."""
+
+    def prepare_attn(
+        self,
+        input_batch: InputBatch,
+        cudagraph_mode: CUDAGraphMode,
+        block_tables: tuple[torch.Tensor, ...],
+        slot_mappings: torch.Tensor,
+        attn_groups: list[list[AttentionGroup]],
+        kv_cache_config: KVCacheConfig,
+        for_capture: bool = False,
+        ubatch_idx: int = 0,
+        model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
+    ) -> dict[str, Any]:
+        parent_prepare_attn = cast(Any, super()).prepare_attn
+        return prepare_cached_attn_metadata(
+            loop_execution.get(),
+            input_batch,
+            cudagraph_mode,
+            block_tables,
+            slot_mappings,
+            for_capture=for_capture,
+            ubatch_idx=ubatch_idx,
+            model_specific_attn_metadata=model_specific_attn_metadata,
+            build=lambda mode: parent_prepare_attn(
+                input_batch,
+                mode,
+                block_tables,
+                slot_mappings,
+                attn_groups,
+                kv_cache_config,
+                for_capture,
+                ubatch_idx,
+                model_specific_attn_metadata,
+            ),
+        )

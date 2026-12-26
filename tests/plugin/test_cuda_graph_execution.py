@@ -1216,7 +1216,7 @@ def _tp_runner(tp=2):
     )
     runner.fast_prefill = None
     runner._supports_input_layout = lambda _: True
-    runner.model_state = SimpleNamespace(supports_tp_graph_padding=lambda _: True)
+    runner.model_state = SimpleNamespace(supports_graph_padding=lambda _: True)
     return runner
 
 
@@ -1250,7 +1250,7 @@ def test_tp_uses_only_complete_compatible_captures(monkeypatch, case):
     peer = graphs.capture_inventory(layout)
     assert set(peer) == {(full, 2), (full, 4), (piece, 4)}
     if case == "local_veto":
-        runner.model_state.supports_tp_graph_padding = lambda _: False
+        runner.model_state.supports_graph_padding = lambda _: False
     elif case == "subset":
         del peer[full, 4]
     elif case in ("layout", "variant"):
@@ -1272,15 +1272,20 @@ def test_tp_uses_only_complete_compatible_captures(monkeypatch, case):
     veto = case in ("local_veto", "peer_veto", "mode")
     assert graphs.full_decode_sizes == (() if veto else (2,))
     assert graphs.piecewise_sizes == (() if veto else (4,))
+    assert graphs.sizes == (frozenset() if veto else frozenset({2, 4}))
 
 
-@pytest.mark.parametrize("case", ["mp", "speculation", "external", "transfer", "dp", "layout"])
+@pytest.mark.parametrize(
+    "case", ["mp", "tp_ep", "speculation", "external", "transfer", "dp", "pp", "layout"]
+)
 def test_tp_graph_execution_requirements(case):
     pytest.importorskip("vllm")
     from vllm_rlt.worker.parallel_graph import _supports_tp_graphs
 
     runner = _tp_runner()
-    if case == "speculation":
+    if case == "tp_ep":
+        runner.parallel_config.enable_expert_parallel = True
+    elif case == "speculation":
         runner.vllm_config.additional_config = {"rlt_self_speculation": True}
     elif case == "external":
         runner.parallel_config.distributed_executor_backend = "external_launcher"
@@ -1288,9 +1293,11 @@ def test_tp_graph_execution_requirements(case):
         runner.vllm_config.kv_transfer_config = object()
     elif case == "dp":
         runner.parallel_config.data_parallel_size = 2
+    elif case == "pp":
+        runner.parallel_config.world_size = 4
     elif case == "layout":
         runner._supports_input_layout = lambda _: False
-    assert _supports_tp_graphs(runner) is (case == "mp")
+    assert _supports_tp_graphs(runner) is (case in ("mp", "tp_ep"))
 
 
 @pytest.mark.parametrize("mode", ["FULL", "PIECEWISE"])
@@ -1359,3 +1366,42 @@ def test_non_output_rank_propagates_replay_failure_through_mp_rpc(monkeypatch):
     process = SimpleNamespace(rank=1, worker=worker, handle_output=lambda *_: pytest.fail("reply"))
     with pytest.raises(SystemExit, match="TP graph replay failed"):
         WorkerProc._execute_worker_rpc(process, ("execute_model", (), {}, 0))
+
+
+def test_coordinate_tp_graphs_all_ineligible_clears_sizes_and_logs_once(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+
+    logged: list[str] = []
+    monkeypatch.setattr(
+        parallel_graph.logger,
+        "info",
+        lambda msg, *args: logged.append(msg % args if args else msg),
+    )
+
+    runner = _tp_runner(tp=2)
+    runner.model_state.supports_graph_padding = lambda _: False
+    graphs = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.warmed_up = True
+    graphs.full_decode_sizes = (1, 2, 4)
+    graphs.piecewise_sizes = (8, 16)
+    graphs.entries = {}
+    layout = LoopLayout(2, True, True, False)
+
+    monkeypatch.setattr(parallel_graph, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(
+        torch.distributed,
+        "all_gather_object",
+        lambda inventories, local, **_kwargs: inventories.__setitem__(slice(None), [local, local]),
+    )
+
+    assert not parallel_graph.coordinate_tp_graphs(runner, graphs, layout)
+    assert graphs.full_decode_sizes == ()
+    assert graphs.piecewise_sizes == ()
+    assert graphs.sizes == frozenset()
+    assert len(logged) == 1
+    assert "model state rejected graph padding" in logged[0]
