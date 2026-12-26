@@ -421,10 +421,22 @@ class _MockGlmSlotLayer(nn.Module):
             x = self.norm(residual)
 
         n = int(positions.shape[-1])
-        pos_f = positions.to(x.dtype).unsqueeze(-1) * 0.01
+        if positions.ndim == 2:
+            # Make layer outputs strictly sensitive to all three MRoPE (T, H, W) axes.
+            weights = torch.tensor([1.0, 0.37, 0.13], dtype=x.dtype, device=x.device).unsqueeze(-1)
+            pos_scalar = (positions.to(x.dtype) * weights).sum(dim=0)
+            pos_int = (
+                positions[0].to(torch.int32)
+                + positions[1].to(torch.int32) * 5
+                + positions[2].to(torch.int32) * 11
+            )
+        else:
+            pos_scalar = positions.to(x.dtype)
+            pos_int = positions.to(torch.int32)
+        pos_f = pos_scalar.unsqueeze(-1) * 0.01
         if self.is_anchor:
             # Deterministic logical Top-K derived from position + hidden activation.
-            base = (positions.to(torch.int32).unsqueeze(-1) * 3 + self.slot) % 17
+            base = (pos_int.unsqueeze(-1) * 3 + self.slot) % 17
             offsets = torch.arange(self.topk_buf.shape[1], dtype=torch.int32)
             self.topk_buf[:n].copy_(base + offsets)
             out = self.proj(x) + pos_f
@@ -526,13 +538,23 @@ class _MockGlmBackbone(nn.Module):
     def _beta(gate: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(gate(torch.nn.functional.rms_norm(x, (x.size(-1),))))
 
-    def forward_native(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward_native(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Exact monolithic upstream GlmLoopModel.forward reference."""
         cfg = self.layout
         boundaries = set(cfg.cycle_starts)
         boundaries.add(cfg.first_coda_slot)
 
-        h = self.embed(input_ids)
+        if inputs_embeds is not None:
+            h = inputs_embeds.clone()
+        else:
+            assert input_ids is not None
+            h = self.embed(input_ids)
         residual: torch.Tensor | None = None
         cycle_input: torch.Tensor | None = None
         beta: torch.Tensor | None = None
@@ -565,6 +587,7 @@ class _MockGlmBackbone(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         *,
+        inputs_embeds: torch.Tensor | None = None,
         use_prepared: bool = False,
     ) -> torch.Tensor:
         """Run one stage using the exact production GLM-5.4 state + layer helpers."""
@@ -576,8 +599,11 @@ class _MockGlmBackbone(nn.Module):
         if step.op is LoopOp.PRELUDE:
             if prepared is not None:
                 prepared.unpack_state()
-            assert input_ids is not None
-            h = self.embed(input_ids)
+            if inputs_embeds is not None:
+                h = inputs_embeds.clone()
+            else:
+                assert input_ids is not None
+                h = self.embed(input_ids)
             start, end = slot_range_for_op(cfg, LoopOp.PRELUDE)
             h, res, mlp_red = run_stage_slots(self.layers, start, end, positions, h)
             x0 = materialize_residual_stream(h, res, mlp_red)

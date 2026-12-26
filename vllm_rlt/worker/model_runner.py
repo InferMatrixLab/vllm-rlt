@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import replace
+from dataclasses import fields, replace
 from functools import wraps
 from threading import RLock
 from typing import Any, ParamSpec, TypeAlias, cast
@@ -57,6 +57,7 @@ from vllm_rlt.worker.speculative import (
 )
 
 logger = init_logger("vllm.rlt.loop_model_runner")
+_SCHEDULER_OUTPUT_FIELDS = frozenset(f.name for f in fields(LoopSchedulerOutput))
 
 
 ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
@@ -639,6 +640,8 @@ class LoopModelRunner(GPUModelRunner):
             and len(groups) != 1
             and isinstance(self.kv_connector, TransferOnlyKVConnector)
         )
+        if op is not LoopOp.PRELUDE and scheduler_output.scheduled_encoder_inputs:
+            raise RuntimeError(f"rlt {op.value} dispatch must not carry scheduled_encoder_inputs")
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
                 scheduler_output
@@ -837,10 +840,32 @@ class LoopModelRunner(GPUModelRunner):
     def _build_group_scheduler_output(
         scheduler_output: LoopSchedulerOutput, spans: Sequence[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
-        """Apply request and block deltas only on the dispatch's first forward."""
+        """Apply request, block, and encoder lifecycle deltas once per dispatch."""
         counts: dict[str, int] = defaultdict(int)
         for span in spans:
             counts[span.request_id] += span.token_count
+        scheduled_encoder_inputs = (
+            {
+                req_id: input_ids
+                for req_id, input_ids in scheduler_output.scheduled_encoder_inputs.items()
+                if req_id in counts
+            }
+            if scheduler_output.op is LoopOp.PRELUDE
+            else {}
+        )
+        extra_fields: dict[str, Any] = {}
+        if "encoder_input_updates" in _SCHEDULER_OUTPUT_FIELDS:
+            extra_fields["encoder_input_updates"] = (
+                scheduler_output.encoder_input_updates if first else {}
+            )
+        if "preempted_req_ids" in _SCHEDULER_OUTPUT_FIELDS:
+            extra_fields["preempted_req_ids"] = (
+                scheduler_output.preempted_req_ids if first else None
+            )
+        if "encoder_cache_events" in _SCHEDULER_OUTPUT_FIELDS:
+            extra_fields["encoder_cache_events"] = (
+                scheduler_output.encoder_cache_events if first else None
+            )
         return replace(
             scheduler_output,
             spans=tuple(spans),
@@ -850,9 +875,12 @@ class LoopModelRunner(GPUModelRunner):
             scheduled_cached_reqs=(
                 scheduler_output.scheduled_cached_reqs if first else CachedRequestData.make_empty()
             ),
+            scheduled_encoder_inputs=scheduled_encoder_inputs,
             finished_req_ids=scheduler_output.finished_req_ids if first else set(),
+            free_encoder_mm_hashes=scheduler_output.free_encoder_mm_hashes if first else [],
             new_block_ids_to_zero=(scheduler_output.new_block_ids_to_zero if first else None),
             kv_cache_block_copies=(scheduler_output.kv_cache_block_copies if first else None),
+            **extra_fields,
         )
 
     def _execute_loop_group(

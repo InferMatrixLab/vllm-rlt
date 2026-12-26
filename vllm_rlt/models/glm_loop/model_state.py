@@ -70,6 +70,10 @@ class LoopGlmModelState(EarlyUvaReleaseMixin, CachedAttnMetadataMixin, DefaultMo
     ) -> torch.Tensor:
         step = loop_execution.get()
         if step is not None and step.op is not LoopOp.PRELUDE:
+            if scheduled_encoder_inputs:
+                raise RuntimeError(
+                    f"GLM-5.4 {step.op.value} stage must not receive scheduled_encoder_inputs"
+                )
             # Non-PRELUDE stages consume saved hidden states, not token embeddings.
             return self.dummy_inputs_embeds(input_batch.num_tokens_after_padding)
         return super().prepare_inputs_embeds(scheduled_encoder_inputs, input_batch, req_states)

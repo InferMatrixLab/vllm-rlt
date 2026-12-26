@@ -32,6 +32,11 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
 
                 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
                 from vllm.exceptions import VLLMValidationError
+                from vllm.multimodal.inputs import (
+                    MultiModalFeatureSpec,
+                    MultiModalKwargsItem,
+                    PlaceholderRange,
+                )
                 from vllm.v1.engine import EngineCoreRequest, core
                 from vllm.v1 import request as request_module
 
@@ -67,6 +72,25 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
                     assert type(req) is LoopRequest and wave == 2
                     assert req.loop_params.target_loops == depth
                     assert req.max_tokens == 8 and req.num_prompt_tokens == 2
+
+                mm_feature = MultiModalFeatureSpec(
+                    data=MultiModalKwargsItem({}),
+                    modality='image',
+                    identifier='img-wire-0',
+                    mm_position=PlaceholderRange(offset=1, length=3),
+                )
+                mm_wire = EngineCoreRequest(
+                    request_id='mm-0', prompt_token_ids=[1, 2, 3, 4, 5],
+                    mm_features=[mm_feature],
+                    sampling_params=completion.to_sampling_params(max_tokens=8),
+                    pooling_params=None, arrival_time=0.0, lora_request=None,
+                    cache_salt=None, data_parallel_rank=None, current_wave=1,
+                )
+                mm_req, mm_wave = engine.preprocess_add_request(mm_wire)
+                assert type(mm_req) is LoopRequest and mm_wave == 1
+                assert len(mm_req.mm_features) == 1
+                assert mm_req.mm_features[0].identifier == 'img-wire-0'
+                assert mm_req.mm_features[0].mm_position == PlaceholderRange(offset=1, length=3)
 
                 wire.sampling_params.extra_args = {'rlt_target_loops': 0}
                 try:

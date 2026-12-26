@@ -93,6 +93,19 @@ def is_glm_loop_text_config(text_config: object) -> bool:
     return getattr(text_config, "model_type", None) == "glm_loop_text"
 
 
+def is_glm_loop_multimodal_model_config(model_config: object) -> bool:
+    """Return True when `model_config` enables multimodal inputs on GLM-5.4 conditional gen."""
+    if not bool(getattr(model_config, "supports_multimodal_inputs", False)):
+        return False
+    if not is_glm_loop_text_config(getattr(model_config, "hf_text_config", None)):
+        return False
+    hf_config = getattr(model_config, "hf_config", None)
+    architectures = getattr(hf_config, "architectures", None) or getattr(
+        model_config, "architectures", None
+    )
+    return not (architectures and "GlmLoopForConditionalGeneration" not in architectures)
+
+
 def _find_anchor(pattern: str, slot: int) -> int:
     cursor = slot
     while cursor >= 0 and pattern[cursor] != "F":
