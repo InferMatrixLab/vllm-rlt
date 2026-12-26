@@ -1157,6 +1157,11 @@ def test_run_defers_graph_replay_until_after_warmup(monkeypatch, mode_name):
 
     wrapper = GuardedWrapper()
 
+    def warmup_runnable(*args):
+        assert case.ctx.cudagraph_runtime_mode is CUDAGraphMode.FULL
+        calls["eager"] += 1
+        return "eager-run"
+
     class NoSelfWaitStream:
         def wait_stream(self, other):
             pytest.fail(f"unexpected stream wait while already on capture_stream: {other}")
@@ -1178,6 +1183,7 @@ def test_run_defers_graph_replay_until_after_warmup(monkeypatch, mode_name):
             batch_descriptor=case.entry.batch_descriptor,
             matches_borrowed_inputs=lambda *a: True,
             stage_inputs=lambda *a: None,
+            runnable=warmup_runnable,
             forward=wrapper,
         ),
     )

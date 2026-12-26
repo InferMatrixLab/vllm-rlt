@@ -737,3 +737,57 @@ def test_dp_stage_lockstep_waiting_only_rank_progresses_and_stalled_aged_op_clea
     assert aged_op is not stalled_op
     if aged_op is None:
         assert aged_w == 0
+
+
+def test_dp_patch_skips_1ms_sleep_when_pending_dummy_op_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stage-mismatched DP dummy steps must skip upstream `_process_engine_step`'s 1ms sleep."""
+    pytest.importorskip("vllm")
+    from vllm.v1.engine import core as engine_core_mod
+
+    from vllm_rlt.compat.dp_patch import patch_dp_engine_core
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    patch_dp_engine_core()
+    dp_cls = engine_core_mod.DPEngineCoreProc
+    assert getattr(dp_cls, "_rlt_dp_patched", False) is True
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(engine_core_mod.time, "sleep", lambda s: sleeps.append(s))
+    monkeypatch.setattr(
+        engine_core_mod,
+        "get_watch_dog",
+        lambda: SimpleNamespace(feed=lambda: None),
+    )
+
+    coord = DPStageCoordinator(0, 4, all_reduce_fn=lambda t: None)
+    sched = object.__new__(LoopScheduler)
+    sched._dp_coordinator = coord
+    sched.has_requests = lambda: True  # type: ignore[method-assign]
+
+    proc = object.__new__(dp_cls)
+    proc.scheduler = sched
+    proc.output_queue = SimpleNamespace(put_nowait=lambda item: None)
+    proc.post_step = lambda executed: None
+
+    # Case 1: stage-mismatched empty step sets pending_dummy_op -> MUST NOT sleep,
+    # while `has_requests()` inside `step_fn` (e.g. `step_with_batch_queue`'s
+    # `should_schedule()` check) MUST remain True.
+    has_requests_inside_step: list[bool] = []
+
+    def _step_mismatch():
+        coord.set_pending_dummy_op(LoopOp.CORE)
+        has_requests_inside_step.append(sched.has_requests())
+        return None, False
+
+    proc.step_fn = _step_mismatch
+    assert proc._process_engine_step() is False
+    assert has_requests_inside_step == [True]
+    assert sleeps == []
+
+    # Case 2: real empty step without pending_dummy_op -> preserves upstream 1ms yield.
+    coord.take_or_negotiate_dummy_op()
+    proc.step_fn = lambda: (None, False)
+    assert proc._process_engine_step() is False
+    assert sleeps == [0.001]

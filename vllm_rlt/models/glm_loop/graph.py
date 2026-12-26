@@ -33,12 +33,10 @@ _BUILDER_PERSISTENT_ATTRS: tuple[str, ...] = (
     "expanded_seq_lens_buffer",
 )
 
-# Metadata fields whose presence makes FULL decode graph staging unsafe or
-# requires dedicated non-BF16 staging not yet enabled.
+# Metadata fields whose presence makes FULL decode graph staging unsafe.
 _UNSUPPORTED_NON_NONE_ATTRS: tuple[str, ...] = (
     "prefill",
     "shardq",
-    "fp8_extra_metadata",
     "wrapper",
 )
 
@@ -61,10 +59,42 @@ _STRUCTURAL_SCALAR_ATTRS: frozenset[str] = frozenset(
         "topk_start",
         "fp8_use_mixed_batch",
         "write_max_decode_len",
+        "decode_query_len",
         "dcp_world_size",
         "cp_kv_cache_interleave_size",
     }
 )
+
+# Dict attributes that must be empty on live metadata (capture and replay) and
+# isolated onto fresh dicts on the staged copy so warmup-time population (such
+# as CORE[1]'s `bank_scheduler_metadata`) stays pinned inside the FULL graph.
+_ISOLATED_EMPTY_DICT_ATTRS: frozenset[str] = frozenset(
+    {
+        "bank_scheduler_metadata",
+        "chunk_scheduler_metadata",
+    }
+)
+
+
+def _new_isolated_sched_meta(attr_val: Any) -> Any | None:
+    """Create a fresh lazy-init `FlashMLASchedMeta` isolated from live metadata."""
+    if isinstance(attr_val, (int, float, bool, str, bytes, list, dict, tuple, set)):
+        return None
+    cls = type(attr_val)
+    if cls.__name__ == "FlashMLASchedMeta":
+        try:
+            from vllm.v1.attention.ops.flashmla import get_mla_metadata
+
+            sched_meta, _ = get_mla_metadata()
+            if type(sched_meta) is cls:
+                return sched_meta
+        except Exception:
+            pass
+    try:
+        candidate = cls()
+    except Exception:
+        return None
+    return candidate if type(candidate) is cls else None
 
 
 def _has_cuda_tensor(obj: Any) -> bool:
@@ -96,6 +126,7 @@ def _clone_and_bind_dataclass(
     copied: list[tuple[tuple[str, ...], torch.Tensor]],
     subtypes: list[tuple[tuple[str, ...], type]],
     scalars: list[tuple[tuple[str, ...], Any]],
+    empty_dicts: list[tuple[str, ...]],
 ) -> tuple[Any, bool]:
     """Recursively bind CUDA tensors in a dataclass, failing closed on unsupported fields."""
     if not is_dataclass(value) or isinstance(value, type):
@@ -104,9 +135,6 @@ def _clone_and_bind_dataclass(
     for forbidden in _UNSUPPORTED_NON_NONE_ATTRS:
         if getattr(value, forbidden, None) is not None:
             return value, False
-    bank_sched = getattr(value, "bank_scheduler_metadata", None)
-    if isinstance(bank_sched, dict) and bank_sched:
-        return value, False
 
     updates: dict[str, Any] = {}
     for f in fields(value):
@@ -114,6 +142,16 @@ def _clone_and_bind_dataclass(
         path = (*prefix, f.name)
         if f.name in _STRUCTURAL_SCALAR_ATTRS:
             scalars.append((path, attr_val))
+        if f.name in _ISOLATED_EMPTY_DICT_ATTRS:
+            if attr_val is None:
+                continue
+            if not isinstance(attr_val, dict) or attr_val:
+                return value, False
+            # Always isolate onto a fresh dict so warmup-populated lazy entries
+            # (e.g. CORE[1] `bank_scheduler_metadata`) never alias live metadata.
+            updates[f.name] = {}
+            empty_dicts.append(path)
+            continue
         if attr_val is None:
             continue
         if isinstance(attr_val, torch.Tensor):
@@ -125,15 +163,34 @@ def _clone_and_bind_dataclass(
                 buf = attr_val.clone()
                 copied.append((path, buf))
                 updates[f.name] = buf
+        elif f.name == "scheduler_metadata":
+            # Lazy-init FP8 FlashMLASchedMeta handle (may itself be a dataclass):
+            # isolate on staged copy BEFORE descending into dataclasses so FULL-mode
+            # warmup initializes it once and replays never overwrite or alias it.
+            fresh_sched = _new_isolated_sched_meta(attr_val)
+            if fresh_sched is None:
+                return value, False
+            subtypes.append((path, type(attr_val)))
+            updates[f.name] = fresh_sched
         elif is_dataclass(attr_val) and not isinstance(attr_val, type):
             subtypes.append((path, type(attr_val)))
             staged_sub, ok = _clone_and_bind_dataclass(
-                attr_val, persistent_storage, path, borrowed, copied, subtypes, scalars
+                attr_val,
+                persistent_storage,
+                path,
+                borrowed,
+                copied,
+                subtypes,
+                scalars,
+                empty_dicts,
             )
             if not ok:
                 return value, False
             if staged_sub is not attr_val:
                 updates[f.name] = staged_sub
+        elif f.name == "fp8_extra_metadata":
+            # Non-dataclass opaque fp8_extra_metadata fails closed.
+            return value, False
         elif isinstance(attr_val, (dict, list, tuple)):
             if _has_cuda_tensor(attr_val):
                 # Do not silently skip CUDA tensors inside dynamic containers.
@@ -147,10 +204,12 @@ class GlmLoopFullGraphMetadata:
     """Recursive FULL-decode metadata stager for FlashMLA Sparse + DeepSeek V3.2 Indexer.
 
     Borrows persistent MRv2/builder buffers with exact view validation on every
-    replay, clones and copies any non-persistent CUDA tensors, validates
+    replay, clones and copies any non-persistent CUDA tensors, isolates lazy-init
+    FP8 `FlashMLASchedMeta` handles and `bank_scheduler_metadata` dicts, validates
     structural scalar invariants while allowing dynamic `max_seq_len`, and fails
-    closed (`return None`) on any unexpected prefill, FP8 extra metadata, shardq,
-    shape/stride mismatch, or nested type change.
+    closed (`return None`) on any unexpected prefill, shardq, wrapper, non-empty
+    chunk/bank scheduler dict on live metadata, shape/stride mismatch, or nested
+    type change.
     """
 
     def __init__(
@@ -165,6 +224,7 @@ class GlmLoopFullGraphMetadata:
                 tuple[tuple[tuple[str, ...], torch.Tensor], ...],
                 tuple[tuple[tuple[str, ...], type], ...],
                 tuple[tuple[tuple[str, ...], Any], ...],
+                tuple[tuple[str, ...], ...],
             ]
         ],
         aliases: list[tuple[str, str]],
@@ -192,8 +252,16 @@ class GlmLoopFullGraphMetadata:
                 copied: list[tuple[tuple[str, ...], torch.Tensor]] = []
                 subtypes: list[tuple[tuple[str, ...], type]] = []
                 scalars: list[tuple[tuple[str, ...], Any]] = []
+                empty_dicts: list[tuple[str, ...]] = []
                 staged_val, ok = _clone_and_bind_dataclass(
-                    value, persistent_storage, (), borrowed, copied, subtypes, scalars
+                    value,
+                    persistent_storage,
+                    (),
+                    borrowed,
+                    copied,
+                    subtypes,
+                    scalars,
+                    empty_dicts,
                 )
                 if not ok:
                     return None
@@ -206,6 +274,7 @@ class GlmLoopFullGraphMetadata:
                         tuple(copied),
                         tuple(subtypes),
                         tuple(scalars),
+                        tuple(empty_dicts),
                     )
                 )
             original_layer, staged_metadata[layer] = by_source[id(value)]
@@ -227,7 +296,15 @@ class GlmLoopFullGraphMetadata:
                 return None
 
         copies_to_run: list[tuple[torch.Tensor, torch.Tensor]] = []
-        for layer, expected_type, borrowed, copied, subtypes, scalars in self.bindings:
+        for (
+            layer,
+            expected_type,
+            borrowed,
+            copied,
+            subtypes,
+            scalars,
+            empty_dicts,
+        ) in self.bindings:
             value = metadata.get(layer)
             if type(value) is not expected_type:
                 self.staged = None
@@ -236,10 +313,11 @@ class GlmLoopFullGraphMetadata:
                 if getattr(value, forbidden, None) is not None:
                     self.staged = None
                     return None
-            bank_sched = getattr(value, "bank_scheduler_metadata", None)
-            if isinstance(bank_sched, dict) and bank_sched:
-                self.staged = None
-                return None
+            for path in empty_dicts:
+                live_dict = _resolve_path(value, path)
+                if not isinstance(live_dict, dict) or live_dict:
+                    self.staged = None
+                    return None
             for path, sub_type in subtypes:
                 sub = _resolve_path(value, path)
                 if type(sub) is not sub_type:

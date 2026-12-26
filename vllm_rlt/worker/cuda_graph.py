@@ -174,10 +174,25 @@ def _persistent_metadata_storage(runner, capture):
 
 
 def _nested_sub_metadata(value):
-    for attr in ("decode", "prefill"):
+    for attr in ("decode", "prefill", "fp8_extra_metadata", "kernel_metadata"):
         sub = getattr(value, attr, None)
         if sub is not None:
             yield attr, sub
+
+
+def _nested_metadata_layout(value):
+    nested = []
+    for attr, sub in _nested_sub_metadata(value):
+        if is_dataclass(sub) and not isinstance(sub, type):
+            nested.append(
+                (
+                    attr,
+                    type(sub),
+                    tuple((name, _tensor_layout(t)) for name, t in _metadata_fields(sub)),
+                    _nested_metadata_layout(sub),
+                )
+            )
+    return tuple(nested)
 
 
 def _supports_full_graph_metadata(metadata, persistent_storage=None) -> bool:
@@ -274,16 +289,10 @@ def _metadata_layout(metadata):
             top_fields = tuple(
                 (name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)
             )
-            nested = tuple(
-                (
-                    attr,
-                    type(sub),
-                    tuple((name, _tensor_layout(t)) for name, t in _metadata_fields(sub)),
-                )
-                for attr, sub in _nested_sub_metadata(value)
-                if is_dataclass(sub)
-            )
-            layout[id(value)] = (type(value), top_fields + nested)
+            nested = _nested_metadata_layout(value)
+            fp8_mixed = getattr(value, "fp8_use_mixed_batch", None)
+            extra = (("fp8_use_mixed_batch", fp8_mixed),) if fp8_mixed is not None else ()
+            layout[id(value)] = (type(value), top_fields + nested + extra)
     return tuple(layout.values())
 
 
@@ -386,6 +395,7 @@ class _GraphEntry:
         self.padding = padding if self.borrowed_padding else None
         self.positions_view = _view_signature(positions) if self.borrowed_positions else None
         self.padding_view = _view_signature(self.padding)
+        self.runnable = function
         if mode is CUDAGraphMode.FULL:
             self.forward = CUDAGraphWrapper(
                 function, config, mode, CUDAGraphOptions(gc_disable=True)
@@ -1023,8 +1033,16 @@ class LoopCudaGraphManager:
         context.batch_descriptor = entry.batch_descriptor
         try:
             if is_new:
-                context.cudagraph_runtime_mode = CUDAGraphMode.NONE
-                entry.forward(*entry.inputs)
+                if mode is CUDAGraphMode.FULL:
+                    # Warm up under FULL runtime mode without entering graph capture so
+                    # FULL-only branches (e.g. GLM-5.4 FP8 `_query_buffer`, lazy
+                    # `FlashMLASchedMeta` & `bank_scheduler_metadata`) initialize before
+                    # `torch.cuda.graph` recording begins.
+                    context.cudagraph_runtime_mode = mode
+                    entry.runnable(*entry.inputs)
+                else:
+                    context.cudagraph_runtime_mode = CUDAGraphMode.NONE
+                    entry.forward(*entry.inputs)
                 entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 output = entry.forward(*entry.inputs)

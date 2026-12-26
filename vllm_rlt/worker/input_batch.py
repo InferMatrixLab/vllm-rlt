@@ -521,12 +521,22 @@ class LoopInputBuilder:
             row_keys = None
         reuse_draft_coda = block_draft_coda or piggyback_coda
         prepared = self.prepared_batch
+        promote_keep_state = (
+            prepared is not None
+            and not prepared.keep_model_state
+            and keep_model_state
+            and prepared.packed_state is None
+        )
         if (
             step is not None
             and row_keys is not None
             and prepared is not None
             and prepared.descriptor == batch_desc
-            and (reuse_draft_coda or prepared.keep_model_state == keep_model_state)
+            and (
+                reuse_draft_coda
+                or prepared.keep_model_state == keep_model_state
+                or promote_keep_state
+            )
             and (not (all_block or piggyback_entry) or step.op is not LoopOp.PRELUDE)
             and (
                 prepared.row_keys == row_keys
@@ -540,6 +550,12 @@ class LoopInputBuilder:
             if reuse_draft_coda:
                 # Publish the target continuation before reading the shallow state.
                 prepared.unpack_state()
+            elif promote_keep_state:
+                # Lookahead PRELUDE (`explicit_positions=True`) persisted its output in
+                # `states_by_request` while building the exact same physical InputBatch
+                # and attention metadata; promote so CORE[0] can reuse inputs and keep
+                # subsequent cross-stage state (`CORE[0] -> CORE[1] -> CODA`) zero-copy.
+                prepared.keep_model_state = True
             if prepared.row_keys == row_keys:
                 assert ordered_spans is not None
                 step.ordered_spans = ordered_spans
