@@ -543,9 +543,16 @@ def test_graph_stage_replay_with_rebatch_and_poison(stage_graphs, embeds):
     )
 
 
-def test_stage_profile_disposal_and_partial_capture(stage_graphs):
+def test_stage_profile_disposal_and_partial_capture(monkeypatch, stage_graphs):
+    from contextlib import nullcontext
+
+    from vllm_rlt.worker import npu_graph
+
     model, runner, manager, layout = stage_graphs
+    switch = Mock(side_effect=nullcontext)
+    monkeypatch.setattr(npu_graph, "communicator_switch", switch)
     manager.warmup(runner, layout, profile_only=True)
+    switch.assert_called_once_with()  # One scope covers all stages and sizes.
     assert manager.stage_graphs and not manager.capture_inventory(layout)
     manager.discard_profile_captures()
     assert not manager.stage_graphs and manager.graph_pool is None
@@ -556,13 +563,12 @@ def test_stage_profile_disposal_and_partial_capture(stage_graphs):
     assert manager.get_padded_num_reqs(1) is None
 
 
-def test_stage_tp_collective_order_and_inventory(monkeypatch, stage_graphs):
-    from vllm_rlt.worker import npu_graph, parallel_graph
+def test_stage_tp_rejects_inconsistent_plan_before_capture(monkeypatch, stage_graphs):
+    from vllm_rlt.worker import npu_graph
 
     model, runner, manager, layout = stage_graphs
     runner.parallel_config.tensor_parallel_size = 8
-    for module in (npu_graph, parallel_graph):
-        monkeypatch.setattr(module, "get_tp_group", lambda: NS(cpu_group="tp"))
+    monkeypatch.setattr(npu_graph, "get_tp_group", lambda: NS(cpu_group="tp"))
 
     def gather(peers, local, *, group):
         assert group == "tp" and len(peers) == 8
@@ -576,13 +582,58 @@ def test_stage_tp_collective_order_and_inventory(monkeypatch, stage_graphs):
     runner.attn_groups.append([NS(backend=object)])
     with pytest.raises(ValueError, match="SFA"):
         manager.warmup(runner, layout)
-    runner.attn_groups.pop()
-    runner.parallel_config.tensor_parallel_size = 1
+
+
+def test_stage_tp_admission_and_shared_buckets(monkeypatch, stage_graphs):
+    from vllm_rlt.worker import npu_graph, parallel_graph
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+
+    model, runner, manager, layout = stage_graphs
+    config = runner.vllm_config = model.vllm_config
+    config.kv_transfer_config = config.lora_config = config.speculative_config = None
+    config.additional_config = {}
+    parallel = runner.parallel_config
+    parallel.tensor_parallel_size = parallel.world_size = 8
+    parallel.distributed_executor_backend = "mp"
+    parallel.enable_expert_parallel = True
+    runner.model = model
+    runner.fast_prefill = runner.speculator = None
+    runner._decode_pipeline = False
+    runner._loop_input_builder = LoopInputBuilder()
+    runner._supports_input_layout = lambda spans: runner._loop_input_builder.supports_layout(
+        runner, spans
+    )
+    parallel.data_parallel_size = 2
+    assert runner.model_state.supports_graph_padding(runner)
+    assert not parallel_graph._supports_tp_graphs(runner)
+    parallel.data_parallel_size = 1
+    assert parallel_graph._supports_tp_graphs(runner)
+
+    for module in (npu_graph, parallel_graph):
+        monkeypatch.setattr(module, "get_tp_group", lambda: NS(cpu_group="tp"))
+
+    def agree(peers, local, *, group):
+        assert group == "tp" and len(peers) == 8
+        peers[:] = [local] * len(peers)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", agree)
     manager.warmup(runner, layout)
-    del manager.stage_graphs[LoopOp.CORE, 1, 4]
-    assert len(manager.capture_inventory(layout)) == 1
-    runner.parallel_config.tensor_parallel_size = 8
-    monkeypatch.setattr(parallel_graph, "_tp_graph_ineligibility_reason", lambda runner: None)
+    assert manager.full_decode_sizes == (1, 4)
+
+    # A peer missing Core 1 cannot contribute a complete bucket of size 4.
+    key = (LoopOp.CORE, 1, 4)
+    entry = manager.stage_graphs.pop(key)
+    peer = (manager.mode, manager.capture_inventory(layout))
+    manager.stage_graphs[key] = entry
+
+    def gather(peers, local, *, group):
+        agree(peers, local, group=group)
+        peers[-1] = peer
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    assert parallel_graph.coordinate_tp_graphs(runner, manager, layout)
+    assert manager.full_decode_sizes == (1,)
+    peer = None
     assert not parallel_graph.coordinate_tp_graphs(runner, manager, layout)
     assert not manager.full_decode_sizes
     assert not manager.sizes

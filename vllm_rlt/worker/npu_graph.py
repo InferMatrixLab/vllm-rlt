@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -64,7 +65,9 @@ class LoopAscendModelStateMixin:
         vllm_config: VllmConfig
         model_config: Any
 
-    def create_loop_graph_capture(self, runner: Any, *, has_prefill_shapes: bool) -> bool | None:
+    def create_loop_graph_capture(
+        self, runner: Any, *, has_prefill_shapes: bool
+    ) -> bool | AscendStagePlan | None:
         del has_prefill_shapes
         config = self.vllm_config
         if (
@@ -333,7 +336,7 @@ class LoopAscendGraphManager:
                 by_layer,
                 refresh=prepare,
                 is_padding=batch.is_padding,
-                stream=_torch_npu().current_stream(),
+                collective_stream=_torch_npu().current_stream(),
             )
             self.stage_graphs[op, depth, size] = _StageEntry(graph, output, data, positions)
 
@@ -470,7 +473,7 @@ class LoopAscendGraphManager:
         *,
         refresh: Callable[[], dict[str, Any]] | None = None,
         is_padding: torch.Tensor | None = None,
-        stream: Any = None,
+        collective_stream: Any = None,
     ) -> tuple[Any, torch.Tensor]:
         with (
             set_current_vllm_config(self.config),
@@ -491,8 +494,11 @@ class LoopAscendGraphManager:
         if refresh is not None:
             attn_metadata = refresh()
         graph = UpdatableGraph()
+        # _warm_stages owns the communicator for its entire collective stream.
+        # Per-depth captures switch only around the graph recording itself.
         with (
             set_current_vllm_config(self.config),
+            communicator_switch() if collective_stream is None else nullcontext(),
             set_forward_context(
                 attn_metadata,
                 self.config,
@@ -501,7 +507,7 @@ class LoopAscendGraphManager:
                 slot_mapping=slot_mappings_by_layer,
                 is_padding=is_padding,
             ),
-            _torch_npu().graph(graph, pool=self.graph_pool, stream=stream),
+            _torch_npu().graph(graph, pool=self.graph_pool, stream=collective_stream),
         ):
             _EXTRA_CTX.capturing = True
             try:

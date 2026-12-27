@@ -1,7 +1,7 @@
 """CPU tests for Ascend NPU plugin compatibility and unified per-depth Ouro ACLGraph execution."""
 
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from importlib.util import find_spec
 from types import ModuleType, SimpleNamespace
 
@@ -934,6 +934,48 @@ def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
         early_exit=True,
     )
     return mgr, runner, model, layout, extra_ctx, events
+
+
+@pytest.mark.parametrize("backend", ["ouro", "arloop"])
+def test_per_depth_capture_owns_communicator(monkeypatch, backend):
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.arloop.npu_graph import ARLoopAscendGraphManager
+    from vllm_rlt.worker import npu_graph
+
+    sizes = (1, 2)
+    mgr, runner, model, layout, _, _ = _make_ascend_warmup_harness(
+        monkeypatch, sizes=sizes, num_loops=2
+    )
+    if backend == "arloop":
+        mgr.config.additional_config = {}
+        mgr = ARLoopAscendGraphManager(mgr.config, mgr.mode, None)
+        model._core_graph_fns = [lambda s, v, ids, p: torch.zeros_like(ids)] * layout.num_loops
+        model._get_scratch_slots = model._get_scratch_ve = lambda size, p: torch.zeros_like(p)
+        model.can_pack_decode = lambda groups: False
+
+    active = False
+    captures = []
+
+    @contextmanager
+    def switch():
+        nonlocal active
+        assert not active
+        active = True
+        try:
+            yield
+        finally:
+            active = False
+
+    def record(graph, **kwargs):
+        if isinstance(graph, npu_graph.UpdatableGraph):
+            captures.append(active)
+        return nullcontext()
+
+    monkeypatch.setattr(npu_graph, "communicator_switch", switch)
+    monkeypatch.setattr(npu_graph._torch_npu(), "graph", record)
+    mgr.warmup(runner, layout)
+    assert captures == [True] * (len(sizes) * layout.num_loops)
+    assert not active
 
 
 def test_ascend_warmup_cleanup_scopes_and_profile_only(monkeypatch):

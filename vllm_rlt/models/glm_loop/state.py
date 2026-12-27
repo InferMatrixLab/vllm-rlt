@@ -185,6 +185,9 @@ def pop_and_pack_stage_states(
             if live_rows < total_rows:
                 beta[live_rows:].zero_()
 
+    # A malformed later anchor must not overwrite earlier live or padded rows.
+    # Retain only references to the saved slices until all anchors validate.
+    topk_writes: list[tuple[torch.Tensor, list[torch.Tensor]]] = []
     for anchor in restore_anchor_ids:
         buf = anchor_buffers[anchor]
         if buf.shape[0] < total_rows:
@@ -192,6 +195,8 @@ def pop_and_pack_stage_states(
                 f"GLM-5.4 Top-K buffer for anchor {anchor} has {buf.shape[0]} rows, "
                 f"need at least {total_rows}"
             )
+        row_shape = buf.shape[1:]
+        dtype, device = buf.dtype, buf.device
         topk_parts: list[torch.Tensor] = []
         for span, s in zip(spans, saved_states, strict=True):
             if s.topk is None or anchor not in s.topk:
@@ -200,13 +205,22 @@ def pop_and_pack_stage_states(
                     f"token_start={span.token_start}"
                 )
             topk_part = s.topk[anchor]
-            if topk_part.shape[0] != span.token_count or topk_part.shape[1:] != buf.shape[1:]:
+            if topk_part.shape != (span.token_count, *row_shape):
                 raise ValueError(
                     f"GLM-5.4 Top-K shape mismatch for anchor {anchor} on "
-                    f"request={span.request_id!r}: expected {(span.token_count, *buf.shape[1:])}, "
+                    f"request={span.request_id!r}: expected {(span.token_count, *row_shape)}, "
                     f"got {tuple(topk_part.shape)}"
                 )
+            if topk_part.dtype != dtype or topk_part.device != device:
+                raise ValueError(
+                    f"GLM-5.4 Top-K type or device mismatch for anchor {anchor} on "
+                    f"request={span.request_id!r}: expected {dtype} on {device}, "
+                    f"got {topk_part.dtype} on {topk_part.device}"
+                )
             topk_parts.append(topk_part)
+        topk_writes.append((buf, topk_parts))
+
+    for buf, topk_parts in topk_writes:
         if len(topk_parts) == 1:
             buf[:live_rows].copy_(topk_parts[0])
         else:
