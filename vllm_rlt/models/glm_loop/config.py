@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from vllm_rlt.core.loop_types import LoopOp
 
@@ -26,9 +26,61 @@ def validate_rlt_glm_loop_layout(layout: GlmLoopLayout) -> GlmLoopLayout:
     return layout
 
 
+@dataclass(frozen=True, slots=True)
+class _AscendLayout:
+    """Stage geometry for Ascend builds that predate vLLM's common GLM layout module."""
+
+    prelude_layers: int
+    loop_layers: int
+    cycles: int
+    coda_layers: int
+
+    @property
+    def cycle_starts(self) -> tuple[int, ...]:
+        return tuple(self.prelude_layers + i * self.loop_layers for i in range(self.cycles))
+
+    @property
+    def first_cycle_start(self) -> int:
+        return self.prelude_layers
+
+    @property
+    def first_loop_end(self) -> int:
+        return self.first_cycle_start + self.loop_layers
+
+    @property
+    def first_coda_slot(self) -> int:
+        return self.first_cycle_start + self.loop_layers * self.cycles
+
+    @property
+    def effective_layers(self) -> int:
+        return self.first_coda_slot + self.coda_layers
+
+
 def resolve_rlt_glm_loop_layout(text_config: object) -> GlmLoopLayout:
     """Resolve upstream `GlmLoopLayout` and enforce nonempty Prelude and Coda."""
-    from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
+    try:
+        from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
+    except ModuleNotFoundError as exc:
+        if exc.name not in (
+            "vllm.models.glm_loop",
+            "vllm.models.glm_loop.common",
+            "vllm.models.glm_loop.common.layout",
+        ):
+            raise
+
+        def dimension(name: str, minimum: int = 1) -> int:
+            value = getattr(text_config, name, None)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"Invalid GLM-5.4 {name}={value!r}")
+            return value
+
+        geometry = _AscendLayout(
+            dimension("loop_prelude_layers"),
+            dimension("loop_layers"),
+            dimension("loop_cycles", 2),
+            dimension("loop_coda_layers"),
+        )
+        return cast("GlmLoopLayout", geometry)
 
     return validate_rlt_glm_loop_layout(resolve_glm_loop_layout(text_config))
 
@@ -60,6 +112,7 @@ class GlmLoopTopkPlan:
     prelude_to_core0_anchor: int | None
     cycle0_anchors: tuple[int, ...]
     cycle0_to_coda_anchor: int | None
+    cycle0_slot_anchors: tuple[int, ...] = ()
 
     def anchors_for_next_stage(self, op: LoopOp, depth: int, cycles: int) -> tuple[int, ...]:
         """Return anchor slot IDs that must be persisted after executing `(op, depth)`."""
@@ -122,23 +175,20 @@ def resolve_boundary_topk_anchors(
             f"effective_layers={layout.effective_layers}"
         )
 
-    prelude_to_core0: int | None = None
-    if layout.prelude_layers > 0 and pattern[layout.first_cycle_start] != "F":
-        prelude_to_core0 = _find_anchor(pattern, layout.first_cycle_start)
-
-    cycle0_anchors: list[int] = []
-    for slot in range(layout.first_cycle_start, layout.first_loop_end):
-        anchor = _find_anchor(pattern, slot)
-        if anchor not in cycle0_anchors:
-            cycle0_anchors.append(anchor)
-
-    cycle0_to_coda: int | None = None
-    if layout.coda_layers > 0 and pattern[layout.first_coda_slot] != "F":
-        # Upstream `_GlmLoopSlotBuilder` restores cycle 0's final group on coda entry.
-        cycle0_to_coda = _find_anchor(pattern, layout.first_loop_end - 1)
-
+    first = layout.first_cycle_start
+    anchor = _find_anchor(pattern, first)
+    prelude_to_core0 = anchor if anchor < first else None
+    writers = []
+    for slot in range(first, layout.first_loop_end):
+        if pattern[slot] == "F":
+            anchor = slot
+        writers.append(anchor)
+    cycle0_to_coda = (
+        writers[-1] if layout.coda_layers > 0 and pattern[layout.first_coda_slot] != "F" else None
+    )
     return GlmLoopTopkPlan(
         prelude_to_core0_anchor=prelude_to_core0,
-        cycle0_anchors=tuple(cycle0_anchors),
+        cycle0_anchors=tuple(dict.fromkeys(writers)),
         cycle0_to_coda_anchor=cycle0_to_coda,
+        cycle0_slot_anchors=tuple(writers),
     )

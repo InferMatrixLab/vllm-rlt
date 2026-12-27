@@ -1064,6 +1064,7 @@ def test_glm_loop_prepared_batch_mismatch_unpacks_safely() -> None:
                 hidden=torch.ones((2, 8)),
                 beta=torch.full((2, 1), 0.5),
                 topk={1: torch.full((2, 4), 7, dtype=torch.int32)},
+                source_stage=(LoopOp.CORE.value, 0),
             )
         }
     }
@@ -1102,7 +1103,7 @@ def test_glm_loop_prepared_batch_mismatch_unpacks_safely() -> None:
         expect_beta=True,
     )
     assert prepared.packed_state is None
-    assert "req-a" in states  # Unpacked rather than lost!
+    assert states["req-a"][0].source_stage == (LoopOp.CORE.value, 0)
     assert torch.equal(h, torch.ones((1, 2, 8)))
     assert b is not None and torch.equal(b, torch.full((2, 1), 0.5))
     assert torch.equal(buf[:2], torch.full((2, 4), 7, dtype=torch.int32))

@@ -23,6 +23,16 @@ class LoopNPUWorker(NPUWorker):
         ):
             return super()._make_model_runner()
 
+        # The upstream ascend_model plugin also registers both GLM names.
+        # Worker plugin discovery order is unspecified. Resolve the collision
+        # only for a loop worker, before the outer and nested LM are loaded.
+        from vllm_rlt.models.glm_loop.config import is_glm_loop_text_config
+
+        model = getattr(getattr(self, "vllm_config", None), "model_config", None)
+        if is_glm_loop_text_config(getattr(model, "hf_text_config", None)):
+            from vllm_rlt.plugin import register_glm_models
+
+            register_glm_models()
         model_runner = create_loop_model_runner(self, LoopNPUModelRunner)
         compilation = get_ascend_config().ascend_compilation_config
         if compilation.enable_static_kernel and not compilation.enable_npugraph_ex:

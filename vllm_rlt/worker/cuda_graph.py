@@ -25,7 +25,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import prepare_inputs_to_capture
 
 from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
+from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size, graph_stages
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 from vllm_rlt.worker.parallel_graph import check_graph_fallback
 
@@ -1171,11 +1171,7 @@ class LoopCudaGraphManager:
         """Identify complete direct buckets without sharing rank-local addresses."""
         if not self.warmed_up:
             return {}
-        expected = {(LoopOp.CORE, i) for i in range(layout.num_loops)}
-        if layout.has_prelude:
-            expected.add((LoopOp.PRELUDE, 0))
-        if layout.has_coda:
-            expected.add((LoopOp.CODA, 0))
+        expected = set(graph_stages(layout))
         buckets = defaultdict(set)
         for (
             mode,
@@ -1354,11 +1350,7 @@ class LoopCudaGraphManager:
                 for num_loops in targets:
                     coda_tail_moe = tail_moe
                     states = {}
-                    plan = (
-                        ([(LoopOp.PRELUDE, 0)] if layout.has_prelude else [])
-                        + [(LoopOp.CORE, depth) for depth in range(num_loops)]
-                        + ([(LoopOp.CODA, 0)] if layout.has_coda else [])
-                    )
+                    plan = graph_stages(layout, num_loops)
                     for op, depth in plan:
                         spans = tuple(
                             replace(

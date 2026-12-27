@@ -245,6 +245,14 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
     arloop_mgr = npu_runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
     assert isinstance(arloop_mgr, ARLoopAscendGraphManager)
     assert arloop_mgr.update_stream is npu_runner.update_stream
+    cfg.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
+    cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    cfg.compilation_config.static_forward_context = {}
+    mgr = npu_runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
+    assert mgr.config.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+    native = npu_runner.compilation_config
+    assert native.cudagraph_mode is CUDAGraphMode.NONE
+    assert native.static_forward_context is cfg.compilation_config.static_forward_context
 
 
 def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_factory):
@@ -835,7 +843,7 @@ def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
     fake_npu = SimpleNamespace(
         graph_pool_handle=lambda: "pool",
         synchronize=lambda: events.append(("sync",)),
-        graph=lambda graph, pool=None: nullcontext(),
+        graph=lambda graph, pool=None, stream=None: nullcontext(),
         NPUGraph=FakeNPUGraph,
     )
     monkeypatch.setattr(npu_graph, "_EXTRA_CTX", extra_ctx)

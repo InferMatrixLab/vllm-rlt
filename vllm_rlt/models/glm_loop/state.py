@@ -7,8 +7,8 @@ from dataclasses import dataclass
 
 import torch
 
-from vllm_rlt.core.loop_types import LoopSpan
-from vllm_rlt.worker.loop_execution import LoopStateStore
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, PreparedBatch
 
 
 @dataclass(slots=True)
@@ -23,6 +23,9 @@ class GlmLoopSpanState:
     hidden: torch.Tensor
     beta: torch.Tensor | None = None
     topk: dict[int, torch.Tensor] | None = None
+    # Ascend computes beta in the gate. Hidden-only boundaries need an explicit
+    # producer to distinguish Prelude from the last Core after rebatching.
+    source_stage: tuple[str, int] | None = None
 
 
 def fill_empty_topk(buf: torch.Tensor, start_row: int, end_row: int) -> None:
@@ -47,6 +50,7 @@ def store_stage_states(
     anchor_ids: Sequence[int],
     *,
     clone: bool,
+    source_stage: tuple[str, int] | None = None,
 ) -> None:
     """Slice and persist per-span stage states into `states_by_request`."""
     if not spans:
@@ -69,6 +73,7 @@ def store_stage_states(
         )
         states_by_request.setdefault(span.request_id, {})[span.token_start] = GlmLoopSpanState(
             hidden=part_hidden,
+            source_stage=source_stage,
             beta=part_beta,
             topk=part_topk,
         )
@@ -93,6 +98,7 @@ def store_stage_states(
         )
         states_by_request.setdefault(span.request_id, {})[span.token_start] = GlmLoopSpanState(
             hidden=hidden_parts[idx],
+            source_stage=source_stage,
             beta=None if beta_parts is None else beta_parts[idx],
             topk=part_topk,
         )
@@ -106,6 +112,7 @@ def pop_and_pack_stage_states(
     restore_anchor_ids: Sequence[int],
     *,
     expect_beta: bool,
+    expected_source_stage: tuple[str, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Pop per-span states in `spans` order, pack hidden/beta, and restore Top-K buffers."""
     if not spans:
@@ -119,11 +126,13 @@ def pop_and_pack_stage_states(
                 f"Missing GLM-5.4 stage state for request={span.request_id!r} "
                 f"token_start={span.token_start}"
             )
-        state = req_states.pop(span.token_start)
-        if not req_states:
-            states_by_request.pop(span.request_id, None)
+        state = req_states[span.token_start]
         if not isinstance(state, GlmLoopSpanState):
             raise TypeError(f"Expected GlmLoopSpanState, got {type(state).__name__}")
+        if expected_source_stage is not None and state.source_stage != expected_source_stage:
+            raise ValueError(
+                f"GLM-5.4 expected state from {expected_source_stage}, got {state.source_stage}"
+            )
         if state.hidden.shape[0] != span.token_count:
             raise ValueError(
                 f"GLM-5.4 stage state row mismatch for request={span.request_id!r} "
@@ -205,6 +214,12 @@ def pop_and_pack_stage_states(
         if live_rows < total_rows:
             fill_empty_topk(buf, live_rows, total_rows)
 
+    # Consume only after validating and packing the entire batch.
+    for span in spans:
+        req_states = states_by_request[span.request_id]
+        del req_states[span.token_start]
+        if not req_states:
+            del states_by_request[span.request_id]
     return hidden, beta
 
 
@@ -249,4 +264,96 @@ class GlmLoopBatchState:
             self.anchor_buffers,
             self.anchor_ids,
             clone=self.from_graph or bool(self.anchor_ids),
+            source_stage=self.source_stage,
         )
+
+
+def prepared_for_stage(step: LoopExecution) -> PreparedBatch | None:
+    """Evacuate retained state before reusing its buffers or changing retention."""
+    prepared = step.prepared_batch
+    if prepared is None:
+        return None
+    if step.op is LoopOp.PRELUDE or not prepared.keep_model_state:
+        prepared.unpack_state()
+    return prepared if prepared.keep_model_state else None
+
+
+def save_stage(
+    step: LoopExecution,
+    prepared: PreparedBatch | None,
+    stack: torch.Tensor,
+    beta: torch.Tensor | None,
+    anchor_buffers: Mapping[int, torch.Tensor],
+    anchor_ids: tuple[int, ...],
+    *,
+    source_stage: tuple[str, int],
+    from_graph: bool = False,
+) -> None:
+    if prepared is not None:
+        prepared.packed_state = GlmLoopBatchState(
+            stack=stack,
+            beta=beta,
+            spans=step.ordered_spans,
+            states_by_request=step.states_by_request,
+            anchor_buffers=anchor_buffers,
+            anchor_ids=anchor_ids,
+            source_stage=source_stage,
+            from_graph=from_graph,
+        )
+    else:
+        store_stage_states(
+            step.states_by_request,
+            step.ordered_spans,
+            stack[0],
+            beta,
+            anchor_buffers,
+            anchor_ids,
+            clone=from_graph or bool(anchor_ids),
+            source_stage=source_stage,
+        )
+
+
+def restore_stage(
+    step: LoopExecution,
+    prepared: PreparedBatch | None,
+    total_rows: int,
+    anchor_buffers: Mapping[int, torch.Tensor],
+    restore_anchor_ids: tuple[int, ...],
+    *,
+    expected_source_stage: tuple[str, int],
+    expect_beta: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return `(stack, beta)` with `stack` shaped `(1, total_rows, hidden)`."""
+    live_rows = sum(span.token_count for span in step.ordered_spans)
+    pending = prepared.packed_state if prepared is not None else None
+    if pending is not None:
+        if not isinstance(pending, GlmLoopBatchState):
+            raise TypeError(f"Expected GlmLoopBatchState, got {type(pending).__name__}")
+        assert prepared is not None
+        if (
+            pending.matches_spans(step.ordered_spans)
+            and pending.source_stage == expected_source_stage
+            and pending.stack.shape[1] == total_rows
+            and (
+                not expect_beta
+                or (pending.beta is not None and pending.beta.shape[0] == total_rows)
+            )
+            and all(anchor in pending.anchor_ids for anchor in restore_anchor_ids)
+        ):
+            prepared.packed_state = None
+            if live_rows < total_rows:
+                for anchor in restore_anchor_ids:
+                    fill_empty_topk(anchor_buffers[anchor], live_rows, total_rows)
+            return pending.stack, pending.beta
+        prepared.unpack_state()
+
+    hidden, beta = pop_and_pack_stage_states(
+        step.states_by_request,
+        step.ordered_spans,
+        total_rows,
+        anchor_buffers,
+        restore_anchor_ids,
+        expect_beta=expect_beta,
+        expected_source_stage=expected_source_stage,
+    )
+    return hidden.unsqueeze(0), beta
