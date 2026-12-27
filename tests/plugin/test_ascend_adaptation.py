@@ -108,8 +108,44 @@ def test_loop_input_builder_delegates_through_runner_base_hooks():
     ]
 
 
-def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
+@pytest.fixture
+def ascend_worker_classes(monkeypatch):
     pytest.importorskip("vllm")
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    import vllm_rlt.worker as package
+
+    worker_pkg = ModuleType("vllm_ascend.worker")
+    worker_pkg.worker = ModuleType("vllm_ascend.worker.worker")
+    worker_pkg.worker.NPUWorker = object
+    v2_mod = ModuleType("vllm_ascend.worker.v2")
+    v2_runner_mod = ModuleType("vllm_ascend.worker.v2.model_runner")
+
+    class FakeNPUModelRunner(GPUModelRunner):
+        pass
+
+    v2_runner_mod.NPUModelRunner = FakeNPUModelRunner
+    monkeypatch.setitem(sys.modules, "vllm_ascend", ModuleType("vllm_ascend"))
+    monkeypatch.setitem(
+        sys.modules, "vllm_ascend.ascend_config", SimpleNamespace(get_ascend_config=lambda: None)
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker", worker_pkg)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", worker_pkg.worker)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.v2", v2_mod)
+    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.v2.model_runner", v2_runner_mod)
+    for name in ("npu_model_runner", "npu_worker"):
+        path = f"{package.__name__}.{name}"
+        monkeypatch.setattr(package, name, None, raising=False)
+        monkeypatch.setitem(sys.modules, path, None)
+        sys.modules.pop(path)
+
+    from vllm_rlt.worker.npu_model_runner import LoopNPUModelRunner
+    from vllm_rlt.worker.npu_worker import LoopNPUWorker
+
+    return LoopNPUWorker, LoopNPUModelRunner, FakeNPUModelRunner
+
+
+def test_device_hooks_and_shared_worker_runner_creation(monkeypatch, ascend_worker_classes):
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
@@ -141,31 +177,9 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
     cuda_runner._empty_device_cache()
     assert cuda_runner._free_device_memory() == 5678
 
-    worker_pkg = ModuleType("vllm_ascend.worker")
-    worker_pkg.worker = ModuleType("vllm_ascend.worker.worker")
-    worker_pkg.worker.NPUWorker = object
-    v2_mod = ModuleType("vllm_ascend.worker.v2")
-    v2_runner_mod = ModuleType("vllm_ascend.worker.v2.model_runner")
-
-    class FakeNPUModelRunner(GPUModelRunner):
-        pass
-
-    v2_runner_mod.NPUModelRunner = FakeNPUModelRunner
-    monkeypatch.setitem(sys.modules, "vllm_ascend", ModuleType("vllm_ascend"))
-    monkeypatch.setitem(
-        sys.modules, "vllm_ascend.ascend_config", SimpleNamespace(get_ascend_config=lambda: None)
-    )
-    monkeypatch.setitem(sys.modules, "vllm_ascend.worker", worker_pkg)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.worker", worker_pkg.worker)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.v2", v2_mod)
-    monkeypatch.setitem(sys.modules, "vllm_ascend.worker.v2.model_runner", v2_runner_mod)
-    sys.modules.pop("vllm_rlt.worker.npu_model_runner", None)
-    sys.modules.pop("vllm_rlt.worker.npu_worker", None)
-
-    from vllm_rlt.worker.npu_model_runner import LoopNPUModelRunner
-    from vllm_rlt.worker.npu_worker import LoopNPUWorker
-
+    LoopNPUWorker, LoopNPUModelRunner, FakeNPUModelRunner = ascend_worker_classes
     npu_runner = object.__new__(LoopNPUModelRunner)
+    npu_runner._loop_cudagraph_manager = None
 
     def allocate(runner, config, kv_cache_allocation_context):
         with kv_cache_allocation_context:
@@ -245,14 +259,65 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
     arloop_mgr = npu_runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
     assert isinstance(arloop_mgr, ARLoopAscendGraphManager)
     assert arloop_mgr.update_stream is npu_runner.update_stream
-    cfg.model_config = SimpleNamespace(hf_text_config=SimpleNamespace(model_type="glm_loop_text"))
-    cfg.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
-    cfg.compilation_config.static_forward_context = {}
-    mgr = npu_runner._make_loop_graph_manager(cfg, CUDAGraphMode.FULL_DECODE_ONLY)
-    assert mgr.config.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
-    native = npu_runner.compilation_config
+
+
+@pytest.mark.parametrize("operation", ["load_model", "initialize_kv_cache"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_glm_graph_config_scope(monkeypatch, ascend_worker_classes, operation, fail):
+    from vllm.config import CUDAGraphMode, get_current_vllm_config, set_current_vllm_config
+
+    from tests.plugin.test_glm_loop import _glm54_model_config
+    from vllm_rlt.worker import model_runner
+
+    _, runner_cls, _ = ascend_worker_classes
+    engine = SimpleNamespace(
+        model_config=_glm54_model_config(),
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.FULL_DECODE_ONLY,
+            decode_cudagraph_capture_request_sizes=(1, 2),
+            max_decode_cudagraph_capture_tokens=None,
+            max_cudagraph_capture_size=2,
+            static_forward_context={},
+            static_all_moe_layers=[],
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=8),
+    )
+    worker = SimpleNamespace(
+        vllm_config=engine,
+        parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1),
+        device="cpu",
+    )
+
+    def make_runner(config, device, mode):
+        runner = object.__new__(runner_cls)
+        runner.vllm_config = config
+        runner.compilation_config = config.compilation_config
+        runner.update_stream = object()
+        runner.model_state = SimpleNamespace()
+        runner._loop_cudagraph_manager = runner._make_loop_graph_manager(config, mode)
+        return runner
+
+    runner = model_runner.create_loop_model_runner(worker, make_runner)
+    model = runner._loop_cudagraph_manager.config
+    native = worker.compilation_config
+    assert model.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+    assert engine.compilation_config.cudagraph_mode is CUDAGraphMode.FULL_DECODE_ONLY
+    assert native is worker.vllm_config.compilation_config is runner.compilation_config
     assert native.cudagraph_mode is CUDAGraphMode.NONE
-    assert native.static_forward_context is cfg.compilation_config.static_forward_context
+    assert native.static_forward_context is model.compilation_config.static_forward_context
+    assert native.static_all_moe_layers is model.compilation_config.static_all_moe_layers
+
+    def check_scope(self):
+        assert self.vllm_config is get_current_vllm_config() is model
+        assert worker.vllm_config.compilation_config is self.compilation_config is native
+        if fail:
+            raise RuntimeError("init failed")
+
+    monkeypatch.setattr(model_runner.LoopModelRunner, operation, check_scope)
+    with set_current_vllm_config(worker.vllm_config):
+        with pytest.raises(RuntimeError, match="init failed") if fail else nullcontext():
+            getattr(runner, operation)()
+        assert runner.vllm_config is get_current_vllm_config() is worker.vllm_config
 
 
 def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_factory):
@@ -1470,3 +1535,23 @@ def test_arloop_npu_kv_trace_counts_distinct_layers_once(monkeypatch, arloop_asc
     assert messages == [
         "rlt arloop npu kv physical_layers=2 logical_layers=5 pass0=2 pass1=1 pass2=2"
     ]
+
+
+def test_grouped_forward_delivers_optional_encoder_events_once():
+    from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+    a, b = (LoopSpan(key, 0, 4, 0, prefill=True) for key in ("a", "b"))
+    plan = LoopSchedulerOutput.for_step(LoopOp.PRELUDE, (a, b))
+    events = [object()]
+    if hasattr(plan, "encoder_cache_events"):
+        plan.encoder_cache_events = events
+    first = LoopModelRunner._build_group_scheduler_output(plan, (a,), first=True)
+    second = LoopModelRunner._build_group_scheduler_output(plan, (b,), first=False)
+    if hasattr(plan, "encoder_cache_events"):
+        assert first.encoder_cache_events is plan.encoder_cache_events is events
+        assert second.encoder_cache_events is None
+    else:
+        assert not hasattr(first, "encoder_cache_events")
+        assert not hasattr(second, "encoder_cache_events")

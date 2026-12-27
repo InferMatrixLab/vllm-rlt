@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING
 
 from vllm_rlt.core.loop_types import LoopOp
 
 if TYPE_CHECKING:
+    from typing import TypeAlias
+
     from vllm.models.glm_loop.common.layout import GlmLoopLayout
 
 
@@ -27,8 +29,8 @@ def validate_rlt_glm_loop_layout(layout: GlmLoopLayout) -> GlmLoopLayout:
 
 
 @dataclass(frozen=True, slots=True)
-class _AscendLayout:
-    """Stage geometry for Ascend builds that predate vLLM's common GLM layout module."""
+class _FallbackGlmLoopLayout:
+    """Stage boundaries for vLLM builds predating the common GLM layout module."""
 
     prelude_layers: int
     loop_layers: int
@@ -52,12 +54,20 @@ class _AscendLayout:
         return self.first_cycle_start + self.loop_layers * self.cycles
 
     @property
+    def physical_layers(self) -> int:
+        return self.first_loop_end + self.coda_layers
+
+    @property
     def effective_layers(self) -> int:
         return self.first_coda_slot + self.coda_layers
 
 
-def resolve_rlt_glm_loop_layout(text_config: object) -> GlmLoopLayout:
-    """Resolve upstream `GlmLoopLayout` and enforce nonempty Prelude and Coda."""
+if TYPE_CHECKING:
+    GlmLoopGeometry: TypeAlias = GlmLoopLayout | _FallbackGlmLoopLayout
+
+
+def resolve_rlt_glm_loop_layout(text_config: object) -> GlmLoopGeometry:
+    """Use upstream geometry when available, requiring a nonempty Prelude and Coda."""
     try:
         from vllm.models.glm_loop.common.layout import resolve_glm_loop_layout
     except ModuleNotFoundError as exc:
@@ -74,19 +84,27 @@ def resolve_rlt_glm_loop_layout(text_config: object) -> GlmLoopLayout:
                 raise ValueError(f"Invalid GLM-5.4 {name}={value!r}")
             return value
 
-        geometry = _AscendLayout(
+        geometry = _FallbackGlmLoopLayout(
             dimension("loop_prelude_layers"),
             dimension("loop_layers"),
             dimension("loop_cycles", 2),
             dimension("loop_coda_layers"),
         )
-        return cast("GlmLoopLayout", geometry)
+        # Expansion records the checkpoint depth before replacing num_hidden_layers
+        # with the number of execution slots. Never expand the config a second time.
+        physical = getattr(text_config, "loop_physical_num_hidden_layers", None)
+        if physical is not None and physical != geometry.physical_layers:
+            raise ValueError("GLM-5.4 loop_physical_num_hidden_layers disagrees with loop bounds")
+        expected = geometry.physical_layers if physical is None else geometry.effective_layers
+        if getattr(text_config, "num_hidden_layers", expected) != expected:
+            raise ValueError(f"GLM-5.4 loop bounds require num_hidden_layers={expected}")
+        return geometry
 
     return validate_rlt_glm_loop_layout(resolve_glm_loop_layout(text_config))
 
 
 def slot_range_for_op(
-    layout: GlmLoopLayout,
+    layout: GlmLoopGeometry,
     op: LoopOp,
     depth: int = 0,
 ) -> tuple[int, int]:
@@ -156,7 +174,7 @@ def _find_anchor(pattern: str, slot: int) -> int:
 
 
 def resolve_boundary_topk_anchors(
-    layout: GlmLoopLayout,
+    layout: GlmLoopGeometry,
     pattern: str | None,
 ) -> GlmLoopTopkPlan:
     """Resolve which Top-K anchor slots cross stage boundaries for `pattern`.

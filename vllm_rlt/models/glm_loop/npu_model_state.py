@@ -27,7 +27,8 @@ class LoopGlmAscendModelState(LoopAscendModelStateMixin, AscendModelState):
 
         backends = {g.backend for groups in runner.attn_groups for g in groups}
         return (
-            runner.pcp_manager is None
+            not runner.model_config.enable_sleep_mode
+            and runner.pcp_manager is None
             and runner.dcp_size == 1
             and runner.ubatch_runner is None
             and bool(backends)
@@ -38,7 +39,9 @@ class LoopGlmAscendModelState(LoopAscendModelStateMixin, AscendModelState):
         self, runner: Any, *, has_prefill_shapes: bool
     ) -> AscendStagePlan:
         if has_prefill_shapes or not self.supports_graph_padding(runner):
-            raise ValueError("GLM Ascend stage graphs require decode-only SFA attention")
+            raise ValueError(
+                "GLM Ascend stage graphs require decode-only SFA attention with sleep mode disabled"
+            )
         outer = runner.get_model()
         return getattr(outer, "language_model", outer).model.decode_graph_plan()
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import CUDAGraphMode
@@ -31,10 +31,13 @@ from vllm_rlt.models.glm_loop.state import (
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 from vllm_rlt.worker.npu_graph import AscendStagePlan, LoopAscendGraphManager
 
+if TYPE_CHECKING:
+    from vllm_rlt.models.glm_loop.config import GlmLoopGeometry
+
 
 @dataclass(frozen=True, slots=True)
 class _Runtime:
-    stages: Any
+    stages: GlmLoopGeometry
     topk: GlmLoopTopkPlan
     buffers: dict[int, torch.Tensor]
     moe_offsets: tuple[int, ...]
@@ -91,9 +94,20 @@ def _moe_offsets(layout: Any, registered: list[str]) -> tuple[int, ...]:
     return tuple(offsets)
 
 
-def _bind_anchors(model: Glm54Model, cfg: Any, plan: GlmLoopTopkPlan) -> dict[int, torch.Tensor]:
+def _window_source(impl: Any, slot: int) -> Any:
+    """Resolve Ascend's weak references once, before any stage runs."""
+    try:
+        return impl._cache_ref()._source_ref().impl
+    except (AttributeError, ReferenceError, TypeError) as exc:
+        raise ValueError(f"Cannot resolve GLM-5.4 window source for Core slot {slot}") from exc
+
+
+def _bind_anchors(
+    model: Glm54Model, cfg: GlmLoopGeometry, plan: GlmLoopTopkPlan
+) -> dict[int, torch.Tensor]:
     impls = model.attention_impls
     capacity = model.vllm_config.scheduler_config.max_num_batched_tokens
+    device = torch.device(model.device)
     buffers: dict[int, torch.Tensor] = {}
     storage: set[int] = set()
     for anchor in plan.cycle0_anchors:
@@ -108,9 +122,12 @@ def _bind_anchors(model: Glm54Model, cfg: Any, plan: GlmLoopTopkPlan) -> dict[in
             or buf.shape[1] != model.config.index_topk
             or buf.shape[0] < capacity
             or not buf.is_contiguous()
-            or buf.device.type != model.device
         ):
             raise ValueError(f"Invalid GLM-5.4 Top-K buffer at anchor {anchor}")
+        if buf.device.type != device.type or (device.index is not None and buf.device != device):
+            raise ValueError(
+                f"GLM-5.4 Top-K buffer at anchor {anchor} is on {buf.device}, expected {device}"
+            )
         ptr = buf.untyped_storage().data_ptr()
         if ptr in storage:
             raise ValueError(f"GLM-5.4 anchor {anchor} aliases another anchor")
@@ -127,7 +144,7 @@ def _bind_anchors(model: Glm54Model, cfg: Any, plan: GlmLoopTopkPlan) -> dict[in
             first.skip_topk != (slot != anchor)
             or not later.skip_topk
             or later.has_indexer
-            or later._cache_ref()._source_ref().impl is not first
+            or _window_source(later, slot) is not first
         ):
             raise ValueError(f"Invalid GLM-5.4 indexer or window source for Core slot {slot}")
         for impl in (first, later):

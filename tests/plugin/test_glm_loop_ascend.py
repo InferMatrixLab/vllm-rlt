@@ -226,6 +226,45 @@ def test_invalid_geometry_and_buffer_contracts(adapter, case):
         model.validate_rlt_runtime()
 
 
+def test_anchor_device_and_expired_source(adapter):
+    model = toy.build(adapter)
+    model.device = torch.device("cpu")
+    model.validate_rlt_runtime()
+
+    model = toy.build(adapter)
+    model.device = torch.device("cpu:1")
+    with pytest.raises(ValueError, match="buffer at anchor 2"):
+        model.validate_rlt_runtime()
+    model.device = "cpu"
+    model.attention_impls[model.loop_layout.first_loop_end]._cache_ref = lambda: None
+    with pytest.raises(ValueError, match="window source for Core slot 2"):
+        model.validate_rlt_runtime()
+
+
+def test_fallback_layout_before_and_after_expansion(adapter, monkeypatch):
+    from vllm_rlt.models.glm_loop.config import resolve_rlt_glm_loop_layout
+
+    monkeypatch.setitem(sys.modules, "vllm.models.glm_loop.common.layout", None)
+    config = toy.build(adapter, prelude=26, sharing=4, coda=24).config
+    config.num_hidden_layers = 78
+    layout = resolve_rlt_glm_loop_layout(config)
+    assert (layout.physical_layers, layout.effective_layers) == (78, 106)
+    assert config.num_hidden_layers == 78
+    config.num_hidden_layers = 79
+    with pytest.raises(ValueError, match="num_hidden_layers=78"):
+        resolve_rlt_glm_loop_layout(config)
+
+    config.loop_physical_num_hidden_layers = 78
+    config.num_hidden_layers = 106
+    assert resolve_rlt_glm_loop_layout(config) == layout
+    config.num_hidden_layers = 107
+    with pytest.raises(ValueError, match="num_hidden_layers=106"):
+        resolve_rlt_glm_loop_layout(config)
+    config.loop_physical_num_hidden_layers = 79
+    with pytest.raises(ValueError, match="loop_physical_num_hidden_layers"):
+        resolve_rlt_glm_loop_layout(config)
+
+
 def chunk(model, store, key, offset, n, stop=2):
     ids = torch.arange(n) + offset
     span = LoopSpan(key, offset, n, 0)
@@ -396,6 +435,7 @@ def stage_graphs(adapter, monkeypatch):
     model = toy.build(adapter)
     config = model.vllm_config
     config.model_config.enforce_eager = False
+    config.model_config.enable_sleep_mode = False
     config.model_config.dtype = torch.float32
     config.parallel_config.tensor_parallel_size = 1
     config.scheduler_config.max_num_seqs = 4
@@ -543,6 +583,15 @@ def test_graph_stage_replay_with_rebatch_and_poison(stage_graphs, embeds):
     )
 
 
+def test_sleep_mode_rejected_before_stage_capture(stage_graphs):
+    model, runner, manager, layout = stage_graphs
+    runner.model_config.enable_sleep_mode = True
+    assert not runner.model_state.supports_graph_padding(runner)
+    with pytest.raises(ValueError, match="sleep mode"):
+        manager.warmup(runner, layout)
+    assert not model.ranges and manager.graph_pool is None
+
+
 def test_stage_profile_disposal_and_partial_capture(monkeypatch, stage_graphs):
     from contextlib import nullcontext
 
@@ -563,7 +612,8 @@ def test_stage_profile_disposal_and_partial_capture(monkeypatch, stage_graphs):
     assert manager.get_padded_num_reqs(1) is None
 
 
-def test_stage_tp_rejects_inconsistent_plan_before_capture(monkeypatch, stage_graphs):
+@pytest.mark.parametrize("peer", [None, (), ("different plan",)])
+def test_stage_tp_rejects_inconsistent_plan_before_capture(monkeypatch, stage_graphs, peer):
     from vllm_rlt.worker import npu_graph
 
     model, runner, manager, layout = stage_graphs
@@ -572,16 +622,49 @@ def test_stage_tp_rejects_inconsistent_plan_before_capture(monkeypatch, stage_gr
 
     def gather(peers, local, *, group):
         assert group == "tp" and len(peers) == 8
-        peers[:] = [local] * 7 + [None]
+        peers[:] = [local] * 7 + [peer]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    with pytest.raises(RuntimeError, match="capture plans"):
+    message = r"ranks \[7\]" if peer is None else "Inconsistent"
+    with pytest.raises(RuntimeError, match=message):
         manager.warmup(runner, layout)
-    assert not model.ranges
-    assert runner.model_state.supports_graph_padding(runner)
-    runner.attn_groups.append([NS(backend=object)])
-    with pytest.raises(ValueError, match="SFA"):
-        manager.warmup(runner, layout)
+    assert not model.ranges and manager.graph_pool is None
+
+
+@pytest.mark.parametrize("failure", ["admission", "allocation", "capture"])
+def test_stage_tp_failure_casts_one_vote_and_never_publishes(monkeypatch, stage_graphs, failure):
+    from vllm_rlt.worker import npu_graph
+
+    model, runner, manager, layout = stage_graphs
+    runner.parallel_config.tensor_parallel_size = 8
+    runner.parallel_config.distributed_executor_backend = "mp"
+    monkeypatch.setattr(npu_graph, "get_tp_group", lambda: NS(cpu_group="tp"))
+    votes = []
+
+    def gather(peers, local, *, group):
+        assert group == "tp"
+        votes.append(local)
+        peers[:] = [local] * len(peers)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    if failure == "admission":
+        runner.attn_groups.append([NS(backend=object)])
+        with pytest.raises(ValueError, match="SFA"):
+            manager.warmup(runner, layout)
+    elif failure == "allocation":
+        npu_graph._torch_npu().graph_pool_handle.side_effect = RuntimeError("pool exhausted")
+        with pytest.raises(RuntimeError, match="pool exhausted"):
+            manager.warmup(runner, layout)
+    else:
+        model.fail_at = model.loop_layout.first_loop_end
+        with pytest.raises(SystemExit, match="synthetic layer failure") as error:
+            manager.warmup(runner, layout)
+        assert isinstance(error.value.__cause__, RuntimeError)
+    assert len(votes) == 1
+    assert (votes[0] is not None) == (failure == "capture")
+    assert not manager.stage_graphs and manager.graph_pool is None
+    assert not manager.warming_up and not manager.warmed_up
+    assert not manager.capture_inventory(layout)
 
 
 def test_stage_tp_admission_and_shared_buckets(monkeypatch, stage_graphs):

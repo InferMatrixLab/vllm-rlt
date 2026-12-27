@@ -145,6 +145,22 @@ class AscendStagePlan:
     signature: tuple[Any, ...]
 
 
+def _agree_stage_capture(runner: Any, local: tuple[Any, ...] | None) -> None:
+    """Rendezvous once before HCCL. A failed rank votes None, then re-raises locally."""
+    tp = runner.parallel_config.tensor_parallel_size
+    if tp == 1:
+        return
+    plans: list[tuple[Any, ...] | None] = [None] * tp
+    torch.distributed.all_gather_object(plans, local, group=get_tp_group().cpu_group)
+    if local is None:
+        return
+    failed = [rank for rank, plan in enumerate(plans) if plan is None]
+    if failed:
+        raise RuntimeError(f"Ascend stage capture plans failed on TP ranks {failed}")
+    if any(plan != local for plan in plans):
+        raise RuntimeError("Inconsistent Ascend stage capture plans across TP ranks")
+
+
 @dataclass(slots=True)
 class _AscendGraphEntry:
     graph: UpdatableGraph
@@ -209,8 +225,13 @@ class LoopAscendGraphManager:
         )
 
     def warmup(self, runner: Any, layout: LoopLayout, *, profile_only: bool = False) -> None:
-        capture = runner.model_state.create_loop_graph_capture(runner, has_prefill_shapes=False)
+        try:
+            capture = runner.model_state.create_loop_graph_capture(runner, has_prefill_shapes=False)
+        except Exception:
+            _agree_stage_capture(runner, None)
+            raise
         if not capture or not self.decode_sizes:
+            _agree_stage_capture(runner, ())
             self.warmed_up = not profile_only
             return
 
@@ -267,26 +288,20 @@ class LoopAscendGraphManager:
         sizes: list[int],
         profile_only: bool,
     ) -> None:
-        stages = graph_stages(layout)
-        self._stage_signature = (
-            plan.hidden_size,
-            runner.model_config.dtype,
-            runner.uses_inputs_embeds,
-            plan.signature,
-        )
-        # A post-capture inventory alone is too late to prevent mismatched
-        # collective order during warmup. Never put this on the decode path.
-        tp = runner.parallel_config.tensor_parallel_size
-        if tp > 1:
-            local = (self.mode, tuple(sizes), stages, self._stage_signature)
-            plans: list[Any] = [None] * tp
-            torch.distributed.all_gather_object(plans, local, group=get_tp_group().cpu_group)
-            if any(peer != local for peer in plans):
-                raise RuntimeError("Inconsistent Ascend stage capture plans across TP ranks")
-        self.graph_pool = _torch_npu().graph_pool_handle()
-        hidden = torch.zeros(
-            (max(sizes), plan.hidden_size), device=runner.device, dtype=runner.model_config.dtype
-        )
+        # Reserve the initial buffers before agreeing on a plan so that a
+        # local allocation failure can't strand peers in the first collective.
+        try:
+            stages = graph_stages(layout)
+            dtype = runner.model_config.dtype
+            signature = (plan.hidden_size, dtype, runner.uses_inputs_embeds, plan.signature)
+            pool = _torch_npu().graph_pool_handle()
+            hidden = torch.zeros((max(sizes), plan.hidden_size), device=runner.device, dtype=dtype)
+        except Exception:
+            _agree_stage_capture(runner, None)
+            raise
+        _agree_stage_capture(runner, (self.mode, profile_only, tuple(sizes), stages, signature))
+        self.graph_pool = pool
+        self._stage_signature = signature
         self.warming_up = True
         try:
             # Match MRv2's collective capture context. Warmup and capture must
@@ -294,10 +309,14 @@ class LoopAscendGraphManager:
             with communicator_switch(), graph_capture(runner.device):
                 for size in sorted(sizes, reverse=True):
                     self._capture_stages(runner, plan, stages, size, hidden[:size])
-        except Exception:
-            # A rank cannot independently skip an HCCL capture or start a smaller bucket.
-            self.stage_graphs.clear()
-            self.graph_pool = None
+        except Exception as exc:
+            self._reset_stage_captures()
+            parallel = runner.parallel_config
+            if parallel.tensor_parallel_size > 1 and parallel.distributed_executor_backend == "mp":
+                # Peers may already be inside HCCL. An RPC reply can sit behind
+                # a blocked rank. Notify the worker monitor without a new barrier.
+                logger.exception("Ascend TP stage capture failed after collective admission")
+                raise SystemExit(f"Ascend TP stage capture failed: {exc}") from exc
             raise
         finally:
             self.warming_up = False
@@ -620,11 +639,14 @@ class LoopAscendGraphManager:
                 exc,
             )
 
-    def discard_profile_captures(self) -> None:
+    def _reset_stage_captures(self) -> None:
         self.stage_graphs.clear()
         self._stage_signature = ()
         self.full_decode_sizes = ()
         self.warmed_up = False
+        self.graph_pool = None
+
+    def discard_profile_captures(self) -> None:
         self.graphs.clear()
         self.backfill_graphs.clear()
         self.static_hidden = None
@@ -632,7 +654,7 @@ class LoopAscendGraphManager:
         self.static_v = None
         self.static_gate = None
         self.static_backfill_slots = None
-        self.graph_pool = None
+        self._reset_stage_captures()
         npu = getattr(torch, "npu", None)
         if npu is not None and npu.is_available():
             npu.empty_cache()
