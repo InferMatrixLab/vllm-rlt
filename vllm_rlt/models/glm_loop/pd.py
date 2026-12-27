@@ -78,9 +78,7 @@ def validate_glm_loop_pd_model(
     if _layer_sharding_enabled(text, vllm_config):
         raise ValueError("GLM-5.4 PD does not support loop_kv_cache_layer_sharding")
     if _multimodal_enabled(model):
-        raise ValueError(
-            'GLM-5.4 PD requires text-only mode (--limit-mm-per-prompt \'{"image":0,"video":0}\')'
-        )
+        raise ValueError("GLM-5.4 PD requires text-only mode (--language-model-only)")
     if model.dtype != torch.bfloat16:
         raise ValueError(f"GLM-5.4 PD requires bfloat16 model dtype, got {model.dtype!r}")
     if vllm_config is not None:

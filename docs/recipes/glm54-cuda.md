@@ -98,6 +98,7 @@ Paired on the same 4 GPU UUIDs (`wall 1,834.0 ms` RLT vs `1,834.9 ms` Native; GP
 - **Supported**:
   - Text-only serving (`--limit-mm-per-prompt '{"image":0,"video":0}'`) on NVIDIA CUDA (`TP4+EP4`, `DP=1`, `PP=1`) with eager or `FULL_AND_PIECEWISE` stage CUDA Graphs, `--async-scheduling`, and `--no-enable-prefix-caching`.
   - Fixed depth (`loop_cycles=2`); preemption and mid-flight cancellation recovery.
+  - Synchronous native NIXL `1P+1D` prefill/decode disaggregation with `--language-model-only` and `--no-async-scheduling` ([GLM-5.4 PD](../glm54-pd.md)).
 - **Explicitly rejected or unsupported**:
   - `data_parallel_size > 1` (rejected at RLT worker startup by `LoopModelRunner`; `DP4+EP4` global stage lockstep is planned in a follow-up PR), `pipeline_parallel_size > 1`, and upstream `specialized_decode` fused decode boundaries (rejected on RLT startup via `validate_rlt_runtime()` / `LoopGlmModel.forward()` without affecting non-RLT `vllm serve`).
   - Multimodal CUDA Graphs (when multimodal inputs are enabled, `GlmLoopGraphCapture` disables stage graph capture and falls back to eager).
