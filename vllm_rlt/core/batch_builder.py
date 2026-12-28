@@ -1002,8 +1002,62 @@ class LoopBatchBuilder:
             return [item for item in work if not item.prefill]
         return [item for item in work if not is_optimistic_adaptive_decode(item)]
 
+    def _coalesce_dp_decode_core_pack(self) -> list[ReadyWork] | None:
+        """Advance a shallower ordinary-decode CORE group when it merges into depth + 1.
+
+        Under DP stage lockstep on models without cross-depth CORE packing, draining
+        `CORE[d+1]` before `CORE[d]` causes two depth-staggered decode cohorts to
+        alternate indefinitely at half rate (`CORE[1](B) -> CORE[0](A) -> CODA(B)`).
+        Advancing `CORE[d](A)` first lets the next CORE step execute `CORE[d+1](A+B)`
+        and `CODA(A+B)` together without mixing physical depths in one forward.
+        """
+        s = self.scheduler
+        if (
+            s._dp_coordinator is None
+            or not s._core_fcfs
+            or self.allow_cross_depth
+            or s.self_speculation
+            or s.decode_pipeline
+            or len(self.core_groups) < 2
+        ):
+            return None
+        by_depth: dict[int, _CoreGroup] = {}
+        for group in self.core_groups:
+            if group.block_key is not None or group.depth in by_depth:
+                return None
+            by_depth[group.depth] = group
+        for depth in sorted(by_depth, reverse=True):
+            deeper = by_depth[depth]
+            shallower = by_depth.get(depth - 1)
+            if shallower is None:
+                continue
+            if not (
+                all(is_ordinary_decode(item) for item in deeper.work)
+                and all(
+                    is_ordinary_decode(item)
+                    and item.progress is not None
+                    and item.depth + 1 < item.progress.depth_limit
+                    and not item.progress.draft_eligible
+                    for item in shallower.work
+                )
+            ):
+                continue
+            combined_spans = len(deeper.work) + len(shallower.work)
+            combined_tokens = deeper.token_count + shallower.token_count
+            if combined_spans > self.max_num_spans or combined_tokens > self.max_num_tokens:
+                continue
+            owners = {item.request_id for item in deeper.work}
+            if any(item.request_id in owners for item in shallower.work):
+                continue
+            packed = self._pack_in_order(shallower.work)
+            if len(packed.work) == len(shallower.work):
+                return packed.work
+        return None
+
     @cached_property
     def best_core_pack(self) -> list[ReadyWork]:
+        if (coalesced := self._coalesce_dp_decode_core_pack()) is not None:
+            return coalesced
         return next(self._core_packs(cross=self.allow_cross_depth_best_effort), [])
 
     def fallback_order(self) -> tuple[ScheduleOp, ...]:

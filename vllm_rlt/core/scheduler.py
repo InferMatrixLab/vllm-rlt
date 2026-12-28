@@ -481,6 +481,7 @@ class LoopScheduler(SchedulerInterface):
                     self._dp_coordinator.clear_stalled_ops()
                     self._dp_coordinator.set_negotiated_empty()
                     return self._finalize_schedule_output([], None, set())
+                stalled = self._dp_coordinator.stalled_ops
                 filtered = [item for item in ready if item.op is chosen_op]
                 allow_prefill = True
                 if (
@@ -494,8 +495,15 @@ class LoopScheduler(SchedulerInterface):
                     filtered = [item for item in filtered if not item.prefill]
                     allow_prefill = False
                 if filtered:
+                    # Preserve non-stalled peer stages when reselecting CORE so stage-aware
+                    # merge policies (e.g. CORE_FOR_CODA_MERGE) match `_dp_stage_proposal()`.
+                    selection_ready = (
+                        [item for item in ready if item.op is chosen_op or item.op not in stalled]
+                        if chosen_op is LoopOp.CORE
+                        else filtered
+                    )
                     selected, selected_op, admitted_ids = self._select_and_reserve_batch(
-                        filtered,
+                        selection_ready,
                         capacity,
                         throttle_prefills,
                         allowed_op=chosen_op,
@@ -666,7 +674,7 @@ class LoopScheduler(SchedulerInterface):
         ops = self._schedule_ops
         sole_request = len(ready) == 1 and len(self._request_states) == 1
         fast_op = select_fast_path_op(self, ready, sole_request=sole_request)
-        if fast_op is not None:
+        if fast_op is not None and (allowed_op is None or ready[0].op is allowed_op):
             if len(ready) > 1:
                 ready.sort(key=ReadyWork.request_sort_key)
             first = ready[0]
@@ -704,6 +712,8 @@ class LoopScheduler(SchedulerInterface):
             while True:
                 before = len(failed)
                 for candidate in builder.candidates(op):
+                    if allowed_op is not None and candidate.batch_work[0].op is not allowed_op:
+                        continue
                     selected, admitted_ids = self._reserve_batch(builder, op, candidate, failed)
                     if selected:
                         self._last_selected_op = op

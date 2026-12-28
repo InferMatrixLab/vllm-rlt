@@ -1547,3 +1547,274 @@ def test_dp_peer_prelude_preserves_running_decode_and_local_refill(scheduler_fac
     # Rank 0 MUST run `run-dec2` (RUNNING decode) and MUST block `wait2` (WAITING prefill)!
     assert res[0][0].op is LoopOp.PRELUDE
     assert [(sp.request_id, sp.prefill) for sp in res[0][0].spans] == [("run-dec2", False)]
+
+
+def test_dp_best_core_pack_coalesces_adjacent_decode_cohorts(scheduler_factory) -> None:
+    """Two depth-staggered ordinary-decode cohorts under DP must coalesce onto CORE[1]+CODA."""
+    pytest.importorskip("vllm")
+    from collections import deque
+
+    from tests.plugin._scheduler_helpers import complete, request
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    fns = _make_barrier_all_reduce(3)
+    coords = [DPStageCoordinator(r, 3, all_reduce_fn=fns[r]) for r in range(3)]
+    scheds = [
+        scheduler_factory(
+            async_scheduling=True,
+            architecture="GlmLoopForConditionalGeneration",
+            text_config=text_cfg,
+            sliding_window=128,
+            block_size=4,
+            num_kv_blocks=128,
+            max_num_batched_tokens=64,
+            max_num_seqs=8,
+            max_model_len=128,
+        )
+        for _ in range(3)
+    ]
+    for sched, coord in zip(scheds, coords, strict=True):
+        sched._dp_coordinator = coord
+
+    pending: list[deque] = [deque() for _ in range(3)]
+
+    def _step_all():
+        def _run_rank(idx: int):
+            out = scheds[idx].schedule()
+            dummy_op = (
+                coords[idx].take_or_negotiate_dummy_op()
+                if out.total_num_scheduled_tokens == 0
+                else None
+            )
+            return out, dummy_op
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            res = [f.result(timeout=5.0) for f in [pool.submit(_run_rank, i) for i in range(3)]]
+        for idx, (out, _d) in enumerate(res):
+            if out.spans:
+                pending[idx].append(out)
+                if len(pending[idx]) >= 2:
+                    complete(scheds[idx], pending[idx].popleft())
+            elif pending[idx]:
+                complete(scheds[idx], pending[idx].popleft())
+        return res
+
+    # Reconstruct the exact W2 rep1 staggered arrival sequence:
+    # Dispatch 0 & 1: rank 0 receives cohort A (r0-a1, r0-a2) two steps early -> reaches CORE[1].
+    scheds[0].add_request(request("r0-a1", prompt=[1] * 4, max_tokens=8))
+    scheds[0].add_request(request("r0-a2", prompt=[2] * 4, max_tokens=8))
+    for _ in range(2):  # PRELUDE -> CORE[0]; r0-a* is now ready at CORE[1]
+        _step_all()
+
+    # Dispatch 2: rank 0 receives cohort B (r0-b1, r0-b2) and peers arrive with 4 prompts each.
+    scheds[0].add_request(request("r0-b1", prompt=[3] * 4, max_tokens=8))
+    scheds[0].add_request(request("r0-b2", prompt=[4] * 4, max_tokens=8))
+    for idx in (1, 2):
+        for j in range(4):
+            scheds[idx].add_request(request(f"r{idx}-p{j}", prompt=[5 + j] * 4, max_tokens=8))
+
+    # Drain the entire 8-token wave and verify rank 0 coalesces all 4 requests into unified
+    # 4-span decode CODA steps rather than alternating 2-span CODAs at half rate.
+    unified_decode_codas = 0
+    total_steps = 0
+    for step_idx in range(80):
+        if all(not s.has_requests() and not p for s, p in zip(scheds, pending, strict=True)):
+            break
+        res = _step_all()
+        total_steps = step_idx + 1
+        out0 = res[0][0]
+        if (
+            out0.op is LoopOp.CODA
+            and len(out0.spans) == 4
+            and all(not sp.prefill for sp in out0.spans)
+        ):
+            unified_decode_codas += 1
+
+    assert all(not s.has_requests() and not p for s, p in zip(scheds, pending, strict=True))
+    # Without coalescing, rank 0 alternates at half rate (<=2 unified CODAs, ~52 steps);
+    # with coalescing, all 4 requests merge immediately into unified 4-span decode CODAs!
+    assert unified_decode_codas >= 5, (
+        f"Expected unified 4-span decode CODAs, got {unified_decode_codas}"
+    )
+    assert total_steps <= 44, f"Half-rate alternation suspected: took {total_steps} steps"
+
+
+def test_dp_coalesce_decode_core_respects_budget_and_prefill_guards(scheduler_factory) -> None:
+    """Coalescing must not fire when combined cohorts exceed max_num_seqs or include prefill."""
+    pytest.importorskip("vllm")
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    # Tight max_num_seqs=2 so 2+1=3 exceeds budget -> deeper CORE[1] must still drain first.
+    sched = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
+        text_config=text_cfg,
+        sliding_window=128,
+        block_size=4,
+        num_kv_blocks=64,
+        max_num_batched_tokens=32,
+        max_num_seqs=3,
+        max_model_len=128,
+    )
+    sched._dp_coordinator = DPStageCoordinator(0, 2, all_reduce_fn=lambda t: None)
+
+    # Create 2 decodes at CORE[1] + 1 decode at CORE[0], then tighten max_num_seqs to 2 on builder.
+    for name in ("a1", "a2", "b1"):
+        sched.add_request(request(name, prompt=[1] * 4, max_tokens=4))
+    # Drain prompts through CODA so all 3 are RUNNING decodes ready at PRELUDE.
+    for _ in range(4):
+        out = sched.schedule()
+        complete(sched, out)
+    # Advance a1, a2 to CORE[1] and b1 to CORE[0] by temporarily staging via single-rank schedule.
+    sched.max_num_seqs = 2
+    out_p = sched.schedule()  # PRELUDE: a1, a2
+    assert [sp.request_id for sp in out_p.spans] == ["a1", "a2"]
+    complete(sched, out_p)
+    out_c0 = sched.schedule()  # CORE[0]: a1, a2 -> now at CORE[1]
+    assert [sp.request_id for sp in out_c0.spans] == ["a1", "a2"]
+    complete(sched, out_c0)
+    # Restore max_num_seqs=3 so b1 can enter PRELUDE while a1/a2 wait at CORE[1].
+    sched.max_num_seqs = 3
+    cap = sched._prefill_capacity()
+    ready_b = [it for it in sched._collect_ready_work(False, cap) if it.request_id == "b1"]
+    sel, _op, _adm = sched._select_and_reserve_batch(ready_b, cap, False, allowed_op=LoopOp.PRELUDE)
+    out_b = sched._finalize_schedule_output(sel, LoopOp.PRELUDE, set())
+    complete(sched, out_b)
+
+    ready = sched._collect_ready_work(False, sched._prefill_capacity())
+    # 1. With max_num_seqs=3 (2+1 <= 3): coalescing fires and selects shallower CORE[0] (`b1`).
+    builder_fit = LoopBatchBuilder(sched, ReadyQueueView(sched, ready), sched._prefill_capacity())
+    assert [(it.request_id, it.depth) for it in builder_fit.best_core_pack] == [("b1", 0)]
+
+    # 2. With max_num_seqs=2 (2+1 > 2): cannot fit -> coalescing declines and drains deeper CORE[1].
+    sched.max_num_seqs = 2
+    builder_over = LoopBatchBuilder(sched, ReadyQueueView(sched, ready), sched._prefill_capacity())
+    assert [(it.request_id, it.depth) for it in builder_over.best_core_pack] == [
+        ("a1", 1),
+        ("a2", 1),
+    ]
+
+    # 3. Mixed prefill at CORE[1] + decode at CORE[0]: coalescing declines and drains CORE[1].
+    sched_pre = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
+        text_config=text_cfg,
+        sliding_window=128,
+        block_size=4,
+        num_kv_blocks=64,
+        max_num_batched_tokens=32,
+        max_num_seqs=4,
+        max_model_len=128,
+    )
+    sched_pre._dp_coordinator = DPStageCoordinator(0, 2, all_reduce_fn=lambda t: None)
+    sched_pre.add_request(request("dec-0", prompt=[1] * 4, max_tokens=4))
+    for _ in range(4):  # drain prompt -> dec-0 ready at PRELUDE as RUNNING decode
+        complete(sched_pre, sched_pre.schedule())
+    sched_pre.add_request(request("pref-1", prompt=[2] * 8, max_tokens=2))
+    # Stage pref-1 alone into CORE[1] while dec-0 stays at PRELUDE, then stage dec-0 to CORE[0].
+    cap_p = sched_pre._prefill_capacity()
+    r_pref = [it for it in sched_pre._collect_ready_work(False, cap_p) if it.request_id == "pref-1"]
+    sel, _op, adm = sched_pre._select_and_reserve_batch(
+        r_pref, cap_p, False, allowed_op=LoopOp.PRELUDE
+    )
+    complete(sched_pre, sched_pre._finalize_schedule_output(sel, LoopOp.PRELUDE, adm))
+    r_c0 = [it for it in sched_pre._collect_ready_work(False, cap_p) if it.request_id == "pref-1"]
+    sel, _op, adm = sched_pre._select_and_reserve_batch(r_c0, cap_p, False, allowed_op=LoopOp.CORE)
+    complete(sched_pre, sched_pre._finalize_schedule_output(sel, LoopOp.CORE, adm))
+    r_dec = [it for it in sched_pre._collect_ready_work(False, cap_p) if it.request_id == "dec-0"]
+    sel, _op, adm = sched_pre._select_and_reserve_batch(
+        r_dec, cap_p, False, allowed_op=LoopOp.PRELUDE
+    )
+    complete(sched_pre, sched_pre._finalize_schedule_output(sel, LoopOp.PRELUDE, adm))
+    ready_pre = sched_pre._collect_ready_work(False, sched_pre._prefill_capacity())
+    assert any(
+        it.request_id == "pref-1" and it.op is LoopOp.CORE and it.depth == 1 and it.prefill
+        for it in ready_pre
+    )
+    assert any(
+        it.request_id == "dec-0" and it.op is LoopOp.CORE and it.depth == 0 and not it.prefill
+        for it in ready_pre
+    )
+    builder_pre = LoopBatchBuilder(
+        sched_pre, ReadyQueueView(sched_pre, ready_pre), sched_pre._prefill_capacity()
+    )
+    assert [(it.request_id, it.depth) for it in builder_pre.best_core_pack] == [("pref-1", 1)]
+
+
+def test_dp_core_proposal_and_execution_preserve_coda_merge(scheduler_factory) -> None:
+    """When CORE_FOR_CODA_MERGE proposes CORE[1], DP schedule() must not downgrade to CORE[0]."""
+    pytest.importorskip("vllm")
+    from tests.plugin._scheduler_helpers import complete, request
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    sched = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
+        text_config=text_cfg,
+        sliding_window=128,
+        block_size=4,
+        num_kv_blocks=64,
+        max_num_batched_tokens=32,
+        max_num_seqs=8,
+        max_model_len=128,
+    )
+    # Single-rank mock DP coordinator where this rank's own vote wins directly.
+    sched._dp_coordinator = DPStageCoordinator(0, 2, all_reduce_fn=lambda t: None)
+
+    # Prepare 3 RUNNING decodes (d1, d2, d3) + 1 prefill (`p-coda`) ready at CODA:
+    for name in ("d1", "d2", "d3"):
+        sched.add_request(request(name, prompt=[1] * 4, max_tokens=4))
+    for _ in range(4):
+        complete(sched, sched.schedule())
+    # Move d1, d2 to CORE[1]; d3 to CORE[0]; and p-coda to CODA.
+    cap = sched._prefill_capacity()
+    r12 = [it for it in sched._collect_ready_work(False, cap) if it.request_id in ("d1", "d2")]
+    sel, _op, adm = sched._select_and_reserve_batch(r12, cap, False, allowed_op=LoopOp.PRELUDE)
+    complete(sched, sched._finalize_schedule_output(sel, LoopOp.PRELUDE, adm))
+    r12_c0 = [it for it in sched._collect_ready_work(False, cap) if it.request_id in ("d1", "d2")]
+    sel, _op, adm = sched._select_and_reserve_batch(r12_c0, cap, False, allowed_op=LoopOp.CORE)
+    complete(sched, sched._finalize_schedule_output(sel, LoopOp.CORE, adm))
+
+    r3 = [it for it in sched._collect_ready_work(False, cap) if it.request_id == "d3"]
+    sel, _op, adm = sched._select_and_reserve_batch(r3, cap, False, allowed_op=LoopOp.PRELUDE)
+    complete(sched, sched._finalize_schedule_output(sel, LoopOp.PRELUDE, adm))
+
+    sched.add_request(request("p-coda", prompt=[2] * 8, max_tokens=2))
+    for stage in (LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CORE):
+        rp = [it for it in sched._collect_ready_work(False, cap) if it.request_id == "p-coda"]
+        sel, _op, adm = sched._select_and_reserve_batch(rp, cap, False, allowed_op=stage)
+        complete(sched, sched._finalize_schedule_output(sel, stage, adm))
+
+    # Verify preconditions: d1/d2 at CORE[1], d3 at CORE[0], p-coda at CODA.
+    ready = sched._collect_ready_work(False, sched._prefill_capacity())
+    pref_op, pref_w, aged_op, _aged_w = sched._dp_stage_proposal(ready, sched._prefill_capacity())
+    assert pref_op is LoopOp.CORE and pref_w == 2 and aged_op is None
+
+    # schedule() must execute the exact same 2-span CORE[1] merge batch, NOT 1-span CORE[0] d3!
+    out = sched.schedule()
+    assert out.op is LoopOp.CORE
+    assert [(sp.request_id, sp.depth) for sp in out.spans] == [("d1", 1), ("d2", 1)]
