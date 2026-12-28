@@ -16,9 +16,19 @@ from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import BatchReqState, GPUModelRunner
 
-from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan, is_draft_span
+from vllm_rlt.worker.core_replay import (
+    CoreReplayController,
+    invalidates_prepared_batch,
+    requires_input_preparation,
+)
 from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
-from vllm_rlt.worker.loop_execution import InputRowKey, LoopExecution, PreparedBatch, loop_execution
+from vllm_rlt.worker.loop_execution import (
+    InputRowKey,
+    LoopExecution,
+    PreparedBatch,
+    loop_execution,
+)
 from vllm_rlt.worker.parallel_graph import check_graph_fallback, log_tp_graph_fallback_once
 
 if TYPE_CHECKING:
@@ -28,6 +38,8 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBuffers
     from vllm.v1.worker.gpu.states import RequestState
 
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.worker.core_replay import ForwardArgs
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
 
@@ -363,25 +375,13 @@ def _direct_group_ineligibility_reason(step: LoopExecution) -> str | None:
         return "explicit_positions_layout"
     if step.compact_core or step.packed_core or step.merged_core:
         return "packed_or_merged_core"
-    if any(
-        s.input_token is not None
-        or s.check_exit
-        or s.block_start is not None
-        or s.propose_draft
-        or s.draft_coda
-        for s in step.spans
-    ):
+    if any(is_draft_span(s) or s.check_exit for s in step.spans):
         return "speculation_or_early_exit"
     if step.op is LoopOp.CORE and any(
         s.depth != step.spans[0].depth or s.last_core != step.spans[0].last_core for s in step.spans
     ):
         return "mixed_core_depth"
     return None
-
-
-def _direct_group(step: LoopExecution) -> bool:
-    """One MRv2 row per request. CORE execution groups share a pass."""
-    return _direct_group_ineligibility_reason(step) is None
 
 
 class LoopInputBuilder:
@@ -391,6 +391,7 @@ class LoopInputBuilder:
         self.self_speculation = self_speculation
         self.tp_graph_padding = False
         self._tp_graph_fallback_causes: set[str] = set()
+        self._core_replay: CoreReplayController | None = None
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
 
@@ -811,6 +812,13 @@ class LoopInputBuilder:
         ):
             check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
 
+    def _supports_graph_dispatch(self, runner: LoopModelRunner) -> bool:
+        # Native dispatch owns DP counts. TP ranks need a coordinated inventory
+        # even when a local FULL graph happens to fit without padding.
+        return runner.dp_size == 1 and (
+            runner.parallel_config.tensor_parallel_size == 1 or self.tp_graph_padding
+        )
+
     def _pad_graph_inputs(
         self,
         runner: LoopModelRunner,
@@ -825,35 +833,40 @@ class LoopInputBuilder:
         assert graphs is not None
         tp = runner.parallel_config.tensor_parallel_size > 1
         shared = transfer or tp
-        non_direct_reason = _direct_group_ineligibility_reason(step) if shared else None
-        if (
-            runner.dp_size > 1
-            or (tp and not self.tp_graph_padding)
-            or non_direct_reason is not None
-        ):
+
+        def fallback_shared(cause: str, message: str, *args: object) -> BatchExecutionDescriptor:
             if shared:
                 step.cudagraph_mode_override = CUDAGraphMode.NONE
                 if tp and "startup_disabled" not in self._tp_graph_fallback_causes:
-                    if runner.dp_size > 1:
-                        cause = "dp_gt_1"
-                        detail = "DP > 1 is not supported for shared TP graph padding"
-                    elif not self.tp_graph_padding:
-                        cause = "tp_padding_disabled"
-                        detail = "shared TP graph padding is disabled"
-                    else:
-                        assert non_direct_reason is not None
-                        cause = f"non_direct_group:{non_direct_reason}"
-                        detail = f"group is not eligible for shared TP graphs ({non_direct_reason})"
                     log_tp_graph_fallback_once(
-                        self._tp_graph_fallback_causes,
-                        cause,
-                        "RLT TP graph dispatch falling back to eager before dispatch: %s.",
-                        detail,
+                        self._tp_graph_fallback_causes, cause, message, *args
                     )
             if transfer:
                 step.cudagraph_manager = None
             return batch_desc
-        if not shared and rows is None:
+
+        if runner.dp_size > 1:
+            return fallback_shared(
+                "dp_gt_1",
+                "RLT TP graph dispatch falling back to eager before dispatch: "
+                "DP > 1 is not supported for shared TP graph padding.",
+            )
+        if tp and not self.tp_graph_padding:
+            return fallback_shared(
+                "tp_padding_disabled",
+                "RLT TP graph dispatch falling back to eager before dispatch: "
+                "shared TP graph padding is disabled.",
+            )
+        if shared:
+            non_direct_reason = _direct_group_ineligibility_reason(step)
+            if non_direct_reason is not None:
+                return fallback_shared(
+                    f"non_direct_group:{non_direct_reason}",
+                    "RLT TP graph dispatch falling back to eager before dispatch: "
+                    "group is not eligible for shared TP graphs (%s).",
+                    non_direct_reason,
+                )
+        elif rows is None:
             return batch_desc
 
         # The D scheduler has checked the final imported prompt position. It
@@ -886,38 +899,39 @@ class LoopInputBuilder:
             if not shared and batch_req_state.has_prefill:
                 return batch_desc
             tokens = graphs.get_padded_num_reqs(real_tokens)
+            # A lookup miss is still before the TP replay commitment. The
+            # ordinary decode rows can use a common mixed-mode capture.
+            if (
+                tokens is None
+                and tp
+                and not transfer
+                and graphs.mode is CUDAGraphMode.FULL_AND_PIECEWISE
+            ):
+                mode = CUDAGraphMode.PIECEWISE
+                tokens = graphs.padded_piecewise_size(real_tokens)
         elif mode is CUDAGraphMode.PIECEWISE and not step.packed_core:
             # Packed Ouro decode only replays FULL graphs.
             tokens = graphs.padded_piecewise_size(real_tokens)
         else:
             tokens = None
         if tokens is None:
-            if shared:
-                step.cudagraph_mode_override = CUDAGraphMode.NONE
-                if tp and "startup_disabled" not in self._tp_graph_fallback_causes:
-                    if mode is CUDAGraphMode.NONE:
-                        kind = "decode" if uniform_decode else "mixed"
-                        log_tp_graph_fallback_once(
-                            self._tp_graph_fallback_causes,
-                            f"mode_none:{kind}",
-                            "RLT TP graph dispatch falling back to eager before dispatch: "
-                            "graph mode %s does not capture %s steps.",
-                            graphs.mode.name,
-                            kind,
-                        )
-                    else:
-                        log_tp_graph_fallback_once(
-                            self._tp_graph_fallback_causes,
-                            f"no_matching_bucket:{mode.name}",
-                            "RLT TP graph dispatch falling back to eager before dispatch: "
-                            "no matching %s graph bucket (first seen for %s, %d tokens).",
-                            mode.name,
-                            step.op.value,
-                            real_tokens,
-                        )
-            if transfer:
-                step.cudagraph_manager = None
-            return batch_desc
+            if mode is CUDAGraphMode.NONE:
+                kind = "decode" if uniform_decode else "mixed"
+                return fallback_shared(
+                    f"mode_none:{kind}",
+                    "RLT TP graph dispatch falling back to eager before dispatch: "
+                    "graph mode %s does not capture %s steps.",
+                    graphs.mode.name,
+                    kind,
+                )
+            return fallback_shared(
+                f"no_matching_bucket:{mode.name}",
+                "RLT TP graph dispatch falling back to eager before dispatch: "
+                "no matching %s graph bucket (first seen for %s, %d tokens).",
+                mode.name,
+                step.op.value,
+                real_tokens,
+            )
         if mode is CUDAGraphMode.FULL:
             step.cudagraph_mode_override = mode
         if (
@@ -1123,8 +1137,91 @@ class LoopInputBuilder:
                 prepared.attn_inputs = _prepare_base_attn(runner, input_batch)
         return prepared.attn_inputs
 
+    def reset_graph_capture(self) -> None:
+        """Drop eligibility before warming a new or temporary capture pool."""
+        self.clear_prepared_batch()
+        self.tp_graph_padding = False
+        self._core_replay = None
+
+    def discard_replay_frame(self) -> None:
+        if self.prepared_batch is not None:
+            self.prepared_batch.replay_frame = None
+
+    def configure_core_replay(self, runner: LoopModelRunner) -> None:
+        """Resolve once after final capture, when model state and connectors are bound."""
+        self.discard_replay_frame()
+        self._core_replay = (
+            CoreReplayController.for_runner(runner)
+            if self._supports_graph_dispatch(runner) and self.supports_layout(runner, ())
+            else None
+        )
+
+    def invalidate_replay_frame_if_needed(self, output: LoopSchedulerOutput) -> None:
+        """Apply the request delta once, before any group can borrow the frame."""
+        prepared = self.prepared_batch
+        if prepared is None:
+            return
+        # Unpack borrowed state before mutating the request or KV tables.
+        if invalidates_prepared_batch(output):
+            self.clear_prepared_batch()
+        elif prepared.replay_frame is not None and requires_input_preparation(output):
+            prepared.replay_frame = None
+
+    def _replay_for_group(
+        self, runner: LoopModelRunner, single_group: bool
+    ) -> CoreReplayController | None:
+        # DP size can change after capture. Borrowing skips _pad_graph_inputs.
+        if self._core_replay is not None and single_group and self._supports_graph_dispatch(runner):
+            return self._core_replay
+        return None
+
+    def try_bind_core_replay(
+        self,
+        runner: LoopModelRunner,
+        step: LoopExecution,
+        output: LoopSchedulerOutput,
+        *,
+        single_group: bool,
+        forward_args: ForwardArgs,
+    ) -> bool:
+        """Bind one matching group or discard the stale frame."""
+        batch = self.prepared_batch
+        if batch is None or batch.replay_frame is None:
+            return False
+        frame = batch.replay_frame
+        replay = self._replay_for_group(runner, single_group)
+        if replay is None or not replay.matches(runner, step, output, batch, frame, forward_args):
+            batch.replay_frame = None
+            return False
+        step.cudagraph_mode_override = CUDAGraphMode.FULL
+        step.is_uniform_decode = True
+        if frame.width > len(step.spans):
+            step.num_tokens_after_padding = frame.width
+        step.ordered_spans = step.spans
+        step.prepared_batch = batch
+        return True
+
+    def update_replay_frame(
+        self,
+        runner: LoopModelRunner,
+        step: LoopExecution,
+        *,
+        single_group: bool,
+        forward_args: ForwardArgs,
+    ) -> None:
+        batch = self.prepared_batch
+        if batch is None:
+            return
+        replay = self._replay_for_group(runner, single_group)
+        batch.replay_frame = (
+            replay.make_frame(step, batch, runner.execute_model_state, forward_args)
+            if replay is not None
+            else None
+        )
+
     def clear_prepared_batch(self) -> None:
         if self.prepared_batch is not None:
+            self.prepared_batch.replay_frame = None
             self.prepared_batch.unpack_state()
             self.prepared_batch.graph_cache = None
             self.prepared_batch = None

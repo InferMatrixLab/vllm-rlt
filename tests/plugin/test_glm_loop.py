@@ -142,7 +142,10 @@ def _glm54_model_config(
         loop_swa_window=swa_window,
         index_topk=index_topk,
     )
-    return SimpleNamespace(hf_text_config=text)
+    return SimpleNamespace(
+        architecture="GlmLoopForConditionalGeneration",
+        hf_text_config=text,
+    )
 
 
 def _make_layout(
@@ -781,6 +784,7 @@ def test_glm54_scheduler_stage_progression_and_num_computed_tokens(
     from tests.plugin._scheduler_helpers import complete, request
 
     scheduler = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
         text_config=_glm54_model_config().hf_text_config,
         sliding_window=128,
         max_num_batched_tokens=16,
@@ -835,6 +839,7 @@ def test_glm54_scheduler_chunked_prefill_advances_only_on_coda(
     from tests.plugin._scheduler_helpers import complete, request
 
     scheduler = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
         text_config=_glm54_model_config().hf_text_config,
         sliding_window=128,
         max_num_batched_tokens=8,

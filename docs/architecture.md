@@ -123,7 +123,7 @@ holds resources needed by submitted work until their receipts arrive.
 | [Ready views](../vllm_rlt/core/ready_queue.py), [batch builder](../vllm_rlt/core/batch_builder.py), [policy](../vllm_rlt/core/scheduling_policy.py) | Candidate ordering, formation, and validation |
 | [KV reservation](../vllm_rlt/core/kv_reservation.py) | Entry allocations and rollback |
 | [Worker](../vllm_rlt/worker/gpu_worker.py), [runner](../vllm_rlt/worker/model_runner.py), [input builder](../vllm_rlt/worker/input_batch.py) | vLLM worker integration and physical execution |
-| [Inkling adapter](../vllm_rlt/models/inkling2), [Ouro adapter](../vllm_rlt/models/ouro.py) | Recurrent forward, state and metadata, sampling boundaries |
+| [Inkling adapter](../vllm_rlt/models/inkling2), [Ouro adapter](../vllm_rlt/models/ouro/model.py) | Recurrent forward, state and metadata, sampling boundaries |
 
 Continue with [KV Cache](kv-cache.md), [CUDA Graphs](cuda-graphs.md), and
 [Speculative Decoding](speculative-decoding.md) for individual mechanisms.

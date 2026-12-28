@@ -47,7 +47,14 @@ class LoopInklingModelState(EarlyUvaReleaseMixin, DefaultModelState):
 
     _packed_loop_cache: PackedInklingCache | None = None
 
+    def supports_direct_core_replay(self, runner: LoopModelRunner) -> bool:
+        """The next Core can consume the same positions and per-pass cache views."""
+        return self._supports_decode_views(runner)
+
     def supports_graph_padding(self, runner: LoopModelRunner) -> bool:
+        return self._supports_decode_views(runner)
+
+    def _supports_decode_views(self, runner: LoopModelRunner) -> bool:
         from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvBackend
         from vllm.models.inkling2.nvidia.attention import Inkling2AttentionBackend
 

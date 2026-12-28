@@ -16,7 +16,7 @@ and FULL ACLGraph decode capture.
 
 ## Plugin Coexistence and Loop Execution
 
-`vllm-rlt` registers `OuroForCausalLM -> vllm_rlt.models.ouro:LoopOuroForCausalLM`
+`vllm-rlt` registers `OuroForCausalLM -> vllm_rlt.models.ouro.model:LoopOuroForCausalLM`
 through vLLM's plugin mechanism without modifying any upstream `vllm` or
 `vllm-ascend` source files. When running on NPU (`current_platform.device_type == "npu"`),
 `vllm-rlt serve` automatically selects:

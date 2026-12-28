@@ -2,7 +2,7 @@
 
 from argparse import ArgumentParser, BooleanOptionalAction, Namespace
 
-from vllm_rlt.config import LoopRuntimeConfig
+from vllm_rlt.config import ASYNC_LOOP_SCHEDULER, GPU_LOOP_WORKER, LoopRuntimeConfig
 
 _BOOL_OPTIONS = {
     "trace-steps": "Log loop steps and Ouro's committed depths.",
@@ -27,7 +27,7 @@ def _default_worker_cls() -> str:
 
     if current_platform.device_type == "npu":
         return "vllm_rlt.worker.npu_worker.LoopNPUWorker"
-    return "vllm_rlt.worker.gpu_worker.LoopWorker"
+    return GPU_LOOP_WORKER
 
 
 def apply_runtime_args(args: Namespace) -> None:
@@ -41,7 +41,7 @@ def apply_runtime_args(args: Namespace) -> None:
     args.additional_config = options
     if args.scheduler_cls is None:
         args.scheduler_cls = (
-            "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
+            ASYNC_LOOP_SCHEDULER
             if args.async_scheduling
             else "vllm_rlt.core.scheduler.LoopScheduler"
         )

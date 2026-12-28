@@ -725,7 +725,7 @@ def test_full_metadata_layout_resolves_live_cuda_fields_and_order(monkeypatch):
         (LoopOp.CODA, (1, 1, 1), False, (0, 1, 2), 4),
         (LoopOp.PRELUDE, (1, 1), False, (0, 0), 2),
         (LoopOp.CORE, (1,) * 5, False, (0,) * 5, 8),
-        (LoopOp.CORE, (1,) * 9, False, (0,) * 9, None),
+        (LoopOp.CORE, (1,) * 17, False, (0,) * 17, None),
         (LoopOp.PRELUDE, (1,), True, (0,), 8),
         (LoopOp.CORE, (5, 3), True, (1, 1), 8),
         (LoopOp.CODA, (8, 1), True, (2, 2), 16),
@@ -859,7 +859,7 @@ def test_tp_pre_dispatch_fallback_logs_once_per_distinct_cause(monkeypatch):
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
-    from vllm_rlt.worker import parallel_graph
+    from vllm_rlt.worker import input_batch, parallel_graph
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
     from vllm_rlt.worker.loop_execution import LoopExecution
 
@@ -900,6 +900,25 @@ def test_tp_pre_dispatch_fallback_logs_once_per_distinct_cause(monkeypatch):
     assert len(logged) == 2
     assert "no matching PIECEWISE graph bucket" in logged[0]
     assert "mixed_core_depth" in logged[1]
+
+    # DP > 1 and disabled TP graph padding must short-circuit before scanning spans.
+    monkeypatch.setattr(
+        input_batch,
+        "_direct_group_ineligibility_reason",
+        lambda *_: pytest.fail("should short-circuit before walking step.spans"),
+    )
+    span = LoopSpan("a", 8, 1, 0)
+    step = LoopExecution(LoopOp.CORE, (span,), {}, {})
+    state = SimpleNamespace(num_tokens=1, has_prefill=False)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 1, 1)
+    builder.tp_graph_padding = False
+    assert builder._pad_graph_inputs(runner, step, state, desc) is desc
+    assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+    builder.tp_graph_padding = True
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=2)
+    step2 = LoopExecution(LoopOp.CORE, (span,), {}, {})
+    assert builder._pad_graph_inputs(runner, step2, state, desc) is desc
+    assert step2.cudagraph_mode_override is CUDAGraphMode.NONE
 
 
 def test_nested_metadata_shares_discovery_across_layout_lookup_and_full_bindings(monkeypatch):
@@ -1173,3 +1192,93 @@ def test_full_metadata_schema_rejects_scalar_tensor_opaque_and_alias_drift() -> 
     finally:
         loop_graph.get_forward_context = orig_ctx
     assert not used and out is hidden and not mgr.entries
+
+
+@pytest.fixture
+def tp_decode_runner():
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1)
+    runner.vllm_config = SimpleNamespace(parallel_config=runner.parallel_config)
+    runner._loop_input_builder.tp_graph_padding = True
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.full_decode_sizes = (1, 2, 4)
+    graphs.piecewise_sizes = (8, 16)
+    return runner
+
+
+@pytest.mark.parametrize("op", [LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA])
+@pytest.mark.parametrize(
+    "count,full,piece,expected",
+    [
+        (5, (1, 2, 4), (8, 16), 8),
+        (9, (1, 2, 4, 8), (8, 16), 16),
+        (12, (1, 2, 4, 8), (16, 32), 16),
+        (16, (1, 2, 4, 8), (16, 32), 16),
+        (5, (), (8, 16), 8),
+        (12, (1, 2, 4, 8), (8,), None),
+        (5, (1, 2, 4), (), None),
+    ],
+)
+def test_decode_full_miss_uses_only_common_piecewise_buckets(
+    tp_decode_runner, op, count, full, piece, expected
+):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = tp_decode_runner
+    builder = runner._loop_input_builder
+    graphs = runner._loop_cudagraph_manager
+    graphs.full_decode_sizes, graphs.piecewise_sizes = full, piece
+    spans = tuple(LoopSpan(str(i), 8, 1, 0) for i in range(count))
+    step = LoopExecution(op, spans, {}, {}, graphs)
+    state = SimpleNamespace(num_tokens=count, has_prefill=False)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, count, count)
+    actual = builder._pad_graph_inputs(runner, step, state, desc)
+    assert step.is_uniform_decode
+    if expected is None:
+        assert actual is desc and graphs.mode_for(step) is CUDAGraphMode.NONE
+        return
+    assert graphs.mode_for(step) is actual.cg_mode is CUDAGraphMode.PIECEWISE
+    assert actual.num_tokens == expected
+    assert actual.num_reqs is actual.uniform_token_count is actual.max_query_len is None
+    assert step.num_tokens_after_padding == (expected if expected > count else None)
+    rows = tuple((s.request_id, i, 8, 1, False) for i, s in enumerate(spans))
+    builder._check_graph_rows(runner, step, state, rows, transfer=False)
+    with pytest.raises(SystemExit, match="incompatible local rows"):
+        builder._check_graph_rows(runner, step, state, rows[:-1], transfer=False)
+
+
+@pytest.mark.parametrize("case", ["tp1", "uncoordinated", "packed", "transfer", "full_only"])
+def test_full_miss_keeps_existing_dispatch_outside_ordinary_tp(tp_decode_runner, case):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    runner = tp_decode_runner
+    builder = runner._loop_input_builder
+    graphs = runner._loop_cudagraph_manager
+    if case == "tp1":
+        runner.parallel_config.tensor_parallel_size = 1
+    elif case == "uncoordinated":
+        builder.tp_graph_padding = False
+    elif case == "full_only":
+        graphs.mode = CUDAGraphMode.FULL_DECODE_ONLY
+    spans = tuple(LoopSpan(str(i), 8, 1, 0) for i in range(5))
+    step = LoopExecution(LoopOp.CORE, spans, {}, {}, graphs)
+    step.packed_core = case == "packed"
+    state = SimpleNamespace(num_tokens=5, has_prefill=False)
+    rows = tuple((s.request_id, i, 8, 1, False) for i, s in enumerate(spans))
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 5, 5)
+    actual = builder._pad_graph_inputs(runner, step, state, desc, rows, transfer=case == "transfer")
+    assert actual is desc and step.num_tokens_after_padding is None
+    expected = None if case == "tp1" else CUDAGraphMode.NONE
+    assert step.cudagraph_mode_override is expected

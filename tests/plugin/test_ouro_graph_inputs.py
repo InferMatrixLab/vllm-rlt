@@ -17,7 +17,7 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
     from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-    from vllm_rlt.models.ouro import _OuroModelState
+    from vllm_rlt.models.ouro.model import _OuroModelState
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     runner = _make_runner()
@@ -95,7 +95,7 @@ def test_ouro_graph_miss_and_lora_use_eager_without_kv_capture_or_clone(monkeypa
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_rlt.models import ouro
+    from vllm_rlt.models.ouro import model as ouro
     from vllm_rlt.worker import cuda_graph
     from vllm_rlt.worker.loop_execution import LoopExecution
 
@@ -140,7 +140,7 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
 
-    from vllm_rlt.models import ouro
+    from vllm_rlt.models.ouro import model as ouro
     from vllm_rlt.worker.loop_execution import LoopExecution
 
     model = ouro.LoopOuroForCausalLM.__new__(ouro.LoopOuroForCausalLM)
@@ -224,7 +224,7 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
 
 def test_ouro_pack_hidden_states_preserves_single_unpadded_and_pads_once():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
 
     single = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     assert LoopOuroForCausalLM._pack_hidden_states([single], 2) is single

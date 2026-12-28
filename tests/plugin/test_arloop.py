@@ -186,14 +186,18 @@ def _arloop_text_config(*, loop_count: int = 3):
 
 def test_arloop_loop_layout():
     layout = LoopLayout.from_model_config(
-        SimpleNamespace(hf_text_config=_arloop_text_config(loop_count=3))
+        SimpleNamespace(
+            architecture="ARLoopForCausalLM", hf_text_config=_arloop_text_config(loop_count=3)
+        )
     )
     assert layout == LoopLayout(3, False, False, False, async_core_lookahead=True)
     assert layout.first_op is LoopOp.CORE
     assert layout.self_speculation is False
 
     single = LoopLayout.from_model_config(
-        SimpleNamespace(hf_text_config=_arloop_text_config(loop_count=1))
+        SimpleNamespace(
+            architecture="ARLoopForCausalLM", hf_text_config=_arloop_text_config(loop_count=1)
+        )
     )
     assert single == LoopLayout(1, False, False, False, async_core_lookahead=False)
 
@@ -323,7 +327,9 @@ def test_arloop_eager_shares_projection_weights_but_not_kv(monkeypatch):
 def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
     from vllm.exceptions import VLLMValidationError
 
-    scheduler = scheduler_factory(text_config=_arloop_text_config(loop_count=3))
+    scheduler = scheduler_factory(
+        architecture="ARLoopForCausalLM", text_config=_arloop_text_config(loop_count=3)
+    )
     assert scheduler.layout == LoopLayout(3, False, False, False, async_core_lookahead=True)
 
     with pytest.raises(VLLMValidationError, match="fixed loop depth"):
@@ -820,6 +826,7 @@ def test_arloop_async_decode_lookahead(scheduler_factory, outcome):
 
     scheduler = scheduler_factory(
         async_scheduling=True,
+        architecture="ARLoopForCausalLM",
         text_config=_arloop_text_config(loop_count=3),
     )
     requested = request(
@@ -876,6 +883,7 @@ def test_arloop_async_decode_lookahead(scheduler_factory, outcome):
 def test_arloop_async_lookahead_skips_single_loop(scheduler_factory):
     single = scheduler_factory(
         async_scheduling=True,
+        architecture="ARLoopForCausalLM",
         text_config=_arloop_text_config(loop_count=1),
     )
     req_single = request("s", max_tokens=3)

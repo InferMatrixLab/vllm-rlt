@@ -1,7 +1,10 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, fields
 from enum import StrEnum
+from operator import attrgetter
+from typing import Any
 
 
 class LoopOp(StrEnum):
@@ -27,66 +30,27 @@ class LoopLayout:
         return LoopOp.PRELUDE if self.has_prelude else LoopOp.CORE
 
     @classmethod
-    def from_model_config(cls, model_config) -> "LoopLayout":
-        from vllm_rlt.models.looped_qwen35.config import (
-            is_looped_qwen_model_config,
-            resolve_looped_qwen_num_passes,
-        )
+    def from_model_config(cls, model_config: Any) -> "LoopLayout":
+        # vLLM has already selected one implementation from the HF candidates.
+        architecture = getattr(model_config, "architecture", None)
+        if not isinstance(architecture, str) or not architecture.strip():
+            raise ValueError("Missing or invalid model architecture for RLT loop layout")
+        builder = _LOOP_LAYOUT_BUILDERS.get(architecture)
+        if builder is None:
+            raise ValueError(f"Unsupported RLT model architecture {architecture!r}")
+        return builder(model_config)
 
-        if is_looped_qwen_model_config(model_config):
-            num_passes = resolve_looped_qwen_num_passes(model_config)
-            return cls(num_passes, True, True, num_passes > 1)
-        text = model_config.hf_text_config
-        from vllm_rlt.models.glm_loop.config import (
-            is_glm_loop_text_config,
-            resolve_rlt_glm_loop_layout,
-        )
 
-        if is_glm_loop_text_config(text):
-            glm_layout = resolve_rlt_glm_loop_layout(text)
-            return cls(
-                num_loops=glm_layout.cycles,
-                has_prelude=glm_layout.prelude_layers > 0,
-                has_coda=glm_layout.coda_layers > 0,
-                variable_depth=False,
-            )
-        if text.model_type == "arloop":
-            return cls(
-                text.loop_count,
-                False,
-                False,
-                False,
-                async_core_lookahead=text.loop_count > 1,
-            )
-        if text.model_type == "ouro":
-            return cls(
-                text.total_ut_steps,
-                False,
-                False,
-                True,
-                early_exit=True,
-                prefer_running_core=True,
-                full_input_admission=True,
-                async_core_lookahead=True,
-                self_speculation=True,
-            )
-        if text.model_type == "dory":
-            return cls(
-                text.n_recurrent_loops,
-                text.n_input_layers > 0,
-                text.n_output_layers > 0,
-                False,
-            )
-        loop = getattr(text, "loop_config", None)
-        if loop and hasattr(text, "num_loop_passes"):
-            return cls(
-                text.num_loop_passes,
-                True,
-                True,
-                loop["is_varloop"],
-                self_speculation=True,
-            )
-        raise ValueError(f"the rlt scheduler does not support model type {text.model_type!r}")
+LoopLayoutBuilder = Callable[[Any], LoopLayout]
+_LOOP_LAYOUT_BUILDERS: dict[str, LoopLayoutBuilder] = {}
+
+
+def register_loop_layout(architecture: str, builder: LoopLayoutBuilder) -> None:
+    """Register a layout builder, allowing repeated registration of the same function."""
+    existing = _LOOP_LAYOUT_BUILDERS.get(architecture)
+    if existing is not None and existing is not builder:
+        raise ValueError(f"Conflicting loop layout for architecture {architecture!r}")
+    _LOOP_LAYOUT_BUILDERS[architecture] = builder
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +80,11 @@ class LoopSpan:
         if self.coda_remainder < 0 or (self.coda_remainder and (not self.prefill or self.sample)):
             raise ValueError("a CODA remainder requires a nonsampling prefill prefix")
 
+    def __reduce__(self):
+        # Frozen slots normally reflect over every field on both sides of
+        # each MP dispatch. Reuse the constructor and its validation instead.
+        return type(self), _span_args(self)
+
     @property
     def token_end(self) -> int:
         return self.token_start + self.token_count
@@ -127,3 +96,20 @@ class LoopSpan:
     @property
     def verifies_block(self) -> bool:
         return self.block_start is not None and self.token_count > 1
+
+
+_span_args = attrgetter(*(field.name for field in fields(LoopSpan)))
+
+
+def is_draft_span(span: LoopSpan) -> bool:
+    return (
+        span.propose_draft
+        or span.draft_coda
+        or span.block_start is not None
+        or span.input_token is not None
+    )
+
+
+def has_draft_work(spans: tuple[LoopSpan, ...]) -> bool:
+    """Draft work can share a pass with regular rows, including in the last row."""
+    return any(map(is_draft_span, spans))

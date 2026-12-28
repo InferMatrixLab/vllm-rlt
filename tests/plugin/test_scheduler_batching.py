@@ -482,3 +482,14 @@ def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
     b_same = LoopBatchBuilder(s_same, view(s_same), s_same._prefill_capacity())
     cands = list(b_same.candidates(Op.CROSS_DEPTH_CORE_FULL))
     assert cands and all(len({i.depth for i in c.batch_work}) > 1 for c in cands)
+
+
+def test_cached_core_rows_keep_scheduler_order(batch_scheduler_factory):
+    scheduler = batch_scheduler_factory()
+    for name in ("z", "a", "b"):
+        seed(scheduler, name, CORE, decode=True)
+    plan = scheduler.schedule()
+    assert plan.op is CORE
+    names = [s.request_id for s in plan.spans]
+    assert len(names) == 3
+    assert names == plan.scheduled_cached_reqs.req_ids == list(plan.num_scheduled_tokens)

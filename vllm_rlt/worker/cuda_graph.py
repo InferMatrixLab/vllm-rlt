@@ -1517,12 +1517,12 @@ class LoopCudaGraphManager:
             key = self._entry_key(
                 mode, variant, tokens, inputs, padding, metadata, cache, query_len
             )
-            if key is None:
-                return self._fallback(step, "incompatible metadata", function, inputs)
-            entry = self.entries.get(key)
+            entry = self.entries.get(key) if key is not None else None
             if entry is None:
                 if not self.warming_up:
                     return self._fallback(step, "missing graph entry", function, inputs)
+                if key is None:
+                    return self._fallback(step, "incompatible metadata", function, inputs)
                 is_new = True
                 entry = self._new_entry(
                     mode, function, inputs, padding, tokens, stack_input_blocks, positions_index

@@ -17,7 +17,6 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.looped_qwen35.config import (
     LOOPED_QWEN_ARCH,
     LoopedQwen3_5Config,
-    is_looped_qwen_model_config,
     resolve_local_adapter_checkpoint,
     resolve_looped_qwen_config,
 )
@@ -62,6 +61,7 @@ def _make_model_config(
         looped_qwen=looped_qwen,
     )
     return SimpleNamespace(
+        architecture=LOOPED_QWEN_ARCH,
         architectures=architectures if architectures is not None else [LOOPED_QWEN_ARCH],
         hf_config=hf_cfg,
         hf_text_config=text_cfg,
@@ -72,7 +72,6 @@ def _make_model_config(
 
 def test_loop_layout_recognizes_looped_qwen(tmp_path: Path):
     cfg = _make_model_config(looped_qwen={"num_passes": 3})
-    assert is_looped_qwen_model_config(cfg)
     layout = LoopLayout.from_model_config(cfg)
     assert layout == LoopLayout(
         num_loops=3,
@@ -81,9 +80,16 @@ def test_loop_layout_recognizes_looped_qwen(tmp_path: Path):
         variable_depth=True,
     )
 
-    # Empty top-level architectures falls back to hf_config.architectures.
-    cfg_empty_arch = _make_model_config(architectures=[], hf_architectures=[LOOPED_QWEN_ARCH])
-    assert is_looped_qwen_model_config(cfg_empty_arch)
+    # Only vLLM's selected architecture determines which layout to use.
+    base = "Qwen3_5ForConditionalGeneration"
+    cfg_mixed = _make_model_config(
+        architectures=[], hf_architectures=[base, LOOPED_QWEN_ARCH], looped_qwen={"num_passes": 3}
+    )
+    cfg_mixed.architecture = base
+    with pytest.raises(ValueError, match=base):
+        LoopLayout.from_model_config(cfg_mixed)
+    cfg_mixed.architecture = LOOPED_QWEN_ARCH
+    assert LoopLayout.from_model_config(cfg_mixed) == layout
 
     cfg_t1 = _make_model_config(looped_qwen={"num_passes": 1})
     layout_t1 = LoopLayout.from_model_config(cfg_t1)
@@ -1341,12 +1347,12 @@ def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
         looped_qwen={"num_passes": 3},
     )
     config, kv_config = scheduler_config_factory(
+        architecture=LOOPED_QWEN_ARCH,
         text_config=text_cfg,
         max_num_seqs=8,
         max_num_batched_tokens=64,
         prefix=False,
     )
-    config.model_config.architectures = [LOOPED_QWEN_ARCH]
     config.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",
@@ -1401,8 +1407,9 @@ def test_looped_qwen_rejects_invalid_request_options(scheduler_config_factory):
         num_hidden_layers=64,
         looped_qwen={"num_passes": 3},
     )
-    config_ok, kv_ok = scheduler_config_factory(text_config=text_cfg, prefix=False)
-    config_ok.model_config.architectures = [LOOPED_QWEN_ARCH]
+    config_ok, kv_ok = scheduler_config_factory(
+        architecture=LOOPED_QWEN_ARCH, text_config=text_cfg, prefix=False
+    )
     config_ok.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",
@@ -1437,11 +1444,11 @@ def test_looped_qwen_rejects_unsupported_self_speculation(
         looped_qwen={"num_passes": 3},
     )
     config, kv_config = scheduler_config_factory(
+        architecture=LOOPED_QWEN_ARCH,
         text_config=text_cfg,
         additional_config=additional_config,
         prefix=False,
     )
-    config.model_config.architectures = [LOOPED_QWEN_ARCH]
     config.model_config.hf_config = SimpleNamespace(
         architectures=[LOOPED_QWEN_ARCH],
         model_type="qwen3_5",

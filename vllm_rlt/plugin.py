@@ -1,5 +1,44 @@
 """vLLM general plugin entry point."""
 
+from __future__ import annotations
+
+from vllm_rlt.core.loop_types import LoopLayoutBuilder, register_loop_layout
+from vllm_rlt.models.arloop.layout import arloop_layout
+from vllm_rlt.models.dory.layout import dory_layout
+from vllm_rlt.models.glm_loop.layout import glm_loop_layout
+from vllm_rlt.models.inkling2.layout import inkling2_layout
+from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
+from vllm_rlt.models.looped_qwen4.layout import looped_qwen4_layout
+from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
+from vllm_rlt.models.looped_qwen35.layout import looped_qwen35_layout
+from vllm_rlt.models.ouro.layout import ouro_layout
+
+LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
+    "Inkling2LoopForConditionalGeneration": (
+        "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",
+        inkling2_layout,
+    ),
+    "OuroForCausalLM": ("vllm_rlt.models.ouro.model:LoopOuroForCausalLM", ouro_layout),
+    "DoryForCausalLM": ("vllm_rlt.models.dory.model:LoopDoryForCausalLM", dory_layout),
+    LOOPED_QWEN_ARCH: (
+        "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
+        looped_qwen35_layout,
+    ),
+    **{arch: (path, looped_qwen4_layout) for arch, path in LOOPED_QWEN4_MODELS.items()},
+    "ARLoopForCausalLM": ("vllm_rlt.models.arloop.model:LoopARLoopForCausalLM", arloop_layout),
+    "GlmLoopForCausalLM": ("vllm_rlt.models.glm_loop.model:LoopGlmForCausalLM", glm_loop_layout),
+    "GlmLoopForConditionalGeneration": (
+        "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
+        glm_loop_layout,
+    ),
+}
+
+
+def register_loop_layouts() -> None:
+    """Register layout builders without loading vLLM or model layers."""
+    for architecture, (_, layout_builder) in LOOP_MODELS.items():
+        register_loop_layout(architecture, layout_builder)
+
 
 def register() -> None:
     from transformers import AutoConfig
@@ -8,31 +47,14 @@ def register() -> None:
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
-    from vllm_rlt.models.ouro_config import OuroConfig
+    from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
+    from vllm_rlt.models.ouro.config import OuroConfig
 
+    register_loop_layouts()
     patch_ascend_additional_config()
     replace_request_class()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
-    ModelRegistry.register_model(
-        "Inkling2LoopForConditionalGeneration",
-        "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",
-    )
-    ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
-    ModelRegistry.register_model("DoryForCausalLM", "vllm_rlt.models.dory:LoopDoryForCausalLM")
-    ModelRegistry.register_model(
-        "LoopedQwen3_5ForCausalLM",
-        "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
-    )
-    ModelRegistry.register_model(
-        "ARLoopForCausalLM",
-        "vllm_rlt.models.arloop.model:LoopARLoopForCausalLM",
-    )
-    ModelRegistry.register_model(
-        "GlmLoopForCausalLM",
-        "vllm_rlt.models.glm_loop.model:LoopGlmForCausalLM",
-    )
-    ModelRegistry.register_model(
-        "GlmLoopForConditionalGeneration",
-        "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
-    )
+    for architecture, (model_import_path, _) in LOOP_MODELS.items():
+        ModelRegistry.register_model(architecture, model_import_path)
+    register_looped_qwen4()
