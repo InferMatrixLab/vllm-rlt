@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -36,6 +36,9 @@ class PackedLoopState(Protocol):
     def unpack(self) -> None: ...
 
 
+_ModelInputsT = TypeVar("_ModelInputsT", bound=dict[str, Any])
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class CoreReplayFrame:
     """Immutable layout and borrowed MRv2 views, owned by one PreparedBatch."""
@@ -49,13 +52,23 @@ class CoreReplayFrame:
 
 
 @dataclass(slots=True)
+class DPFullStepState:
+    """Prepared attention and extra inputs bridged to `LoopDPCudaGraphProxy.run_fullgraph`."""
+
+    input_batch: InputBatch | None = None
+    attn_metadata: dict[str, Any] | None = None
+    slot_mappings: torch.Tensor | None = None
+    extra_inputs: dict[str, Any] | None = None
+
+
+@dataclass(slots=True)
 class PreparedBatch:
     # All views borrow MRv2's most recently prepared input and backend buffers.
     row_keys: tuple[InputRowKey, ...]
     descriptor: BatchExecutionDescriptor
     input_batch: InputBatch
     attn_inputs: tuple[tuple[torch.Tensor, ...], torch.Tensor] | None = None
-    attn_metadata: dict[str, object] | None = None
+    attn_metadata: dict[str, Any] | None = None
     graph_cache: _PreparedGraphCache | None = None
     packed_state: PackedLoopState | None = None
     decode_slots_prepared: bool = False
@@ -67,6 +80,27 @@ class PreparedBatch:
         if self.packed_state is not None:
             self.packed_state.unpack()
             self.packed_state = None
+
+
+def finalize_loop_model_inputs(
+    step: LoopExecution | None,
+    model_inputs: _ModelInputsT,
+) -> _ModelInputsT:
+    """Record DP FULL extra inputs and release early UVA staging if armed."""
+    if step is None:
+        return model_inputs
+    if step.dp_full_capture:
+        from vllm.config.compilation import CUDAGraphMode
+
+        if step.cudagraph_mode_override is CUDAGraphMode.FULL:
+            state = step.dp_full_state
+            if state is None:
+                state = step.dp_full_state = DPFullStepState()
+            state.extra_inputs = model_inputs
+    if step.release_uva_inputs is not None:
+        step.release_uva_inputs()
+        step.release_uva_inputs = None
+    return model_inputs
 
 
 def prepare_cached_attn_metadata(
@@ -82,6 +116,13 @@ def prepare_cached_attn_metadata(
     build: Callable[[CUDAGraphMode], dict[str, Any]],
 ) -> dict[str, Any]:
     """Reuse prepared attention metadata when MRv2's inputs and mode match."""
+    if step is not None and step.is_dp_dummy:
+        from vllm.config.compilation import CUDAGraphMode
+
+        step.cudagraph_mode_override = cudagraph_mode
+        step.is_uniform_decode = cudagraph_mode is CUDAGraphMode.FULL
+        if cudagraph_mode is not CUDAGraphMode.NONE:
+            step.num_tokens_after_padding = input_batch.num_tokens_after_padding
     prepared = step.prepared_batch if step is not None else None
     if step is not None and step.cudagraph_mode_override is not None:
         # MRv2 passes its original descriptor's mode. FULL metadata must
@@ -98,15 +139,31 @@ def prepare_cached_attn_metadata(
         and not ubatch_idx
         and model_specific_attn_metadata is None
     )
-    if eligible and prepared.attn_metadata is not None:  # type: ignore[union-attr]
-        return prepared.attn_metadata  # type: ignore[union-attr]
-    if prepared is not None:
-        prepared.attn_metadata = None
-        prepared.graph_cache = None
-    metadata = build(cudagraph_mode)
-    if eligible:
-        assert prepared is not None
-        prepared.attn_metadata = metadata
+    if eligible and prepared is not None and prepared.attn_metadata is not None:
+        metadata = prepared.attn_metadata
+    else:
+        if prepared is not None:
+            prepared.attn_metadata = None
+            prepared.graph_cache = None
+        metadata = build(cudagraph_mode)
+        if eligible:
+            assert prepared is not None
+            prepared.attn_metadata = metadata
+    # Upstream MRv2 passes `for_capture=dummy_run` (`True`) during runtime DP
+    # dummy steps, which still execute via `LoopDPCudaGraphProxy.run_fullgraph`.
+    if step is not None and step.dp_full_capture and (not for_capture or step.is_dp_dummy):
+        from vllm.config.compilation import CUDAGraphMode
+
+        if (
+            step.cudagraph_mode_override is CUDAGraphMode.FULL
+            or cudagraph_mode is CUDAGraphMode.FULL
+        ):
+            state = step.dp_full_state
+            if state is None:
+                state = step.dp_full_state = DPFullStepState()
+            state.input_batch = input_batch
+            state.attn_metadata = metadata
+            state.slot_mappings = slot_mappings
     return metadata
 
 
@@ -145,13 +202,16 @@ class LoopExecution:
     uncommitted_row_ids: torch.Tensor | None = field(init=False, default=None)
     async_adaptive_gate: bool = field(init=False, default=False)
     terminal_mask_gpu: torch.Tensor | None = field(init=False, default=None)
+    is_dp_dummy: bool = field(init=False, default=False)
+    dp_full_capture: bool = field(init=False, default=False)
+    dp_full_state: DPFullStepState | None = field(init=False, default=None)
 
 
 loop_execution: ContextVar[LoopExecution | None] = ContextVar("loop_execution", default=None)
 
 
 class EarlyUvaReleaseMixin:
-    """Release MRv2 UVA staging buffers once upstream `prepare_inputs()` returns."""
+    """Finalize loop model inputs and release UVA staging once `prepare_inputs()` returns."""
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
@@ -159,11 +219,7 @@ class EarlyUvaReleaseMixin:
         model_inputs: dict[str, torch.Tensor | None] = cast(Any, super()).prepare_inputs(
             input_batch, req_states
         )
-        step = loop_execution.get()
-        if step is not None and step.release_uva_inputs is not None:
-            step.release_uva_inputs()
-            step.release_uva_inputs = None
-        return model_inputs
+        return finalize_loop_model_inputs(loop_execution.get(), model_inputs)
 
 
 class CachedAttnMetadataMixin:

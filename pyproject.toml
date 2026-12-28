@@ -49,8 +49,10 @@ follow_imports = "silent"
 files = [
     "vllm_rlt/plugin.py",
     "vllm_rlt/compat/ascend_patch.py",
+    "vllm_rlt/compat/dp_patch.py",
     "vllm_rlt/core",
     "vllm_rlt/entrypoints/auto_executor.py",
+    "vllm_rlt/parallel.py",
     "vllm_rlt/worker/core_replay.py",
     "vllm_rlt/worker/gpu_worker.py",
     "vllm_rlt/worker/graph_utils.py",

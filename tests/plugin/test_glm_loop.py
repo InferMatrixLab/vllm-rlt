@@ -199,6 +199,8 @@ def test_glm54_layout_and_config_validation() -> None:
         variable_depth=False,
         early_exit=False,
         self_speculation=False,
+        prefer_running_core=True,
+        supports_dp_stage_lockstep=True,
     )
 
     with pytest.raises(ValueError, match="out of range"):
@@ -1946,3 +1948,77 @@ def test_glm_loop_supports_graph_padding_is_model_specific() -> None:
     runner.attn_groups = [[SimpleNamespace(backend=object)]]
     assert not model_state.supports_graph_padding(runner)
     assert not _supports_tp_graphs(runner)
+
+
+def test_glm_loop_dp_dummy_forward_executes_stage_without_touching_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Idle DP ranks run PRELUDE / CORE[final] / CODA dummies without mutating loop state."""
+    pytest.importorskip("vllm.models.glm_loop")
+    import vllm_rlt.models.glm_loop.model as glm_model_mod
+    from vllm_rlt.models.glm_loop.model import LoopGlmModel
+
+    recorded_variants: list[tuple[Any, ...]] = []
+    anchor_buf = torch.full((4, 4), 99, dtype=torch.int32)
+    fake = SimpleNamespace()
+    fake.loop_layout = _make_layout(prelude_layers=1, loop_layers=1, cycles=2, coda_layers=1)
+    fake.config = SimpleNamespace(hidden_size=8, index_topk_pattern="FFSF")
+    fake._topk_plan = resolve_boundary_topk_anchors(
+        fake.loop_layout, fake.config.index_topk_pattern
+    )
+    fake._anchor_topk_buffers = {1: anchor_buf}
+    fake.embed_tokens = SimpleNamespace(weight=torch.zeros((16, 8), dtype=torch.float32))
+    fake._step_cache = None
+    fake._next_norms_bound = True
+    fake._reset_step_cache = lambda: None
+    fake._reset_stage_transient_state = lambda: None
+
+    def _fake_run_stage_op(
+        step,
+        variant,
+        fn,
+        stack,
+        positions,
+        *extra_inputs,
+        stack_input_blocks,
+        stack_output_blocks,
+    ):
+        recorded_variants.append((variant, tuple(stack.shape), len(extra_inputs)))
+        return stack[0], False
+
+    fake._run_stage_op = _fake_run_stage_op
+    fake._exec_prelude = lambda *a: None
+    fake._exec_core = lambda *a: None
+    fake._exec_coda = lambda *a: None
+    monkeypatch.setattr(glm_model_mod, "reset_glm_loop_normed_state", lambda: None)
+
+    states: LoopStateStore = {}
+    positions = torch.zeros(3, dtype=torch.long)
+    input_ids = torch.zeros(3, dtype=torch.long)
+
+    for op in (LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA):
+        anchor_buf.fill_(99)
+        step = LoopExecution(op, (), states, {}, None)
+        step.is_dp_dummy = True
+        out = (
+            LoopGlmModel._forward_prelude(fake, step, input_ids, positions, None, None)  # type: ignore[arg-type]
+            if op is LoopOp.PRELUDE
+            else (
+                LoopGlmModel._forward_core(fake, step, positions, None)  # type: ignore[arg-type]
+                if op is LoopOp.CORE
+                else LoopGlmModel._forward_coda(fake, step, positions, None)  # type: ignore[arg-type]
+            )
+        )
+        assert out.shape == (3, 8)
+        assert states == {}
+        if op is LoopOp.CORE:
+            # CORE dummy must fill rows [0:3) with empty topk (col 0 == 0, rest == -1).
+            assert torch.equal(anchor_buf[:3, 0], torch.zeros(3, dtype=torch.int32))
+            assert torch.equal(anchor_buf[:3, 1:], torch.full((3, 3), -1, dtype=torch.int32))
+            assert torch.equal(anchor_buf[3], torch.full((4,), 99, dtype=torch.int32))
+
+    assert recorded_variants == [
+        (("prelude_ids",), (1, 3, 8), 2),
+        (("core", 1, False), (1, 3, 8), 1),
+        (("coda",), (1, 3, 8), 0),
+    ]

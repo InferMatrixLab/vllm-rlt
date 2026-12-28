@@ -210,6 +210,23 @@ class PackedCoreSummary:
         self.eligible_decode_adaptive |= adaptive
 
 
+def is_aging_eligible(
+    item: ReadyWork,
+    *,
+    prefill_cutoff: int,
+    decode_cutoff: int,
+    core_fcfs: bool,
+    fcfs_entries: bool,
+) -> bool:
+    """Return whether `item` qualifies for anti-starvation aging under FCFS rules."""
+    cutoff = prefill_cutoff if item.prefill else decode_cutoff
+    return (
+        item.ready_since_dispatch <= cutoff
+        and not fcfs_entries
+        and (not core_fcfs or item.state.request.status == RequestStatus.RUNNING)
+    )
+
+
 class ReadyQueueView:
     """Ordered dispatch-local views for stage packing and aging."""
 
@@ -279,19 +296,22 @@ class ReadyQueueView:
             else:
                 queue = self.prelude
             queue.add(item)
+            if is_aging_eligible(
+                item,
+                prefill_cutoff=base_cutoff,
+                decode_cutoff=block_cutoff,
+                core_fcfs=scheduler._core_fcfs,
+                fcfs_entries=fcfs_entries,
+            ):
+                self._overdue = _older(self._overdue, item)
             cutoff = base_cutoff if item.prefill else block_cutoff
-            if item.ready_since_dispatch <= cutoff:
-                # Ouro FCFS ages only work already admitted to KV.
-                if not fcfs_entries and (
-                    not scheduler._core_fcfs or item.state.request.status == RequestStatus.RUNNING
-                ):
-                    self._overdue = _older(self._overdue, item)
-                if (
-                    item.op is LoopOp.CORE
-                    and item.prefill
-                    and item.state.request.status != RequestStatus.RUNNING
-                ):
-                    self.aged_waiting_prefill = _older(self.aged_waiting_prefill, item)
+            if (
+                item.ready_since_dispatch <= cutoff
+                and item.op is LoopOp.CORE
+                and item.prefill
+                and item.state.request.status != RequestStatus.RUNNING
+            ):
+                self.aged_waiting_prefill = _older(self.aged_waiting_prefill, item)
 
         for queue in self.nonempty_core_queues:
             self.core_stats = self.core_stats.combined(queue.stats)

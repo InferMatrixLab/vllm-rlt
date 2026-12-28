@@ -51,7 +51,7 @@ from vllm_rlt.core.kv_reservation import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
-from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork
+from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork, is_aging_eligible
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduling_policy import ScheduleOp, policy_order
 from vllm_rlt.core.state import (
@@ -61,6 +61,7 @@ from vllm_rlt.core.state import (
     _SpeculativeBlock,
     _Submission,
 )
+from vllm_rlt.parallel import DPStageCoordinator, validate_dp_parallel_config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -304,6 +305,22 @@ class LoopScheduler(SchedulerInterface):
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
         self._pause_state = PauseState.UNPAUSED
+        parallel = getattr(vllm_config, "parallel_config", None)
+        dp_size = getattr(parallel, "data_parallel_size", 1)
+        if dp_size > 1:
+            tp_size = getattr(parallel, "tensor_parallel_size", 1)
+            pp_size = getattr(parallel, "pipeline_parallel_size", 1)
+            if not self.layout.supports_dp_stage_lockstep or tp_size != 1 or pp_size != 1:
+                raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
+            validate_dp_parallel_config(parallel)
+            dp_rank = getattr(parallel, "data_parallel_rank", 0)
+            self._dp_coordinator: DPStageCoordinator | None = DPStageCoordinator(dp_rank, dp_size)
+        else:
+            self._dp_coordinator = None
+
+    @property
+    def dp_coordinator(self) -> DPStageCoordinator | None:
+        return self._dp_coordinator
 
     @property
     def last_selected_op(self) -> ScheduleOp | None:
@@ -369,6 +386,72 @@ class LoopScheduler(SchedulerInterface):
         if request.use_structured_output:
             raise VLLMValidationError("structured output is not yet supported by the rlt scheduler")
 
+    def _iter_schedule_ops(
+        self,
+        get_builder: Callable[[], LoopBatchBuilder],
+        ops: tuple[ScheduleOp, ...] | None = None,
+    ) -> Iterator[ScheduleOp]:
+        fallback: Iterator[ScheduleOp] | None = None
+        for sched_op in self._schedule_ops if ops is None else ops:
+            if sched_op is ScheduleOp.CODA_SUBMIT and (
+                self._block_verification_enabled or self.decode_pipeline
+            ):
+                fallback = iter(get_builder().fallback_order())
+            yield next(fallback) if fallback is not None else sched_op
+
+    def _dp_stage_proposal(
+        self, ready: list[ReadyWork], capacity: int
+    ) -> tuple[LoopOp | None, int, LoopOp | None, int]:
+        """Compute `(preferred_op, preferred_weight, aged_op, aged_weight)` read-only."""
+        stalled = self._dp_coordinator.stalled_ops if self._dp_coordinator is not None else ()
+        eligible = [item for item in ready if item.op not in stalled] if stalled else ready
+        if not eligible:
+            return None, 0, None, 0
+
+        prefill_cutoff, decode_cutoff = self.aging_cutoffs()
+        fcfs_entries = self._core_fcfs and all(item.progress is None for item in eligible)
+        aged = [
+            item
+            for item in eligible
+            if is_aging_eligible(
+                item,
+                prefill_cutoff=prefill_cutoff,
+                decode_cutoff=decode_cutoff,
+                core_fcfs=self._core_fcfs,
+                fcfs_entries=fcfs_entries,
+            )
+        ]
+        aged_op: LoopOp | None = None
+        aged_weight = 0
+        if aged:
+            oldest = min(
+                aged,
+                key=lambda item: (
+                    item.ready_since_dispatch,
+                    item.priority_key,
+                    item.request_sort_key(),
+                ),
+            )
+            aged_op = oldest.op
+            aged_weight = sum(1 for item in aged if item.op is aged_op)
+
+        sole_request = len(eligible) == 1 and len(self._request_states) == 1
+        fast_op = select_fast_path_op(self, eligible, sole_request=sole_request)
+        if fast_op is not None:
+            return eligible[0].op, len(eligible), aged_op, aged_weight
+
+        builder = LoopBatchBuilder(self, ReadyQueueView(self, eligible), capacity)
+        for sched_op in self._iter_schedule_ops(lambda: builder):
+            candidate = next(builder.candidates(sched_op), None)
+            if candidate is not None and candidate.batch_work:
+                return (
+                    candidate.batch_work[0].op,
+                    len(candidate.batch_work),
+                    aged_op,
+                    aged_weight,
+                )
+        return eligible[0].op, len(eligible), aged_op, aged_weight
+
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
         running, waiting = self.get_request_counts()
@@ -379,6 +462,46 @@ class LoopScheduler(SchedulerInterface):
                 self.prefill_chunk_size = self._prefill_limit(running + waiting)
             capacity = self._prefill_capacity()
             ready = self._collect_ready_work(throttle_prefills, capacity)
+            if self._dp_coordinator is not None:
+                self._dp_coordinator.clear_negotiated_empty()
+                if not ready:
+                    # Do not enter DP stage negotiation when this rank has no runnable
+                    # work: if the DP wave is active, DPEngineCoreProc calls
+                    # execute_dummy_batch() next; if idle (e.g. only freeing finished
+                    # requests), peers may be asleep in _process_input_queue().
+                    self._dp_coordinator.clear_stalled_ops()
+                    return self._finalize_schedule_output([], None, set())
+                pref_op, pref_weight, aged_op, aged_weight = self._dp_stage_proposal(
+                    ready, capacity
+                )
+                chosen_op = self._dp_coordinator.negotiate_op(
+                    pref_op, pref_weight, aged_op=aged_op, aged_weight=aged_weight
+                )
+                if chosen_op is None:
+                    self._dp_coordinator.clear_stalled_ops()
+                    self._dp_coordinator.set_negotiated_empty()
+                    return self._finalize_schedule_output([], None, set())
+                filtered = [item for item in ready if item.op is chosen_op]
+                if filtered:
+                    selected, selected_op, admitted_ids = self._select_and_reserve_batch(
+                        filtered, capacity, throttle_prefills, allowed_op=chosen_op
+                    )
+                else:
+                    selected, selected_op, admitted_ids = [], None, set()
+                if not selected:
+                    if filtered:
+                        # Suppress both aged and preferred votes for an op that
+                        # failed local reservation (e.g. tight KV) so runnable
+                        # CORE/CODA work can drain without livelocking on PRELUDE.
+                        self._dp_coordinator.mark_stalled_op(chosen_op)
+                    self._dp_coordinator.set_pending_dummy_op(chosen_op)
+                elif selected_op is not chosen_op:
+                    raise RuntimeError(
+                        f"DP stage lockstep violation: agreed {chosen_op!r}, got {selected_op!r}"
+                    )
+                else:
+                    self._dp_coordinator.clear_stalled_ops()
+                return self._finalize_schedule_output(selected, selected_op, admitted_ids)
             selected, selected_op, admitted_ids = self._select_and_reserve_batch(
                 ready, capacity, throttle_prefills
             )
@@ -507,7 +630,12 @@ class LoopScheduler(SchedulerInterface):
         return output
 
     def _select_and_reserve_batch(
-        self, ready: list[ReadyWork], capacity: int, throttle_prefills: bool
+        self,
+        ready: list[ReadyWork],
+        capacity: int,
+        throttle_prefills: bool,
+        *,
+        allowed_op: LoopOp | None = None,
     ) -> _Selection:
         self._last_selected_op = None
         if not ready:
@@ -548,16 +676,11 @@ class LoopScheduler(SchedulerInterface):
             # Match the failed PRELUDE_SUBMIT retry, including reconsidering
             # waiting entries and reclaiming pages after all ordinary choices.
             ready = self._collect_ready_work(throttle_prefills, capacity, failed)
+            if allowed_op is not None:
+                ready = [item for item in ready if item.op is allowed_op]
             ops = (fast_op,)
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
-        fallback = None
-        for op in ops:
-            if op is ScheduleOp.CODA_SUBMIT and (
-                self._block_verification_enabled or self.decode_pipeline
-            ):
-                fallback = iter(builder.fallback_order())
-            if fallback is not None:
-                op = next(fallback)
+        for op in self._iter_schedule_ops(lambda: builder, ops):
             while True:
                 before = len(failed)
                 for candidate in builder.candidates(op):
@@ -574,6 +697,8 @@ class LoopScheduler(SchedulerInterface):
                 # A failed admission leaves an active-request slot available
                 # for the next waiter, even if the first view had only one slot.
                 available = self._collect_ready_work(throttle_prefills, capacity, failed)
+                if allowed_op is not None:
+                    available = [item for item in available if item.op is allowed_op]
                 builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
@@ -1629,6 +1754,8 @@ class LoopScheduler(SchedulerInterface):
         reset_preempted_request(state)
         if was_running and self._cached_num_running is not None:
             self._cached_num_running -= 1
+        if self._dp_coordinator is not None:
+            self._dp_coordinator.clear_stalled_ops()
         if self.collect_stats:
             self._num_preempted_reqs += 1
             request.record_event(EngineCoreEventType.PREEMPTED)
@@ -1768,6 +1895,10 @@ class LoopScheduler(SchedulerInterface):
                 self._advance_span_progress(state, work, op, span, exited)
             if not terminal:
                 continue
+            if self._dp_coordinator is not None:
+                # A terminal receipt can free KV or turn a non-preemptable lookahead
+                # into a preemptable decode, changing local reservation eligibility.
+                self._dp_coordinator.clear_stalled_ops()
             if exited and submission.advanced_after_schedule:
                 for pending_subs in self._submissions_by_output_id.values():
                     for pending in pending_subs:
@@ -1978,6 +2109,8 @@ class LoopScheduler(SchedulerInterface):
                 state.request.status = finished_status
                 finished.append(state.request)
                 self._release_finished_request(state, was_admitted=was_admitted)
+        if finished and self._dp_coordinator is not None:
+            self._dp_coordinator.clear_stalled_ops()
         return finished
 
     def has_request(self, request_id: str) -> bool:
@@ -1995,6 +2128,8 @@ class LoopScheduler(SchedulerInterface):
 
     def set_pause_state(self, pause_state: PauseState) -> None:
         self._pause_state = pause_state
+        if self._dp_coordinator is not None:
+            self._dp_coordinator.reset()
 
     def reset_prefix_cache(
         self, reset_running_requests: bool = False, reset_connector: bool = False

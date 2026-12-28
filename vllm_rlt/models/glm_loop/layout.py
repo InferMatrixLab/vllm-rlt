@@ -18,4 +18,6 @@ def glm_loop_layout(model_config: ModelConfig) -> LoopLayout:
         has_prelude=glm_layout.prelude_layers > 0,
         has_coda=glm_layout.coda_layers > 0,
         variable_depth=False,
+        prefer_running_core=True,
+        supports_dp_stage_lockstep=True,
     )

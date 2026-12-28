@@ -46,7 +46,7 @@ startup log. Compare with eager to isolate capture memory. For a small
 reproducer, reduce `--max-model-len`, `--max-num-seqs`, or
 `--max-num-batched-tokens` within limits that still fit the request. Record
 effective cache capacity and the full command when reporting KV pressure.
-The worker requires DP=1 and PP=1.
+The worker requires PP=1 globally and DP=1 for all models except GLM-5.4 CUDA.
 [KV lifecycle](kv-cache.md) · [Feature gates](compatibility.md#feature-gates)
 
 ## CUDA Graphs and Tracing
