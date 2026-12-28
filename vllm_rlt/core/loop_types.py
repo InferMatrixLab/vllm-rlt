@@ -23,6 +23,8 @@ class LoopLayout:
     self_speculation: bool = False
     prefer_running_core: bool = False
     full_input_admission: bool = False
+    supports_multimodal: bool = False
+    supports_prefill_wavefront: bool = False
 
     @property
     def first_op(self) -> LoopOp:

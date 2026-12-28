@@ -38,12 +38,14 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
         (
             "Inkling2LoopForConditionalGeneration",
             {"num_loop_passes": 3, "loop_config": {"is_varloop": False}},
-            LoopLayout(3, True, True, False, self_speculation=True),
+            LoopLayout(
+                3, True, True, False, self_speculation=True, supports_prefill_wavefront=True
+            ),
         ),
         (
             "Inkling2LoopForConditionalGeneration",
             {"num_loop_passes": 3, "loop_config": {"is_varloop": True}},
-            LoopLayout(3, True, True, True, self_speculation=True),
+            LoopLayout(3, True, True, True, self_speculation=True, supports_prefill_wavefront=True),
         ),
         (LOOPED_QWEN_ARCH, {"looped_qwen": {"num_passes": 1}}, LoopLayout(1, True, True, False)),
         (LOOPED_QWEN_ARCH, {"looped_qwen": {"num_passes": 3}}, LoopLayout(3, True, True, True)),
@@ -161,7 +163,8 @@ def test_plugin_registers_matching_models_and_layouts():
                 registered = dict(call.args for call in register_model.call_args_list)
                 builders = loop_types._LOOP_LAYOUT_BUILDERS
                 assert LOOP_MODELS
-                assert registered.keys() == LOOP_MODELS.keys() == builders.keys()
+                assert registered.keys() == LOOP_MODELS.keys()
+                assert LOOP_MODELS.keys() == builders.keys()
                 for architecture, (path, builder) in LOOP_MODELS.items():
                     assert registered[architecture] == path
                     assert builders[architecture] is builder

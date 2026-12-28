@@ -256,14 +256,14 @@ def test_piggyback_caches_running_count_and_refreshes_on_admission_and_preemptio
         seed(s, f"deep-{i}", CORE, depth=0, decode=True, loops=3, prompt=[1, 2], max_tokens=16)
 
     scans = 0
-    orig_refresh = scheduler_mod.LoopScheduler._refresh_num_running
+    orig_counts = scheduler_mod.LoopScheduler.get_request_counts
 
-    def counted_refresh(self):
+    def counted_counts(self):
         nonlocal scans
         scans += 1
-        return orig_refresh(self)
+        return orig_counts(self)
 
-    monkeypatch.setattr(scheduler_mod.LoopScheduler, "_refresh_num_running", counted_refresh)
+    monkeypatch.setattr(scheduler_mod.LoopScheduler, "get_request_counts", counted_counts)
     plan = s.schedule()
     assert len(plan.spans) == 16
     assert not any(sp.propose_draft for sp in plan.spans)

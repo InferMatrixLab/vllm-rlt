@@ -13,8 +13,14 @@ class _PagedView:
 
     @classmethod
     def from_passes(cls, caches):
-        first = caches[0]
-        if first.ndim != 4 or not first.numel():
+        if caches[0].ndim != 4:
+            return None
+        return cls.from_page_major(caches)
+
+    @classmethod
+    def from_page_major(cls, caches):
+        first, *rest = caches
+        if not first.ndim or not first.numel() or first.stride(0) <= 0:
             return None
         storage = first.untyped_storage().data_ptr()
         if any(
@@ -22,10 +28,10 @@ class _PagedView:
             or cache.stride() != first.stride()
             or cache.dtype != first.dtype
             or cache.untyped_storage().data_ptr() != storage
-            for cache in caches[1:]
+            for cache in rest
         ):
             return None
-        offsets = tuple(cache.storage_offset() for cache in caches)
+        offsets = tuple(cache.storage_offset() for cache in (first, *rest))
         start = min(offsets)
         stride = first.stride(0)
         if any((offset - start) % stride for offset in offsets):

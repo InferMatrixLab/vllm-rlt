@@ -7,6 +7,8 @@ from importlib.metadata import entry_points
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
 
+from vllm_rlt.core.loop_types import LoopLayout
+
 ASYNC_LOOP_SCHEDULER = "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
 GPU_LOOP_WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
 
@@ -56,7 +58,11 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
-            elif key in ("rlt_trace_steps", "rlt_self_speculation", "rlt_piggyback_draft_coda"):
+            elif key in (
+                "rlt_trace_steps",
+                "rlt_self_speculation",
+                "rlt_piggyback_draft_coda",
+            ):
                 if type(value) is not bool:
                     raise ValueError(f"{key} must be a boolean")
                 if key == "rlt_trace_steps":
@@ -107,12 +113,12 @@ def supports_block_speculation(config, options: LoopRuntimeConfig) -> bool:
     )
 
 
-def supports_prefill_pipeline(config, options):
+def supports_prefill_wavefront(config, options: LoopRuntimeConfig, layout: LoopLayout) -> bool:
     model = config.model_config
     text = model.hf_text_config
     parallel = config.parallel_config
     return (
-        hasattr(text, "num_loop_passes")
+        layout.supports_prefill_wavefront
         and not getattr(text, "loop_share_cache", False)
         and not options.decode_pipeline
         and (not options.self_speculation or options.block_speculation)

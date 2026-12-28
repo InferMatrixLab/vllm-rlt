@@ -270,10 +270,15 @@ def test_final_op_preserves_generation_logprobs(scheduler_factory, grouped):
         output = LoopModelRunnerOutput(**kwargs, logprobs_by_request={"a": scores})
     else:
         output = ModelRunnerOutput(**kwargs, logprobs=scores)
-    result = scheduler.update_from_output(coda, output)[0].outputs[0]
-    assert result.new_token_ids == [42]
-    assert result.new_logprobs is not None
-    assert result.new_logprobs.logprobs.tolist() == [[-0.5]]
+    result = scheduler.update_from_output(coda, output)[0]
+    assert result.outputs[0].new_token_ids == [42]
+    if hasattr(result, "packed_logprobs"):
+        assert result.packed_logprobs is not None
+        scores = result.packed_logprobs.slice_request(0)
+    else:
+        scores = result.outputs[0].new_logprobs
+    assert scores is not None
+    assert scores.logprobs.tolist() == [[-0.5]]
 
 
 @pytest.mark.parametrize(

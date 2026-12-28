@@ -7,19 +7,26 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm_rlt.models.sensenova import SENSENOVA_ARCH
+
 INKLING = SimpleNamespace(
     model_type="inkling2", num_loop_passes=3, loop_config={"is_varloop": True}
 )
 OURO = SimpleNamespace(model_type="ouro", total_ut_steps=4)
+SENSENOVA = SimpleNamespace(model_type="sensenova_loop", sensenova_layer_visits=(0, 1, 1, 2))
 
 
 def _config(text, batch_depth, *, optional_pools, async_scheduling=False):
+    architecture = {
+        "ouro": "OuroForCausalLM",
+        "inkling2": "Inkling2LoopForConditionalGeneration",
+        "sensenova_loop": SENSENOVA_ARCH,
+    }[text.model_type]
     return Mock(
         model_config=Mock(
-            architecture=(
-                "OuroForCausalLM" if text is OURO else "Inkling2LoopForConditionalGeneration"
-            ),
+            architecture=architecture,
             hf_text_config=text,
+            hf_config=SimpleNamespace(loop_settings={"eval_count": 2}),
             dtype=torch.float32,
             max_model_len=32,
             masked_token_ids=None,
@@ -63,6 +70,7 @@ def _config(text, batch_depth, *, optional_pools, async_scheduling=False):
         compilation_config=Mock(static_forward_context={}),
         max_concurrent_batches=batch_depth,
         num_speculative_tokens=0,
+        num_spec_tokens_for_verification=0,
         num_prefill_lookahead_tokens=0,
         lora_config=None,
         kv_transfer_config=None,
@@ -111,8 +119,15 @@ def _patch_cpu_runner(monkeypatch, buffer_utils, model_runner):
         (OURO, 2, 8, 1, True),
         (OURO, 1, 8, 1, False),
         (INKLING, 4, 20, 12, False),
+        (SENSENOVA, 2, 8, 2, False),
     ],
-    ids=["inkling-wave1", "ouro-optional-pools", "sync-floor", "async-depth-four"],
+    ids=[
+        "inkling-wave1",
+        "ouro-optional-pools",
+        "sync-floor",
+        "async-depth-four",
+        "sensenova-async",
+    ],
 )
 def test_runner_allocates_every_uva_slot(
     monkeypatch, text, batch_depth, capacity, groups, optional_pools
@@ -140,10 +155,16 @@ def test_runner_allocates_every_uva_slot(
     track(buffer_utils.StagedWriteTensor, writers)
     # A native runner may own a different default before *each* phase.
     monkeypatch.setattr(buffer_utils, "_DEFAULT_MAX_CONCURRENCY", 3)
-    config = _config(text, batch_depth, optional_pools=optional_pools)
+    config = _config(
+        text,
+        batch_depth,
+        optional_pools=optional_pools,
+        async_scheduling=text is SENSENOVA,
+    )
     runner = LoopModelRunner(config, torch.device("cpu"), graph_mode=None)
     assert runner._uva_capacity == capacity
-    assert len(pools) == 14 + (2 if runner._prefill_pipeline else 0)
+    position_pools = 2 if runner._prefill_pipeline or text is SENSENOVA else 0
+    assert len(pools) == 14 + position_pools
     assert buffer_utils._DEFAULT_MAX_CONCURRENCY == 3
 
     model = torch.nn.Module()
@@ -156,8 +177,14 @@ def test_runner_allocates_every_uva_slot(
     # Normal sampler has 43 pools. Extras cover prompt embeds, M-RoPE,
     # trace replay, reasoning budget, watermarking and the pinned custom processors.
     sampler_and_state = 43 + (3 + 5 + 5 + 1 + 1 + 9 if optional_pools else 0)
+    # MRv2 0.36 also stages grammar row indices and bitmask words through UVA.
+    grammar_pools = (
+        2
+        if isinstance(runner.structured_outputs_worker.logits_indices, buffer_utils.UvaBufferPool)
+        else 0
+    )
     before_kv = len(pools)
-    assert before_kv == 14 + (2 if runner._prefill_pipeline else 0) + sampler_and_state
+    assert before_kv == 14 + position_pools + sampler_and_state + grammar_pools
 
     group = SimpleNamespace(
         block_size=16,
@@ -179,7 +206,8 @@ def test_runner_allocates_every_uva_slot(
         assert pool.max_concurrency == len(pool._uva_bufs) == capacity
     if groups == 12:
         # Wave 1 dimensions. Only the staging slots grow with ring depth.
-        assert sum(pool._uva_bufs[0].cpu.nbytes for pool in pools) == 37_724
+        grammar_bytes = 20 if grammar_pools else 0
+        assert sum(pool._uva_bufs[0].cpu.nbytes for pool in pools) == 37_724 + grammar_bytes
 
 
 def test_overlapping_model_loads_keep_their_own_uva_default(monkeypatch):

@@ -40,7 +40,7 @@ from vllm_rlt.config import (
     LoopRuntimeConfig,
     supports_block_speculation,
     supports_packed_cross_depth_decode,
-    supports_prefill_pipeline,
+    supports_prefill_wavefront,
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
@@ -166,7 +166,7 @@ class LoopModelRunner(GPUModelRunner):
         self._trace_steps = options.trace_steps
         self._decode_pipeline = options.decode_pipeline
         self._piggyback_draft_coda = options.piggyback_draft_coda
-        self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
+        self._prefill_pipeline = supports_prefill_wavefront(vllm_config, options, layout)
         self._block_draft_slots = 0
         self._block_draft_logits: DraftLogitsCache | None = None
         if (
@@ -831,7 +831,7 @@ class LoopModelRunner(GPUModelRunner):
     def _build_group_scheduler_output(
         scheduler_output: LoopSchedulerOutput, spans: Sequence[LoopSpan], *, first: bool
     ) -> LoopSchedulerOutput:
-        """Apply request and block deltas only on the dispatch's first forward."""
+        """Route encoder work to its requests and apply lifecycle deltas once."""
         counts: dict[str, int] = defaultdict(int)
         for span in spans:
             counts[span.request_id] += span.token_count
@@ -839,12 +839,21 @@ class LoopModelRunner(GPUModelRunner):
             scheduler_output,
             spans=tuple(spans),
             num_scheduled_tokens=dict(counts),
-            total_num_scheduled_tokens=sum(span.token_count for span in spans),
+            total_num_scheduled_tokens=sum(counts.values()),
             scheduled_new_reqs=scheduler_output.scheduled_new_reqs if first else [],
             scheduled_cached_reqs=(
                 scheduler_output.scheduled_cached_reqs if first else CachedRequestData.make_empty()
             ),
+            scheduled_encoder_inputs={
+                request_id: inputs
+                for request_id, inputs in scheduler_output.scheduled_encoder_inputs.items()
+                if request_id in counts
+            },
             finished_req_ids=scheduler_output.finished_req_ids if first else set(),
+            preempted_req_ids=scheduler_output.preempted_req_ids if first else None,
+            free_encoder_mm_hashes=scheduler_output.free_encoder_mm_hashes if first else [],
+            encoder_input_updates=scheduler_output.encoder_input_updates if first else {},
+            encoder_cache_events=scheduler_output.encoder_cache_events if first else None,
             new_block_ids_to_zero=(scheduler_output.new_block_ids_to_zero if first else None),
             kv_cache_block_copies=(scheduler_output.kv_cache_block_copies if first else None),
         )
@@ -891,6 +900,7 @@ class LoopModelRunner(GPUModelRunner):
         assert prepared is not None and prepared.replay_frame is not None
         frame = prepared.replay_frame
         batch = frame.input_batch
+        positions = batch.positions if frame.model_positions is None else frame.model_positions
         with set_forward_context(
             frame.attn_metadata,
             self.vllm_config,
@@ -898,7 +908,7 @@ class LoopModelRunner(GPUModelRunner):
             slot_mapping=frame.slot_mapping,
             is_padding=batch.is_padding,
         ):
-            self.model(input_ids=batch.input_ids, positions=batch.positions)
+            self.model(input_ids=batch.input_ids, positions=positions)
 
     @staticmethod
     def _collect_group_outputs(

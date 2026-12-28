@@ -468,7 +468,9 @@ class LoopBatchBuilder:
             num_tokens = item.token_count
             if item.progress is None:
                 num_tokens = (
-                    min(num_tokens, budget, prefill_capacity)
+                    self.scheduler._clip_prefill_entry(
+                        item.state, min(num_tokens, budget, prefill_capacity)
+                    )
                     if item.prefill
                     else min(num_tokens, budget)
                 )
@@ -589,7 +591,9 @@ class LoopBatchBuilder:
                 req = item.state.request
                 if chunks >= s.layout.num_loops or start >= req.num_prompt_tokens:
                     continue
-                count = min(budget, s.prefill_chunk_size, req.num_tokens - start)
+                count = s._prefill_entry_tokens(req, start, budget)
+                if not count:
+                    continue
                 yield item, count
                 budget -= count
                 slots -= 1
@@ -662,7 +666,9 @@ class LoopBatchBuilder:
                     if not prefill_slots:
                         continue
                     if item.progress is None:
-                        count = min(count, budget, prefill_tokens, entry_capacity)
+                        count = s._clip_prefill_entry(
+                            item.state, min(count, budget, prefill_tokens, entry_capacity)
+                        )
                     if count > prefill_tokens:
                         continue
                 if not 0 < count <= budget:

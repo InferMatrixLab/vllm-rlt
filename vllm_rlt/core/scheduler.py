@@ -9,11 +9,13 @@ from dataclasses import replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import vllm.v1.core.kv_cache_utils as _kv_cache_utils
 import vllm.v1.core.sched.output as _sched_output
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.outputs import RequestError
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
@@ -33,9 +35,10 @@ from vllm_rlt.config import (
     coalesce_adaptive_batches,
     supports_block_speculation,
     supports_packed_cross_depth_decode,
-    supports_prefill_pipeline,
+    supports_prefill_wavefront,
 )
 from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder, select_fast_path_op
+from vllm_rlt.core.encoder import LoopEncoder
 from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
     LoopKVCacheManager,
@@ -76,6 +79,29 @@ _ENGINE_CORE_OUTPUT_PARAMS = inspect.signature(EngineCoreOutput.__init__).parame
 _ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS = "prefill_stats" in _ENGINE_CORE_OUTPUT_PARAMS or any(
     p.kind == inspect.Parameter.VAR_KEYWORD for p in _ENGINE_CORE_OUTPUT_PARAMS.values()
 )
+_PACKED_ENGINE_LOGPROBS = "packed_logprobs" in EngineCoreOutputs.__struct_fields__
+
+
+def _pack_logprobs(rows: dict[int, LogprobsLists], output_count: int) -> LogprobsLists:
+    width = max(row.logprobs.shape[1] for row in rows.values())
+    starts = []
+    count = 0
+    for index in range(output_count):
+        starts.append(count)
+        if (row := rows.get(index)) is not None:
+            count += len(row.logprobs)
+    sample = next(iter(rows.values()))
+    token_ids = np.zeros((count, width), dtype=sample.logprob_token_ids.dtype)
+    values = np.full((count, width), -np.inf, dtype=sample.logprobs.dtype)
+    ranks = np.empty(count, dtype=sample.sampled_token_ranks.dtype)
+    for index, row in rows.items():
+        start = starts[index]
+        end = start + len(row.logprobs)
+        row_width = row.logprobs.shape[1]
+        token_ids[start:end, :row_width] = row.logprob_token_ids
+        values[start:end, :row_width] = row.logprobs
+        ranks[start:end] = row.sampled_token_ranks
+    return LogprobsLists(token_ids, values, ranks, starts)
 
 
 def _get_num_cacheable_tokens(coordinator: Any, num_computed_tokens: int) -> int:
@@ -120,6 +146,12 @@ class LoopScheduler(SchedulerInterface):
         model_config = vllm_config.model_config
         assert model_config is not None
         self.layout = LoopLayout.from_model_config(model_config)
+        self._encoder = None
+        if self.layout.supports_multimodal and model_config.supports_multimodal_inputs:
+            if config.disable_chunked_mm_input or vllm_config.ec_transfer_config is not None:
+                raise ValueError("RLT multimodal input requires chunked media and a local cache")
+            budget = MultiModalBudget(vllm_config, mm_registry)
+            self._encoder = LoopEncoder(budget.encoder_cache_size, budget.encoder_compute_budget)
         self.max_model_len = model_config.max_model_len
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
@@ -142,9 +174,31 @@ class LoopScheduler(SchedulerInterface):
         self._schedule_ops = policy_order(options, self.layout)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
-        self.prefill_chunk_size = min(
-            self.max_num_scheduled_tokens,
-            getattr(config, "long_prefill_token_threshold", 0) or self.max_num_scheduled_tokens,
+        threshold = getattr(config, "long_prefill_token_threshold", 0)
+        chunked_prefill = getattr(config, "enable_chunked_prefill", True)
+        if not chunked_prefill:
+            threshold = 0
+        self._prefill_threshold = min(
+            self.max_num_scheduled_tokens, threshold or self.max_num_scheduled_tokens
+        )
+        managers = (
+            getattr(group, "manager_config", None) for group in kv_cache_config.kv_cache_groups
+        )
+        params = (getattr(manager, "params", None) for manager in managers)
+        self._prefill_chunk_alignment = max(
+            (getattr(param, "prefill_chunk_alignment", 1) for param in params), default=1
+        )
+        if self._prefill_chunk_alignment > 1:
+            # An aligned chunk must never leave a one-token prefill tail.
+            minimum = min(self.max_model_len, self._prefill_chunk_alignment + 1)
+            if self.max_num_scheduled_tokens < minimum:
+                raise ValueError(
+                    f"Aligned GDN prefill requires a token budget of at least {minimum}"
+                )
+            self._prefill_threshold = max(self._prefill_threshold, minimum)
+        self.prefill_chunk_size = self._prefill_threshold
+        self._adaptive_prefill = chunked_prefill and getattr(
+            config, "long_prefill_token_threshold_adaptive", False
         )
         self.prefill_window = options.prefill_window or (
             2 * self.max_num_scheduled_tokens * self.layout.num_loops
@@ -169,7 +223,7 @@ class LoopScheduler(SchedulerInterface):
         self._lookahead_depth = (
             config.async_scheduling_depth if ordinary_tokens and config.async_scheduling else 0
         )
-        self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
+        self._mixed_prefill_core = supports_prefill_wavefront(vllm_config, options, self.layout)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda
         if self.decode_pipeline and (
@@ -286,10 +340,13 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError(f"duplicate request ID {request.request_id}")
         if (
             request.sampling_params is None
-            or request.mm_features
+            or (request.mm_features and self._encoder is None)
             or request.prompt_embeds is not None
         ):
-            raise VLLMValidationError("rlt accepts text generation requests with prompt token IDs")
+            raise VLLMValidationError("rlt requires token IDs and a supported generation input")
+        if request.mm_features:
+            assert self._encoder is not None
+            self._encoder.validate(request, self._prefill_chunk_alignment)
         if request.num_tokens < 1:
             raise VLLMValidationError("rlt requires a nonempty prompt")
         sampling = request.sampling_params
@@ -314,8 +371,12 @@ class LoopScheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
         self._kv_cache_manager.new_step_starts()
-        self._refresh_num_running()
+        running, waiting = self.get_request_counts()
+        self._cached_num_running = running
         try:
+            # Freeze the limit for selection, reservation retries and pipelined chunks.
+            if self._adaptive_prefill:
+                self.prefill_chunk_size = self._prefill_limit(running + waiting)
             capacity = self._prefill_capacity()
             ready = self._collect_ready_work(throttle_prefills, capacity)
             selected, selected_op, admitted_ids = self._select_and_reserve_batch(
@@ -342,6 +403,10 @@ class LoopScheduler(SchedulerInterface):
             set(),
         )
         output.discarded_states, self._discarded_states = self._discarded_states, {}
+        if self._encoder is not None:
+            if selected_op is LoopOp.PRELUDE:
+                output.scheduled_encoder_inputs = self._encoder.commit(selected)
+            output.free_encoder_mm_hashes = self._encoder.cache.get_freed_mm_hashes()
         cached = output.scheduled_cached_reqs
         context_requests = 0
         context_tokens = 0
@@ -538,7 +603,14 @@ class LoopScheduler(SchedulerInterface):
         # A smaller legal entry can make progress under page pressure. Evict
         # only for running requests, after all non-preempting choices failed.
         blocked = sorted(failed, key=ReadyWork.request_sort_key)
-        minimum = ((i, 1, False) for i in blocked if i.prefill and i.token_count > 1)
+        minimum_chunk = (
+            self._prefill_chunk_alignment + 1 if self._prefill_chunk_alignment > 1 else 1
+        )
+        minimum = (
+            (i, minimum_chunk, False)
+            for i in blocked
+            if i.prefill and i.token_count > minimum_chunk
+        )
         reclaim = (
             (i, i.token_count, True)
             for i in blocked
@@ -826,6 +898,18 @@ class LoopScheduler(SchedulerInterface):
         ready.extend(entries)
         return ready
 
+    def _prefill_limit(self, live: int) -> int:
+        # Finished requests retain their slots until pending receipts drain, but
+        # no longer compete for prompt tokens. Preempted requests still compete.
+        if self._prefill_threshold == self.max_num_scheduled_tokens:
+            return self._prefill_threshold
+        share = self.max_num_batched_tokens // max(1, live)
+        return min(
+            max(self._prefill_threshold, share),
+            self.max_num_scheduled_tokens,
+            self.prefill_window // self.layout.num_loops,
+        )
+
     def _get_ready_entry_work(
         self, state: _RequestState, prefill_capacity: int
     ) -> ReadyWork | None:
@@ -840,6 +924,7 @@ class LoopScheduler(SchedulerInterface):
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
             num_tokens = min(num_tokens, self.prefill_chunk_size, prefill_capacity)
+            num_tokens = self._clip_prefill_entry(state, num_tokens)
         if num_tokens <= 0:
             return None
         ready_since_dispatch = (
@@ -1316,8 +1401,21 @@ class LoopScheduler(SchedulerInterface):
         )
         produces_token = input_token is not None or (pending is not None and pending.produces_token)
         count = 1 if produces_token else min(budget, request.num_tokens - start)
+        encoder_inputs: tuple[int, ...] = ()
         if start < request.num_prompt_tokens:
-            count = min(count, self.prefill_chunk_size)
+            count = self._prefill_entry_tokens(request, start, count)
+            if request.mm_features and count and self._encoder is not None:
+                end, encoder_inputs = self._encoder.plan(
+                    request, start, start + count, self._request_states.values()
+                )
+                count = self._prefill_entry_tokens(request, start, end - start)
+                if start + count < end:
+                    encoder_inputs = tuple(
+                        index
+                        for index, _ in self._encoder.inputs_in_window(
+                            request, start, start + count
+                        )
+                    )
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or request.status != RequestStatus.RUNNING
@@ -1345,7 +1443,35 @@ class LoopScheduler(SchedulerInterface):
             awaiting_commit_at=pending.token_start if pending is not None else None,
             chunk_id=state.next_chunk_id,
             speculative_block=block,
+            encoder_inputs=encoder_inputs,
         )
+
+    def _prefill_entry_tokens(self, request: LoopRequest, start: int, budget: int) -> int:
+        count = min(budget, self.prefill_chunk_size, request.num_tokens - start)
+        alignment = self._prefill_chunk_alignment
+        if alignment == 1 or start + count == request.num_tokens:
+            return count
+        end = (start + count) // alignment * alignment
+        if end == request.num_tokens - 1:
+            end -= alignment
+        return max(0, end - start)
+
+    def _clip_prefill_entry(self, state: _RequestState, budget: int) -> int:
+        if self._prefill_chunk_alignment == 1:
+            return budget
+        request = state.request
+        if state.spans:
+            last = next(reversed(state.spans.values()))
+            start = last.token_start + last.token_count
+        else:
+            start = request.num_computed_tokens
+            if not start and request.status != RequestStatus.RUNNING:
+                # Reservation looks up the prefix hit and clips from its actual end.
+                if self._kv_cache_manager.enable_caching:
+                    return budget
+        if start >= request.num_prompt_tokens:
+            return budget
+        return self._prefill_entry_tokens(request, start, budget)
 
     def _waiter_chunk(self, req: LoopRequest) -> int:
         return min(max(1, req.num_tokens - req.num_computed_tokens), self.prefill_chunk_size)
@@ -1496,6 +1622,8 @@ class LoopScheduler(SchedulerInterface):
         request = state.request
         was_running = request.status == RequestStatus.RUNNING
         self._kv_cache_manager.free(request)
+        if self._encoder is not None and request.mm_features:
+            self._encoder.cache.free(request)
         self._req_ids_to_remove_from_worker.add(request.request_id)
         self._num_active_prefill_spans -= sum(work.prefill for work in state.spans.values())
         reset_preempted_request(state)
@@ -1578,6 +1706,7 @@ class LoopScheduler(SchedulerInterface):
             defaultdict(list),
         )
         token_rows = dict(zip(model_runner_output.req_ids, model_runner_output.sampled_token_ids))
+        packed_rows: dict[int, dict[int, LogprobsLists]] = defaultdict(dict)
         row_indices = (
             {request_id: i for i, request_id in enumerate(model_runner_output.req_ids)}
             if model_runner_output.logprobs is not None
@@ -1610,6 +1739,11 @@ class LoopScheduler(SchedulerInterface):
                 continue
 
             assert op is not None
+            if op is LoopOp.PRELUDE and self._encoder is not None and request.mm_features:
+                # Already-enqueued Prelude operations consume their embeddings
+                # before any later eviction runs on the worker. Unpin after
+                # Prelude so other prompts can make progress between chunks.
+                self._encoder.cache.free(request)
             if op is LoopOp.CORE:
                 work.completed_depth = span.depth
             if exit_depths:
@@ -1698,6 +1832,12 @@ class LoopScheduler(SchedulerInterface):
                         del state.spans[span.token_end]
                         self._discarded_states[span.request_id] = (span.token_end,)
                 committed = self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+                if _PACKED_ENGINE_LOGPROBS and logprobs is not None:
+                    outputs = grouped[request.client_index]
+                    if outputs[-1].new_token_ids:
+                        packed_rows[request.client_index][len(outputs) - 1] = (
+                            logprobs.slice_request(0, committed)
+                        )
                 if self.trace_steps and not self.layout.has_coda:
                     first_position = span.token_start + 1 if span.verifies_block else span.token_end
                     for offset in range(committed):
@@ -1750,6 +1890,9 @@ class LoopScheduler(SchedulerInterface):
             )
             for client in clients
         }
+        for client, rows in packed_rows.items():
+            result = results[client]
+            setattr(result, "packed_logprobs", _pack_logprobs(rows, len(result.outputs)))
         self._finished_req_ids_by_client.clear()
         if (stats := self.make_stats()) is not None:
             # Report stats through one front-end, even when no request has output.
@@ -1786,13 +1929,14 @@ class LoopScheduler(SchedulerInterface):
         output_kwargs: dict[str, Any] = {}
         if _ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS:
             output_kwargs["prefill_stats"] = prefill_stats
+        if not _PACKED_ENGINE_LOGPROBS:
+            output_kwargs["new_logprobs"] = (
+                logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
+            )
         grouped[request.client_index].append(
             EngineCoreOutput(
                 request.request_id,
                 accepted,
-                new_logprobs=(
-                    logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
-                ),
                 finish_reason=request.get_finished_reason(),
                 stop_reason=request.stop_reason,
                 events=request.take_events(),
@@ -1809,6 +1953,8 @@ class LoopScheduler(SchedulerInterface):
         if not request.is_finished() or state.num_in_flight_spans:
             return
         self._kv_cache_manager.free(request)
+        if self._encoder is not None and request.mm_features:
+            self._encoder.cache.free(request)
         self._request_states.pop(request.request_id)
         if state.spans:
             self._num_active_prefill_spans -= sum(work.prefill for work in state.spans.values())
@@ -1868,7 +2014,8 @@ class LoopScheduler(SchedulerInterface):
         return self._kv_cache_manager.reset_prefix_cache()
 
     def reset_encoder_cache(self) -> None:
-        pass
+        if self._encoder is not None:
+            self._encoder.cache.reset()
 
     def get_request_counts(self) -> tuple[int, int]:
         running = waiting = 0
