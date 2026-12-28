@@ -1,5 +1,7 @@
 """vLLM general plugin entry point."""
 
+from __future__ import annotations
+
 LOOP_MODELS = {
     "Inkling2LoopForConditionalGeneration": (
         "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration"
@@ -18,6 +20,7 @@ def register() -> None:
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
+    from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
     from vllm_rlt.models.ouro_config import OuroConfig
 
     patch_ascend_additional_config()
@@ -26,3 +29,4 @@ def register() -> None:
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
     for architecture, target in LOOP_MODELS.items():
         ModelRegistry.register_model(architecture, target)
+    register_looped_qwen4()
