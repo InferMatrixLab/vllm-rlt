@@ -1102,12 +1102,19 @@ def test_glm_loop_prepared_batch_mismatch_unpacks_safely() -> None:
 
 
 def test_glm_loop_full_graph_metadata_stager_and_from_graph_clone() -> None:
-    """Verify recursive FULL metadata staging, fail-closed guards, and graph stack cloning."""
+    """Verify GLM graph capture rules on shared _FullGraphMetadata and builder storage."""
     from dataclasses import dataclass
 
-    from vllm_rlt.models.glm_loop.graph import GlmLoopFullGraphMetadata
+    from vllm_rlt.models.glm_loop.graph import GlmLoopGraphCapture
+    from vllm_rlt.worker.cuda_graph import _FullGraphMetadata, _persistent_metadata_storage
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def make_cuda(*shape: int, fill: int = 0) -> torch.Tensor:
+        return torch.full(shape, fill, dtype=torch.int32).as_subclass(_FakeCudaTensor)
 
     @dataclass
     class _NestedDecode:
@@ -1116,6 +1123,7 @@ def test_glm_loop_full_graph_metadata_stager_and_from_graph_clone() -> None:
         requires_padding: bool = False
         decode_is_uniform: bool = True
         write_max_decode_len: int = 1
+        extra_opt: torch.Tensor | None = None
 
     @dataclass
     class _FakeIndexerMeta:
@@ -1126,14 +1134,38 @@ def test_glm_loop_full_graph_metadata_stager_and_from_graph_clone() -> None:
         prefill: object | None = None
         fp8_extra_metadata: object | None = None
         bank_scheduler_metadata: dict[Any, Any] | None = None
+        container_tensors: list[torch.Tensor] | None = None
 
-    seq_buf = torch.tensor([10, 20], dtype=torch.int32, device=device)
-    bt_buf = torch.zeros((2, 4), dtype=torch.int32, device=device)
-    sched_buf = torch.ones((4, 2), dtype=torch.int32, device=device)
-    persistent = {
-        seq_buf.untyped_storage().data_ptr(),
-        bt_buf.untyped_storage().data_ptr(),
-    }
+    seq_buf = make_cuda(2, fill=10)
+    bt_buf = make_cuda(2, 4, fill=0)
+    sched_buf = make_cuda(4, 2, fill=1)
+
+    # Verify _BUILDER_PERSISTENT_ATTRS are collected in _persistent_metadata_storage()
+    # during the shared builder walk, and skipped when disabled=True.
+    runner = SimpleNamespace(
+        input_buffers=SimpleNamespace(query_start_loc=torch.zeros(2), seq_lens=seq_buf),
+        block_tables=SimpleNamespace(slot_mappings=torch.zeros(2), input_block_tables=()),
+        attn_groups=[
+            [
+                SimpleNamespace(
+                    metadata_builders=[
+                        SimpleNamespace(
+                            expanded_block_table_buffer=bt_buf,
+                            decode_lens_buffer=torch.zeros(2),  # CPU tensor ignored
+                        )
+                    ]
+                )
+            ]
+        ],
+    )
+    capture = GlmLoopGraphCapture(disabled=False)
+    persistent = _persistent_metadata_storage(runner, capture)
+    assert seq_buf.untyped_storage().data_ptr() in persistent
+    assert bt_buf.untyped_storage().data_ptr() in persistent
+
+    disabled_capture = GlmLoopGraphCapture(disabled=True)
+    disabled_persistent = _persistent_metadata_storage(runner, disabled_capture)
+    assert bt_buf.untyped_storage().data_ptr() not in disabled_persistent
 
     meta1 = _FakeIndexerMeta(
         seq_lens=seq_buf,
@@ -1141,12 +1173,13 @@ def test_glm_loop_full_graph_metadata_stager_and_from_graph_clone() -> None:
         num_decode_tokens=2,
         decode=_NestedDecode(block_table=bt_buf, schedule_metadata=sched_buf.clone()),
     )
-    stager = GlmLoopFullGraphMetadata.try_create({"layer.0": meta1, "layer.1": meta1}, persistent)
-    assert stager is not None
+    stager = capture.full_metadata({"layer.0": meta1, "layer.1": meta1}, persistent)
+    assert isinstance(stager, _FullGraphMetadata)
+    assert disabled_capture.full_metadata({"layer.0": meta1}, persistent) is None
 
     # Replay with varying dynamic max_seq_len and padded-decode uniformity flags
     # (e.g. 6 real reqs padded to FULL 8: decode_lens=[1,..,1,0,0]) succeeds.
-    sched_live = torch.full((4, 2), 9, dtype=torch.int32, device=device)
+    sched_live = make_cuda(4, 2, fill=9)
     meta2 = _FakeIndexerMeta(
         seq_lens=seq_buf,
         max_seq_len=17,
@@ -1161,23 +1194,38 @@ def test_glm_loop_full_graph_metadata_stager_and_from_graph_clone() -> None:
     )
     staged = stager.stage({"layer.0": meta2, "layer.1": meta2})
     assert staged is not None
-    if device.type == "cuda":
-        assert torch.equal(staged["layer.0"].decode.schedule_metadata, sched_live)
+    assert staged["layer.0"] is staged["layer.1"]
+    assert staged["layer.0"].seq_lens is seq_buf
+    assert staged["layer.0"].decode.block_table is bt_buf
+    assert staged["layer.0"].decode.schedule_metadata is not sched_live
+    assert torch.equal(staged["layer.0"].decode.schedule_metadata, sched_live)
 
-        # Mismatched persistent view must fail closed (return None).
-        bad_bt = torch.zeros((2, 4), dtype=torch.int32, device=device)
-        meta_bad = _FakeIndexerMeta(
-            seq_lens=seq_buf,
-            decode=_NestedDecode(block_table=bad_bt, schedule_metadata=sched_live),
-        )
-        assert stager.stage({"layer.0": meta_bad, "layer.1": meta_bad}) is None
+    # Mismatched persistent nested view must fail closed without mutating staged temporaries.
+    bad_bt = make_cuda(2, 4, fill=0)
+    poison_sched = make_cuda(4, 2, fill=77)
+    meta_bad = _FakeIndexerMeta(
+        seq_lens=seq_buf,
+        decode=_NestedDecode(block_table=bad_bt, schedule_metadata=poison_sched),
+    )
+    assert stager.stage({"layer.0": meta_bad, "layer.1": meta_bad}) is None
+    assert torch.equal(staged["layer.0"].decode.schedule_metadata, sched_live)
 
-    # Mismatched structural scalar (top-level or nested) must fail closed.
+    # Previously-absent optional nested tensor becoming present must fail closed.
+    meta_opt_present = _FakeIndexerMeta(
+        seq_lens=seq_buf,
+        decode=_NestedDecode(
+            block_table=bt_buf, schedule_metadata=poison_sched, extra_opt=make_cuda(2)
+        ),
+    )
+    assert stager.stage({"layer.0": meta_opt_present, "layer.1": meta_opt_present}) is None
+    assert torch.equal(staged["layer.0"].decode.schedule_metadata, sched_live)
+
+    # Mismatched structural scalar (top-level or nested) must fail closed without copying.
     meta_bad_scalar = _FakeIndexerMeta(
         seq_lens=seq_buf,
         max_seq_len=17,
         num_decode_tokens=3,
-        decode=_NestedDecode(block_table=bt_buf, schedule_metadata=sched_live),
+        decode=_NestedDecode(block_table=bt_buf, schedule_metadata=poison_sched),
     )
     assert stager.stage({"layer.0": meta_bad_scalar, "layer.1": meta_bad_scalar}) is None
     meta_bad_nested = _FakeIndexerMeta(
@@ -1185,32 +1233,108 @@ def test_glm_loop_full_graph_metadata_stager_and_from_graph_clone() -> None:
         max_seq_len=17,
         num_decode_tokens=2,
         decode=_NestedDecode(
-            block_table=bt_buf, schedule_metadata=sched_live, write_max_decode_len=2
+            block_table=bt_buf, schedule_metadata=poison_sched, write_max_decode_len=2
         ),
     )
     assert stager.stage({"layer.0": meta_bad_nested, "layer.1": meta_bad_nested}) is None
+    assert torch.equal(staged["layer.0"].decode.schedule_metadata, sched_live)
 
-    # Unsupported prefill / fp8_extra_metadata / bank_scheduler_metadata fail closed.
+    # Unsupported prefill / fp8_extra_metadata / bank_scheduler_metadata / container CUDA tensor.
     assert (
-        GlmLoopFullGraphMetadata.try_create(
+        capture.full_metadata(
             {"layer.0": _FakeIndexerMeta(seq_lens=seq_buf, prefill=object())}, persistent
         )
         is None
     )
     assert (
-        GlmLoopFullGraphMetadata.try_create(
+        capture.full_metadata(
             {"layer.0": _FakeIndexerMeta(seq_lens=seq_buf, fp8_extra_metadata=object())},
             persistent,
         )
         is None
     )
     assert (
-        GlmLoopFullGraphMetadata.try_create(
+        capture.full_metadata(
             {"layer.0": _FakeIndexerMeta(seq_lens=seq_buf, bank_scheduler_metadata={(128, 2): 1})},
             persistent,
         )
         is None
     )
+    assert (
+        capture.full_metadata(
+            {"layer.0": _FakeIndexerMeta(seq_lens=seq_buf, container_tensors=[make_cuda(2)])},
+            persistent,
+        )
+        is None
+    )
+    # Non-dataclass root, non-tensor opaque block_tables, and tensor-valued structural
+    # scalars must all fail closed cleanly at capture time.
+    assert capture.full_metadata({"layer.0": SimpleNamespace(seq_lens=seq_buf)}, persistent) is None
+    assert (
+        capture.full_metadata(
+            {
+                "layer.0": _FakeIndexerMeta(
+                    seq_lens=seq_buf, decode=SimpleNamespace(block_tables=[])
+                )
+            },
+            persistent,
+        )
+        is None
+    )
+    assert (
+        capture.full_metadata(
+            {"layer.0": _FakeIndexerMeta(seq_lens=seq_buf, num_decode_tokens=make_cuda(2))},  # type: ignore[arg-type]
+            persistent,
+        )
+        is None
+    )
+    assert (
+        capture.full_metadata(
+            {
+                "layer.0": _FakeIndexerMeta(
+                    seq_lens=seq_buf,
+                    decode=_NestedDecode(
+                        block_table=bt_buf,
+                        schedule_metadata=sched_buf.clone(),
+                        write_max_decode_len=make_cuda(2),  # type: ignore[arg-type]
+                    ),
+                )
+            },
+            persistent,
+        )
+        is None
+    )
+
+    # Structural scalars (write_max_decode_len) distinguish TP/capture signatures while
+    # dynamic padding flags (max_seq_len, requires_padding, decode_is_uniform) stay invariant.
+    assert stager.schema.signature({"layer.0": meta1, "layer.1": meta1}) == stager.schema.signature(
+        {"layer.0": meta2, "layer.1": meta2}
+    )
+    assert stager.schema.signature({"layer.0": meta1, "layer.1": meta1}) != stager.schema.signature(
+        {"layer.0": meta_bad_nested, "layer.1": meta_bad_nested}
+    )
+
+    # Previously-absent container field becoming [CUDA_tensor] or [UnseenDataclass] at replay
+    # must fail BOTH schema signature lookup and staging without mutating staged temporaries
+    # or invoking dataclass field discovery.
+    @dataclass
+    class _UnseenPayload:
+        data: int = 1
+
+    meta_live_container = _FakeIndexerMeta(
+        seq_lens=seq_buf,
+        decode=_NestedDecode(block_table=bt_buf, schedule_metadata=poison_sched),
+        container_tensors=[make_cuda(2)],
+    )
+    meta_live_dc_container = _FakeIndexerMeta(
+        seq_lens=seq_buf,
+        decode=_NestedDecode(block_table=bt_buf, schedule_metadata=poison_sched),
+        container_tensors=[_UnseenPayload()],  # type: ignore[list-item]
+    )
+    for bad_container in (meta_live_container, meta_live_dc_container):
+        assert stager.schema.signature({"layer.0": bad_container, "layer.1": bad_container}) is None
+        assert stager.stage({"layer.0": bad_container, "layer.1": bad_container}) is None
+    assert torch.equal(staged["layer.0"].decode.schedule_metadata, sched_live)
 
     # GlmLoopBatchState with from_graph=True MUST clone hidden & beta on unpack()
     # even when there are no boundary anchors.

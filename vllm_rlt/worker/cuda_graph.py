@@ -63,6 +63,7 @@ class LoopGraphCapture:
 
     supports_piecewise: bool = True
     full_packed_decode: Callable[[LoopExecution, torch.Tensor, torch.Tensor], None] | None = None
+    builder_persistent_attrs: tuple[str, ...] = ()
 
     def persistent_metadata_storage(self) -> set[int]:
         return set()
@@ -72,7 +73,7 @@ class LoopGraphCapture:
     ) -> GraphMetadata | None:
         if not _supports_full_graph_metadata(metadata, persistent_storage):
             return None
-        return _FullGraphMetadata(metadata, persistent_storage)
+        return _FullGraphMetadata.try_create(metadata, persistent_storage)
 
     def piecewise_metadata(
         self, metadata: dict[str, Any], max_reqs: int, persistent_storage: set[int]
@@ -160,14 +161,19 @@ def _persistent_metadata_storage(runner, capture):
     tables = runner.block_tables
     owners = [inputs.query_start_loc, inputs.seq_lens, tables.slot_mappings]
     owners.extend(tables.input_block_tables)
+    builder_attrs = capture.builder_persistent_attrs
     for groups in getattr(runner, "attn_groups", None) or ():
         for group in groups:
-            for builder in getattr(group, "metadata_builders", ()):
+            for builder in getattr(group, "metadata_builders", ()) or ():
                 sched = getattr(builder, "scheduler_metadata", None)
                 if getattr(builder, "_rlt_full_graph_splits", False) and isinstance(
                     sched, torch.Tensor
                 ):
                     owners.append(sched)
+                for attr in builder_attrs:
+                    tensor = getattr(builder, attr, None)
+                    if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
+                        owners.append(tensor)
     return {
         tensor.untyped_storage().data_ptr() for tensor in owners
     } | capture.persistent_metadata_storage()
@@ -255,95 +261,602 @@ def _configure_full_graph_builders(runner, config, max_tokens: int) -> None:
                         builder._rlt_full_graph_splits = True  # type: ignore[attr-defined]
 
 
+def _is_dataclass_instance(obj: Any) -> bool:
+    return is_dataclass(obj) and not isinstance(obj, type)
+
+
 @cache
 def _metadata_field_names(metadata_type):
     return tuple(field.name for field in fields(metadata_type))
 
 
 def _metadata_fields(metadata):
+    if not _is_dataclass_instance(metadata):
+        return
     for name in _metadata_field_names(type(metadata)):
         tensor = getattr(metadata, name)
         if isinstance(tensor, torch.Tensor) and tensor.is_cuda:
             yield name, tensor
 
 
-def _metadata_layout(metadata):
-    layout = {}
-    for value in metadata.values():
-        if id(value) not in layout:
-            top_fields = tuple(
-                (name, _tensor_layout(tensor)) for name, tensor in _metadata_fields(value)
+def _resolve_path(root: Any, path: tuple[str, ...]) -> Any:
+    cur = root
+    for attr in path:
+        if cur is None:
+            return None
+        cur = getattr(cur, attr, None)
+    return cur
+
+
+def _has_unsupported_container_item(val: Any) -> bool:
+    if isinstance(val, torch.Tensor):
+        return val.is_cuda
+    if _is_dataclass_instance(val):
+        return True
+    if isinstance(val, dict):
+        return any(_has_unsupported_container_item(v) for v in val.values())
+    if isinstance(val, (list, tuple)):
+        return any(_has_unsupported_container_item(v) for v in val)
+    return False
+
+
+def _is_unexpected_unbound_value(val: Any, *, reject_containers: bool = False) -> bool:
+    if val is None or isinstance(val, (int, float, str, bytes)):
+        return False
+    if isinstance(val, torch.Tensor):
+        return val.is_cuda
+    if _is_dataclass_instance(val):
+        return True
+    if reject_containers and isinstance(val, (dict, list, tuple)):
+        return _has_unsupported_container_item(val)
+    return False
+
+
+def _is_valid_structural_scalar(val: Any) -> bool:
+    if isinstance(val, torch.Tensor):
+        return False
+    try:
+        hash(val)
+    except TypeError:
+        return False
+    return True
+
+
+def _walk_nested_dataclass(
+    sub: Any,
+    path: tuple[str, ...],
+    nested_types: list[tuple[tuple[str, ...], type]],
+    nested_tensors: list[tuple[str, ...]],
+    nested_unbound: list[tuple[str, ...]],
+    scalar_paths: list[tuple[str, ...]],
+    *,
+    reject_containers: bool = False,
+    structural_scalars: frozenset[str] = frozenset(),
+) -> bool:
+    nested_types.append((path, type(sub)))
+    has_container_cuda = False
+    for name in _metadata_field_names(type(sub)):
+        val = getattr(sub, name)
+        sub_path = (*path, name)
+        if name in structural_scalars:
+            scalar_paths.append(sub_path)
+        if isinstance(val, torch.Tensor) and val.is_cuda:
+            nested_tensors.append(sub_path)
+        elif _is_dataclass_instance(val):
+            if _walk_nested_dataclass(
+                val,
+                sub_path,
+                nested_types,
+                nested_tensors,
+                nested_unbound,
+                scalar_paths,
+                reject_containers=reject_containers,
+                structural_scalars=structural_scalars,
+            ):
+                has_container_cuda = True
+        else:
+            nested_unbound.append(sub_path)
+            if (
+                reject_containers
+                and isinstance(val, (dict, list, tuple))
+                and _has_unsupported_container_item(val)
+            ):
+                has_container_cuda = True
+    return has_container_cuda
+
+
+@dataclass(frozen=True, slots=True)
+class _ValueSchema:
+    value_type: type
+    flat_tensors: tuple[str, ...]
+    flat_unbound: tuple[str, ...]
+    flat_cuda_only: bool
+    nested_types: tuple[tuple[tuple[str, ...], type], ...]
+    nested_tensors: tuple[tuple[str, ...], ...]
+    nested_unbound: tuple[tuple[str, ...], ...]
+    opaque_subs: tuple[tuple[str, type, bool, bool], ...]
+    absent_sub_attrs: tuple[str, ...]
+    scalar_paths: tuple[tuple[str, ...], ...] = ()
+    reject_containers: bool = False
+    has_container_cuda: bool = False
+
+    @property
+    def has_nested(self) -> bool:
+        return bool(
+            self.nested_types or self.nested_tensors or self.nested_unbound or self.opaque_subs
+        )
+
+    def layout(self, value: Any) -> tuple[Any, ...] | None:
+        if type(value) is not self.value_type:
+            return None
+        cuda_only = self.flat_cuda_only
+        reject_containers = self.reject_containers
+        top_entries = []
+        for name in self.flat_tensors:
+            tensor = getattr(value, name, None)
+            if not isinstance(tensor, torch.Tensor) or (cuda_only and not tensor.is_cuda):
+                return None
+            top_entries.append((name, _tensor_layout(tensor)))
+        if any(
+            _is_unexpected_unbound_value(
+                getattr(value, n, None), reject_containers=reject_containers
             )
-            nested = tuple(
+            for n in self.flat_unbound
+        ):
+            return None
+        if any(getattr(value, a, None) is not None for a in self.absent_sub_attrs):
+            return None
+        if not self.has_nested and not self.scalar_paths:
+            return self.value_type, tuple(top_entries)
+        opaque_entries = []
+        for attr, sub_type, has_bt, bt_cuda_only in self.opaque_subs:
+            sub = getattr(value, attr, None)
+            if type(sub) is not sub_type:
+                return None
+            bt = getattr(sub, "block_tables", None)
+            if has_bt:
+                if not isinstance(bt, torch.Tensor) or (bt_cuda_only and not bt.is_cuda):
+                    return None
+                opaque_entries.append((attr, sub_type, _tensor_layout(bt)))
+            else:
+                if bt is not None:
+                    return None
+                opaque_entries.append((attr, sub_type, None))
+        if any(type(_resolve_path(value, p)) is not t for p, t in self.nested_types):
+            return None
+        if any(
+            _is_unexpected_unbound_value(
+                _resolve_path(value, p), reject_containers=reject_containers
+            )
+            for p in self.nested_unbound
+        ):
+            return None
+        nested_entries = []
+        for path in self.nested_tensors:
+            tensor = _resolve_path(value, path)
+            if not isinstance(tensor, torch.Tensor) or not tensor.is_cuda:
+                return None
+            nested_entries.append((path, _tensor_layout(tensor)))
+        scalar_entries = []
+        for path in self.scalar_paths:
+            sval = _resolve_path(value, path)
+            if not _is_valid_structural_scalar(sval):
+                return None
+            scalar_entries.append((path, sval))
+        return (
+            self.value_type,
+            tuple(top_entries),
+            self.nested_types,
+            tuple(nested_entries),
+            tuple(opaque_entries),
+            tuple(scalar_entries),
+        )
+
+
+def _discover_value_schema(
+    value: Any,
+    *,
+    reject_containers: bool = False,
+    structural_scalars: frozenset[str] = frozenset(),
+) -> _ValueSchema:
+    top_pairs = tuple(_metadata_fields(value))
+    flat_tensors = tuple(name for name, _ in top_pairs)
+    flat_set = set(flat_tensors)
+    flat_cuda_only = all(t.is_cuda for _, t in top_pairs) if top_pairs else True
+    flat_unbound: list[str] = []
+    nested_types: list[tuple[tuple[str, ...], type]] = []
+    nested_tensors: list[tuple[str, ...]] = []
+    nested_unbound: list[tuple[str, ...]] = []
+    opaque_subs: list[tuple[str, type, bool, bool]] = []
+    absent_sub_attrs: list[str] = []
+    scalar_paths: list[tuple[str, ...]] = []
+    has_container_cuda = False
+
+    field_names = (
+        _metadata_field_names(type(value))
+        if _is_dataclass_instance(value)
+        else tuple(a for a in ("decode", "prefill") if hasattr(value, a))
+    )
+    for name in field_names:
+        if name in structural_scalars:
+            scalar_paths.append((name,))
+        if name in flat_set:
+            continue
+        attr_val = getattr(value, name)
+        if attr_val is None:
+            (absent_sub_attrs if name in ("decode", "prefill") else flat_unbound).append(name)
+        elif isinstance(attr_val, torch.Tensor):
+            flat_unbound.append(name)
+        elif _is_dataclass_instance(attr_val):
+            if _walk_nested_dataclass(
+                attr_val,
+                (name,),
+                nested_types,
+                nested_tensors,
+                nested_unbound,
+                scalar_paths,
+                reject_containers=reject_containers,
+                structural_scalars=structural_scalars,
+            ):
+                has_container_cuda = True
+        elif name in ("decode", "prefill") and not isinstance(
+            attr_val, (int, float, str, bytes, dict, list, tuple)
+        ):
+            bt = getattr(attr_val, "block_tables", None)
+            has_bt = isinstance(bt, torch.Tensor)
+            opaque_subs.append((name, type(attr_val), has_bt, bt.is_cuda if has_bt else False))
+        else:
+            flat_unbound.append(name)
+            if (
+                reject_containers
+                and isinstance(attr_val, (dict, list, tuple))
+                and _has_unsupported_container_item(attr_val)
+            ):
+                has_container_cuda = True
+
+    return _ValueSchema(
+        value_type=type(value),
+        flat_tensors=flat_tensors,
+        flat_unbound=tuple(flat_unbound),
+        flat_cuda_only=flat_cuda_only,
+        nested_types=tuple(nested_types),
+        nested_tensors=tuple(nested_tensors),
+        nested_unbound=tuple(nested_unbound),
+        opaque_subs=tuple(opaque_subs),
+        absent_sub_attrs=tuple(absent_sub_attrs),
+        scalar_paths=tuple(scalar_paths),
+        reject_containers=reject_containers,
+        has_container_cuda=has_container_cuda,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _MetadataSchema:
+    num_layers: int
+    unique_layers: tuple[tuple[str, _ValueSchema], ...]
+    aliases: tuple[tuple[str, str], ...]
+
+    def layout(self, metadata: dict[str, Any]) -> tuple[Any, ...] | None:
+        if len(metadata) != self.num_layers:
+            return None
+        if any(metadata.get(layer) is not metadata.get(orig) for layer, orig in self.aliases):
+            return None
+        seen_ids: set[int] = set()
+        entries = []
+        for layer, vschema in self.unique_layers:
+            value = metadata.get(layer)
+            if value is None or id(value) in seen_ids:
+                return None
+            seen_ids.add(id(value))
+            entry = vschema.layout(value)
+            if entry is None:
+                return None
+            entries.append(entry)
+        return tuple(entries)
+
+    def signature(self, metadata: dict[str, Any]) -> tuple[Any, ...] | None:
+        entries = self.layout(metadata)
+        if entries is None:
+            return None
+        return (
+            tuple(layer for layer, _ in self.unique_layers),
+            self.aliases,
+            entries,
+        )
+
+
+def _discover_metadata_schema(
+    metadata: dict[str, Any],
+    *,
+    reject_containers: bool = False,
+    structural_scalars: frozenset[str] = frozenset(),
+) -> _MetadataSchema:
+    by_source: dict[int, str] = {}
+    unique_layers: list[tuple[str, _ValueSchema]] = []
+    aliases: list[tuple[str, str]] = []
+    for layer, value in metadata.items():
+        original = by_source.get(id(value))
+        if original is None:
+            by_source[id(value)] = layer
+            unique_layers.append(
                 (
-                    attr,
-                    type(sub),
-                    tuple((name, _tensor_layout(t)) for name, t in _metadata_fields(sub)),
+                    layer,
+                    _discover_value_schema(
+                        value,
+                        reject_containers=reject_containers,
+                        structural_scalars=structural_scalars,
+                    ),
                 )
-                for attr, sub in _nested_sub_metadata(value)
-                if is_dataclass(sub)
             )
-            layout[id(value)] = (type(value), top_fields + nested)
-    return tuple(layout.values())
+        else:
+            aliases.append((layer, original))
+    return _MetadataSchema(len(metadata), tuple(unique_layers), tuple(aliases))
+
+
+def _metadata_layout(metadata: dict[str, Any]) -> tuple[Any, ...]:
+    layout = _discover_metadata_schema(metadata).layout(metadata)
+    assert layout is not None
+    return layout
+
+
+def _same_tensor_spec(live: Any, target: torch.Tensor) -> bool:
+    return (
+        isinstance(live, torch.Tensor)
+        and live.shape == target.shape
+        and live.dtype == target.dtype
+        and live.device == target.device
+    )
+
+
+def _apply_nested_replacements(
+    node: Any,
+    top_updates: dict[str, Any],
+    nested_replacements: dict[tuple[str, ...], torch.Tensor],
+) -> Any:
+    updates: dict[str, Any] = dict(top_updates)
+    child_groups: dict[str, dict[tuple[str, ...], torch.Tensor]] = {}
+    for path, buf in nested_replacements.items():
+        if len(path) == 1:
+            updates[path[0]] = buf
+        else:
+            child_groups.setdefault(path[0], {})[path[1:]] = buf
+    for head, sub_repls in child_groups.items():
+        updates[head] = _apply_nested_replacements(getattr(node, head), {}, sub_repls)
+    return replace(node, **updates) if updates else node
 
 
 class _FullGraphMetadata:
     """Keep the same device metadata addresses in all op graphs of one shape."""
 
-    def __init__(self, metadata, persistent_storage=frozenset()):
-        self.metadata = {}
+    def __init__(
+        self,
+        metadata: dict[str, Any],
+        persistent_storage: set[int] | frozenset[int] = frozenset(),
+        *,
+        structural_scalars: frozenset[str] = frozenset(),
+        node_validator: Callable[[Any], bool] | None = None,
+        schema: _MetadataSchema | None = None,
+    ) -> None:
+        self.schema = (
+            schema
+            if schema is not None
+            else _discover_metadata_schema(metadata, structural_scalars=structural_scalars)
+        )
+        self._node_validator = node_validator
+        self.metadata: dict[str, Any] = {}
         self.bindings = []
-        self.aliases = []
-        by_source = {}
-        for layer, value in metadata.items():
-            if id(value) not in by_source:
-                buffers = {}
-                borrowed = {}
-                for name, tensor in _metadata_fields(value):
-                    if tensor.untyped_storage().data_ptr() in persistent_storage:
-                        borrowed[name] = tensor
-                    else:
-                        buffers[name] = tensor.clone()
-                by_source[id(value)] = layer, replace(value, **buffers) if buffers else value
-                nested = tuple(
-                    (attr, tables)
-                    for attr, sub in _nested_sub_metadata(value)
-                    if isinstance(tables := getattr(sub, "block_tables", None), torch.Tensor)
-                )
-                self.bindings.append(
-                    (layer, tuple(buffers.items()), tuple(borrowed.items()), nested)
-                )
-            original_layer, self.metadata[layer] = by_source[id(value)]
-            if layer != original_layer:
-                self.aliases.append((layer, original_layer))
-        self.source = metadata
-        self.staged = self.metadata
+        self.aliases = list(self.schema.aliases)
 
-    def stage(self, metadata):
+        staged_by_layer: dict[str, Any] = {}
+        for layer, vschema in self.schema.unique_layers:
+            value = metadata[layer]
+            flat_copied: dict[str, torch.Tensor] = {}
+            flat_borrowed: list[tuple[str, torch.Tensor]] = []
+            for name in vschema.flat_tensors:
+                tensor = getattr(value, name)
+                if tensor.untyped_storage().data_ptr() in persistent_storage:
+                    flat_borrowed.append((name, tensor))
+                else:
+                    flat_copied[name] = tensor.clone()
+
+            nested_copied: dict[tuple[str, ...], torch.Tensor] = {}
+            nested_borrowed: list[tuple[tuple[str, ...], torch.Tensor]] = [
+                ((attr, "block_tables"), getattr(getattr(value, attr), "block_tables"))
+                for attr, _, has_bt, _ in vschema.opaque_subs
+                if has_bt
+            ]
+            for path in vschema.nested_tensors:
+                tensor = _resolve_path(value, path)
+                if tensor.untyped_storage().data_ptr() in persistent_storage:
+                    nested_borrowed.append((path, tensor))
+                else:
+                    nested_copied[path] = tensor.clone()
+
+            scalars = tuple((path, _resolve_path(value, path)) for path in vschema.scalar_paths)
+
+            if nested_copied:
+                staged_val = _apply_nested_replacements(value, flat_copied, nested_copied)
+            elif flat_copied:
+                staged_val = replace(value, **flat_copied)
+            else:
+                staged_val = value
+
+            staged_by_layer[layer] = self.metadata[layer] = staged_val
+            self.bindings.append(
+                (
+                    layer,
+                    vschema,
+                    tuple(flat_copied.items()),
+                    tuple(flat_borrowed),
+                    tuple(nested_copied.items()),
+                    tuple(nested_borrowed),
+                    scalars,
+                )
+            )
+        for layer, original_layer in self.aliases:
+            self.metadata[layer] = staged_by_layer[original_layer]
+        self.source = metadata
+        self.staged: dict[str, Any] | None = self.metadata
+
+    @classmethod
+    def try_create(
+        cls,
+        metadata: dict[str, Any],
+        persistent_storage: set[int] | frozenset[int] = frozenset(),
+        *,
+        structural_scalars: frozenset[str] = frozenset(),
+        node_validator: Callable[[Any], bool] | None = None,
+        reject_containers: bool = False,
+    ) -> "_FullGraphMetadata | None":
+        if not all(_is_dataclass_instance(v) for v in metadata.values()):
+            return None
+        schema = _discover_metadata_schema(
+            metadata,
+            reject_containers=reject_containers,
+            structural_scalars=structural_scalars,
+        )
+        for layer, vschema in schema.unique_layers:
+            if reject_containers and vschema.has_container_cuda:
+                return None
+            value = metadata[layer]
+            if node_validator is not None:
+                if not node_validator(value) or any(
+                    not node_validator(_resolve_path(value, p)) for p, _ in vschema.nested_types
+                ):
+                    return None
+            else:
+                if any(
+                    getattr(_resolve_path(value, p), "wrapper", None) is not None
+                    for p, _ in vschema.nested_types
+                ):
+                    return None
+            for attr, _, has_bt, _ in vschema.opaque_subs:
+                sub = getattr(value, attr)
+                if (
+                    not node_validator(sub)
+                    if node_validator is not None
+                    else getattr(sub, "wrapper", None) is not None
+                ):
+                    return None
+                bt = getattr(sub, "block_tables", None)
+                if not has_bt and bt is not None:
+                    return None
+                if (
+                    has_bt
+                    and persistent_storage
+                    and bt.untyped_storage().data_ptr() not in persistent_storage
+                ):
+                    return None
+            if any(
+                not _is_valid_structural_scalar(_resolve_path(value, p))
+                for p in vschema.scalar_paths
+            ):
+                return None
+        return cls(
+            metadata,
+            persistent_storage,
+            structural_scalars=structural_scalars,
+            node_validator=node_validator,
+            schema=schema,
+        )
+
+    def _validate_and_collect_copies(
+        self, metadata: dict[str, Any]
+    ) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
+        if len(metadata) != len(self.metadata) or any(
+            metadata.get(layer) is not metadata.get(orig) for layer, orig in self.aliases
+        ):
+            return None
+        node_validator = self._node_validator
+        seen_ids: set[int] = set()
+        nested_copies: list[tuple[torch.Tensor, torch.Tensor]] = []
+        for (
+            layer,
+            vschema,
+            flat_copied,
+            flat_borrowed,
+            nested_copied,
+            nested_borrowed,
+            scalars,
+        ) in self.bindings:
+            value = metadata.get(layer)
+            if type(value) is not vschema.value_type or id(value) in seen_ids:
+                return None
+            seen_ids.add(id(value))
+            if node_validator is not None and not node_validator(value):
+                return None
+            reject_containers = vschema.reject_containers
+            if (
+                any(
+                    _is_unexpected_unbound_value(
+                        getattr(value, n, None), reject_containers=reject_containers
+                    )
+                    for n in vschema.flat_unbound
+                )
+                or any(getattr(value, a, None) is not None for a in vschema.absent_sub_attrs)
+                or any(not same_tensor_view(t, getattr(value, n)) for n, t in flat_borrowed)
+                or any(not _same_tensor_spec(getattr(value, n), t) for n, t in flat_copied)
+            ):
+                return None
+            if vschema.has_nested:
+                for attr, sub_type, has_bt, _ in vschema.opaque_subs:
+                    sub = getattr(value, attr, None)
+                    if type(sub) is not sub_type:
+                        return None
+                    if (
+                        not node_validator(sub)
+                        if node_validator is not None
+                        else getattr(sub, "wrapper", None) is not None
+                    ):
+                        return None
+                    if not has_bt and getattr(sub, "block_tables", None) is not None:
+                        return None
+                for path, sub_type in vschema.nested_types:
+                    sub = _resolve_path(value, path)
+                    if type(sub) is not sub_type:
+                        return None
+                    if (
+                        not node_validator(sub)
+                        if node_validator is not None
+                        else getattr(sub, "wrapper", None) is not None
+                    ):
+                        return None
+                if any(
+                    _is_unexpected_unbound_value(
+                        _resolve_path(value, p), reject_containers=reject_containers
+                    )
+                    for p in vschema.nested_unbound
+                ) or any(
+                    not same_tensor_view(t, _resolve_path(value, p)) for p, t in nested_borrowed
+                ):
+                    return None
+                for path, target in nested_copied:
+                    live = _resolve_path(value, path)
+                    if not _same_tensor_spec(live, target):
+                        return None
+                    nested_copies.append((target, live))
+            if scalars:
+                for path, expected in scalars:
+                    live_val = _resolve_path(value, path)
+                    if not _is_valid_structural_scalar(live_val) or live_val != expected:
+                        return None
+        return nested_copies
+
+    def stage(self, metadata: dict[str, Any]) -> dict[str, Any] | None:
         if metadata is not self.source:
             self.source = metadata
-            valid = all(
-                metadata.get(layer) is metadata.get(original) for layer, original in self.aliases
-            ) and all(
-                type(value := metadata.get(layer)) is type(self.metadata[layer])
-                and all(
-                    getattr(sub, "wrapper", None) is None for _, sub in _nested_sub_metadata(value)
-                )
-                and all(same_tensor_view(target, getattr(value, name)) for name, target in borrowed)
-                and all(
-                    same_tensor_view(
-                        target, getattr(getattr(value, attr, None), "block_tables", None)
-                    )
-                    for attr, target in nested
-                )
-                for layer, _, borrowed, nested in self.bindings
-            )
-            self.staged = self.metadata if valid else None
-            if valid:
-                for layer, fields, _, _ in self.bindings:
+            self.staged = None
+            nested_copies = self._validate_and_collect_copies(metadata)
+            if nested_copies is None:
+                return None
+            for layer, _, flat_copied, _, _, _, _ in self.bindings:
+                if flat_copied:
                     value = metadata[layer]
-                    for name, target in fields:
+                    for name, target in flat_copied:
                         target.copy_(getattr(value, name))
+            for target, live in nested_copies:
+                target.copy_(live)
+            self.staged = self.metadata
         return self.staged
 
 
@@ -468,6 +981,7 @@ class LoopCudaGraphManager:
         self._configure_mode(mode)
         self.entries = {}
         self._full_layout_ids = {}
+        self._full_layout_schemas: set[_MetadataSchema] = set()
         self.compact_core_graphs = {}
         self.packed_core_graphs = {}
         self.capture_stream = torch.cuda.Stream()
@@ -673,6 +1187,7 @@ class LoopCudaGraphManager:
     def discard_profile_captures(self) -> None:
         self.entries.clear()
         self._full_layout_ids.clear()
+        self._full_layout_schemas.clear()
         self.compact_core_graphs.clear()
         self.packed_core_graphs.clear()
 
@@ -888,6 +1403,22 @@ class LoopCudaGraphManager:
         # Prefill attention plans use live host sequence lengths.
         return CUDAGraphMode.NONE if mode is CUDAGraphMode.FULL else mode
 
+    def _resolve_full_metadata_layout(self, metadata: dict[str, Any]) -> tuple[Any, ...] | None:
+        schemas = self._full_layout_schemas
+        if self.warming_up:
+            schema = getattr(self._capture_metadata, "schema", None)
+            if schema is None:
+                schema = _discover_metadata_schema(metadata)
+            signature = schema.signature(metadata)
+            if signature is not None:
+                schemas.add(schema)
+            return signature
+        for schema in schemas:
+            candidate = schema.signature(metadata)
+            if candidate is not None and candidate in self._full_layout_ids:
+                return candidate
+        return None
+
     def _entry_key(self, mode, variant, tokens, inputs, padding, metadata, cache, query_len):
         layout = None
         if mode is CUDAGraphMode.FULL:
@@ -895,7 +1426,9 @@ class LoopCudaGraphManager:
             if layout is None:
                 # Resolve the full backend layout once for all variants in this batch.
                 # Only capture registers layouts. Runtime misses cannot grow the table.
-                metadata_layout = _metadata_layout(metadata)
+                metadata_layout = self._resolve_full_metadata_layout(metadata)
+                if metadata_layout is None:
+                    return None
                 if self.warming_up:
                     layout = self._full_layout_ids.setdefault(
                         metadata_layout, len(self._full_layout_ids)
@@ -984,6 +1517,8 @@ class LoopCudaGraphManager:
             key = self._entry_key(
                 mode, variant, tokens, inputs, padding, metadata, cache, query_len
             )
+            if key is None:
+                return self._fallback(step, "incompatible metadata", function, inputs)
             entry = self.entries.get(key)
             if entry is None:
                 if not self.warming_up:
@@ -1020,11 +1555,15 @@ class LoopCudaGraphManager:
                 output = entry.forward(*entry.inputs)
                 span = step.ordered_spans[0]
                 entry.operation = step.op, span.depth
-                entry.metadata_layout = (
-                    None
-                    if isinstance(entry.metadata, _LiveGraphMetadata)
-                    else _metadata_layout(metadata)
-                )
+                if isinstance(entry.metadata, _LiveGraphMetadata):
+                    entry.metadata_layout = None
+                else:
+                    entry_schema = getattr(entry.metadata, "schema", None)
+                    entry.metadata_layout = (
+                        entry_schema.signature(metadata)
+                        if entry_schema is not None
+                        else _discover_metadata_schema(metadata).signature(metadata)
+                    )
                 self.entries[key] = entry
                 logger.debug(
                     "rlt captured %s %s for %d tokens (depth=%d, terminal=%s)",

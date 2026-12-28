@@ -88,18 +88,6 @@ def coordinate_tp_graphs(
     local = (graphs.mode, graphs.capture_inventory(layout)) if reason is None else None
     inventories: list[tuple[CUDAGraphMode, dict] | None] = [None] * tp
     torch.distributed.all_gather_object(inventories, local, group=get_tp_group().cpu_group)
-    if all(inventory is None for inventory in inventories):
-        graphs.full_decode_sizes = ()
-        graphs.piecewise_sizes = ()
-        graphs.sizes = frozenset()
-        log_tp_graph_fallback_once(
-            seen,
-            f"startup:{reason}",
-            "RLT shared TP graphs disabled (%s); falling back to eager before dispatch.",
-            reason,
-        )
-        seen.add("startup_disabled")
-        return False
 
     # Retain only buckets with the same complete operation and layout signatures.
     # An empty intersection must also suppress rank-local exact graph hits.
@@ -118,8 +106,10 @@ def coordinate_tp_graphs(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
     graphs.sizes = frozenset((*graphs.full_decode_sizes, *graphs.piecewise_sizes))
-    if not graphs.full_decode_sizes and not graphs.piecewise_sizes:
-        if reason is not None:
+    if not graphs.sizes:
+        if all(inventory is None for inventory in inventories):
+            cause, detail = f"startup:{reason}", str(reason)
+        elif reason is not None:
             cause, detail = f"startup:local_veto:{reason}", f"local rank ineligible: {reason}"
         elif any(other is None for other in inventories):
             cause, detail = "startup:peer_veto", "peer rank ineligible"
@@ -143,7 +133,7 @@ def coordinate_tp_graphs(
             graphs.full_decode_sizes,
             graphs.piecewise_sizes,
         )
-    return True
+    return bool(graphs.sizes)
 
 
 def check_graph_fallback(config: VllmConfig, step: LoopExecution, reason: str) -> None:

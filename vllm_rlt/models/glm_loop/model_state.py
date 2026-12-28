@@ -59,8 +59,8 @@ class LoopGlmModelState(EarlyUvaReleaseMixin, CachedAttnMetadataMixin, DefaultMo
     def create_loop_graph_capture(
         self, runner: LoopModelRunner, *, has_prefill_shapes: bool
     ) -> LoopGraphCapture:
-        del has_prefill_shapes
-        return GlmLoopGraphCapture(runner, disabled=self.supports_mm_inputs)
+        del runner, has_prefill_shapes
+        return GlmLoopGraphCapture(disabled=self.supports_mm_inputs)
 
     def prepare_inputs_embeds(
         self,

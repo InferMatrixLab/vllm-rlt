@@ -740,6 +740,7 @@ def _ordinary_tau_fixture(monkeypatch):
     graphs.sizes = {1, 2}
     graphs.entries = {}
     graphs._full_layout_ids = {}
+    graphs._full_layout_schemas = set()
     graphs.warming_up = True
     graphs.warmed_up = False
     graphs.capture_stream = stream
@@ -1220,7 +1221,9 @@ def _tp_runner(tp=2):
     return runner
 
 
-@pytest.mark.parametrize("case", ["subset", "layout", "variant", "mode", "local_veto", "peer_veto"])
+@pytest.mark.parametrize(
+    "case", ["subset", "layout", "variant", "mode", "local_veto", "peer_veto", "empty"]
+)
 def test_tp_uses_only_complete_compatible_captures(monkeypatch, case):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
@@ -1253,6 +1256,8 @@ def test_tp_uses_only_complete_compatible_captures(monkeypatch, case):
         runner.model_state.supports_graph_padding = lambda _: False
     elif case == "subset":
         del peer[full, 4]
+    elif case == "empty":
+        peer.clear()
     elif case in ("layout", "variant"):
         changed = list(peer[full, 4].pop())
         changed[-1 if case == "layout" else 1] = ("different",)
@@ -1268,8 +1273,8 @@ def test_tp_uses_only_complete_compatible_captures(monkeypatch, case):
         inventories[:] = [local] * 7 + [None if case == "peer_veto" else (mode, peer)]
 
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
-    assert parallel_graph.coordinate_tp_graphs(runner, graphs, layout)
-    veto = case in ("local_veto", "peer_veto", "mode")
+    veto = case in ("local_veto", "peer_veto", "mode", "empty")
+    assert parallel_graph.coordinate_tp_graphs(runner, graphs, layout) is (not veto)
     assert graphs.full_decode_sizes == (() if veto else (2,))
     assert graphs.piecewise_sizes == (() if veto else (4,))
     assert graphs.sizes == (frozenset() if veto else frozenset({2, 4}))

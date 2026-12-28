@@ -480,7 +480,9 @@ def test_full_verify_graph_does_not_replay_for_equal_token_decode(monkeypatch):
     graphs.sizes = frozenset({1, 2, 4, 5, 8, 10})
     hidden, pos = torch.zeros((10, 4)), torch.arange(10, dtype=torch.long)
     meta = {"attn": _Meta(torch.arange(10))}
-    graphs._full_layout_ids = {cuda_graph._metadata_layout(meta): 0}
+    schema = cuda_graph._discover_metadata_schema(meta)
+    graphs._full_layout_schemas = {schema}
+    graphs._full_layout_ids = {schema.signature(meta): 0}
     key_args = (CUDAGraphMode.FULL, ("core", 1), 10, (hidden, pos), None, meta, None)
     vkey, dkey = (
         graphs._entry_key(*key_args, query_len=5),
