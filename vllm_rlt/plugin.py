@@ -1,9 +1,13 @@
 """vLLM general plugin entry point."""
 
+from __future__ import annotations
+
 from vllm_rlt.core.loop_types import LoopLayoutBuilder, register_loop_layout
 from vllm_rlt.models.arloop.layout import arloop_layout
 from vllm_rlt.models.dory.layout import dory_layout
 from vllm_rlt.models.inkling2.layout import inkling2_layout
+from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
+from vllm_rlt.models.looped_qwen4.layout import looped_qwen4_layout
 from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
 from vllm_rlt.models.looped_qwen35.layout import looped_qwen35_layout
 from vllm_rlt.models.ouro.layout import ouro_layout
@@ -19,6 +23,7 @@ LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
         "vllm_rlt.models.looped_qwen35.model:LoopQwen3_5ForCausalLM",
         looped_qwen35_layout,
     ),
+    **{arch: (path, looped_qwen4_layout) for arch, path in LOOPED_QWEN4_MODELS.items()},
     "ARLoopForCausalLM": ("vllm_rlt.models.arloop.model:LoopARLoopForCausalLM", arloop_layout),
 }
 
@@ -36,6 +41,7 @@ def register() -> None:
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
+    from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
     from vllm_rlt.models.ouro.config import OuroConfig
 
     register_loop_layouts()
@@ -45,3 +51,4 @@ def register() -> None:
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
     for architecture, (model_import_path, _) in LOOP_MODELS.items():
         ModelRegistry.register_model(architecture, model_import_path)
+    register_looped_qwen4()

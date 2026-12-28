@@ -1,9 +1,9 @@
 # Model Recipes
 
-Use these commands as reproducible starting configurations. The recipes use
-the pinned vLLM environment, one NVIDIA GPU, and text input. Tune capacity
-and execution mode for the actual workload after checking output at the
-chosen loop depth.
+Use these commands as reproducible starting configurations. Unless specified
+otherwise, the recipes use the pinned vLLM environment, one NVIDIA GPU,
+and text input. Tune capacity and execution mode for the actual workload
+after checking output at the chosen loop depth.
 [Setup](getting-started.md) · [Compatibility](compatibility.md)
 
 | Model | Checkpoint | Startup scope | Decode policy |
@@ -17,7 +17,9 @@ chosen loop depth.
 | Ouro (Ascend NPU) | ByteDance/Ouro-{1.4B,2.6B}{,-Thinking} | Ascend 910B3 (A2), FULL ACLGraph + async scheduling | Four by default, fixed budget or learned exit on decode ([Ascend recipe](recipes/ouro-ascend.md)) |
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
+| [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device BF16 eager and ACLGraph decode with async scheduling | Three fixed passes with independent per-pass KV |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
+| Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager | Three by default, fixed configured depth |
 
 ## Adaptive Computation
 
@@ -207,6 +209,9 @@ table used vLLM dev (`0.35.0rc1.dev316`).
 
 ## ARLoop (0.6B / 1.2B)
 
+For eager and ACLGraph decode with async scheduling on Ascend A5, see the
+[Ascend recipe](recipes/arloop-ascend.md). The command below targets CUDA.
+
 ARLoop repeats a shared physical transformer stack `loop_count` times (`3` by
 default: `18` physical / `54` effective layers on `ARLoop-0.6B`, `24` physical /
 `72` effective layers on `ARLoop-1.2B`/`1.3B`) with sliding-window AttnRes
@@ -235,6 +240,28 @@ vllm-rlt serve /path/to/ARLoop-0.6B --served-model-name arloop --dtype bfloat16 
 - **Context length:** Released checkpoints set `max_position_embeddings=4096`.
 - **Parallelism:** Single-GPU (`DP=1`, `PP=1` enforced by `LoopWorker`;
   validated at `TP=1` on H100).
+
+## Looped Qwen4-35B-A3B
+
+Looped Qwen4 shares base weights across a fixed number of Core passes. Each
+pass has its own attention and GDN state. The 40-layer checkpoint uses 12
+Prelude, 16 Core and 12 Coda layers.
+
+```bash
+hf download Qwen/Qwen4-35B-A3B-FP8 \
+  --revision 4d35041fcd017a5608bd83bb65388757919d029c --local-dir ./qwen4-35b-base
+hf download sliderforthewin/Looped-Qwen4-35B-A3B \
+  --revision 7b08957d6bf36562a825e3c248285c37f6c361b6 --local-dir ./qwen4-35b-adapter
+vllm-rlt serve ./qwen4-35b-base --served-model-name looped-qwen4 \
+  --hf-overrides '{"architectures":["LoopedQwen4MoeForCausalLM"],"looped_qwen":{"ckpt_path":"./qwen4-35b-adapter/ckpt_best_alesha_v3.safetensors","num_passes":3,"loop_cd_omega":0.0,"loop_cd_ref":"first"}}' \
+  --max-model-len 4096 --gpu-memory-utilization 0.92 --no-enable-prefix-caching --enforce-eager
+```
+
+Set `looped_qwen` in `config.json` or pass `--hf-overrides` to override
+individual fields. For multiple passes, set `ckpt_path` to a local adapter
+checkpoint. Use `"zero"` only to test zero initialization. This recipe covers
+text-only eager serving on one GPU (TP=PP=DP=1). See
+[compatibility](compatibility.md) for details.
 
 ## Choosing a Runtime Configuration
 

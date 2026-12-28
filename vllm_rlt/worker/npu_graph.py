@@ -54,8 +54,12 @@ def _torch_npu() -> Any:
     return getattr(torch, "npu")
 
 
-class LoopOuroAscendModelState(AscendModelState):
+class LoopAscendModelStateMixin:
     """Ascend model state reusing per-step metadata and enforcing FULL decode capture."""
+
+    if TYPE_CHECKING:
+        vllm_config: VllmConfig
+        model_config: Any
 
     def create_loop_graph_capture(self, runner: Any, *, has_prefill_shapes: bool) -> bool | None:
         del has_prefill_shapes
@@ -77,7 +81,7 @@ class LoopOuroAscendModelState(AscendModelState):
                 for group in groups
             )
         ):
-            logger.warning("Ouro runs decode eagerly on Ascend for this configuration")
+            logger.warning("Running loop decode eagerly on Ascend for this configuration")
             return None
         return True
 
@@ -120,6 +124,10 @@ class LoopOuroAscendModelState(AscendModelState):
         )
         self.attn_metadata = attn_metadata
         return attn_metadata
+
+
+class LoopOuroAscendModelState(LoopAscendModelStateMixin, AscendModelState):
+    """Ouro uses the default Ascend loop metadata and capture checks."""
 
 
 @dataclass(slots=True)
@@ -187,6 +195,7 @@ class LoopAscendGraphManager:
             sizes_to_capture = list(self.decode_sizes)
 
         self._num_loops = layout.num_loops
+        self._profile_only = profile_only
         model = runner.get_model()
         max_b = max(sizes_to_capture)
         self._allocate_static_buffers(runner, model, layout, max_b)
@@ -262,7 +271,7 @@ class LoopAscendGraphManager:
             runner.kv_cache_config,
             for_capture=True,
         )
-        if self.static_backfill_slots is None and layout.num_loops > 1:
+        if self.static_backfill_slots is None and self.static_k is not None:
             self.static_backfill_slots = torch.full(
                 (max_batch_size,), -1, dtype=slot_mappings.dtype, device=runner.device
             )
@@ -276,22 +285,8 @@ class LoopAscendGraphManager:
     def _capture_batch_size(
         self, runner: Any, model: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
     ) -> bool:
-        input_ids, positions, attn_metadata, slot_mappings_by_layer = self._prepare_capture_inputs(
-            runner, layout, batch_size, max_batch_size
-        )
         try:
-            for depth in range(layout.num_loops):
-                self._capture_depth_graph(
-                    model,
-                    layout,
-                    depth,
-                    batch_size,
-                    input_ids,
-                    positions,
-                    attn_metadata,
-                    slot_mappings_by_layer,
-                )
-            self._capture_backfill_graphs(model, layout, batch_size)
+            self._capture_batch(runner, model, layout, batch_size, max_batch_size)
         except RuntimeError as exc:
             for depth in range(layout.num_loops):
                 self.graphs.pop((depth, batch_size), None)
@@ -307,6 +302,25 @@ class LoopAscendGraphManager:
                 return False
             raise
         return True
+
+    def _capture_batch(
+        self, runner: Any, model: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
+    ) -> None:
+        input_ids, positions, attn_metadata, slot_mappings_by_layer = self._prepare_capture_inputs(
+            runner, layout, batch_size, max_batch_size
+        )
+        for depth in range(layout.num_loops):
+            self._capture_depth_graph(
+                model,
+                layout,
+                depth,
+                batch_size,
+                input_ids,
+                positions,
+                attn_metadata,
+                slot_mappings_by_layer,
+            )
+        self._capture_backfill_graphs(model, layout, batch_size)
 
     def _capture_graph(
         self,

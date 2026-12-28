@@ -72,3 +72,40 @@ class ARLoopConfig(PretrainedConfig):
             raise ValueError("RoPE needs even head_dim; value gating needs hidden_size >= 32")
         if attnres_block_size < 2 or attnres_block_size % 2 or sw_blocks < 1:
             raise ValueError("Invalid residual block/window size")
+
+
+def supports_packed_decode(config: Any, options: Any = None) -> bool:
+    """Gate both the scheduler and adapter on the same three-pass decode contract."""
+    if not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False):
+        return False
+    from vllm.platforms import current_platform
+
+    if options is None:
+        from vllm_rlt.config import LoopRuntimeConfig
+
+        options = LoopRuntimeConfig.from_additional_config(config.additional_config)
+    model = config.model_config
+    parallel = config.parallel_config
+    return (
+        current_platform.device_type == "npu"
+        and options.cross_depth_decode
+        and options.scheduler_enable_cross_depth
+        and not options.self_speculation
+        and not options.decode_pipeline
+        and model.hf_text_config.loop_count == 3
+        and not getattr(model, "enable_sleep_mode", False)
+        and getattr(model, "quantization", None) is None
+        and getattr(getattr(config, "cache_config", None), "cache_dtype", "auto")
+        in ("auto", "bfloat16", "float16")
+        and getattr(parallel, "world_size", 1) == 1
+        and parallel.tensor_parallel_size == 1
+        and getattr(parallel, "pipeline_parallel_size", 1) == 1
+        and getattr(parallel, "data_parallel_size", 1) == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not parallel.use_ubatching
+        and config.kv_transfer_config is None
+        and config.lora_config is None
+        and config.speculative_config is None
+        and not getattr(model, "enable_return_routed_experts", False)
+    )

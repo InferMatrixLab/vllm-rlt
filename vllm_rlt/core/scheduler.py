@@ -61,6 +61,7 @@ from vllm_rlt.core.state import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorBase_V1
     from vllm.multimodal import MultiModalRegistry
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -99,7 +100,7 @@ _Selection = tuple[ScheduledSpans, LoopOp | None, set[str]]
 class LoopScheduler(SchedulerInterface):
     """Coordinate loop dispatch and apply completions in submission order."""
 
-    connector = None
+    connector: KVConnectorBase_V1 | None = None
     ec_connector = None
 
     def __init__(
@@ -321,6 +322,10 @@ class LoopScheduler(SchedulerInterface):
         finally:
             self._cached_num_running = None
 
+    def _prefill_hits(self, request: LoopRequest) -> tuple[int, int]:
+        """Local and external tokens at first admission, before the first span runs."""
+        return request.num_computed_tokens, 0
+
     def _finalize_schedule_output(
         self,
         selected: ScheduledSpans,
@@ -359,7 +364,7 @@ class LoopScheduler(SchedulerInterface):
                         request.record_event(EngineCoreEventType.SCHEDULED)
                     # On dispatch, the reservation has succeeded and advanced only by
                     # the cache hit. The response's prefill stats use the first admission.
-                    hit = request.num_computed_tokens
+                    hit, external = self._prefill_hits(request)
                     if hasattr(self._kv_cache_manager, "record_prefix_cache_stats"):
                         self._kv_cache_manager.record_prefix_cache_stats(request, hit)
                     req_prefill_stats = getattr(request, "prefill_stats", None)
@@ -367,7 +372,7 @@ class LoopScheduler(SchedulerInterface):
                         req_prefill_stats.set(
                             num_prompt_tokens=request.num_prompt_tokens,
                             num_local_cached_tokens=hit,
-                            num_external_cached_tokens=0,
+                            num_external_cached_tokens=external,
                         )
                     output.scheduled_new_reqs.append(
                         NewRequestData.from_request(
@@ -869,6 +874,10 @@ class LoopScheduler(SchedulerInterface):
                 selected.append((state, self._split_prefill_coda(state, work, budget)))
                 break
 
+    def _holds_waiting_kv(self, request: LoopRequest) -> bool:
+        """Whether a waiting request already owns KV that must drain under PAUSED_NEW."""
+        return False
+
     def _iter_schedulable_requests(
         self,
         throttle_prefills: bool,
@@ -891,6 +900,12 @@ class LoopScheduler(SchedulerInterface):
                 status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
                 and state.request.request_id not in failed_entries
             ):
+                if self._pause_state == PauseState.PAUSED_NEW and not self._holds_waiting_kv(
+                    state.request
+                ):
+                    if update_ready_since:
+                        state.ready_since_dispatch = None
+                    continue
                 waiting.append(state)
             elif state.num_in_flight_spans:
                 # Worker slots stay occupied until the finished request's receipts drain.
@@ -901,7 +916,7 @@ class LoopScheduler(SchedulerInterface):
             return
         worker_slots = self.max_num_seqs - num_running - num_draining
         available = max(0, min(self.max_num_active_seqs - num_running, worker_slots))
-        if self._pause_state == PauseState.PAUSED_NEW or (throttle_prefills and num_running):
+        if throttle_prefills and num_running:
             available = 0
         if not available:
             if update_ready_since:

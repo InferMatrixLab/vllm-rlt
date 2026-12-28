@@ -1,12 +1,26 @@
 """Address each loop pass through the pages allocated by vLLM."""
 
+from __future__ import annotations
+
 from copy import copy
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.utils.torch_utils import async_tensor_h2d
 
 from vllm_rlt.worker.kv_cache_view import _PagedView, route_kv_pages
+
+if TYPE_CHECKING:
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingConvState
+    from vllm.models.inkling2.nvidia.model import Inkling2DecoderLayer
+
+
+def get_pass_cache_owners(
+    layer: Inkling2DecoderLayer, depth: int
+) -> tuple[str, torch.Tensor, InklingConvState]:
+    name, cache = layer.attn._pass_cache(depth)
+    return name, cache, layer.conv_states[depth]
 
 
 @dataclass(frozen=True)
@@ -19,9 +33,9 @@ class _PackedLayerCache:
 
     @classmethod
     def from_layer(cls, layer, num_loops):
-        attn = layer.attn
-        names, caches = zip(*(attn._pass_cache(depth) for depth in range(num_loops)))
-        owners = layer.conv_states[:num_loops]
+        names, caches, owners = zip(
+            *(get_pass_cache_owners(layer, depth) for depth in range(num_loops)), strict=True
+        )
         attention_view = _PagedView.from_passes(caches)
         conv_view = _PagedView.from_passes(tuple(owner.kv_cache for owner in owners))
         if attention_view is None or conv_view is None:
@@ -29,7 +43,7 @@ class _PackedLayerCache:
 
         # Bind lightweight module views for the native methods. The ordinary
         # path still sees the original bindings and pass selection.
-        attention = copy(attn)
+        attention = copy(layer.attn)
         attention.kv_cache = attention_view.cache
         owner = copy(owners[0])
         owner.kv_cache = conv_view.cache

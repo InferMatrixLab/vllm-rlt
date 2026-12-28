@@ -48,6 +48,7 @@ class PackedDecodePlan:
     """Policy decisions for cross-depth packed decode on one ready-queue view."""
 
     enabled: bool = False
+    interleave_prefill: bool = False
     prefer_prefill: bool = False
     guard_waiter_window: bool = False
     running_prefill_only: bool = False
@@ -216,7 +217,10 @@ class LoopBatchBuilder:
         self.prefill_capacity = prefill_capacity
         self.packed_decode = self._plan_packed_decode()
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
-            scheduler._mixed_prefill_core or scheduler.decode_pipeline or self.packed_decode.enabled
+            scheduler._mixed_prefill_core
+            or scheduler.decode_pipeline
+            or self.packed_decode.enabled
+            or self.packed_decode.interleave_prefill
         )
         self.allow_cross_depth_best_effort = (
             self.allow_cross_depth and self.config.scheduler_enable_full_core
@@ -226,6 +230,19 @@ class LoopBatchBuilder:
         summary = self.queues.packed_core_summary
         if summary is None or summary.has_multi_token_decode:
             return PackedDecodePlan()
+        fixed_depth = not self.scheduler.layout.variable_depth
+        # Admit new prompts alongside decoding requests without making pure
+        # prefill queues cross-depth or packing their rows into a decode graph.
+        if fixed_depth and (
+            summary.has_running_prefill
+            or summary.waiting_prefill_tokens
+            or summary.highest_prefill_priority is not None
+        ):
+            return PackedDecodePlan(
+                interleave_prefill=(
+                    summary.eligible_decode_count > 0 or summary.highest_decode_priority is not None
+                )
+            )
         highest_prefill_priority = summary.highest_prefill_priority
         max_decode_priority = highest_prefill_priority
         if summary.highest_block_priority is not None and (
@@ -238,7 +255,7 @@ class LoopBatchBuilder:
         )
         has_inflight_prefill = self.scheduler._num_active_prefill_spans > 0
         is_hetero = summary.eligible_decode_adaptive or len(summary.eligible_decode_limits) > 1
-        packed_decode = len(summary.eligible_decode_depths) >= 2 and is_hetero
+        packed_decode = len(summary.eligible_decode_depths) >= 2 and (fixed_depth or is_hetero)
         running_prefill_only = self.scheduler._core_fcfs and summary.has_running_prefill
         aged_waiter = (
             self.queues.aged_waiting_prefill if is_hetero and not running_prefill_only else None
@@ -678,7 +695,7 @@ class LoopBatchBuilder:
                             and item.token_count == 1
                         ):
                             pass
-                        elif (
+                        elif not self.packed_decode.interleave_prefill and (
                             not s._mixed_prefill_core
                             or item.progress is None
                             or item.progress.draft_coda
@@ -692,7 +709,7 @@ class LoopBatchBuilder:
                         continue
                     if (
                         (different or mixed_depth)
-                        and not s.decode_pipeline
+                        and not (s.decode_pipeline or self.packed_decode.interleave_prefill)
                         and not (
                             contains_prefill
                             or item.prefill
@@ -862,7 +879,9 @@ class LoopBatchBuilder:
                     )
                 ),
             ]
-            if self.packed_decode.enabled and self.scheduler._priority_policy:
+            if self.scheduler._priority_policy and (
+                self.packed_decode.enabled or self.packed_decode.interleave_prefill
+            ):
                 ordered.sort(key=lambda i: i.priority_key)
         if preferred:
             ordered = sorted(ordered, key=lambda i: id(i) not in preferred)
@@ -894,6 +913,12 @@ class LoopBatchBuilder:
                 tokens = spans = self.packed_decode.eligible_decode_count
             else:
                 tokens, spans = q.core_stats.num_ready_tokens, q.core_stats.num_ready_spans
+                summary = q.packed_core_summary
+                if self.scheduler._core_fcfs and summary is not None:
+                    # Waiting prefill entries are each clipped against the same
+                    # shared capacity. Remove the excess from the token upper
+                    # bound before deciding whether a full pack is possible.
+                    tokens -= max(0, summary.waiting_prefill_tokens - self.prefill_capacity)
             if not is_full(tokens, spans, self.max_num_tokens, self.max_num_spans):
                 return
         preferred = {id(i) for i in prefer} if prefer else None

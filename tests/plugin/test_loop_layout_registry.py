@@ -158,6 +158,7 @@ def test_plugin_registers_matching_models_and_layouts():
                 with patch.object(ModelRegistry, "register_model") as register_model:
                     register()
                     register()
+                assert register_model.call_count == 2 * len(LOOP_MODELS)
                 registered = dict(call.args for call in register_model.call_args_list)
                 builders = loop_types._LOOP_LAYOUT_BUILDERS
                 assert LOOP_MODELS
