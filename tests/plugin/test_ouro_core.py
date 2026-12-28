@@ -34,7 +34,7 @@ def test_ouro_only_separates_prefill_when_a_decode_row_checks_the_gate(has_gate)
 )
 def test_ouro_only_backfills_learned_exits(monkeypatch, has_gate, continues):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro
+    from vllm_rlt.models.ouro import model as ouro
 
     hidden = torch.zeros(2, 3)
     kv = [(hidden, hidden)]

@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 from vllm_rlt.models.looped_qwen35.config import (
     LOOPED_QWEN_ARCH,
     LoopedQwen3_5Config,
-    is_looped_qwen_model_config,
     resolve_looped_qwen_config,
     resolve_looped_qwen_num_passes,
 )
@@ -20,7 +19,6 @@ __all__ = [
     "LoopedQwen3_5Config",
     "LoopQwen3_5ForCausalLM",
     "LoopQwen3_5Model",
-    "is_looped_qwen_model_config",
     "resolve_looped_qwen_config",
     "resolve_looped_qwen_num_passes",
 ]

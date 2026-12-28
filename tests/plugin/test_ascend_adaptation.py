@@ -11,20 +11,17 @@ import torch
 
 
 @pytest.fixture(autouse=True)
-def _default_npu_platform():
+def _default_npu_platform(monkeypatch):
     if (
         find_spec("torch_npu") is None
         and getattr(torch._C, "_get_privateuse1_backend_name", lambda: "")() == "privateuseone"
     ):
         torch.utils.rename_privateuse1_backend("npu")
     if find_spec("vllm") is None:
-        yield
         return
     import vllm.platforms
 
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(vllm.platforms.current_platform, "device_type", "npu")
-        yield
+    monkeypatch.setattr(vllm.platforms.current_platform, "device_type", "npu")
 
 
 def test_patch_ascend_additional_config_strips_and_restores_rlt_keys(monkeypatch):
@@ -267,6 +264,7 @@ def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_fa
                 scheduler_reserve_full_isl=True,
             ),
             model_config=SimpleNamespace(
+                architecture="OuroForCausalLM",
                 hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
                 max_model_len=64,
                 return_sampling_mask=False,
@@ -315,7 +313,7 @@ def test_register_platform_compat_returns_none_and_patches_when_present(monkeypa
 def test_ouro_can_replay_decode_graph_covers_fixed_and_adaptive():
     pytest.importorskip("vllm")
     from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
     from vllm_rlt.worker.loop_execution import LoopExecution
 
     model = object.__new__(LoopOuroForCausalLM)
@@ -447,8 +445,8 @@ def test_ouro_unified_per_depth_aclgraph_and_backfill_fallback(monkeypatch, has_
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-    from vllm_rlt.models import ouro as ouro_mod
-    from vllm_rlt.models.ouro import LoopOuroForCausalLM
+    from vllm_rlt.models.ouro import model as ouro_mod
+    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
     from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
     total_ut_steps = 4
@@ -811,7 +809,7 @@ def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
     from vllm.config.compilation import CUDAGraphMode
 
     from vllm_rlt.core.loop_types import LoopLayout
-    from vllm_rlt.models import ouro as ouro_mod
+    from vllm_rlt.models.ouro import model as ouro_mod
     from vllm_rlt.worker import npu_graph
 
     extra_ctx = SimpleNamespace(capturing=False)
@@ -921,7 +919,7 @@ def _make_ascend_warmup_harness(monkeypatch, *, sizes=(1, 2, 4), num_loops=3):
 
 def test_ascend_warmup_cleanup_scopes_and_profile_only(monkeypatch):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro as ouro_mod
+    from vllm_rlt.models.ouro import model as ouro_mod
 
     # 1. Backfill stream limit preserves per-depth forward graphs & publishes batch_size.
     mgr, runner, _, layout, extra_ctx, _ = _make_ascend_warmup_harness(
@@ -1005,6 +1003,7 @@ def test_arloop_npu_async_dispatches_one_depth_per_step(scheduler_factory, sizes
     assert _default_worker_cls() == "vllm_rlt.worker.npu_worker.LoopNPUWorker"
     scheduler = scheduler_factory(
         async_scheduling=True,
+        architecture="ARLoopForCausalLM",
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
         decode_graph_sizes=sizes,
         long_prefill_token_threshold=2,
@@ -1038,6 +1037,7 @@ def test_arloop_prefill_only_keeps_chunks_at_one_depth(scheduler_factory):
         async_scheduling=True,
         max_num_seqs=4,
         long_prefill_token_threshold=2,
+        architecture="ARLoopForCausalLM",
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
     )
     assert scheduler._packed_cross_depth_decode
@@ -1061,6 +1061,7 @@ def test_arloop_staggered_dispatches_keep_async_lookahead(scheduler_factory, slo
         prefill_lookahead=True,
         max_num_seqs=slots,
         long_prefill_token_threshold=2,
+        architecture="ARLoopForCausalLM",
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
     )
     requests = {
@@ -1122,6 +1123,7 @@ def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config
     options = LoopRuntimeConfig()
     config, cache = scheduler_config_factory(
         async_scheduling=True,
+        architecture="ARLoopForCausalLM",
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
     )
     assert supports_packed_cross_depth_decode(config)
@@ -1133,7 +1135,10 @@ def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config
     for kwargs in (
         {},
         {"ouro": True},
-        {"text_config": SimpleNamespace(model_type="arloop", loop_count=2)},
+        {
+            "architecture": "ARLoopForCausalLM",
+            "text_config": SimpleNamespace(model_type="arloop", loop_count=2),
+        },
     ):
         other, _ = scheduler_config_factory(async_scheduling=True, **kwargs)
         assert not supports_packed_cross_depth_decode(other)
@@ -1264,6 +1269,7 @@ def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(
 
     config, cache = scheduler_config_factory(
         async_scheduling=True,
+        architecture="ARLoopForCausalLM",
         text_config=SimpleNamespace(model_type="arloop", loop_count=3),
     )
     runner._async_scheduling = config.scheduler_config.async_scheduling

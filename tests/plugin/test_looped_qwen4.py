@@ -19,9 +19,7 @@ from torch import nn
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.models.loop_kv_scales import propagate_loop_pass_kv_scales
 from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
-from vllm_rlt.models.looped_qwen4 import config as looped_qwen4_config
 from vllm_rlt.models.looped_qwen4.config import (
-    is_looped_qwen4_model_config,
     resolve_adapter_checkpoint,
     resolve_looped_qwen4_num_passes,
     resolve_looped_qwen_config,
@@ -40,14 +38,15 @@ from vllm_rlt.models.looped_qwen4.layers import (
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
 
-def _make_qwen4_vllm_config(*, looped_qwen, **kwargs):
+def _make_qwen4_vllm_config(*, looped_qwen, architecture="LoopedQwen4ExpForCausalLM", **kwargs):
     text = SimpleNamespace(model_type="qwen4_exp_text", looped_qwen=looped_qwen, **kwargs)
-    return SimpleNamespace(model_config=SimpleNamespace(hf_text_config=text, hf_config=text))
+    return SimpleNamespace(
+        model_config=SimpleNamespace(architecture=architecture, hf_text_config=text, hf_config=text)
+    )
 
 
 def test_loop_layout_from_model_config_qwen4(tmp_path: Path):
     cfg = _make_qwen4_vllm_config(looped_qwen={"num_passes": 4}).model_config
-    assert is_looped_qwen4_model_config(cfg) is True
     assert LoopLayout.from_model_config(cfg) == LoopLayout(4, True, True, False)
     assert LoopLayout.from_model_config(cfg).self_speculation is False
 
@@ -57,39 +56,34 @@ def test_loop_layout_from_model_config_qwen4(tmp_path: Path):
         json.dumps({"loop_config": {"num_passes": 5}}), encoding="utf-8"
     )
     cfg_json = _make_qwen4_vllm_config(looped_qwen={"ckpt_path": str(ckpt_file)}).model_config
-    assert is_looped_qwen4_model_config(cfg_json) is True
     assert LoopLayout.from_model_config(cfg_json) == LoopLayout(5, True, True, False)
 
     cfg_default = _make_qwen4_vllm_config(looped_qwen={}).model_config
-    assert is_looped_qwen4_model_config(cfg_default) is True
     assert LoopLayout.from_model_config(cfg_default) == LoopLayout(3, True, True, False)
 
     cfg_hf_fallback = SimpleNamespace(
+        architecture="LoopedQwen4ExpForConditionalGeneration",
         hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", looped_qwen=None),
         hf_config=SimpleNamespace(looped_qwen={"num_passes": 2}),
     )
-    assert is_looped_qwen4_model_config(cfg_hf_fallback) is True
     assert LoopLayout.from_model_config(cfg_hf_fallback) == LoopLayout(2, True, True, False)
 
-    cfg_arch_override = _make_qwen4_vllm_config(
-        looped_qwen=None, architectures=["LoopedQwen4MoeForCausalLM"]
+
+@pytest.mark.parametrize("architecture", LOOPED_QWEN4_MODELS)
+def test_looped_qwen4_layout_uses_selected_architecture(architecture):
+    base = "Qwen4ExpForCausalLM"
+    cfg = _make_qwen4_vllm_config(
+        looped_qwen=None, architecture=architecture, architectures=[base, architecture]
     ).model_config
-    assert is_looped_qwen4_model_config(cfg_arch_override) is True
-    assert LoopLayout.from_model_config(cfg_arch_override) == LoopLayout(3, True, True, False)
+    assert LoopLayout.from_model_config(cfg) == LoopLayout(3, True, True, False)
+    cfg.architecture = base
+    with pytest.raises(ValueError, match=base):
+        LoopLayout.from_model_config(cfg)
 
-    cfg_single_arch = _make_qwen4_vllm_config(looped_qwen=None).model_config
-    cfg_single_arch.architecture = "LoopedQwen4ExpForConditionalGeneration"
-    assert is_looped_qwen4_model_config(cfg_single_arch) is True
-    assert LoopLayout.from_model_config(cfg_single_arch) == LoopLayout(3, True, True, False)
 
-    cfg_plain = _make_qwen4_vllm_config(
-        looped_qwen=None, architectures=["Qwen4ExpForCausalLM"]
-    ).model_config
-    assert is_looped_qwen4_model_config(cfg_plain) is False
-    with pytest.raises(ValueError, match="qwen4_exp_text"):
-        LoopLayout.from_model_config(cfg_plain)
-
+def test_other_architecture_with_qwen4_fields_is_rejected():
     cfg_other_type = SimpleNamespace(
+        architecture="LlamaForCausalLM",
         hf_text_config=SimpleNamespace(
             model_type="llama",
             looped_qwen={"num_passes": 4},
@@ -97,7 +91,8 @@ def test_loop_layout_from_model_config_qwen4(tmp_path: Path):
         ),
         hf_config=SimpleNamespace(looped_qwen={"num_passes": 4}),
     )
-    assert is_looped_qwen4_model_config(cfg_other_type) is False
+    with pytest.raises(ValueError, match="LlamaForCausalLM"):
+        LoopLayout.from_model_config(cfg_other_type)
 
 
 def test_resolve_qwen4_geometry_and_sibling_json(tmp_path: Path):
@@ -151,6 +146,7 @@ def test_resolve_qwen4_merges_partial_overrides(tmp_path: Path):
     ckpt_path = tmp_path / "adapter.safetensors"
     ckpt_path.write_bytes(b"")
     partial_cfg = SimpleNamespace(
+        architecture="LoopedQwen4ExpForCausalLM",
         hf_config=SimpleNamespace(looped_qwen={"ckpt_path": str(ckpt_path)}),
         hf_text_config=SimpleNamespace(model_type="qwen4_exp_text", looped_qwen={"num_passes": 3}),
     )
@@ -288,7 +284,6 @@ def test_real_vllm_qwen4_exp_registration_and_class_hierarchy(monkeypatch: pytes
     )
 
     plugin.register()
-    assert looped_qwen4_config.LOOPED_QWEN4_MODELS is LOOPED_QWEN4_MODELS
     for arch in LOOPED_QWEN4_MODELS:
         assert arch in ModelRegistry.get_supported_archs()
     assert issubclass(LoopedQwen4ExpForCausalLM, Qwen4ExpForCausalLM)
@@ -361,7 +356,6 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     plugin.register()
 
     assert calls == ["register_looped_qwen4", "register_looped_qwen4"]
-    assert looped_qwen4_config.LOOPED_QWEN4_MODELS is LOOPED_QWEN4_MODELS
     for arch, target in LOOPED_QWEN4_MODELS.items():
         assert registered_models[arch] == target
         assert ngram_fields[arch] == "ple_layer_ids"

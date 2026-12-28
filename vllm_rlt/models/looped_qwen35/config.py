@@ -43,15 +43,6 @@ class LoopedQwen3_5Config:
         return None
 
 
-def is_looped_qwen_model_config(model_config: Any) -> bool:
-    """Return True when ``model_config`` targets ``LoopedQwen3_5ForCausalLM``."""
-    architectures = getattr(model_config, "architectures", None)
-    if not isinstance(architectures, (list, tuple)) or not architectures:
-        hf_cfg = getattr(model_config, "hf_config", None)
-        architectures = getattr(hf_cfg, "architectures", None)
-    return isinstance(architectures, (list, tuple)) and LOOPED_QWEN_ARCH in architectures
-
-
 def resolve_local_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
     """Resolve a local v3.1 adapter checkpoint file or directory without network fetches."""
     if ckpt_spec is None:

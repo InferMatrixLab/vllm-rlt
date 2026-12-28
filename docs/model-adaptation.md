@@ -14,17 +14,30 @@ at which sampling is valid. Compare prompt chunks with sequential decode.
 
 ## 2. Define the Loop Layout
 
-Use the existing `LoopLayout` contract to describe the configured depth,
-Prelude/Coda presence, variable depth, and learned exit. Extend its
-configuration resolution only as required for the new model.
-[Loop types](../vllm_rlt/core/loop_types.py)
+Define a function such as [`arloop_layout`](../vllm_rlt/models/arloop/layout.py)
+in `vllm_rlt/models/<adapter>/layout.py`. It takes the full
+`ModelConfig` and returns a [`LoopLayout`](../vllm_rlt/core/loop_types.py)
+describing the checkpoint's depth, Prelude/Coda stages and supported loop
+capabilities. Keep model-specific configuration reads in the adapter.
+Import `ModelConfig` only under `TYPE_CHECKING` and keep the module free of
+torch, Transformers and GPU layer imports.
 
 ## 3. Register the Adapter
 
-Register the matching upstream architecture name in the RLT plugin. Reuse
-vLLM model loading, layers, and operators where they preserve the checkpoint
+Add the architecture to `LOOP_MODELS` in [`plugin.py`](../vllm_rlt/plugin.py)
+with a tuple of the model import path and layout builder, for example
+`("vllm_rlt.models.arloop.model:LoopARLoopForCausalLM", arloop_layout)`.
+`register()` and `register_loop_layouts()` use this table to register the
+model and its layout. Keep the import path as a string so loading layouts
+does not import model layers.
+
+The scheduler and worker call `LoopLayout.from_model_config()` using the
+architecture selected by vLLM (`model_config.architecture`). Missing or
+unregistered architectures raise `ValueError`. Models using existing loop
+capabilities need no changes to the shared layout, scheduler or worker.
+
+Reuse vLLM model loading, layers, and operators where they preserve the checkpoint
 semantics. Add only the model-specific hooks the runner requires.
-[Registration](../vllm_rlt/plugin.py)
 
 ## 4. Implement Loop Forward
 
@@ -32,7 +45,7 @@ Dispatch the planned operation from the loop execution context and resume
 the appropriate forward state. The adapter can choose a direct path first.
 Cover non-sampling prompt completion, first token, and later decode.
 [Inkling forward](../vllm_rlt/models/inkling2/model.py) ·
-[Ouro forward](../vllm_rlt/models/ouro.py)
+[Ouro forward](../vllm_rlt/models/ouro/model.py)
 
 ## 5. Define KV Cache Semantics
 

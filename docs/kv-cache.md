@@ -69,7 +69,7 @@ skipped. This keeps the history available for later tokens that run
 deeper. A fixed request budget uses the same depth for every subsequent
 decode token, so only the caches up to that depth receive the new K/V.
 Prefix caching publishes the full-depth prompt.
-[Ouro adapter](../vllm_rlt/models/ouro.py)
+[Ouro adapter](../vllm_rlt/models/ouro/model.py)
 
 ## Speculative Writes and Release
 

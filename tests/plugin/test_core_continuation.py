@@ -581,9 +581,10 @@ def test_only_completed_serving_capture_can_reauthorize_replay(continuation, mon
     r.model_state.create_loop_graph_capture = Mock()
     supports = r.model_state.supports_direct_core_replay = Mock(return_value=True)
     r.model_config = SimpleNamespace(
+        architecture="Inkling2LoopForConditionalGeneration",
         hf_text_config=SimpleNamespace(
             model_type="inkling2", loop_config={"is_varloop": True}, num_loop_passes=3
-        )
+        ),
     )
     monkeypatch.setattr(GPUModelRunner, "needs_cudagraph_capture", lambda self: False)
     monkeypatch.setattr(model_runner, "coordinate_tp_graphs", lambda *args: True)

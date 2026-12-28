@@ -10,6 +10,15 @@ import pytest
 import torch
 
 
+@pytest.fixture(autouse=True)
+def registered_loop_layouts(monkeypatch):
+    from vllm_rlt.core import loop_types
+    from vllm_rlt.plugin import register_loop_layouts
+
+    monkeypatch.setattr(loop_types, "_LOOP_LAYOUT_BUILDERS", {})
+    register_loop_layouts()
+
+
 @pytest.fixture
 def scheduler_config_factory():
     pytest.importorskip("vllm")
@@ -24,6 +33,7 @@ def scheduler_config_factory():
         prefix=False,
         ouro=False,
         text_config=None,
+        architecture=None,
         speculate=None,
         shared_kv=False,
         long_prefill_token_threshold=0,
@@ -43,6 +53,8 @@ def scheduler_config_factory():
         if text_config is not None and ouro:
             raise ValueError("pass either text_config or ouro=True")
         if text_config is not None:
+            if architecture is None:
+                raise ValueError("pass architecture with a custom text_config")
             text = text_config
         elif ouro:
             text = SimpleNamespace(model_type="ouro", total_ut_steps=4)
@@ -53,6 +65,8 @@ def scheduler_config_factory():
                 loop_config={"is_varloop": True},
                 loop_share_cache=shared_kv,
             )
+        if architecture is None:
+            architecture = "OuroForCausalLM" if ouro else "Inkling2LoopForConditionalGeneration"
         merged_additional = dict(additional_config or {})
         if speculate is not None:
             merged_additional = {"rlt_self_speculation": speculate, **merged_additional}
@@ -66,7 +80,10 @@ def scheduler_config_factory():
                 scheduler_reserve_full_isl=reserve_full_input,
             ),
             model_config=SimpleNamespace(
-                hf_text_config=text, max_model_len=max_model_len, return_sampling_mask=False
+                architecture=architecture,
+                hf_text_config=text,
+                max_model_len=max_model_len,
+                return_sampling_mask=False,
             ),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
@@ -144,6 +161,7 @@ def scheduler_factory(scheduler_config_factory):
         prefix=False,
         ouro=False,
         text_config=None,
+        architecture=None,
         speculate=False,
         pipeline=False,
         prefill_lookahead=False,
@@ -171,6 +189,7 @@ def scheduler_factory(scheduler_config_factory):
             prefix=prefix,
             ouro=ouro,
             text_config=text_config,
+            architecture=architecture,
             speculate=speculate,
             shared_kv=shared_kv,
             long_prefill_token_threshold=long_prefill_token_threshold,

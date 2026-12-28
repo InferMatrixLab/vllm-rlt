@@ -11,16 +11,16 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
     pytest.importorskip("vllm")
     from transformers import AutoConfig
 
-    from vllm_rlt.models.ouro_config import OuroConfig
+    from vllm_rlt.models.ouro.config import OuroConfig
     from vllm_rlt.plugin import register
 
-    ouro_module = sys.modules.pop("vllm_rlt.models.ouro", None)
+    ouro_module = sys.modules.pop("vllm_rlt.models.ouro.model", None)
     try:
         register()
-        assert "vllm_rlt.models.ouro" not in sys.modules
+        assert "vllm_rlt.models.ouro.model" not in sys.modules
     finally:
         if ouro_module is not None:
-            sys.modules["vllm_rlt.models.ouro"] = ouro_module
+            sys.modules["vllm_rlt.models.ouro.model"] = ouro_module
 
     (tmp_path / "config.json").write_text(
         json.dumps(
@@ -37,7 +37,7 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
     assert isinstance(cfg, OuroConfig)
     assert (cfg.total_ut_steps, cfg.early_exit_threshold, cfg.sliding_window) == (4, 0.75, None)
     assert LoopLayout.from_model_config(
-        SimpleNamespace(architectures=cfg.architectures, hf_text_config=cfg)
+        SimpleNamespace(architecture=cfg.architectures[0], hf_text_config=cfg)
     ) == LoopLayout(
         4,
         False,
@@ -66,7 +66,7 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
     ids=["rope_parameters", "legacy_rope_scaling"],
 )
 def test_ouro_config_preserves_rope_scaling_on_round_trip(tmp_path, params):
-    from vllm_rlt.models.ouro_config import OuroConfig
+    from vllm_rlt.models.ouro.config import OuroConfig
 
     config = OuroConfig(**params)
     config.save_pretrained(tmp_path)

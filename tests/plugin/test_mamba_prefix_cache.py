@@ -29,6 +29,7 @@ def make_mamba_scheduler(
             max_num_seqs=max_num_seqs, max_num_batched_tokens=max_num_batched_tokens
         ),
         model_config=SimpleNamespace(
+            architecture="Inkling2LoopForConditionalGeneration",
             hf_text_config=SimpleNamespace(
                 model_type="inkling2_model", num_loop_passes=3, loop_config={"is_varloop": True}
             ),

@@ -453,7 +453,7 @@ def test_ouro_decode_pads_only_for_replayable_modes(mode, packed, expected):
 
 @pytest.mark.parametrize("fixed_terminal", [True, False])
 def test_packed_terminal_gate_skips_threshold_copy_and_readback(monkeypatch, fixed_terminal):
-    from vllm_rlt.models.ouro_packed import OuroPackedDecode, _OuroState
+    from vllm_rlt.models.ouro.packed import OuroPackedDecode, _OuroState
 
     model = SimpleNamespace(
         config=SimpleNamespace(hidden_size=4),
@@ -506,7 +506,8 @@ class _FakeRoutedMeta:
 
 def _make_fake_packed_ouro(monkeypatch, *, max_num_reqs=6, slot_mapping=None, seq_lens=None):
     pytest.importorskip("vllm")
-    from vllm_rlt.models import ouro, ouro_packed
+    from vllm_rlt.models.ouro import model as ouro
+    from vllm_rlt.models.ouro import packed as ouro_packed
 
     hidden_size = 4
     shared_kv = torch.zeros((4 * 3, 1, 2, 4), dtype=torch.float32)

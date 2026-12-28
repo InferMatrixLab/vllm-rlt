@@ -1,4 +1,4 @@
-"""Runtime configuration and detection helpers for Looped Qwen4 models."""
+"""Runtime configuration for Looped Qwen4 models."""
 
 from __future__ import annotations
 
@@ -9,10 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
 from vllm_rlt.models.looped_qwen35.config import _normalize_loop_fields, _read_model_overrides
-
-LOOPED_QWEN4_MODEL_TYPES = ("qwen4_exp_text", "qwen4_exp", "qwen4_moe_text", "qwen4_moe")
 
 # Defaults from jasontitus/loopedqwen for Qwen4-35B-A3B (Core layers [12, 28)).
 DEFAULT_NUM_PASSES = 3
@@ -66,26 +63,6 @@ class LoopedQwenConfig:
             clamp_cap = max(0, int(self.clamp_pass_idx))
             max_slot = clamp_cap if max_slot is None else min(max_slot, clamp_cap)
         return max_slot
-
-
-def is_looped_qwen4_model_config(model_config: Any) -> bool:
-    """Return True when ``model_config`` targets a Looped Qwen4 architecture or config."""
-    text = getattr(model_config, "hf_text_config", None)
-    if getattr(text, "model_type", None) not in LOOPED_QWEN4_MODEL_TYPES:
-        return False
-    hf_config = getattr(model_config, "hf_config", None)
-    if getattr(text, "looped_qwen", None) is not None or (
-        hf_config is not None and getattr(hf_config, "looped_qwen", None) is not None
-    ):
-        return True
-    arch = getattr(model_config, "architecture", None)
-    archs = (
-        getattr(model_config, "architectures", None)
-        or getattr(hf_config, "architectures", None)
-        or getattr(text, "architectures", None)
-        or ()
-    )
-    return arch in LOOPED_QWEN4_MODELS or any(item in LOOPED_QWEN4_MODELS for item in archs)
 
 
 def resolve_adapter_checkpoint(ckpt_spec: str | None) -> str | None:
