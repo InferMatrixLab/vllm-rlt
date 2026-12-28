@@ -482,9 +482,24 @@ class LoopScheduler(SchedulerInterface):
                     self._dp_coordinator.set_negotiated_empty()
                     return self._finalize_schedule_output([], None, set())
                 filtered = [item for item in ready if item.op is chosen_op]
+                allow_prefill = True
+                if (
+                    chosen_op is LoopOp.PRELUDE
+                    and aged_op is not LoopOp.PRELUDE
+                    and pref_op is not LoopOp.PRELUDE
+                    and any(item.op is LoopOp.CORE and item.depth == 0 for item in ready)
+                ):
+                    # A peer-selected PRELUDE must not admit or continue prefill work behind
+                    # a CORE[0] that local policy declined to refill via PRELUDE_FOR_CORE_REFILL.
+                    filtered = [item for item in filtered if not item.prefill]
+                    allow_prefill = False
                 if filtered:
                     selected, selected_op, admitted_ids = self._select_and_reserve_batch(
-                        filtered, capacity, throttle_prefills, allowed_op=chosen_op
+                        filtered,
+                        capacity,
+                        throttle_prefills,
+                        allowed_op=chosen_op,
+                        allow_prefill=allow_prefill,
                     )
                 else:
                     selected, selected_op, admitted_ids = [], None, set()
@@ -636,6 +651,7 @@ class LoopScheduler(SchedulerInterface):
         throttle_prefills: bool,
         *,
         allowed_op: LoopOp | None = None,
+        allow_prefill: bool = True,
     ) -> _Selection:
         self._last_selected_op = None
         if not ready:
@@ -677,7 +693,11 @@ class LoopScheduler(SchedulerInterface):
             # waiting entries and reclaiming pages after all ordinary choices.
             ready = self._collect_ready_work(throttle_prefills, capacity, failed)
             if allowed_op is not None:
-                ready = [item for item in ready if item.op is allowed_op]
+                ready = [
+                    item
+                    for item in ready
+                    if item.op is allowed_op and (allow_prefill or not item.prefill)
+                ]
             ops = (fast_op,)
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
         for op in self._iter_schedule_ops(lambda: builder, ops):
@@ -698,7 +718,11 @@ class LoopScheduler(SchedulerInterface):
                 # for the next waiter, even if the first view had only one slot.
                 available = self._collect_ready_work(throttle_prefills, capacity, failed)
                 if allowed_op is not None:
-                    available = [item for item in available if item.op is allowed_op]
+                    available = [
+                        item
+                        for item in available
+                        if item.op is allowed_op and (allow_prefill or not item.prefill)
+                    ]
                 builder = LoopBatchBuilder(self, ReadyQueueView(self, available), capacity)
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.

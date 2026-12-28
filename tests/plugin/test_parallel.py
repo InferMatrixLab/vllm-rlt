@@ -1252,3 +1252,298 @@ def test_dp_full_step_state_bridges_cached_attn_and_dummy_to_run_fullgraph(
         build=_build,
     )
     assert cap_step.dp_full_state is None
+
+
+@pytest.mark.parametrize("async_scheduling", (False, True))
+def test_dp_peer_prelude_does_not_strand_prefill_behind_core0(
+    scheduler_factory, async_scheduling: bool
+) -> None:
+    """Peer-selected PRELUDE must not pile prefill spans behind locally preferred CORE[0]."""
+    pytest.importorskip("vllm")
+    from collections import deque
+
+    from tests.plugin._scheduler_helpers import complete, request
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    fns = _make_barrier_all_reduce(3)
+    coords = [DPStageCoordinator(r, 3, all_reduce_fn=fns[r]) for r in range(3)]
+    scheds = [
+        scheduler_factory(
+            async_scheduling=async_scheduling,
+            architecture="GlmLoopForConditionalGeneration",
+            text_config=text_cfg,
+            sliding_window=128,
+            block_size=4,
+            num_kv_blocks=64,
+            max_num_batched_tokens=16,
+            max_num_seqs=8,
+            max_model_len=128,
+        )
+        for _ in range(3)
+    ]
+    for sched, coord in zip(scheds, coords, strict=True):
+        sched._dp_coordinator = coord
+
+    pending: list[deque] = [deque() for _ in range(3)]
+
+    def _step_all():
+        def _run_rank(idx: int):
+            sched = scheds[idx]
+            out = sched.schedule()
+            dummy_op = (
+                coords[idx].take_or_negotiate_dummy_op()
+                if out.total_num_scheduled_tokens == 0
+                else None
+            )
+            return out, dummy_op
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs = [pool.submit(_run_rank, i) for i in range(3)]
+            results = [f.result(timeout=5.0) for f in futs]
+        for idx, (out, _dummy) in enumerate(results):
+            if out.spans:
+                if async_scheduling:
+                    pending[idx].append(out)
+                    if len(pending[idx]) >= 2:
+                        complete(scheds[idx], pending[idx].popleft())
+                else:
+                    complete(scheds[idx], out)
+            elif pending[idx]:
+                complete(scheds[idx], pending[idx].popleft())
+        return results
+
+    # Dispatch 0: rank 0 receives req-a0 one dispatch early (2 full MBT=16 chunks = 32 tok).
+    scheds[0].add_request(request("r0-a", prompt=[1] * 32, max_tokens=3))
+    r0 = _step_all()
+    assert r0[0][0].op is LoopOp.PRELUDE
+    assert [sp.request_id for sp in r0[0][0].spans] == ["r0-a"]
+    assert r0[1][1] is LoopOp.PRELUDE and r0[2][1] is LoopOp.PRELUDE
+
+    # Dispatch 1: rank 0 has CORE[0] r0-a (16 tok) + WAITING r0-b (32 tok);
+    # ranks 1..2 arrive with r1-a/r1-b and r2-a/r2-b -> PRELUDE wins 2:1.
+    scheds[0].add_request(request("r0-b", prompt=[2] * 32, max_tokens=3))
+    for idx in (1, 2):
+        scheds[idx].add_request(request(f"r{idx}-a", prompt=[1] * 32, max_tokens=3))
+        scheds[idx].add_request(request(f"r{idx}-b", prompt=[2] * 32, max_tokens=3))
+    r1 = _step_all()
+    assert r1[1][0].op is LoopOp.PRELUDE and r1[2][0].op is LoopOp.PRELUDE
+    # Rank 0 must NOT speculatively admit r0-b behind CORE[0] r0-a, nor mark PRELUDE stalled.
+    assert r1[0][0].spans == ()
+    assert r1[0][1] is LoopOp.PRELUDE
+    assert coords[0].stalled_ops == frozenset()
+
+    # Dispatch 2: all 3 ranks immediately re-synchronize on CORE[0] for r*-a!
+    r2 = _step_all()
+    for idx in range(3):
+        assert r2[idx][0].op is LoopOp.CORE
+        assert [(sp.request_id, sp.depth) for sp in r2[idx][0].spans] == [(f"r{idx}-a", 0)]
+
+    # Drain the rest of the 2-request wave: every rank must finish all requests cleanly in
+    # lockstep without r0-a missing its first decode behind a stranded r0-b CORE[0] span.
+    a_coda_steps: dict[str, list[int]] = {f"r{idx}-a": [] for idx in range(3)}
+    b_first_coda_step: dict[str, int] = {}
+    for step_idx in range(120):
+        if all(not s.has_requests() and not p for s, p in zip(scheds, pending, strict=True)):
+            break
+        res = _step_all()
+        for idx, (out, _dummy) in enumerate(res):
+            if out.op is LoopOp.CODA:
+                for sp in out.spans:
+                    if sp.request_id.endswith("-a") and sp.sample:
+                        a_coda_steps[sp.request_id].append(step_idx)
+                    elif sp.request_id.endswith("-b") and sp.sample:
+                        b_first_coda_step.setdefault(sp.request_id, step_idx)
+    assert all(not s.has_requests() and not p for s, p in zip(scheds, pending, strict=True))
+    # All 3 ranks emit r*-a tokens and r*-b first token in identical global lockstep steps.
+    assert a_coda_steps["r0-a"] == a_coda_steps["r1-a"] == a_coda_steps["r2-a"]
+    assert len(a_coda_steps["r0-a"]) == 3
+    assert b_first_coda_step["r0-b"] == b_first_coda_step["r1-b"] == b_first_coda_step["r2-b"]
+
+
+def test_dp_peer_prelude_preserves_running_decode_and_local_refill(scheduler_factory) -> None:
+    """Peer-PRELUDE guard still allows RUNNING decode and locally accepted CORE[0] refills."""
+    pytest.importorskip("vllm")
+    from tests.plugin._scheduler_helpers import complete, request
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    fns = _make_barrier_all_reduce(3)
+    coords = [DPStageCoordinator(r, 3, all_reduce_fn=fns[r]) for r in range(3)]
+    scheds = [
+        scheduler_factory(
+            architecture="GlmLoopForConditionalGeneration",
+            text_config=text_cfg,
+            sliding_window=128,
+            block_size=4,
+            num_kv_blocks=64,
+            max_num_batched_tokens=16,
+            max_num_seqs=8,
+            max_model_len=128,
+        )
+        for _ in range(3)
+    ]
+    for sched, coord in zip(scheds, coords, strict=True):
+        sched._dp_coordinator = coord
+
+    def _step_all():
+        def _run_rank(idx: int):
+            out = scheds[idx].schedule()
+            dummy_op = (
+                coords[idx].take_or_negotiate_dummy_op()
+                if out.total_num_scheduled_tokens == 0
+                else None
+            )
+            return out, dummy_op
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            return [f.result(timeout=5.0) for f in [pool.submit(_run_rank, i) for i in range(3)]]
+
+    # Case 1: Local PRELUDE_FOR_CORE_REFILL accepts small WAITING prompt (4 + 4 <= 16).
+    scheds[0].add_request(request("small-a", prompt=[1] * 4, max_tokens=2))
+    out0 = _step_all()
+    complete(scheds[0], out0[0][0])
+    scheds[0].add_request(request("small-b", prompt=[2] * 4, max_tokens=2))
+    scheds[1].add_request(request("p1", prompt=[3] * 16, max_tokens=1))
+    scheds[2].add_request(request("p2", prompt=[4] * 16, max_tokens=1))
+    out1 = _step_all()
+    assert out1[0][0].op is LoopOp.PRELUDE
+    assert [sp.request_id for sp in out1[0][0].spans] == ["small-b"]
+    for idx in range(3):
+        complete(scheds[idx], out1[idx][0])
+
+    # Drain ranks so Case 2 starts clean.
+    for _ in range(30):
+        if all(not s.has_requests() for s in scheds):
+            break
+        res = _step_all()
+        for idx, (o, _) in enumerate(res):
+            if o.spans:
+                complete(scheds[idx], o)
+    assert all(not s.has_requests() for s in scheds)
+
+    # Case 2: Rank 0 has `core-pref` (16 tok) at CORE[0], a separate RUNNING multi-chunk
+    # request `run-cont` with chunk 0 already committed and chunk 1 ready in PRELUDE, plus
+    # WAITING `wait` (16 tok) in PRELUDE; peers vote PRELUDE -> BOTH `run-cont` (RUNNING
+    # prefill continuation) and `wait` (WAITING prefill) must be blocked behind CORE[0].
+    from vllm.v1.request import RequestStatus
+
+    scheds[0].add_request(request("run-cont", prompt=[1] * 32, max_tokens=2))
+    for _ in range(3):  # run-cont chunk 0: PRELUDE -> CORE[0] -> CORE[1] => ready at CODA
+        res = _step_all()
+        complete(scheds[0], res[0][0])
+    # Peers vote PRELUDE (weight 4 > rank 0 CODA weight 1); CORE[0] is empty so rank 0 admits
+    # `core-pref` (16 tok) into PRELUDE -> CORE[0].
+    scheds[0].add_request(request("core-pref", prompt=[2] * 16, max_tokens=2))
+    scheds[1].add_request(request("c1a", prompt=[3] * 4, max_tokens=1))
+    scheds[1].add_request(request("c1b", prompt=[4] * 4, max_tokens=1))
+    scheds[2].add_request(request("c2a", prompt=[5] * 4, max_tokens=1))
+    scheds[2].add_request(request("c2b", prompt=[6] * 4, max_tokens=1))
+    res = _step_all()
+    assert [sp.request_id for sp in res[0][0].spans] == ["core-pref"]
+    for idx, (o, _) in enumerate(res):
+        complete(scheds[idx], o)
+    # Age `run-cont` chunk 0 at CODA so it commits -> `run-cont` chunk 1 is now a RUNNING
+    # prefill continuation ready in PRELUDE while `core-pref` sits at CORE[0]!
+    scheds[0]._num_dispatches += scheds[0].options.scheduler_aging_steps + 1
+    res = _step_all()
+    assert res[0][0].op is LoopOp.CODA
+    assert [sp.request_id for sp in res[0][0].spans] == ["run-cont"]
+    complete(scheds[0], res[0][0])
+    scheds[1].finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    scheds[2].finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    scheds[0].add_request(request("wait", prompt=[7] * 16, max_tokens=2))
+    # Explicitly assert the ready-set preconditions on rank 0 before peer PRELUDE.
+    cap0 = scheds[0]._prefill_capacity()
+    ready0 = list(scheds[0]._iter_ready_work(False, cap0, (), update_ready_since=False))
+    assert any(
+        it.request_id == "core-pref" and it.op is LoopOp.CORE and it.depth == 0 for it in ready0
+    )
+    assert any(
+        it.request_id == "run-cont"
+        and it.op is LoopOp.PRELUDE
+        and it.prefill
+        and it.state.request.status == RequestStatus.RUNNING
+        for it in ready0
+    )
+    assert any(
+        it.request_id == "wait"
+        and it.op is LoopOp.PRELUDE
+        and it.prefill
+        and it.state.request.status == RequestStatus.WAITING
+        for it in ready0
+    )
+    scheds[1].add_request(request("q1a", prompt=[6] * 16, max_tokens=1))
+    scheds[1].add_request(request("q1b", prompt=[6] * 16, max_tokens=1))
+    scheds[2].add_request(request("q2a", prompt=[7] * 16, max_tokens=1))
+    scheds[2].add_request(request("q2b", prompt=[7] * 16, max_tokens=1))
+    res = _step_all()
+    assert res[1][0].op is LoopOp.PRELUDE and res[2][0].op is LoopOp.PRELUDE
+    # BOTH `run-cont` (RUNNING prefill continuation) and `wait` (WAITING prefill) are blocked!
+    assert res[0][0].spans == () and res[0][1] is LoopOp.PRELUDE
+    for idx in (1, 2):
+        complete(scheds[idx], res[idx][0])
+
+    # Drain cleanly before Case 3.
+    for _ in range(40):
+        if all(not s.has_requests() for s in scheds):
+            break
+        res = _step_all()
+        for idx, (o, _) in enumerate(res):
+            if o.spans:
+                complete(scheds[idx], o)
+    assert all(not s.has_requests() for s in scheds)
+
+    # Case 3: Rank 0 has full CORE[0] `full-pref2` (16 tok), RUNNING decode `run-dec2` (1 tok)
+    # in PRELUDE, and WAITING `wait2` (16 tok) in PRELUDE; peers vote PRELUDE -> `run-dec2`
+    # MUST still run PRELUDE while `wait2` is blocked.
+
+    scheds[0].add_request(request("run-dec2", prompt=[1] * 4, max_tokens=4))
+    for _ in range(3):  # PRELUDE -> CORE[0] -> CORE[1] => run-dec2 at CODA
+        res = _step_all()
+        complete(scheds[0], res[0][0])
+    # Peers vote PRELUDE (weight 4 > rank 0 CODA weight 1) -> rank 0 admits full-pref2 (16 tok)
+    # because CORE[0] is empty.
+    scheds[0].add_request(request("full-pref2", prompt=[6] * 16, max_tokens=1))
+    scheds[1].add_request(request("p1a", prompt=[2] * 4, max_tokens=1))
+    scheds[1].add_request(request("p1b", prompt=[3] * 4, max_tokens=1))
+    scheds[2].add_request(request("p2a", prompt=[4] * 4, max_tokens=1))
+    scheds[2].add_request(request("p2b", prompt=[5] * 4, max_tokens=1))
+    res = _step_all()
+    assert res[0][0].op is LoopOp.PRELUDE
+    assert [sp.request_id for sp in res[0][0].spans] == ["full-pref2"]
+    for idx, (o, _) in enumerate(res):
+        complete(scheds[idx], o)
+    # Age run-dec2 at CODA so rank 0 drains run-dec2 CODA -> RUNNING decode at PRELUDE while
+    # full-pref2 remains at CORE[0].
+    scheds[0]._num_dispatches += scheds[0].options.scheduler_aging_steps + 1
+    res = _step_all()
+    assert res[0][0].op is LoopOp.CODA
+    assert [sp.request_id for sp in res[0][0].spans] == ["run-dec2"]
+    complete(scheds[0], res[0][0])
+    scheds[1].finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    scheds[2].finish_requests(None, RequestStatus.FINISHED_ABORTED)
+    scheds[0].add_request(request("wait2", prompt=[9] * 16, max_tokens=1))
+    scheds[1].add_request(request("w1a", prompt=[2] * 16, max_tokens=1))
+    scheds[1].add_request(request("w1b", prompt=[3] * 16, max_tokens=1))
+    scheds[2].add_request(request("w2a", prompt=[4] * 16, max_tokens=1))
+    scheds[2].add_request(request("w2b", prompt=[5] * 16, max_tokens=1))
+    res = _step_all()
+    assert res[1][0].op is LoopOp.PRELUDE and res[2][0].op is LoopOp.PRELUDE
+    # Rank 0 MUST run `run-dec2` (RUNNING decode) and MUST block `wait2` (WAITING prefill)!
+    assert res[0][0].op is LoopOp.PRELUDE
+    assert [(sp.request_id, sp.prefill) for sp in res[0][0].spans] == [("run-dec2", False)]
