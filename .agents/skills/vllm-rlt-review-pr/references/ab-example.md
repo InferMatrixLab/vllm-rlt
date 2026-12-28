@@ -16,7 +16,7 @@ A is the intended base; B adds only this optimization.
 | Sources | A: `<full-base-SHA>`; B: `<full-head-SHA>`; both clean; diff attached |
 | Model/tokenizer | ByteDance/Ouro-1.4B; exact revisions and file hashes in `contract.json` |
 | Precision | BF16 parameters, ordinary activations and KV verified; FP32 reductions and accumulation flags unchanged and recorded |
-| Hardware | Same `<host>`, `<GPU-model/UUID/exact-ID>`, CPU affinity and NUMA placement for A/B |
+| Hardware | Host, GPU model and count, CPU affinity and NUMA placement for each arm |
 | Environment | Server/client Python paths, package versions and benchmark source hashes in `environment.json` |
 | Speed client | Pinned `vllm bench serve` client against the vllm-rlt server |
 | Speed workload | Concurrency 1; 100 requests/run; each 128 actual input tokens and 64 output tokens; fixed seed and identical prompt hashes |
