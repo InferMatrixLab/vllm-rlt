@@ -1422,3 +1422,54 @@ def test_coordinate_tp_graphs_all_ineligible_clears_sizes_and_logs_once(monkeypa
     assert graphs.sizes == frozenset()
     assert len(logged) == 1
     assert "model state rejected graph padding" in logged[0]
+
+
+@pytest.mark.parametrize("warmed_up", [True, False], ids=["complete", "partial"])
+def test_rebinding_kv_invalidates_captures_and_input_owners(monkeypatch, warmed_up):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import PreparedBatch
+
+    r = _make_runner()
+    r._cross_depth_decode = False
+    r._uva_capacity = 1
+    r.kv_connector = NO_OP_KV_CONNECTOR
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", lambda self: None)
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            prefill_cudagraph_capture_token_sizes=[64, 128],
+            max_cudagraph_capture_size=128,
+            max_decode_cudagraph_capture_tokens=128,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=128),
+        model_config=SimpleNamespace(max_model_len=512),
+    )
+    graphs = r._loop_cudagraph_manager = LoopCudaGraphManager(cfg, CUDAGraphMode.FULL_AND_PIECEWISE)
+    graphs.warmed_up = warmed_up
+    graphs.entries["stale"] = object()
+    if warmed_up:
+        graphs.full_decode_sizes = (1, 2)
+    else:
+        graphs._capture_inputs = object()
+        graphs._capture_metadata = object()
+        graphs._capture_stacks["stale"] = object()
+    inputs = r._loop_input_builder
+    inputs.single_logit_builder = object()
+    inputs.tp_graph_padding = True
+    inputs.dp_graph_padding = True
+    inputs._core_replay = object()
+    batch = inputs.prepared_batch = PreparedBatch((), None, None)
+    batch.replay_frame = object()
+    r.initialize_kv_cache()
+    assert inputs._core_replay is batch.replay_frame is None
+    assert inputs.prepared_batch is inputs.single_logit_builder is None
+    assert not inputs.tp_graph_padding and not graphs.warmed_up
+    assert graphs._capture_inputs is graphs._capture_metadata is None
+    assert not graphs._capture_stacks
+    assert not inputs.dp_graph_padding and not graphs.entries and not graphs.full_decode_sizes
+    assert graphs.prefill_sizes == (64, 128)

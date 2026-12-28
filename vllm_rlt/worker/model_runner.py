@@ -299,6 +299,10 @@ class LoopModelRunner(GPUModelRunner):
             profile_block_verification(self, hidden_states)
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
+        # Prepared inputs and captured forwards borrow the old KV tables.
+        self._loop_input_builder.reset_kv_cache()
+        if isinstance(self._loop_cudagraph_manager, LoopCudaGraphManager):
+            self._loop_cudagraph_manager.clear_captures()
         with _loop_uva_defaults(self._uva_capacity):
             super().initialize_kv_cache(*args, **kwargs)
         self._packed_cross_depth_decode = (

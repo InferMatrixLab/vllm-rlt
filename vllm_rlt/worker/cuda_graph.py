@@ -1163,6 +1163,9 @@ class LoopCudaGraphManager:
                 self.full_decode_sizes = tuple(sorted(captured_decode_sizes))
                 self.full_verify_sizes = captured_verify_sizes
                 self.piecewise_sizes = tuple(sorted(captured_piecewise_sizes))
+        except BaseException:
+            self.clear_captures()
+            raise
         finally:
             self.warming_up = False
             self._capture_stacks.clear()
@@ -1198,6 +1201,18 @@ class LoopCudaGraphManager:
         }
 
     def discard_profile_captures(self) -> None:
+        self.clear_captures()
+
+    def clear_captures(self) -> None:
+        """Release complete and partial captures before replacing the KV allocation."""
+        self.warmed_up = False
+        self._capture_positions = None
+        self._capture_inputs = None
+        self._capture_metadata = None
+        self._capture_stacks.clear()
+        self.full_decode_sizes = ()
+        self.full_verify_sizes = {}
+        self.piecewise_sizes = ()
         self.entries.clear()
         self._full_layout_ids.clear()
         self._full_layout_schemas.clear()

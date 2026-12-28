@@ -831,9 +831,9 @@ def control_runner(monkeypatch):
     from vllm.v1.worker.gpu.kv_connector import KVConnector
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
-    from vllm_rlt.worker.model_runner import LoopModelRunner
+    from tests.plugin._runner_helpers import _make_runner
 
-    runner = object.__new__(LoopModelRunner)
+    runner = _make_runner()
     runner._uva_capacity = 1
     runner._cross_depth_decode = False
     runner._loop_cudagraph_manager = None

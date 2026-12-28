@@ -1146,6 +1146,10 @@ class LoopInputBuilder:
                 prepared.attn_inputs = _prepare_base_attn(runner, input_batch)
         return prepared.attn_inputs
 
+    def reset_kv_cache(self) -> None:
+        self.reset_graph_capture()
+        self.single_logit_builder = None
+
     def reset_graph_capture(self) -> None:
         """Drop eligibility before warming a new or temporary capture pool."""
         self.clear_prepared_batch()
