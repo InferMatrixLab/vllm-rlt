@@ -19,7 +19,7 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
         (
             "ARLoopForCausalLM",
             {"loop_count": 3},
-            LoopLayout(3, False, False, False, async_core_lookahead=True),
+            LoopLayout(3, False, False, False),
         ),
         (
             "OuroForCausalLM",
@@ -33,20 +33,17 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
                 self_speculation=True,
                 prefer_running_core=True,
                 full_input_admission=True,
-                async_core_lookahead=True,
             ),
         ),
         (
             "Inkling2LoopForConditionalGeneration",
             {"num_loop_passes": 3, "loop_config": {"is_varloop": False}},
-            LoopLayout(
-                3, True, True, False, self_speculation=True, supports_early_decode_core=True
-            ),
+            LoopLayout(3, True, True, False, self_speculation=True),
         ),
         (
             "Inkling2LoopForConditionalGeneration",
             {"num_loop_passes": 3, "loop_config": {"is_varloop": True}},
-            LoopLayout(3, True, True, True, self_speculation=True, supports_early_decode_core=True),
+            LoopLayout(3, True, True, True, self_speculation=True),
         ),
         (LOOPED_QWEN_ARCH, {"looped_qwen": {"num_passes": 1}}, LoopLayout(1, True, True, False)),
         (LOOPED_QWEN_ARCH, {"looped_qwen": {"num_passes": 3}}, LoopLayout(3, True, True, True)),

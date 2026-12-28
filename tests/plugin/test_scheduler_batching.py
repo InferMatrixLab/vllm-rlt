@@ -260,8 +260,10 @@ def test_c17_async_submit_and_receipt_do_not_duplicate_work(batch_scheduler_fact
     second, third = s.schedule(), s.schedule()
     assert view(s).coda.stats == QueueStats(3, 1, 4)
     coda = s.schedule()
+    next_pre = s.schedule()
+    assert next_pre.op is PRE and next_pre.spans[0].token_start == coda.spans[0].token_end
     assert not s.schedule().spans
-    for plan in (first, second, third, coda):
+    for plan in (first, second, third, coda, next_pre):
         complete(s, plan)
     assert list(req.output_token_ids) == [42] and not s._submissions_by_output_id
 

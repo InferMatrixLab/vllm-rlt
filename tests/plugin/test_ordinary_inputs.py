@@ -545,38 +545,6 @@ def test_ordinary_decode_pack_rebuilds_after_ineligible_inputs(
     assert after.query_start_loc_np.tolist() == [0, 1, 2, 2, 2]
 
 
-@pytest.mark.parametrize("depth", [0, 2])
-def test_solo_async_core_matches_general_group_and_receipt(ordinary_runner, monkeypatch, depth):
-    from vllm_rlt.core.output import LoopSchedulerOutput
-    from vllm_rlt.worker.loop_execution import loop_execution
-
-    runner = ordinary_runner
-    runner._prefill_pipeline = runner.model.rlt_partition_core_variants = True
-    runner.max_model_len = 64
-    span = LoopSpan("a", 9, 1, depth, last_core=depth == 2)
-    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, [span])
-    groups = MagicMock(wraps=runner._build_execution_groups)
-    monkeypatch.setattr(runner, "_build_execution_groups", groups)
-    steps = []
-
-    def submit(output):
-        assert output is plan
-        steps.append(loop_execution.get())
-        runner.execute_model_state = object()
-
-    monkeypatch.setattr(runner, "_submit_forward", submit)
-    receipts = []
-    for asynchronous in (False, True):
-        runner._async_scheduling = asynchronous
-        assert runner.execute_model(plan) is None
-        assert runner.execute_model_state is None
-        assert loop_execution.get() is None
-        receipts.append(runner.sample_tokens(None))
-    assert groups.call_count == 1
-    assert steps[0] == steps[1] and steps[1].decode_slot_capacity == runner.max_num_reqs
-    assert receipts[0] == receipts[1] and receipts[1].req_ids == ["a"]
-
-
 @pytest.mark.parametrize("eplb", [False, True])
 @pytest.mark.parametrize("queue_depth", [1, 2, 3])
 @pytest.mark.parametrize("partition_core", [False, True])
@@ -594,10 +562,12 @@ def test_decode_core_replay_follows_real_scheduler_plans(
     from vllm.v1.worker.gpu.model_runner import ExecuteModelState
 
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import loop_execution
 
     scheduler = scheduler_factory(
         async_scheduling=queue_depth > 1,
         async_scheduling_depth=max(queue_depth, 2),
+        prefill_lookahead=True,
         decode_graph_sizes=(1, 4),
     )
     scheduler.add_request(request("a", prompt=[1, 2], max_tokens=8))
@@ -668,12 +638,15 @@ def test_decode_core_replay_follows_real_scheduler_plans(
     for _ in range(4 * (scheduler.layout.num_loops + 2)):
         plan = scheduler.schedule()
         assert runner.execute_model(plan) is None
+        assert loop_execution.get() is None
         if plan.op is not LoopOp.CODA:
-            assert runner.sample_tokens(None).req_ids == ["a"]
+            assert runner.execute_model_state is None
+            receipt = runner.sample_tokens(None)
+            assert receipt.req_ids == ["a"] and receipt.sampled_token_ids == [[]]
+            assert receipt.exit_depths == (None,)
         pending.append(plan)
-        # Drain prefill before decode. During decode, collect only the oldest
-        # receipt once the queue fills, including across page boundaries.
-        if plan.spans[0].prefill or len(pending) == queue_depth:
+        # Keep the queue full across both the prompt and KV page boundaries.
+        if len(pending) == queue_depth:
             complete(scheduler, pending.pop(0))
         assert not is_forward_context_available()
     for plan in pending:

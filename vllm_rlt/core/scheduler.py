@@ -166,20 +166,10 @@ class LoopScheduler(SchedulerInterface):
         self.split_prefill_coda = (
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
+        self._lookahead_depth = (
+            config.async_scheduling_depth if ordinary_tokens and config.async_scheduling else 0
+        )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
-        # The outstanding Coda and the following Prelude occupy two queue slots.
-        # Use the same single-rank, per-pass KV prerequisites as the pipeline.
-        self._early_decode_cores = 0
-        depth = getattr(config, "async_scheduling_depth", 2)
-        if (
-            depth > 2
-            and config.async_scheduling
-            and self.layout.supports_early_decode_core
-            and self.layout.has_coda
-            and self._mixed_prefill_core
-            and not self.self_speculation
-        ):
-            self._early_decode_cores = depth - 2
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda
         if self.decode_pipeline and (
@@ -326,16 +316,14 @@ class LoopScheduler(SchedulerInterface):
         self._kv_cache_manager.new_step_starts()
         self._refresh_num_running()
         try:
-            return self._schedule_step(throttle_prefills, self._prefill_capacity())
+            capacity = self._prefill_capacity()
+            ready = self._collect_ready_work(throttle_prefills, capacity)
+            selected, selected_op, admitted_ids = self._select_and_reserve_batch(
+                ready, capacity, throttle_prefills
+            )
+            return self._finalize_schedule_output(selected, selected_op, admitted_ids)
         finally:
             self._cached_num_running = None
-
-    def _schedule_step(self, throttle_prefills: bool, capacity: int) -> LoopSchedulerOutput:
-        ready = self._collect_ready_work(throttle_prefills, capacity)
-        selected, selected_op, admitted_ids = self._select_and_reserve_batch(
-            ready, capacity, throttle_prefills
-        )
-        return self._finalize_schedule_output(selected, selected_op, admitted_ids)
 
     def _prefill_hits(self, request: LoopRequest) -> tuple[int, int]:
         """Local and external tokens at first admission, before the first span runs."""
@@ -1014,38 +1002,42 @@ class LoopScheduler(SchedulerInterface):
             return (None,) if entry else ()
         return self._ready_pipelined_spans(state)
 
-    def _can_run_early_core(
-        self, state: _RequestState, previous: _SpanProgress | None, work: _SpanProgress
+    def _can_run_ahead(
+        self, state: _RequestState, previous: _SpanProgress, work: _SpanProgress
     ) -> bool:
-        # A dispatched decode Coda orders the device sample before Prelude.
-        # Keep awaiting_commit_at for the worker position and the next Coda.
+        if previous.next_op is not None or state.num_in_flight_spans >= self._lookahead_depth:
+            return False
+        # A non-final prompt chunk needs no stop decision. Its terminal pass
+        # is already queued before the next chunk on the worker.
+        if work.prefill:
+            return (
+                self.async_prefill_lookahead and not previous.produces_token and not work.coda_tail
+            )
+        # The worker consumes the device sample in order. The host commits in order.
         return (
-            work.next_op is LoopOp.CORE
-            and work.next_depth < self._early_decode_cores
-            and not work.prefill
+            work.next_op in (LoopOp.CORE, LoopOp.CODA)
             and not work.adaptive
             and work.token_count == 1
-            and previous is not None
-            and previous.token_start == work.awaiting_commit_at
-            and previous.token_count == 1
-            and previous.token_start + 1 == work.token_start
-            and previous.next_op is None
+            and (previous.prefill or previous.token_count == 1)
             and previous.produces_token
-            and not previous.prefill
             and state.request.num_output_placeholders == 1
         )
 
     def _ready_pipelined_spans(self, state: _RequestState) -> Iterator[_SpanProgress | None]:
-        if self._mixed_prefill_core and self._prefill_window_open(state):
+        if (self._mixed_prefill_core and self._prefill_window_open(state)) or (
+            self._get_pending_span_for_lookahead(state) is not None
+        ):
             yield None
         previous = None
         for work in state.spans.values():
-            if work.awaiting_commit_at is not None:
-                if self._can_run_early_core(state, previous, work):
-                    yield work
-            elif work.next_op is not None and (
+            if work.next_op is not None and (
                 previous is None
-                or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
+                or (
+                    work.awaiting_commit_at is None
+                    and work.next_op is LoopOp.CORE
+                    and previous.completed_depth >= work.next_depth
+                )
+                or self._can_run_ahead(state, previous, work)
             ):
                 yield work
             previous = work
@@ -1071,12 +1063,12 @@ class LoopScheduler(SchedulerInterface):
             draft_coda=work.draft_coda,
             input_token=work.input_token,
             chunk_id=work.chunk_id,
-            # Ouro's terminal pass updates the device cursor before an overlapping chunk.
-            # Other prefill pipelines can resume behind that cursor.
+            # Sequential chunks follow the device cursor advanced by Core or Coda.
+            # Interleaved prefill stages can resume behind that cursor.
             explicit_position=block is not None
             or (
                 work.prefill
-                and not (self.layout.async_core_lookahead and work.awaiting_commit_at is not None)
+                and (self._mixed_prefill_core or work.awaiting_commit_at is None)
                 and (
                     work.token_start != request.num_computed_tokens
                     or (self._mixed_prefill_core and work.token_count < request.num_prompt_tokens)
@@ -1389,6 +1381,12 @@ class LoopScheduler(SchedulerInterface):
         pending = None
         if state.spans:
             last = next(reversed(state.spans.values()))
+            if (
+                last.prefill
+                and isinstance(kv, LoopKVCacheManager)
+                and kv.needs_prefill_commit(last)
+            ):
+                return None
             start = last.token_start + last.token_count
             if last.next_op is None:
                 pending = self._get_pending_span_for_lookahead(state)

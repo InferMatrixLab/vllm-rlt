@@ -2,74 +2,46 @@
 
 from collections.abc import Callable
 
-from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.request import RequestStatus
 
-from vllm_rlt.core.batch_builder import uniform_stage_op
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-from vllm_rlt.core.output import LoopSchedulerOutput
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler
 from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 
 class LoopAsyncScheduler(LoopScheduler):
-    def _schedule_step(self, throttle_prefills: bool, capacity: int) -> LoopSchedulerOutput:
-        # A solitary, reserved decode Core has no competing admission, merge
-        # or KV decision. Its Prelude receipt can still be in the batch queue.
-        if (
-            len(self._request_states) == 1
-            and self.layout.has_prelude
-            and self.layout.has_coda
-            and not self.self_speculation
-            and self._pause_state != PauseState.PAUSED_ALL
-        ):
-            state = next(iter(self._request_states.values()))
-            if state.request.status == RequestStatus.RUNNING and len(state.spans) == 1:
-                work = next(iter(state.spans.values()))
-                if (
-                    work.next_op is LoopOp.CORE
-                    and work.awaiting_commit_at is None
-                    and not work.prefill
-                    and not work.adaptive
-                    and work.token_count == 1
-                    and work.ready_since_dispatch is None
-                ):
-                    self._last_selected_op = uniform_stage_op(self, LoopOp.CORE, 1, 1)
-                    span = self._make_span(state.request, work, LoopOp.CORE)
-                    return self._finalize_schedule_output([(state, span)], LoopOp.CORE, set())
-        return super()._schedule_step(throttle_prefills, capacity)
-
     @property
     def _optimistic_adaptive_enabled(self) -> bool:
         return self._packed_cross_depth_decode and not self.trace_steps
 
     def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
-        layout = self.layout
-        if len(state.spans) != 1 or not (layout.async_core_lookahead or layout.has_coda):
+        work = next(reversed(state.spans.values()), None)
+        if work is None or work.next_op is not None:
             return None
-        work = next(iter(state.spans.values()))
-        if work.next_op is not None:
+        # Prompt chunks can queue in order. Decode can run one position ahead.
+        if len(state.spans) > 1 and (
+            not work.prefill or state.num_in_flight_spans >= self._lookahead_depth
+        ):
             return None
-        if work.prefill:
+        if work.prefill and not work.produces_token:
             if (
                 self.async_prefill_lookahead
-                and not self.decode_pipeline
-                and not work.produces_token
                 and not request.num_output_tokens
+                and not self.decode_pipeline
                 and work.token_start + work.token_count < request.num_prompt_tokens
             ):
                 return work
-            if not layout.async_core_lookahead:
-                return None
+            return None
         if not self._can_lookahead_decode(request, work):
+            return None
+        if self.self_speculation and work.prefill and self.layout.has_coda:
             return None
         depth_limit, adaptive = self._decode_limits(request)
         if adaptive:
             if (
-                layout.async_core_lookahead
-                and self._optimistic_adaptive_enabled
+                self._optimistic_adaptive_enabled
                 and state.num_in_flight_spans == 1
                 and work.completed_depth == work.depth_limit - 2
             ):

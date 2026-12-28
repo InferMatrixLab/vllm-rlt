@@ -23,9 +23,6 @@ class LoopLayout:
     self_speculation: bool = False
     prefer_running_core: bool = False
     full_input_admission: bool = False
-    async_core_lookahead: bool = False
-    # A separate Coda samples, so decode Cores may consume a tentative Prelude.
-    supports_early_decode_core: bool = False
 
     @property
     def first_op(self) -> LoopOp:

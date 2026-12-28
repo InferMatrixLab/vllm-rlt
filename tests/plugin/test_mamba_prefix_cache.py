@@ -233,6 +233,48 @@ def test_mamba_prefill_replay_keeps_prompt_boundary():
     assert publication_ends(publish) == [64]
 
 
+@pytest.mark.parametrize("prompt_len,chunk_size", [(33, 32), (64, 32), (128, 64)])
+def test_async_prefill_preserves_mamba_state(prompt_len, chunk_size):
+    scheduler, _ = make_mamba_scheduler(
+        async_scheduling=True,
+        async_scheduling_depth=3,
+        attn_block_size=16,
+        max_num_batched_tokens=chunk_size,
+    )
+    cache = scheduler._kv_cache_manager
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    prompt = list(range(prompt_len))
+    req = request("seed", prompt=prompt, block_hasher=hasher, max_tokens=3)
+    scheduler.add_request(req)
+    pending = []
+    copied_at = []
+    early = set()
+    for _ in range(48):
+        if not scheduler.has_request("seed"):
+            break
+        plan = scheduler.schedule()
+        if plan.spans:
+            (span,) = plan.spans
+            if plan.kv_cache_block_copies:
+                copied_at.append(span.token_start)
+            if span.token_start > req.num_computed_tokens:
+                early.add(span.token_start)
+        pending.append(plan)
+        if len(pending) == 3 or not plan.spans:
+            complete(scheduler, pending.pop(0))
+
+    assert req.is_finished()
+    if prompt_len == 33:
+        # Preserve state at 32 before the next chunk writes to the same page.
+        assert copied_at == [32]
+    if chunk_size == 64:
+        assert {64, 128} <= early
+    cache.new_step_starts()
+    probe = request("probe", prompt=prompt + [150], block_hasher=hasher, max_tokens=1)
+    assert cache.get_computed_blocks(probe)[1] == (32 if prompt_len == 33 else prompt_len)
+
+
 @pytest.mark.parametrize("async_scheduling", (False, True))
 def test_mamba_partial_hit_emits_cow_copies_zeroing_and_clears_step_cache(async_scheduling):
     scheduler, mamba = make_mamba_scheduler(

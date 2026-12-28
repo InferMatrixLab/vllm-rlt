@@ -11,11 +11,9 @@ if TYPE_CHECKING:
 
 
 def arloop_layout(model_config: ModelConfig) -> LoopLayout:
-    loops = model_config.hf_text_config.loop_count
     return LoopLayout(
-        num_loops=loops,
+        num_loops=model_config.hf_text_config.loop_count,
         has_prelude=False,
         has_coda=False,
         variable_depth=False,
-        async_core_lookahead=loops > 1,
     )

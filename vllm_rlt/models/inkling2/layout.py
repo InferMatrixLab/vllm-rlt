@@ -18,5 +18,4 @@ def inkling2_layout(model_config: ModelConfig) -> LoopLayout:
         has_coda=True,
         variable_depth=text.loop_config["is_varloop"],
         self_speculation=True,
-        supports_early_decode_core=True,
     )

@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.request import LoopRequest
@@ -58,6 +62,9 @@ class LoopKVCacheManager(KVCacheManager):
             **stats_kwarg,
         )
         managers = self.coordinator.single_type_managers
+        self._cached_states = tuple(
+            m for m in managers if isinstance(m, MambaManager) and m.enable_caching
+        )
         # Only these exact managers use append-only allocation and at most
         # leading sliding-window evictions. Other managers own their policy.
         self._reusable_groups = (
@@ -67,6 +74,16 @@ class LoopKVCacheManager(KVCacheManager):
             )
             if all(type(m) in (FullAttentionManager, SlidingWindowManager) for m in managers)
             else ()
+        )
+
+    def needs_prefill_commit(self, work: _SpanProgress) -> bool:
+        # Mamba tracks a single pending chunk range per request. Publish its
+        # checkpoint or partial state before another allocation replaces it.
+        return any(
+            m.has_prefill_checkpoint_blocks
+            or work.token_start % m.block_size
+            or (not work.produces_token and work.token_count % m.block_size)
+            for m in self._cached_states
         )
 
     def can_reuse_slots(self, request: LoopRequest, num_new_tokens: int) -> bool:

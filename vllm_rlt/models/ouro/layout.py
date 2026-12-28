@@ -20,5 +20,4 @@ def ouro_layout(model_config: ModelConfig) -> LoopLayout:
         self_speculation=True,
         prefer_running_core=True,
         full_input_admission=True,
-        async_core_lookahead=True,
     )
