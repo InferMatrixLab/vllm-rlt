@@ -14,6 +14,10 @@ synchronous run. The matching scheduler, worker, and plugin must be selected
 explicitly when invoking upstream `vllm serve` directly.
 [Direct vLLM command](getting-started.md#use-the-vllm-cli-directly)
 
+For single-rank Inkling2 decode, try `--async-scheduling-depth 3` to queue
+one non-sampling Core pass while the host checks the preceding token.
+The upstream default is 2. See [eligibility and stop handling](model-runner.md#async-execution-and-resource-lifetime).
+
 ## Launch Flags
 
 | RLT flag | Default | Effect |

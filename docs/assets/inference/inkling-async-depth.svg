@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1680" height="1020" viewBox="0 0 1680 1020" role="img" aria-labelledby="title description">
+  <title id="title">Inkling VarLoop async decode with two and three queue slots</title>
+  <desc id="description">Coda at position 8 samples token 43. At depth two only Prelude at position 9 can be submitted ahead of the stop check. At depth three Core zero can also be submitted. Its device work follows Prelude on the compute stream. EOS discards the early work. Durations are illustrative.</desc>
+  <defs>
+    <pattern id="gap" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+      <rect width="12" height="12" fill="#fff5e3"/>
+      <rect width="3" height="12" fill="#f3d9ae"/>
+    </pattern>
+    <style>
+      text { font-family: Inter, "Segoe UI", Arial, sans-serif; fill: #102a43; font-size: 23px; font-weight: 600 }
+      .title { font-size: 38px; font-weight: 740 }
+      .subtitle { font-weight: 480; fill: #4a6276; font-size: 23px }
+      .header { font-size: 30px; font-weight: 720 }
+      .cap { font-size: 19px; fill: #526e85; letter-spacing: 1.25px; font-weight: 680 }
+      .tag { font-size: 20px; font-weight: 700; fill: white; letter-spacing: 1px }
+      .label { font-size: 21px; fill: #3c5870; font-weight: 630 }
+      .pill { font-size: 21px; font-weight: 660 }
+      .detail { font-size: 22px; font-weight: 500; fill: #334e68 }
+      .time { font-size: 21px; fill: #657f91; font-weight: 520 }
+      .white { fill: #fff }
+      .blue { fill: #1d54a4 }
+      .green { fill: #006451 }
+      .purple { fill: #593690 }
+      .gold { fill: #914400 }
+      .mute { fill: #4a6276 }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="1678" height="1018" rx="18" fill="#fff" stroke="#c8d8e6"/>
+  <text x="38" y="57" class="title" text-anchor="start">Inkling VarLoop  ·  Async decode across tokens</text>
+  <text x="38" y="100" class="subtitle" text-anchor="start">One request, three Core passes. Coda at position 8 samples token 43 for position 9.</text>
+  <text x="1641" y="54" class="cap" text-anchor="end">ILLUSTRATIVE TIMING</text>
+  <text x="1468" y="101" class="time" text-anchor="start">Time</text>
+  <path d="M1530 94H1638m-10 -7l10 7 -10 7" stroke="#7a91a4" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <g transform="translate(0 126)" id="before">
+  <path d="M37 0H1643" stroke="#d7e2ea" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <rect x="37" y="21" width="128" height="42" rx="8" fill="#375670" stroke="none"/>
+  <text x="101" y="49" class="tag" text-anchor="middle">BEFORE</text>
+  <text x="184" y="52" class="header" text-anchor="start">Depth 2</text>
+  <rect x="1488" y="22" width="153" height="40" rx="7" fill="#ddf5ed" stroke="#81c9b3"/>
+  <text x="1564.5" y="49.5" class="pill green" text-anchor="middle">Prelude @9</text>
+  <rect x="1326" y="22" width="153" height="40" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="1402.5" y="49.5" class="pill purple" text-anchor="middle">Coda @8</text>
+  <text x="1306" y="49" class="cap" text-anchor="end">IN FLIGHT BEFORE HOST READS 43</text>
+  <text x="38" y="120" class="label" text-anchor="start">Host launch</text>
+  <rect x="220" y="87" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <text x="38" y="181" class="label" text-anchor="start">Host result</text>
+  <rect x="220" y="148" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <text x="38" y="242" class="label" text-anchor="start">Compute stream</text>
+  <rect x="220" y="209" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <text x="38" y="303" class="label" text-anchor="start">Transfer stream</text>
+  <rect x="220" y="270" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <rect x="222" y="88" width="111" height="48" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="277.5" y="119.5" class="pill purple" text-anchor="middle">Coda @8</text>
+  <rect x="343" y="88" width="133" height="48" rx="7" fill="#ddf5ed" stroke="#81c9b3"/>
+  <text x="409.5" y="119.5" class="pill green" text-anchor="middle">Prelude @9</text>
+  <rect x="859" y="88" width="106" height="48" rx="7" fill="#205ba8" stroke="#205ba8"/>
+  <text x="912" y="119.5" class="pill white" text-anchor="middle">Core[0]</text>
+  <rect x="988" y="88" width="106" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1041" y="119.5" class="pill blue" text-anchor="middle">Core[1]</text>
+  <rect x="1117" y="88" width="106" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1170" y="119.5" class="pill blue" text-anchor="middle">Core[2]</text>
+  <rect x="478" y="149" width="223" height="48" rx="7" fill="#edf2f6" stroke="#cdd9e2"/>
+  <text x="589.5" y="180.5" class="pill mute" text-anchor="middle">Wait for 43</text>
+  <rect x="703" y="149" width="154" height="48" rx="7" fill="#fff0d6" stroke="#eab970"/>
+  <text x="780" y="180.5" class="pill gold" text-anchor="middle">43 ≠ EOS</text>
+  <rect x="335" y="210" width="116" height="48" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="393" y="241.5" class="pill purple" text-anchor="middle">Coda @8</text>
+  <rect x="453" y="210" width="136" height="48" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="521" y="241.5" class="pill purple" text-anchor="middle">Sample 43</text>
+  <rect x="591" y="210" width="159" height="48" rx="7" fill="#ddf5ed" stroke="#81c9b3"/>
+  <text x="670.5" y="241.5" class="pill green" text-anchor="middle">Prelude @9</text>
+  <rect x="752" y="210" width="213" height="48" rx="7" fill="url(#gap)" stroke="#eab970"/>
+  <text x="858.5" y="241.5" class="pill gold" text-anchor="middle">Possible gap</text>
+  <rect x="967" y="210" width="220" height="48" rx="7" fill="#205ba8" stroke="#205ba8"/>
+  <text x="1077" y="241.5" class="pill white" text-anchor="middle">Core[0] @9</text>
+  <rect x="1189" y="210" width="220" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1299" y="241.5" class="pill blue" text-anchor="middle">Core[1] @9</text>
+  <rect x="1411" y="210" width="220" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1521" y="241.5" class="pill blue" text-anchor="middle">Core[2] @9</text>
+  <rect x="591" y="271" width="110" height="48" rx="7" fill="#fff0d6" stroke="#eab970"/>
+  <text x="646" y="302.5" class="pill gold" text-anchor="middle">D2H 43</text>
+  <path d="M548 259V293H585m-8 -6l8 6 -8 6" stroke="#ac6a24" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M702 274v-10H746V202m-6 7l6 -7 6 7" stroke="#b56b14" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M858 84V204" stroke="#b56b14" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="5 6"/>
+  <path d="M914 138v35h52v30H999v5m-6 -6l6 6 6 -6" stroke="#205ba8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="5 5"/>
+  <text x="38" y="369" class="blue" text-anchor="start">Depth 2</text>
+  <text x="220" y="369" class="detail" text-anchor="start">Both slots are full. If the stop check and Core[0] launch finish after Prelude, the compute stream waits.</text>
+  </g>
+  <g transform="translate(0 522)" id="after">
+  <path d="M37 0H1643" stroke="#d7e2ea" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <rect x="37" y="21" width="128" height="42" rx="8" fill="#007460" stroke="none"/>
+  <text x="101" y="49" class="tag" text-anchor="middle">AFTER</text>
+  <text x="184" y="52" class="header" text-anchor="start">Depth 3</text>
+  <rect x="1488" y="22" width="153" height="40" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1564.5" y="49.5" class="pill blue" text-anchor="middle">Core[0] @9</text>
+  <rect x="1326" y="22" width="153" height="40" rx="7" fill="#ddf5ed" stroke="#81c9b3"/>
+  <text x="1402.5" y="49.5" class="pill green" text-anchor="middle">Prelude @9</text>
+  <rect x="1164" y="22" width="153" height="40" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="1240.5" y="49.5" class="pill purple" text-anchor="middle">Coda @8</text>
+  <text x="1144" y="49" class="cap" text-anchor="end">IN FLIGHT BEFORE HOST READS 43</text>
+  <text x="38" y="120" class="label" text-anchor="start">Host launch</text>
+  <rect x="220" y="87" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <text x="38" y="181" class="label" text-anchor="start">Host result</text>
+  <rect x="220" y="148" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <text x="38" y="242" class="label" text-anchor="start">Compute stream</text>
+  <rect x="220" y="209" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <text x="38" y="303" class="label" text-anchor="start">Transfer stream</text>
+  <rect x="220" y="270" width="1424" height="50" rx="6" fill="#f4f7fa" stroke="none"/>
+  <rect x="222" y="88" width="111" height="48" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="277.5" y="119.5" class="pill purple" text-anchor="middle">Coda @8</text>
+  <rect x="343" y="88" width="133" height="48" rx="7" fill="#ddf5ed" stroke="#81c9b3"/>
+  <text x="409.5" y="119.5" class="pill green" text-anchor="middle">Prelude @9</text>
+  <rect x="490" y="88" width="115" height="48" rx="7" fill="#205ba8" stroke="#205ba8"/>
+  <text x="547.5" y="119.5" class="pill white" text-anchor="middle">Core[0]</text>
+  <rect x="859" y="88" width="106" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="912" y="119.5" class="pill blue" text-anchor="middle">Core[1]</text>
+  <rect x="988" y="88" width="106" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1041" y="119.5" class="pill blue" text-anchor="middle">Core[2]</text>
+  <rect x="607" y="149" width="94" height="48" rx="7" fill="#edf2f6" stroke="#cdd9e2"/>
+  <text x="654" y="180.5" class="pill mute" text-anchor="middle">Wait</text>
+  <rect x="703" y="149" width="154" height="48" rx="7" fill="#fff0d6" stroke="#eab970"/>
+  <text x="780" y="180.5" class="pill gold" text-anchor="middle">43 ≠ EOS</text>
+  <rect x="335" y="210" width="116" height="48" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="393" y="241.5" class="pill purple" text-anchor="middle">Coda @8</text>
+  <rect x="453" y="210" width="136" height="48" rx="7" fill="#efe9fc" stroke="#c4b2ec"/>
+  <text x="521" y="241.5" class="pill purple" text-anchor="middle">Sample 43</text>
+  <rect x="591" y="210" width="159" height="48" rx="7" fill="#ddf5ed" stroke="#81c9b3"/>
+  <text x="670.5" y="241.5" class="pill green" text-anchor="middle">Prelude @9</text>
+  <rect x="752" y="210" width="220" height="48" rx="7" fill="#205ba8" stroke="#205ba8"/>
+  <text x="862" y="241.5" class="pill white" text-anchor="middle">Core[0] @9</text>
+  <rect x="974" y="210" width="220" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1084" y="241.5" class="pill blue" text-anchor="middle">Core[1] @9</text>
+  <rect x="1196" y="210" width="220" height="48" rx="7" fill="#e4efff" stroke="#a4c7f5"/>
+  <text x="1306" y="241.5" class="pill blue" text-anchor="middle">Core[2] @9</text>
+  <rect x="591" y="271" width="110" height="48" rx="7" fill="#fff0d6" stroke="#eab970"/>
+  <text x="646" y="302.5" class="pill gold" text-anchor="middle">D2H 43</text>
+  <path d="M548 259V293H585m-8 -6l8 6 -8 6" stroke="#ac6a24" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M702 274v-10H746V202m-6 7l6 -7 6 7" stroke="#b56b14" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <path d="M858 84V204" stroke="#b56b14" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="5 6"/>
+  <path d="M551 138v35h44v30H782v5m-6 -6l6 6 6 -6" stroke="#205ba8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-dasharray="5 5"/>
+  <text x="38" y="369" class="green" text-anchor="start">Depth 3</text>
+  <text x="220" y="369" class="detail" text-anchor="start">Core[0] can follow Prelude on the compute stream. The host still checks 43 before issuing Core[1].</text>
+  </g>
+  <rect x="36" y="920" width="1608" height="72" rx="10" fill="#fdf5e8" stroke="#f0d7b1"/>
+  <text x="59" y="964" class="gold" text-anchor="start">If 43 is EOS</text>
+  <text x="236" y="964" class="detail" text-anchor="start">Stop at 43. Discard early work and hold KV until its receipts drain. No Coda at position 9.</text>
+</svg>

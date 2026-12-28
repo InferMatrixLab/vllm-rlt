@@ -167,6 +167,19 @@ class LoopScheduler(SchedulerInterface):
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
+        # The outstanding Coda and the following Prelude occupy two queue slots.
+        # Use the same single-rank, per-pass KV prerequisites as the pipeline.
+        self._early_decode_cores = 0
+        depth = getattr(config, "async_scheduling_depth", 2)
+        if (
+            depth > 2
+            and config.async_scheduling
+            and self.layout.supports_early_decode_core
+            and self.layout.has_coda
+            and self._mixed_prefill_core
+            and not self.self_speculation
+        ):
+            self._early_decode_cores = depth - 2
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda
         if self.decode_pipeline and (
@@ -1001,18 +1014,38 @@ class LoopScheduler(SchedulerInterface):
             return (None,) if entry else ()
         return self._ready_pipelined_spans(state)
 
+    def _can_run_early_core(
+        self, state: _RequestState, previous: _SpanProgress | None, work: _SpanProgress
+    ) -> bool:
+        # A dispatched decode Coda orders the device sample before Prelude.
+        # Keep awaiting_commit_at for the worker position and the next Coda.
+        return (
+            work.next_op is LoopOp.CORE
+            and work.next_depth < self._early_decode_cores
+            and not work.prefill
+            and not work.adaptive
+            and work.token_count == 1
+            and previous is not None
+            and previous.token_start == work.awaiting_commit_at
+            and previous.token_count == 1
+            and previous.token_start + 1 == work.token_start
+            and previous.next_op is None
+            and previous.produces_token
+            and not previous.prefill
+            and state.request.num_output_placeholders == 1
+        )
+
     def _ready_pipelined_spans(self, state: _RequestState) -> Iterator[_SpanProgress | None]:
         if self._mixed_prefill_core and self._prefill_window_open(state):
             yield None
         previous = None
         for work in state.spans.values():
-            if (
-                work.next_op is not None
-                and work.awaiting_commit_at is None
-                and (
-                    previous is None
-                    or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
-                )
+            if work.awaiting_commit_at is not None:
+                if self._can_run_early_core(state, previous, work):
+                    yield work
+            elif work.next_op is not None and (
+                previous is None
+                or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
             ):
                 yield work
             previous = work

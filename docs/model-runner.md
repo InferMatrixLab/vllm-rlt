@@ -100,10 +100,24 @@ Device execution and CPU receipt are separate events. With
 An intermediate receipt can arrive while its kernels are still running.
 
 For asynchronous Inkling decode, Coda at position 8 can feed its device
-sample directly to Prelude at position 9 while the host reads the sample.
-Core[0] at position 9 still needs the host to commit the sample and confirm
-that generation continues. It can launch while the Prelude receipt is
-outstanding because the compute stream orders their device work.
+sample directly to Prelude at position 9. With the default queue depth of
+two, those operations fill both slots. The host collects the Coda result
+and checks for a stop before submitting Core[0] at position 9.
+
+With `--async-scheduling-depth 3`, an eligible request can use the third
+slot for Core[0] before the host reads token 43. The compute stream orders
+Core[0] after Prelude. Only the host can commit token 43. If it stops the
+request, the scheduler drains both early operations before freeing KV.
+
+![Inkling decode at queue depths two and three](assets/inference/inkling-async-depth.svg)
+
+The diagram illustrates one possible overlap. A deeper queue permits at
+most `depth - 2` early Core passes, bounded by the request's loop count.
+The next Coda always waits for the previous stop decision. This applies
+to adjacent single-token Inkling2 decode positions with separate KV per
+pass, one rank and no speculation, LoRA or KV transfer. Prefill, shared
+KV and multi-token recomputation retain the existing commit barrier.
+More queued work can increase wasted compute on a stop or cancellation.
 
 For one running request with a single ready, reserved decode Core and no
 speculation or adaptive exit, the async scheduler skips building a ready
@@ -113,8 +127,8 @@ partitioning a single ordinary Core row while retaining the usual graph
 replay and eager launch checks. These shortcuts reduce host work between
 launches. Measure any remaining gap on the [GPU timeline](profiling.md).
 
-Input source buffers used through unified virtual
-addressing (UVA) stay alive through recorded CUDA completion events.
+Input source buffers used through unified virtual addressing (UVA) stay
+alive through recorded CUDA completion events.
 Graph replay stages compatible data into captured buffers, whose addresses
 must survive the replay. The runner applies finished-request and discarded
 state records before delivering the next operation to the adapter.

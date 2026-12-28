@@ -41,15 +41,18 @@ def test_async_prior_result_does_not_enqueue_coda_twice(scheduler_factory):
 
 @pytest.mark.parametrize("outcome", ["continue", "stop", "eos", "abort", "length"])
 @pytest.mark.parametrize("speculate", (False, True))
+@pytest.mark.parametrize("depth", [2, 3])
 def test_async_decode_uses_coda_device_token_before_cpu_output(
     scheduler_factory,
     outcome,
     speculate,
+    depth,
 ):
     from vllm.v1.request import RequestStatus
 
     scheduler = scheduler_factory(
         async_scheduling=True,
+        async_scheduling_depth=depth,
         speculate=speculate,
         additional_config={"rlt_speculative_tokens": 8} if speculate else None,
     )
@@ -84,7 +87,13 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
     assert prelude.scheduled_cached_reqs.new_block_ids[0][0]
     assert prelude.scheduled_cached_reqs.new_token_ids == []
     assert requested.num_computed_tokens == 3 and list(requested.output_token_ids) == [42]
-    assert scheduler.schedule().op is None  # CORE must wait for Coda confirmation.
+    early = None
+    if depth == 3 and not speculate:
+        early = scheduler.schedule()
+        assert early.op is LoopOp.CORE and early.spans[0].last_core
+        assert early.spans[0].token_start == 4 and not early.spans[0].sample
+    assert scheduler.schedule().op is None  # Never queue the next sample before confirmation.
+    blocks = scheduler._kv_cache_manager.get_block_ids("a")
     if outcome == "abort":
         scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
     outputs = complete(scheduler, coda, token=43)
@@ -98,8 +107,14 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
     if outcome != "continue":
         assert scheduler.schedule().op is None
     assert not complete(scheduler, prelude)
+    if early is not None:
+        assert scheduler._kv_cache_manager.get_block_ids("a") == blocks
+        assert not complete(scheduler, early)
 
     if outcome == "continue":
+        if early is not None:
+            assert scheduler.schedule().op is LoopOp.CODA
+            return
         core = scheduler.schedule()
         assert core.op is LoopOp.CORE and core.spans[0].last_core
         assert core.spans[0].token_start == 4
@@ -118,6 +133,89 @@ def _pending_decode_boundary(scheduler, loops=3):
     assert coda.op is LoopOp.CODA and coda.spans[0].token_start == 8
     assert prelude.op is LoopOp.PRELUDE and prelude.spans[0].token_start == 9
     return coda, prelude
+
+
+@pytest.mark.parametrize(
+    "depth,loops,early", [(2, 3, 0), (3, 3, 1), (4, 3, 2), (5, 3, 3), (3, 1, 1)]
+)
+def test_early_decode_cores_preserve_commit_boundary(scheduler_factory, depth, loops, early):
+    scheduler = scheduler_factory(async_scheduling=True, async_scheduling_depth=depth)
+    coda, prelude = _pending_decode_boundary(scheduler, loops)
+    state = scheduler._request_states["a"]
+    req = state.request
+    pending = [prelude]
+    for i in range(early):
+        core = scheduler.schedule()
+        assert core.op is LoopOp.CORE and core.spans[0].depth == i
+        assert core.spans[0].token_start == 9 and not core.spans[0].sample
+        assert core.scheduled_cached_reqs.num_computed_tokens == [9]
+        assert core.scheduled_cached_reqs.new_block_ids == [None]
+        pending.append(core)
+    assert scheduler.schedule().op is None
+    assert state.spans[9].awaiting_commit_at == 8
+    assert req.num_computed_tokens == 8 and list(req.output_token_ids) == [42]
+    assert req.num_output_placeholders == 1
+    assert complete(scheduler, coda, token=43)[0].outputs[0].new_token_ids == [43]
+    assert state.spans[9].awaiting_commit_at is None
+    for plan in pending:
+        assert not complete(scheduler, plan)
+    for i in range(early, loops):
+        core = scheduler.schedule()
+        assert core.op is LoopOp.CORE and core.spans[0].depth == i
+        assert not complete(scheduler, core)
+    final = scheduler.schedule()
+    assert final.op is LoopOp.CODA and final.spans[0].token_start == 9
+    complete(scheduler, final, token=44)
+    assert list(req.output_token_ids) == [42, 43, 44]
+    assert req.num_computed_tokens == 10 and req.num_output_placeholders == 0
+
+
+def test_early_core_drains_one_stopped_row_while_another_continues(scheduler_factory):
+    scheduler = scheduler_factory(async_scheduling=True, async_scheduling_depth=3)
+    for name in ("stop", "live"):
+        scheduler.add_request(request(name, stop_token_ids=[43] if name == "stop" else None))
+    for _ in range(9):  # Prompt, then decode through Core[2].
+        complete(scheduler, scheduler.schedule())
+    coda, prelude, early = (scheduler.schedule() for _ in range(3))
+    assert (coda.op, prelude.op, early.op) == (LoopOp.CODA, LoopOp.PRELUDE, LoopOp.CORE)
+    assert {s.request_id for s in early.spans} == {"stop", "live"}
+    complete(scheduler, coda, token=43)
+    next_core = scheduler.schedule()
+    assert [(s.request_id, s.depth) for s in next_core.spans] == [("live", 1)]
+    complete(scheduler, prelude)
+    assert scheduler.has_request("stop")
+    complete(scheduler, early)
+    assert not scheduler.has_request("stop")
+    assert scheduler.schedule().finished_req_ids == {"stop"}
+
+
+def test_recomputed_suffix_keeps_the_coda_barrier(scheduler_factory):
+    scheduler = scheduler_factory(
+        async_scheduling=True, async_scheduling_depth=3, long_prefill_token_threshold=2
+    )
+    req = request("a", prompt=[1, 2], loops=3, max_tokens=6)
+    scheduler.add_request(req)
+    for _ in range(15):  # Prompt followed by two complete decode positions.
+        complete(scheduler, scheduler.schedule())
+    assert req.num_output_tokens == 3
+    scheduler._preempt_request(scheduler._request_states["a"])
+    for _ in range(9):  # Replay the prompt and the three-token suffix up to its Coda.
+        complete(scheduler, scheduler.schedule())
+    coda = scheduler.schedule()
+    assert coda.op is LoopOp.CODA and coda.spans[0].token_count == 3
+    assert scheduler.schedule().op is LoopOp.PRELUDE
+    assert scheduler.schedule().op is None
+    complete(scheduler, coda)
+    assert scheduler.schedule().op is LoopOp.CORE
+
+
+def test_shared_kv_keeps_the_coda_barrier_at_depth_three(scheduler_factory):
+    scheduler = scheduler_factory(async_scheduling=True, async_scheduling_depth=3, shared_kv=True)
+    coda, prelude = _pending_decode_boundary(scheduler)
+    assert scheduler.schedule().op is None
+    complete(scheduler, coda)
+    assert scheduler.schedule().op is LoopOp.CORE
+    complete(scheduler, prelude)
 
 
 @pytest.mark.parametrize("slots, loops", [(1, 1), (4, 3)])
@@ -190,6 +288,7 @@ def test_async_prefill_stages_next_chunk_without_committing_pending_kv(
     prompt = list(range(24))
     scheduler = scheduler_factory(
         async_scheduling=True,
+        async_scheduling_depth=3,
         prefix=True,
         prefill_lookahead=True,
         shared_kv=True,

@@ -39,12 +39,14 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
         (
             "Inkling2LoopForConditionalGeneration",
             {"num_loop_passes": 3, "loop_config": {"is_varloop": False}},
-            LoopLayout(3, True, True, False, self_speculation=True),
+            LoopLayout(
+                3, True, True, False, self_speculation=True, supports_early_decode_core=True
+            ),
         ),
         (
             "Inkling2LoopForConditionalGeneration",
             {"num_loop_passes": 3, "loop_config": {"is_varloop": True}},
-            LoopLayout(3, True, True, True, self_speculation=True),
+            LoopLayout(3, True, True, True, self_speculation=True, supports_early_decode_core=True),
         ),
         (LOOPED_QWEN_ARCH, {"looped_qwen": {"num_passes": 1}}, LoopLayout(1, True, True, False)),
         (LOOPED_QWEN_ARCH, {"looped_qwen": {"num_passes": 3}}, LoopLayout(3, True, True, True)),

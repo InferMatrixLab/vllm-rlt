@@ -30,6 +30,7 @@ def scheduler_config_factory():
     def make(
         async_scheduling=False,
         *,
+        async_scheduling_depth=2,
         prefix=False,
         ouro=False,
         text_config=None,
@@ -75,6 +76,7 @@ def scheduler_config_factory():
                 max_num_seqs=max_num_seqs,
                 max_num_batched_tokens=max_num_batched_tokens,
                 async_scheduling=async_scheduling,
+                async_scheduling_depth=async_scheduling_depth,
                 policy=policy,
                 long_prefill_token_threshold=long_prefill_token_threshold,
                 scheduler_reserve_full_isl=reserve_full_input,
@@ -158,6 +160,7 @@ def scheduler_factory(scheduler_config_factory):
     def make(
         async_scheduling=False,
         *,
+        async_scheduling_depth=2,
         prefix=False,
         ouro=False,
         text_config=None,
@@ -186,6 +189,7 @@ def scheduler_factory(scheduler_config_factory):
     ):
         config, kv_cache_config = scheduler_config_factory(
             async_scheduling=async_scheduling,
+            async_scheduling_depth=async_scheduling_depth,
             prefix=prefix,
             ouro=ouro,
             text_config=text_config,

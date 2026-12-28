@@ -578,10 +578,10 @@ def test_solo_async_core_matches_general_group_and_receipt(ordinary_runner, monk
 
 
 @pytest.mark.parametrize("eplb", [False, True])
-@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("queue_depth", [1, 2, 3])
 @pytest.mark.parametrize("partition_core", [False, True])
 def test_decode_core_replay_follows_real_scheduler_plans(
-    scheduler_factory, ordinary_runner, async_scheduling, eplb, partition_core
+    scheduler_factory, ordinary_runner, queue_depth, eplb, partition_core
 ):
     """Use actual scheduler deltas, row preparation and forward context on CPU."""
     from vllm.config.compilation import CUDAGraphMode
@@ -595,10 +595,14 @@ def test_decode_core_replay_follows_real_scheduler_plans(
 
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 
-    scheduler = scheduler_factory(async_scheduling=async_scheduling, decode_graph_sizes=(1, 4))
+    scheduler = scheduler_factory(
+        async_scheduling=queue_depth > 1,
+        async_scheduling_depth=max(queue_depth, 2),
+        decode_graph_sizes=(1, 4),
+    )
     scheduler.add_request(request("a", prompt=[1, 2], max_tokens=8))
     runner = ordinary_runner
-    runner._async_scheduling = async_scheduling
+    runner._async_scheduling = queue_depth > 1
     runner._prefill_pipeline = partition_core
     runner.parallel_config.data_parallel_size = runner.parallel_config.tensor_parallel_size = 1
     runner.block_tables.cp_size = 1
@@ -660,13 +664,20 @@ def test_decode_core_replay_follows_real_scheduler_plans(
 
     runner._submit_forward = MagicMock(side_effect=submit)
     # A prompt, two ordinary decode tokens and a token requiring another KV page.
+    pending = []
     for _ in range(4 * (scheduler.layout.num_loops + 2)):
         plan = scheduler.schedule()
         assert runner.execute_model(plan) is None
         if plan.op is not LoopOp.CODA:
             assert runner.sample_tokens(None).req_ids == ["a"]
-        complete(scheduler, plan)
+        pending.append(plan)
+        # Drain prefill before decode. During decode, collect only the oldest
+        # receipt once the queue fills, including across page boundaries.
+        if plan.spans[0].prefill or len(pending) == queue_depth:
+            complete(scheduler, pending.pop(0))
         assert not is_forward_context_available()
+    for plan in pending:
+        complete(scheduler, plan)
     replays = 0 if eplb else 3 * scheduler.layout.num_loops
     assert runner.model.call_count == replays
     assert runner._submit_forward.call_count == 4 * (scheduler.layout.num_loops + 2) - replays
