@@ -1,7 +1,8 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import StrEnum
+from operator import attrgetter
 
 
 class LoopOp(StrEnum):
@@ -111,6 +112,11 @@ class LoopSpan:
         if self.coda_remainder < 0 or (self.coda_remainder and (not self.prefill or self.sample)):
             raise ValueError("a CODA remainder requires a nonsampling prefill prefix")
 
+    def __reduce__(self):
+        # Frozen slots normally reflect over every field on both sides of
+        # each MP dispatch. Reuse the constructor and its validation instead.
+        return type(self), _span_args(self)
+
     @property
     def token_end(self) -> int:
         return self.token_start + self.token_count
@@ -122,3 +128,20 @@ class LoopSpan:
     @property
     def verifies_block(self) -> bool:
         return self.block_start is not None and self.token_count > 1
+
+
+_span_args = attrgetter(*(field.name for field in fields(LoopSpan)))
+
+
+def is_draft_span(span: LoopSpan) -> bool:
+    return (
+        span.propose_draft
+        or span.draft_coda
+        or span.block_start is not None
+        or span.input_token is not None
+    )
+
+
+def has_draft_work(spans: tuple[LoopSpan, ...]) -> bool:
+    """Draft work can share a pass with regular rows, including in the last row."""
+    return any(map(is_draft_span, spans))

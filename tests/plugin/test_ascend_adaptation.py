@@ -1195,6 +1195,7 @@ def test_arloop_grouped_forward_preserves_async_sample(
     from vllm_rlt.models.arloop.npu_state import LoopARLoopAscendModelState
 
     runner = _make_runner()
+    runner.kv_connector = None
     runner.model = SimpleNamespace(rlt_loop_ops=True, rlt_core_samples=True)
     runner.model_state = LoopARLoopAscendModelState()
     runner._loop_states, runner._draft_states = {}, {}
@@ -1218,7 +1219,8 @@ def test_arloop_grouped_forward_preserves_async_sample(
     plan.finished_req_ids = {"done"}
     seen = []
 
-    def execute(step, group, *args):
+    def execute(step, group, *args, single_group):
+        assert not single_group
         (span,) = step.spans
         assert not step.packed_core and not step.compact_core
         assert group.num_scheduled_tokens == {span.request_id: span.token_count}
@@ -1283,7 +1285,8 @@ def test_arloop_packed_dispatch_submits_once_and_samples_physical_rows(
     receipt = MagicMock(spec=AsyncModelRunnerOutput)
     state = namedtuple("State", ["input_batch"])
 
-    def submit(step, output, *args):
+    def submit(step, output, *args, single_group):
+        assert single_group
         assert step.packed_core and not step.compact_core
         submissions.append(output)
         step.ordered_spans = rows[1], rows[3], rows[2], rows[0]
