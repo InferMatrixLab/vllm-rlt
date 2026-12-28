@@ -19,6 +19,7 @@ class _OuroState:
     hidden_states: torch.Tensor | None
     survival_probability: torch.Tensor | None = None
     slot: int | None = None
+    sparse_slot: int | None = None
 
 
 class _MetaRing:
@@ -309,6 +310,7 @@ class OuroPackedDecode:
             and step.prepared_batch is not None
         )
         slot_ids = [row[1] for row in step.prepared_batch.row_keys]
+        sparse = getattr(self._owner, "sparse_pool", None)
 
         # Migrate states arriving from a same-depth step into persistent MRv2 slots
         # while collecting per-row depths and host-gated exit thresholds.
@@ -332,10 +334,17 @@ class OuroPackedDecode:
                 # Reclaim any stale state left by an earlier async early exit on this request.
                 req_states = step.states_by_request.get(span.request_id)
                 if req_states:
+                    if sparse is not None:
+                        # A restart at the same position replaces this state too.
+                        sparse.release(req_states.pop(span.token_start, None))
                     for pos in [p for p in req_states if p < span.token_start]:
-                        del req_states[pos]
+                        stale = req_states.pop(pos)
+                        if sparse is not None:
+                            sparse.release(stale)
                 continue
             state = step.states_by_request[span.request_id].pop(span.token_start)
+            if sparse is not None:
+                sparse.release(state)
             if state.hidden_states is not None:
                 hidden_slots.append(slot_ids[i])
                 hidden_rows.append(state.hidden_states)

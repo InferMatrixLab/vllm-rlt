@@ -51,6 +51,27 @@ On a Thinking checkpoint, use `/v1/chat/completions` with
 `chat_template_kwargs.enable_thinking` set to `true` to include the
 checkpoint's opening reasoning marker.
 
+## Online sparse decode
+
+Sparse decode defaults to `off`. For fixed, full-loop decode on one CUDA GPU,
+use BF16 weights and KV, TP1, full causal attention (no sliding window), and
+at least three passes. Keep the default loop budget and disable prefix caching.
+
+```bash
+VLLM_PLUGINS=rlt VLLM_KV_CACHE_LAYOUT=LBNHC vllm-rlt serve "$checkpoint" \
+  --trust-remote-code --dtype bfloat16 --attention-backend TRITON_ATTN \
+  --no-enable-prefix-caching --tensor-parallel-size 1 \
+  --additional-config '{"rlt_ouro_sparse_mode":"online","rlt_ouro_sparse_ratio":0.1}'
+```
+
+Pass 2 selects the highest-scoring fraction of visible tokens per head.
+Passes 3 and 4 recompute attention on that set and reuse the remaining
+contribution. The ratio defaults to `0.1` and accepts values in `(0, 1]`.
+Prefill, mixed-depth batches and batches with missing references or adaptive
+exits use dense attention. Uniform decode supports FULL CUDA Graphs.
+Smaller fractions can reduce KV reads and change generated text. Selection
+and reference storage cost time and memory, especially for short contexts.
+
 ## Launch settings
 
 The reference setup uses vLLM 0.35.0rc0 and one H20e per server. Build the

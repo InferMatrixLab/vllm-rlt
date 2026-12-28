@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from copy import copy
 from dataclasses import replace
 from functools import wraps
+from itertools import chain
 from threading import RLock
 from typing import Any, ParamSpec, TypeAlias, cast
 
@@ -164,6 +165,7 @@ class LoopModelRunner(GPUModelRunner):
         self._early_uva_release = self._use_early_uva_release(vllm_config, options)
         self._coda_tail_moe = self._use_coda_tail_moe(vllm_config, options)
         self._trace_steps = options.trace_steps
+        self._ouro_sparse = options.ouro_sparse_mode != "off"
         self._decode_pipeline = options.decode_pipeline
         self._piggyback_draft_coda = options.piggyback_draft_coda
         self._prefill_pipeline = supports_prefill_pipeline(vllm_config, options)
@@ -286,6 +288,11 @@ class LoopModelRunner(GPUModelRunner):
             profile_block_verification(self, hidden_states)
 
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
+        if getattr(self, "_ouro_sparse", False):
+            if self.vllm_config.cache_config.get_resolved_kv_cache_layout().name != "LBNHC":
+                raise ValueError("sparse Ouro requires LBNHC KV layout")
+            if getattr(self.model, "sparse_pool", None) is None:
+                raise ValueError("sparse decode requires the Ouro model")
         with _loop_uva_defaults(self._uva_capacity):
             super().initialize_kv_cache(*args, **kwargs)
         self._packed_cross_depth_decode = (
@@ -764,17 +771,28 @@ class LoopModelRunner(GPUModelRunner):
 
     def _update_loop_requests(self, scheduler_output: LoopSchedulerOutput) -> None:
         self._loop_input_builder.invalidate_replay_frame_if_needed(scheduler_output)
-        for request_id in scheduler_output.finished_req_ids:
-            self._loop_states.pop(request_id, None)
-            self._draft_states.pop(request_id, None)
-        for request_id in scheduler_output.preempted_req_ids or ():
-            self._loop_states.pop(request_id, None)
-            self._draft_states.pop(request_id, None)
+        if not (
+            scheduler_output.finished_req_ids
+            or scheduler_output.preempted_req_ids
+            or scheduler_output.discarded_states
+        ):
+            return
+        release = getattr(self.model, "rlt_release_state", None)
+        for request_id in chain(
+            scheduler_output.finished_req_ids, scheduler_output.preempted_req_ids or ()
+        ):
+            for states in (self._loop_states, self._draft_states):
+                removed = states.pop(request_id, None)
+                if release is not None and removed:
+                    for state in removed.values():
+                        release(state)
         for request_id, positions in scheduler_output.discarded_states.items():
             for states in (self._loop_states, self._draft_states):
                 if request_id in states:
                     for position in positions:
-                        states[request_id].pop(position, None)
+                        discarded = states[request_id].pop(position, None)
+                        if release is not None and discarded is not None:
+                            release(discarded)
 
     def _build_execution_groups(
         self,

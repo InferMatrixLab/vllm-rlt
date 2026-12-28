@@ -1,5 +1,7 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
+from typing import TYPE_CHECKING, cast
+
 import torch
 from torch import nn
 from vllm.config.compilation import CUDAGraphMode
@@ -12,10 +14,15 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from vllm_rlt.config import supports_packed_cross_depth_decode
+from vllm_rlt.config import LoopRuntimeConfig, supports_packed_cross_depth_decode
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.ouro.packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
 from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
+
+if TYPE_CHECKING:
+    from vllm.v1.attention.backends.triton_attn import TritonAttentionMetadata
+
+    from vllm_rlt.models.ouro.sparse import OuroSparseReferencePool
 
 
 def _backfill_kv(layer, key, value):
@@ -105,6 +112,29 @@ class _OuroDecoderLayer(LlamaDecoderLayer):
         )
         return hidden_states, residual, key, value
 
+    def forward_sparse(self, positions, hidden_states, residual, depth, pool, index):
+        from vllm_rlt.ops.ouro_sparse_attention import (
+            pass2_capture_attention,
+            sparse_paged_attention,
+        )
+
+        query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
+        attn = self._get_attention_for_depth(depth)
+        meta = cast("TritonAttentionMetadata", get_forward_context().attn_metadata[attn.layer_name])
+        scale = cast(float, self.self_attn.scaling)
+        query = query.view(-1, attn.num_heads, attn.head_size)
+        # This path replaces Attention.forward, including its single KV update.
+        _backfill_kv(attn, key, value)
+        ref = pool.layer(index, query.shape[0])
+        args = (query, attn.kv_cache, meta.block_table, meta.seq_lens, ref, pool.workspace)
+        if depth == 1:
+            output = pass2_capture_attention(
+                *args, ratio=pool.options.ouro_sparse_ratio, scale=scale
+            )
+        else:
+            output = sparse_paged_attention(*args, scale=scale)
+        return self._apply_attention_output_and_mlp(output.flatten(1), residual)
+
     def _forward_packed(self, positions, hidden_states, residual, view, metadata):
         query, key, value, residual = self._project_qkv(positions, hidden_states, residual)
         owner = self.self_attn.attn
@@ -167,6 +197,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
     rlt_loop_ops = True
     rlt_core_samples = True
     rlt_core_fast_path = True
+    sparse_pool: "OuroSparseReferencePool | None" = None
 
     @staticmethod
     def get_model_state_cls():
@@ -183,6 +214,14 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         super().__init__(vllm_config=vllm_config, prefix=prefix, layer_type=_OuroDecoderLayer)
         self.model.early_exit_gate = nn.Linear(config.hidden_size, 1)
         self.packed_decode = OuroPackedDecode(self, vllm_config.scheduler_config.max_num_seqs)
+        if (vllm_config.additional_config or {}).get("rlt_ouro_sparse_mode", "off") != "off":
+            from vllm_rlt.models.ouro.sparse import OuroSparseReferencePool
+
+            options = LoopRuntimeConfig.from_additional_config(vllm_config.additional_config)
+            self.sparse_pool = OuroSparseReferencePool.for_model(
+                vllm_config, self.model.layers, options
+            )
+            self.rlt_release_state = self.sparse_pool.release
 
     def can_pack_decode(self, attn_groups=None) -> bool:
         return self.packed_decode.ready(attn_groups)
@@ -239,10 +278,40 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             return self.packed_decode.run(step, input_ids, positions)
 
         spans = step.ordered_spans
+        if spans[0].depth == 0:
+            return self._forward_core(step, input_ids, positions, None)
+
+        # Track every pop until continuing rows have returned to the runner.
+        # Packing, graph submission and saving outputs can all fail in between.
+        packed_states = []
+        try:
+            if spans[0].depth == 1 and spans[0].verifies_block:
+                for span in spans:
+                    for pos in range(span.token_start, span.token_end):
+                        packed_states.append(step.states_by_request[span.request_id].pop(pos))
+            else:
+                for span in spans:
+                    packed_states.append(
+                        step.states_by_request[span.request_id].pop(span.token_start)
+                    )
+            return self._forward_core(step, input_ids, positions, packed_states)
+        except BaseException:
+            if self.sparse_pool is not None:
+                for state in packed_states:
+                    self.sparse_pool.release(state)
+            raise
+
+    def _forward_core(self, step, input_ids, positions, packed_states):
+        spans = step.ordered_spans
         depth = spans[0].depth
         batch_size = positions.numel()
         needs_exit_check = any(span.check_exit for span in spans)
-        states = None
+        states = packed_states
+        if depth == 1 and spans[0].verifies_block:
+            # Pass 0 saved each position separately. Uniform blocks keep their first state.
+            states = packed_states[:: spans[0].token_count]
+        pool = self.sparse_pool
+        stage = pool.prepare(step, states, batch_size) if pool is not None else 0
         # Only adaptive decode can later visit a depth skipped for this token.
         can_backfill = depth + 1 < self.config.total_ut_steps
         adaptive_kv = needs_exit_check and can_backfill
@@ -253,18 +322,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 else self.model.embed_input_ids(input_ids)
             )
         else:
-            if depth == 1 and spans[0].verifies_block:
-                # Pass 0 saved each position separately. Each uniform block keeps its first state.
-                packed_states = [
-                    step.states_by_request[span.request_id].pop(pos)
-                    for span in spans
-                    for pos in range(span.token_start, span.token_end)
-                ]
-                states = packed_states[:: spans[0].token_count]
-            else:
-                states = packed_states = [
-                    step.states_by_request[span.request_id].pop(span.token_start) for span in spans
-                ]
             hidden_list = [
                 self.packed_decode.slot_hidden_row(state.slot)
                 if state.slot is not None
@@ -279,7 +336,10 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             depth,
             can_backfill=can_backfill,
             needs_kv_for_backfill=adaptive_kv,
+            sparse_stage=stage,
         )
+        if pool is not None and states is not None:
+            pool.finish(spans, states, stage)
         if all(span.last_core for span in spans) and not adaptive_kv:
             return hidden_states
 
@@ -346,7 +406,15 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
         return hidden_states
 
     def _execute_pass(
-        self, step, positions, hidden_states, depth, *, can_backfill, needs_kv_for_backfill
+        self,
+        step,
+        positions,
+        hidden_states,
+        depth,
+        *,
+        can_backfill,
+        needs_kv_for_backfill,
+        sparse_stage=0,
     ):
         batch_size = positions.numel()
         if self._can_replay_ascend_graph(step, depth, batch_size):
@@ -373,6 +441,8 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             and getattr(graphs.config, "lora_config", None) is None
             else CUDAGraphMode.NONE
         )
+        if sparse_stage and mode is not CUDAGraphMode.FULL:
+            return self._run_sparse_pass(positions, hidden_states, depth), False, None
         if mode is CUDAGraphMode.NONE or (
             mode is CUDAGraphMode.PIECEWISE and needs_kv_for_backfill
         ):
@@ -383,9 +453,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             )
 
         # A decode graph can serve both exiting and continuing rows at the same depth.
-        capture_kv = mode is CUDAGraphMode.FULL and can_backfill
+        capture_kv = not sparse_stage and mode is CUDAGraphMode.FULL and can_backfill
 
         def run_pass(stack, pos):
+            if sparse_stage:
+                return self._run_sparse_pass(pos, stack[0], depth)
             return self._run_pass(
                 pos,
                 stack[0],
@@ -394,7 +466,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             )
 
         result, used_graph = graphs.run(
-            (depth, capture_kv),
+            (depth, False, sparse_stage) if sparse_stage else (depth, capture_kv),
             step,
             run_pass,
             hidden_states.unsqueeze(0),
@@ -505,6 +577,15 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     _backfill_kv(cache, key, value)
         finally:
             context.slot_mapping = slots
+
+    def _run_sparse_pass(self, positions, hidden_states, depth):
+        residual = None
+        for index, layer in enumerate(self.model.layers):
+            hidden_states, residual = layer.forward_sparse(
+                positions, hidden_states, residual, depth, self.sparse_pool, index
+            )
+        output, _ = self.model.norm(hidden_states, residual)
+        return output, []
 
     def _run_pass(self, positions, hidden_states, depth, *, capture_kv):
         residual = None
