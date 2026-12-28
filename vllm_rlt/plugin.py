@@ -5,6 +5,7 @@ from __future__ import annotations
 from vllm_rlt.core.loop_types import LoopLayoutBuilder, register_loop_layout
 from vllm_rlt.models.arloop.layout import arloop_layout
 from vllm_rlt.models.dory.layout import dory_layout
+from vllm_rlt.models.glm_loop.layout import glm_loop_layout
 from vllm_rlt.models.inkling2.layout import inkling2_layout
 from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
 from vllm_rlt.models.looped_qwen4.layout import looped_qwen4_layout
@@ -25,6 +26,11 @@ LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
     ),
     **{arch: (path, looped_qwen4_layout) for arch, path in LOOPED_QWEN4_MODELS.items()},
     "ARLoopForCausalLM": ("vllm_rlt.models.arloop.model:LoopARLoopForCausalLM", arloop_layout),
+    "GlmLoopForCausalLM": ("vllm_rlt.models.glm_loop.model:LoopGlmForCausalLM", glm_loop_layout),
+    "GlmLoopForConditionalGeneration": (
+        "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
+        glm_loop_layout,
+    ),
 }
 
 

@@ -499,7 +499,7 @@ def test_missing_entry_uses_real_mrv2_context_or_stops_tp(tp):
     graphs.config = r.vllm_config
     graphs.warming_up = False
     graphs.sizes = (1, 2, 4)
-    graphs.entries, graphs._full_layout_ids = {}, {}
+    graphs.entries, graphs._full_layout_ids, graphs._full_layout_schemas = {}, {}, set()
     observed = []
 
     def eager(ids, positions):

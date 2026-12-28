@@ -29,7 +29,7 @@ from vllm_rlt.worker.loop_execution import (
     PreparedBatch,
     loop_execution,
 )
-from vllm_rlt.worker.parallel_graph import check_graph_fallback
+from vllm_rlt.worker.parallel_graph import check_graph_fallback, log_tp_graph_fallback_once
 
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -363,8 +363,8 @@ def _prepare_base_attn(
     return GPUModelRunner.prepare_attn(runner, input_batch)
 
 
-def _direct_group(step: LoopExecution) -> bool:
-    """One MRv2 row per request. CORE execution groups share a pass."""
+def _direct_group_ineligibility_reason(step: LoopExecution) -> str | None:
+    """Return why `step` cannot use a direct shared graph, or None if eligible."""
     # Async prefill can submit the next chunk before the previous receipt.
     # update_requests() has installed its start position. The graph needs
     # one contiguous query per request, regardless of the cursor source.
@@ -372,21 +372,16 @@ def _direct_group(step: LoopExecution) -> bool:
         not any(s.prefill for s in step.spans)
         or len({s.request_id for s in step.spans}) != len(step.spans)
     ):
-        return False
-    return not (
-        step.compact_core
-        or step.packed_core
-        or step.merged_core
-        or any(
-            is_draft_span(s)
-            or s.check_exit
-            or (
-                step.op is LoopOp.CORE
-                and (s.depth != step.spans[0].depth or s.last_core != step.spans[0].last_core)
-            )
-            for s in step.spans
-        )
-    )
+        return "explicit_positions_layout"
+    if step.compact_core or step.packed_core or step.merged_core:
+        return "packed_or_merged_core"
+    if any(is_draft_span(s) or s.check_exit for s in step.spans):
+        return "speculation_or_early_exit"
+    if step.op is LoopOp.CORE and any(
+        s.depth != step.spans[0].depth or s.last_core != step.spans[0].last_core for s in step.spans
+    ):
+        return "mixed_core_depth"
+    return None
 
 
 class LoopInputBuilder:
@@ -395,6 +390,7 @@ class LoopInputBuilder:
     def __init__(self, *, self_speculation: bool = False) -> None:
         self.self_speculation = self_speculation
         self.tp_graph_padding = False
+        self._tp_graph_fallback_causes: set[str] = set()
         self._core_replay: CoreReplayController | None = None
         self.prepared_batch: PreparedBatch | None = None
         self.single_logit_builder: SingleLogitInputBuilder | None = None
@@ -837,12 +833,40 @@ class LoopInputBuilder:
         assert graphs is not None
         tp = runner.parallel_config.tensor_parallel_size > 1
         shared = transfer or tp
-        if not self._supports_graph_dispatch(runner) or (shared and not _direct_group(step)):
+
+        def fallback_shared(cause: str, message: str, *args: object) -> BatchExecutionDescriptor:
+            if shared:
+                step.cudagraph_mode_override = CUDAGraphMode.NONE
+                if tp and "startup_disabled" not in self._tp_graph_fallback_causes:
+                    log_tp_graph_fallback_once(
+                        self._tp_graph_fallback_causes, cause, message, *args
+                    )
             if transfer:
                 step.cudagraph_manager = None
-                step.cudagraph_mode_override = CUDAGraphMode.NONE
             return batch_desc
-        if not shared and rows is None:
+
+        if runner.dp_size > 1:
+            return fallback_shared(
+                "dp_gt_1",
+                "RLT TP graph dispatch falling back to eager before dispatch: "
+                "DP > 1 is not supported for shared TP graph padding.",
+            )
+        if tp and not self.tp_graph_padding:
+            return fallback_shared(
+                "tp_padding_disabled",
+                "RLT TP graph dispatch falling back to eager before dispatch: "
+                "shared TP graph padding is disabled.",
+            )
+        if shared:
+            non_direct_reason = _direct_group_ineligibility_reason(step)
+            if non_direct_reason is not None:
+                return fallback_shared(
+                    f"non_direct_group:{non_direct_reason}",
+                    "RLT TP graph dispatch falling back to eager before dispatch: "
+                    "group is not eligible for shared TP graphs (%s).",
+                    non_direct_reason,
+                )
+        elif rows is None:
             return batch_desc
 
         # The D scheduler has checked the final imported prompt position. It
@@ -891,11 +915,23 @@ class LoopInputBuilder:
         else:
             tokens = None
         if tokens is None:
-            if shared:
-                step.cudagraph_mode_override = CUDAGraphMode.NONE
-            if transfer:
-                step.cudagraph_manager = None
-            return batch_desc
+            if mode is CUDAGraphMode.NONE:
+                kind = "decode" if uniform_decode else "mixed"
+                return fallback_shared(
+                    f"mode_none:{kind}",
+                    "RLT TP graph dispatch falling back to eager before dispatch: "
+                    "graph mode %s does not capture %s steps.",
+                    graphs.mode.name,
+                    kind,
+                )
+            return fallback_shared(
+                f"no_matching_bucket:{mode.name}",
+                "RLT TP graph dispatch falling back to eager before dispatch: "
+                "no matching %s graph bucket (first seen for %s, %d tokens).",
+                mode.name,
+                step.op.value,
+                real_tokens,
+            )
         if mode is CUDAGraphMode.FULL:
             step.cudagraph_mode_override = mode
         if (

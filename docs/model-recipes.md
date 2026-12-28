@@ -20,6 +20,7 @@ after checking output at the chosen loop depth.
 | [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device BF16 eager and ACLGraph decode with async scheduling | Three fixed passes with independent per-pass KV |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 | Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager | Three by default, fixed configured depth |
+| GLM-5.4 | [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`4×H20-3e`), `TP4+EP4` stage CUDA Graphs (`vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
 
 ## Adaptive Computation
 
@@ -262,6 +263,33 @@ individual fields. For multiple passes, set `ckpt_path` to a local adapter
 checkpoint. Use `"zero"` only to test zero initialization. This recipe covers
 text-only eager serving on one GPU (TP=PP=DP=1). See
 [compatibility](compatibility.md) for details.
+
+## GLM-5.4
+
+GLM-5.4 is a recurrent sparse-MLA MoE model (`26` Prelude + `28 × 2` Core +
+`24` Coda = `106` effective layers from `78` physical layers) qualified on
+`4 × NVIDIA H20-3e` using `canada-quant/GLM-5.4-Hopper-W4A8` and the
+`vllm/vllm-openai:glm54` (`0.1.dev26450+g3f71d086c`) container. RLT executes
+`PRELUDE -> CORE[0] -> CORE[1] -> CODA` with `408` per-op `FULL_AND_PIECEWISE`
+stage CUDA Graphs on `TP4+EP4`.
+
+```bash
+vllm-rlt serve /path/to/GLM-5.4-Hopper-W4A8 \
+  --served-model-name glm54 \
+  --tensor-parallel-size 4 --enable-expert-parallel \
+  --max-model-len 8192 --no-enforce-eager \
+  --no-enable-prefix-caching --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --generation-config vllm --async-scheduling --seed 0
+```
+
+- **Loop depth:** Fixed `loop_cycles=2` (`variable_depth=False`,
+  `early_exit=False`).
+- **Parallelism:** Qualified on `4×H20-3e` for `TP4+EP4` (`DP=1`, `PP=1`
+  enforced by `LoopWorker`; `DP4+EP4` stage lockstep is tracked as a follow-up).
+- **Qualification:** Paired same-4-GPU H20-3e `W1–W7` + `C=64` qualification,
+  frozen `GSM8K-256` (`236/256 = 92.19%` strict, `0.00 pp` vs native), and
+  forced mid-decode preemption.
+  [Full GLM-5.4 CUDA recipe](recipes/glm54-cuda.md)
 
 ## Choosing a Runtime Configuration
 

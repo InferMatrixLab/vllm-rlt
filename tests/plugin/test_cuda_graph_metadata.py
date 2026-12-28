@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
+from typing import Any
 from weakref import ref
 
 import pytest
@@ -812,7 +813,8 @@ def test_local_rows_do_not_select_the_tp_bucket(case):
             else None
         )
         assert builder._pad_graph_inputs(runner, step, batch, desc, rows) is desc
-        assert step.cudagraph_mode_override is None
+        expected_override = None if case in ("tp1", "dp") else CUDAGraphMode.NONE
+        assert step.cudagraph_mode_override is expected_override
 
 
 @pytest.mark.parametrize("case", ["last_token", "mixed", "duplicate", "decode"])
@@ -849,7 +851,347 @@ def test_tp_explicit_prefill_positions_need_one_query_per_request(case):
         assert actual.cg_mode is CUDAGraphMode.PIECEWISE
         assert actual.num_tokens == 8 and not step.is_uniform_decode
     else:
-        assert actual is desc and step.cudagraph_mode_override is None
+        assert actual is desc and step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+
+def test_tp_pre_dispatch_fallback_logs_once_per_distinct_cause(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker import input_batch, parallel_graph
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    logged: list[str] = []
+    monkeypatch.setattr(
+        parallel_graph.logger,
+        "info",
+        lambda msg, *args: logged.append(msg % args if args else msg),
+    )
+
+    runner = _make_runner()
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=1)
+    builder = runner._loop_input_builder
+    builder.tp_graph_padding = True
+    graphs = runner._loop_cudagraph_manager = object.__new__(LoopCudaGraphManager)
+    graphs.mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    graphs.full_decode_sizes = (1, 2, 4)
+    graphs.piecewise_sizes = (8, 16)
+
+    # Repeated oversized prefill batches log only once for the same cause.
+    for tokens in (17, 24):
+        span = LoopSpan("a", 0, tokens, 0, prefill=True)
+        step = LoopExecution(LoopOp.PRELUDE, (span,), {}, {})
+        state = SimpleNamespace(num_tokens=tokens, has_prefill=True)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, tokens, 1)
+        assert builder._pad_graph_inputs(runner, step, state, desc) is desc
+        assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+    # A distinct cause (mixed-depth CORE) logs once more, not on repeats.
+    for _ in range(2):
+        spans = (LoopSpan("a", 8, 1, 0), LoopSpan("b", 9, 1, 1))
+        step = LoopExecution(LoopOp.CORE, spans, {}, {})
+        state = SimpleNamespace(num_tokens=2, has_prefill=False)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 2, 2)
+        assert builder._pad_graph_inputs(runner, step, state, desc) is desc
+        assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+    assert len(logged) == 2
+    assert "no matching PIECEWISE graph bucket" in logged[0]
+    assert "mixed_core_depth" in logged[1]
+
+    # DP > 1 and disabled TP graph padding must short-circuit before scanning spans.
+    monkeypatch.setattr(
+        input_batch,
+        "_direct_group_ineligibility_reason",
+        lambda *_: pytest.fail("should short-circuit before walking step.spans"),
+    )
+    span = LoopSpan("a", 8, 1, 0)
+    step = LoopExecution(LoopOp.CORE, (span,), {}, {})
+    state = SimpleNamespace(num_tokens=1, has_prefill=False)
+    desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 1, 1)
+    builder.tp_graph_padding = False
+    assert builder._pad_graph_inputs(runner, step, state, desc) is desc
+    assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+    builder.tp_graph_padding = True
+    runner.parallel_config = SimpleNamespace(tensor_parallel_size=2, data_parallel_size=2)
+    step2 = LoopExecution(LoopOp.CORE, (span,), {}, {})
+    assert builder._pad_graph_inputs(runner, step2, state, desc) is desc
+    assert step2.cudagraph_mode_override is CUDAGraphMode.NONE
+
+
+def test_nested_metadata_shares_discovery_across_layout_lookup_and_full_bindings(monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import cuda_graph as loop_graph
+
+    class _CudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def ctensor(*shape: int, fill: int = 0) -> torch.Tensor:
+        return torch.full(shape, fill, dtype=torch.int32).as_subclass(_CudaTensor)
+
+    @dataclass
+    class _DeepInner:
+        sched: torch.Tensor
+        opt_extra: torch.Tensor | None = None
+
+    @dataclass
+    class _DecodeSub:
+        block_table: torch.Tensor
+        inner: _DeepInner
+
+    @dataclass
+    class _OuterMeta:
+        seq_lens: torch.Tensor
+        decode: _DecodeSub | None = None
+        opt_top: torch.Tensor | None = None
+
+    bt_a = ctensor(2, 4, fill=1)
+    seq_a = ctensor(2, fill=5)
+    meta_a = {"l0": _OuterMeta(seq_a, _DecodeSub(bt_a, _DeepInner(ctensor(2, 2, fill=3))))}
+    meta_b = {"l0": _OuterMeta(seq_a, _DecodeSub(bt_a, _DeepInner(ctensor(2, 3, fill=3))))}
+
+    # Deep nested tensor difference must produce distinct layout signatures.
+    assert loop_graph._metadata_layout(meta_a) != loop_graph._metadata_layout(meta_b)
+
+    # Register schema during capture via _FullGraphMetadata + _entry_key, then forbid
+    # recursive discovery during replay lookup and staging.
+    graphs = object.__new__(loop_graph.LoopCudaGraphManager)
+    graphs.warming_up = True
+    graphs._full_layout_ids = {}
+    graphs._full_layout_schemas = set()
+    persistent = {seq_a.untyped_storage().data_ptr(), bt_a.untyped_storage().data_ptr()}
+    stager = loop_graph._FullGraphMetadata(meta_a, persistent)
+    graphs._capture_metadata = stager
+
+    hidden = torch.zeros((2, 4))
+    key_a = graphs._entry_key(CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, meta_a, None, 1)
+    assert key_a is not None
+    assert len(graphs._full_layout_schemas) == 1
+
+    graphs.warming_up = False
+    monkeypatch.setattr(
+        loop_graph,
+        "_discover_metadata_schema",
+        lambda *_: pytest.fail("replay lookup must reuse capture-recorded schema paths"),
+    )
+
+    # Matching replay (different inner tensor values, same shape + borrowed views) hits key_a.
+    live_ok = {"l0": _OuterMeta(seq_a, _DecodeSub(bt_a, _DeepInner(ctensor(2, 2, fill=9))))}
+    assert (
+        graphs._entry_key(CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, live_ok, None, 1)
+        == key_a
+    )
+    staged = stager.stage(live_ok)
+    assert staged is not None
+    assert staged["l0"].decode.block_table is bt_a
+    assert torch.equal(staged["l0"].decode.inner.sched, live_ok["l0"].decode.inner.sched)
+
+    # Differing deep tensor shape misses _entry_key without running discovery.
+    assert (
+        graphs._entry_key(CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, meta_b, None, 1)
+        is None
+    )
+
+    # Optional field becoming a CUDA tensor (top-level or deep nested) must miss lookup.
+    live_opt_deep = {
+        "l0": _OuterMeta(
+            seq_a, _DecodeSub(bt_a, _DeepInner(ctensor(2, 2, fill=9), opt_extra=ctensor(1)))
+        )
+    }
+    live_opt_top = {
+        "l0": _OuterMeta(
+            seq_a, _DecodeSub(bt_a, _DeepInner(ctensor(2, 2, fill=9))), opt_top=ctensor(1)
+        )
+    }
+    assert (
+        graphs._entry_key(
+            CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, live_opt_deep, None, 1
+        )
+        is None
+    )
+    assert (
+        graphs._entry_key(
+            CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, live_opt_top, None, 1
+        )
+        is None
+    )
+
+    # Optional field set to a CPU tensor remains absent from CUDA layout (matches capture).
+    live_opt_cpu = {
+        "l0": _OuterMeta(
+            seq_a, _DecodeSub(bt_a, _DeepInner(ctensor(2, 2, fill=9), opt_extra=torch.zeros(1)))
+        )
+    }
+    assert (
+        graphs._entry_key(
+            CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, live_opt_cpu, None, 1
+        )
+        == key_a
+    )
+
+
+def test_full_metadata_schema_rejects_scalar_tensor_opaque_and_alias_drift() -> None:
+    pytest.importorskip("vllm")
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.worker import cuda_graph as loop_graph
+
+    class _CudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def ctensor(*shape: int, fill: int = 0) -> torch.Tensor:
+        return torch.full(shape, fill, dtype=torch.int32).as_subclass(_CudaTensor)
+
+    class _OpaqueA:
+        def __init__(self, block_tables=None):
+            if block_tables is not None:
+                self.block_tables = block_tables
+
+    class _OpaqueB:
+        def __init__(self, block_tables=None):
+            if block_tables is not None:
+                self.block_tables = block_tables
+
+    @dataclass
+    class _NestedScalar:
+        nested_flag: bool | torch.Tensor = False
+
+    @dataclass
+    class _ScalarOrTensorMeta:
+        seq_lens: torch.Tensor
+        causal: bool | torch.Tensor = True
+        num_reqs: int | torch.Tensor = 2
+        decode: Any = None
+
+    # 1. Unbound scalar (top-level or nested, e.g. causal: bool | Tensor) becoming a
+    #    CUDA tensor must fail both _entry_key() and stage(); structural scalar becoming
+    #    a multi-element tensor must fail closed without raising or keeping stale staged.
+    seq = ctensor(2, fill=1)
+    hidden = torch.zeros((2, 4))
+    captured_meta = {
+        "l0": _ScalarOrTensorMeta(seq, causal=True, num_reqs=2, decode=_NestedScalar())
+    }
+    stager = loop_graph._FullGraphMetadata(
+        captured_meta,
+        {seq.untyped_storage().data_ptr()},
+        structural_scalars=frozenset({"num_reqs"}),
+    )
+    graphs = object.__new__(loop_graph.LoopCudaGraphManager)
+    graphs.warming_up = True
+    graphs._full_layout_ids = {}
+    graphs._full_layout_schemas = set()
+    graphs._capture_metadata = stager
+    key = graphs._entry_key(
+        CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, captured_meta, None, 1
+    )
+    assert key is not None
+    graphs.warming_up = False
+
+    live_causal_tensor = {"l0": _ScalarOrTensorMeta(seq, causal=ctensor(2), decode=_NestedScalar())}
+    live_nested_flag_tensor = {
+        "l0": _ScalarOrTensorMeta(seq, decode=_NestedScalar(nested_flag=ctensor(2)))
+    }
+    for bad in (live_causal_tensor, live_nested_flag_tensor):
+        assert (
+            graphs._entry_key(CUDAGraphMode.FULL, ("core", 0), 2, (hidden,), None, bad, None, 1)
+            is None
+        )
+        assert stager.stage(bad) is None
+
+    live_bad_scalar_tensor = {
+        "l0": _ScalarOrTensorMeta(seq, num_reqs=torch.tensor([2, 2]), decode=_NestedScalar())
+    }
+    assert stager.stage(live_bad_scalar_tensor) is None
+    assert stager.staged is None
+
+    # 2. Opaque FlashInfer sub-metadata: missing -> present block_tables and subtype swap
+    #    must fail both lookup and staging.
+    opaque_empty = {"l0": _ScalarOrTensorMeta(seq, decode=SimpleNamespace())}
+    stager_empty = loop_graph._FullGraphMetadata(opaque_empty, {seq.untyped_storage().data_ptr()})
+    live_with_bt = {"l0": _ScalarOrTensorMeta(seq, decode=SimpleNamespace(block_tables=ctensor(2)))}
+    assert stager_empty.schema.signature(live_with_bt) is None
+    assert stager_empty.stage(live_with_bt) is None
+
+    bt = ctensor(2, 4, fill=3)
+    opaque_a = {"l0": _ScalarOrTensorMeta(seq, decode=_OpaqueA(block_tables=bt))}
+    stager_a = loop_graph._FullGraphMetadata(
+        opaque_a, {seq.untyped_storage().data_ptr(), bt.untyped_storage().data_ptr()}
+    )
+    opaque_b = {"l0": _ScalarOrTensorMeta(seq, decode=_OpaqueB(block_tables=bt))}
+    assert stager_a.schema.signature(opaque_b) is None
+    assert stager_a.stage(opaque_b) is None
+
+    # 3. Alias topology must be part of the signature, and distinct captured objects
+    #    cannot collapse into one live object during direct staging.
+    x = _ScalarOrTensorMeta(ctensor(2, fill=1))
+    y = _ScalarOrTensorMeta(ctensor(2, fill=2))
+    sig_ax = loop_graph._discover_metadata_schema({"a": x, "b": y, "c": x}).signature(
+        {"a": x, "b": y, "c": x}
+    )
+    sig_by = loop_graph._discover_metadata_schema({"a": x, "b": y, "c": y}).signature(
+        {"a": x, "b": y, "c": y}
+    )
+    assert sig_ax != sig_by
+
+    distinct_stager = loop_graph._FullGraphMetadata({"a": x, "b": y})
+    z = _ScalarOrTensorMeta(ctensor(2, fill=9))
+    assert distinct_stager.stage({"a": z, "b": z}) is None
+
+    # 4. Default LoopGraphCapture.full_metadata rejects non-dataclass roots and
+    #    non-tensor opaque block_tables; warmup run() never registers entries[None].
+    default_capture = loop_graph.LoopGraphCapture()
+    assert default_capture.full_metadata({"l0": SimpleNamespace(seq_lens=seq)}, set()) is None
+    assert (
+        default_capture.full_metadata(
+            {"l0": _ScalarOrTensorMeta(seq, decode=SimpleNamespace(block_tables=[]))},
+            set(),
+        )
+        is None
+    )
+
+    from vllm_rlt.worker.loop_execution import LoopExecution
+
+    mgr = object.__new__(loop_graph.LoopCudaGraphManager)
+    mgr.config = None
+    mgr.mode = CUDAGraphMode.FULL_DECODE_ONLY
+    mgr.sizes = frozenset({2})
+    mgr.entries = {}
+    mgr._full_layout_ids = {}
+    mgr._full_layout_schemas = set()
+    mgr.warming_up = True
+    mgr.warmed_up = False
+    mgr._capture_metadata = stager
+    mgr._capture_inputs = None
+    mgr._capture_stacks = {}
+    span = LoopSpan("r0", 0, 2, 0)
+    step = LoopExecution(LoopOp.CORE, (span,), {}, {}, mgr)
+    step.ordered_spans = (span,)
+    orig_ctx = loop_graph.get_forward_context
+    loop_graph.get_forward_context = lambda: SimpleNamespace(
+        attn_metadata=live_causal_tensor, is_padding=None
+    )
+    try:
+        out, used = mgr.run(
+            ("core", 0),
+            step,
+            lambda h: h,
+            hidden,
+            mode=CUDAGraphMode.FULL,
+            stack_input_blocks=0,
+            stack_output_blocks=0,
+            positions_index=0,
+        )
+    finally:
+        loop_graph.get_forward_context = orig_ctx
+    assert not used and out is hidden and not mgr.entries
 
 
 @pytest.fixture
@@ -938,5 +1280,5 @@ def test_full_miss_keeps_existing_dispatch_outside_ordinary_tp(tp_decode_runner,
     desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 5, 5)
     actual = builder._pad_graph_inputs(runner, step, state, desc, rows, transfer=case == "transfer")
     assert actual is desc and step.num_tokens_after_padding is None
-    expected = CUDAGraphMode.NONE if case in ("full_only", "transfer") else None
+    expected = None if case == "tp1" else CUDAGraphMode.NONE
     assert step.cudagraph_mode_override is expected
