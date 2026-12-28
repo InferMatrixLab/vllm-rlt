@@ -13,6 +13,12 @@ checkpoint=$4
 depth=${5:-2}
 corpus=${RLT_SHAREGPT_PATH:-}
 output_dir=${RLT_BENCH_OUTPUT:-bench-results}
+repetitions=${RLT_BENCH_REPETITIONS:-2}
+
+if [[ ! $repetitions =~ ^[1-9][0-9]*$ ]]; then
+  printf 'Expected a positive integer for RLT_BENCH_REPETITIONS.\n' >&2
+  exit 2
+fi
 
 case "$workload" in
   W1) prompt=128; output=128; concurrency=1; requests=64 ;;
@@ -54,7 +60,7 @@ else
 fi
 
 mkdir -p "$output_dir"
-for repetition in 1 2 3; do
+for ((repetition = 1; repetition <= repetitions; repetition++)); do
   vllm bench serve --backend openai --base-url "$url" --endpoint /v1/completions \
     --model "$checkpoint" --tokenizer "$checkpoint" --tokenizer-mode inkling \
     --served-model-name inkling --seed 0 --temperature 0 --num-warmups 8 \

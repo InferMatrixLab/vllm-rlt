@@ -70,7 +70,7 @@ curl -fsS http://127.0.0.1:8000/v1/completions \
 
 ### Comparison groups
 
-All three groups run on the **same physical GPU** (`GPU 0`, NVIDIA A100 80GB PCIe) with identical checkpoint, software versions, KV cache budget, CUDA Graph sizes, and frozen token-ID corpus:
+In the A100 evaluation, all three groups ran on GPU 0 with the same checkpoint, software versions, KV cache budget, CUDA Graph sizes, and frozen token-ID corpus.
 
 | Group | Engine | Prefill / first output | Subsequent decode |
 | --- | --- | --- | --- |
@@ -220,8 +220,8 @@ VLLM_PLUGINS=rlt vllm-rlt serve /path/to/Qwen3.8-27B \
   -cc '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4,8,16,24,32]}' \
   --hf-overrides '{"architectures":["LoopedQwen3_5ForCausalLM"],"looped_qwen":{"ckpt_path":"/path/to/Looped-Qwen3.8-27B/v3.1/ckpt_200.safetensors","num_passes":3}}'
 
-# 2. Drive a synthetic fixed-depth workload (e.g. W2-C32-N64: 128 in / 128 out, C=32, N=64;
-#    repeat 1 warmup + 3 measured waves):
+# 2. Run a synthetic fixed-depth workload such as W2-C32-N64 (128 in / 128 out, C=32, N=64).
+#    After warmup, choose the number of measured waves based on observed variability.
 vllm bench serve \
   --backend vllm --host 127.0.0.1 --port 8000 \
   --model /path/to/Qwen3.8-27B --served-model-name looped-qwen38-27b \

@@ -676,10 +676,11 @@ can provide a separate comparison for that particular merge rule.
 ### Measurement Protocol
 
 Start with an equal-work deterministic CPU replay of stage dispatches,
-Core width, and rule selections. Then compare GPU runs on the same
-hardware and checkpoint with matched workload and execution settings.
-Warm up each arm and save repeated unprofiled runs. Capture profiles
-separately. Keep anomalous waves and report variability and failed
+Core width, and rule selections. Matching the checkpoint, workload,
+and execution settings helps isolate scheduling changes across GPUs.
+See [performance comparisons](performance.md#comparison) for guidance
+on hardware and repetitions. Capture profiles separately.
+Keep anomalous waves and report variability and failed
 requests. Count physical forwards separately from logical dispatches
 and report padding separately from useful rows. For variable depth,
 record actual recurrent work and compare output quality.

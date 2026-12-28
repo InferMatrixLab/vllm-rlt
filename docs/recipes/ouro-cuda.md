@@ -53,10 +53,10 @@ checkpoint's opening reasoning marker.
 
 ## Launch settings
 
-Use the vLLM 0.35.0rc0 stack and one allocated H20e for the pair. Build the
+The reference setup uses vLLM 0.35.0rc0 and one H20e per server. Build the
 restored native A′ registration using the
-[appendix](#appendix-for-the-native-reference). Run A′ and RLT in turn on
-the same GPU and verify equal effective KV capacity from the startup logs.
+[appendix](#appendix-for-the-native-reference). The startup logs show
+the effective KV capacity for each server.
 Reuse the same checkpoint, BF16 and Triton attention settings throughout.
 
 Keep default async scheduling in both services to match native vLLM A′ and
@@ -97,22 +97,23 @@ common=(
 PYTHONPATH="$reference_dir${PYTHONPATH:+:$PYTHONPATH}" \
   VLLM_PLUGINS=ouro_reference vllm serve "$checkpoint" --model-impl vllm "${common[@]}"
 
-# RLT, after the A′ service has stopped
+# RLT (stop A′ first if reusing its address)
 VLLM_PLUGINS=rlt vllm-rlt serve "$checkpoint" "${common[@]}"
 ```
 
 ## Serving benchmark
 
 Run this W2 same-shape CLI example from a second shell with the same
-`checkpoint` and `results` paths. Save separate results for each arm and
-repeat each case three times. The fixed-depth comparison uses four passes
-on both services. (The paired H20e qualification matrix below instead used
-frozen prompt token IDs and three measured waves after a single warm-up.)
+`checkpoint` and `results` paths. Both services use four passes for the
+fixed-depth comparison. Adjust `repetitions` to suit the observed variation.
+The H20e results below used frozen prompt token IDs and three measured
+waves after a single warmup.
 
 ```bash
 arm=native # Use rlt-fixed when measuring RLT
+repetitions=2
 mkdir -p "$results"
-for repetition in 1 2 3; do
+for ((repetition = 1; repetition <= repetitions; repetition++)); do
   vllm bench serve --backend openai --base-url http://127.0.0.1:8000 \
     --endpoint /v1/completions --model "$checkpoint" --tokenizer "$checkpoint" \
     --served-model-name ouro --trust-remote-code \

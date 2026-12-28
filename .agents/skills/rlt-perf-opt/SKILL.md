@@ -35,7 +35,7 @@ Save three types of entry points: service/engine startup commands, single-reques
 
 State whether the experiment isolates the cost of a particular feature or compares the best tuned configurations of different modes. Do not mix these two types of results in the same performance-gain claim. Explain any configuration differences that cannot be held constant.
 
-Resource fairness: compare aggregate throughput for a PD 1P1D deployment against a conventional inference deployment using the same two GPUs. For single requests, an additional comparison against single-GPU latency is acceptable, but state the resource cost. For speculative versus target-only inference, hold the model, target exit policy, and hardware budget fixed.
+For a fair PD 1P1D throughput comparison, a conventional deployment with a comparable two-GPU budget is a useful baseline. For single requests, an additional comparison against single-GPU latency is acceptable, but state the resource cost. For speculative versus target-only inference, hold the model, target exit policy, and hardware budget fixed.
 
 ### Choose Data and Workloads
 
@@ -51,7 +51,7 @@ Record fixed-shape ignore-EOS experiments separately from natural generation. Al
 
 ## 3. Establish an Unprofiled Baseline First
 
-Performance numbers must come from independent runs with the **profiler disabled**. Warmup must cover the actual shape, batch, and graph paths. By default, collect at least three valid repetitions and retain each run's results and variability. For noise-sensitive or small gains, check for drift using methods such as interleaved A/B runs.
+Measure throughput and latency with the **profiler disabled** after warming up the relevant shapes, batches, and graph paths. Two valid runs per configuration can be enough when results are stable. Report individual results and variability. If the difference is small relative to the spread, extra runs or interleaved A/B measurements can help reveal drift.
 
 Record at least:
 

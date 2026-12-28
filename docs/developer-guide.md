@@ -49,13 +49,13 @@ If implementation and intent differ, correct the implementation or explicitly re
 
 ## 3. First Post-Implementation Skill: Performance Analysis and Optimization
 
-Use the [rlt-perf-opt skill](../.agents/skills/rlt-perf-opt/SKILL.md) to evaluate the change. The required workflow is summarized below.
+The [rlt-perf-opt skill](../.agents/skills/rlt-perf-opt/SKILL.md) describes how to evaluate a change. Adapt the comparison to the question you want to answer.
 
 The goal goes beyond establishing that an implementation is faster or slower. Explain **where the change occurs in the code or execution flow, what work or waiting it removes, what overhead it introduces, and how these changes account for the measured result**.
 
 ### Establish the Workload and Comparison
 
-Choose a dataset or benchmark scenario that exercises the problem the feature is intended to solve. Fix the model, hardware, inputs, output-length policy, concurrency or arrival process, exit policy, backend, and relevant execution settings.
+Choose a dataset or benchmark scenario that exercises the problem the feature is intended to solve. Matching the model, inputs, output-length policy, concurrency or arrival process, exit policy, backend, and relevant execution settings helps isolate the change. See [performance comparisons](performance.md#comparison) for guidance on hardware and repetitions.
 
 When historical results exist, reproduce or reconcile their configuration first. Changing input distributions, output lengths, P/D ratios, loop policies, or cache settings creates a different experiment. Results from that experiment cannot, by themselves, establish a regression against the original result.
 
@@ -63,7 +63,7 @@ State whether the comparison isolates one feature or compares separately tuned d
 
 ### Separate Performance Measurement from Profiling
 
-**Measure real throughput and latency with profiling disabled.** Warm up the relevant execution paths, repeat measurements, and retain the raw results, variability, and failed requests.
+**Measure real throughput and latency with profiling disabled.** After warmup, choose the number of runs based on how stable the measurements are. Retain the raw results, variability, and failed requests.
 
 Then collect two independent diagnostic profiles for a representative workload:
 

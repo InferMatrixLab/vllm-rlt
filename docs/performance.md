@@ -18,13 +18,18 @@ and the first output token remain full-depth in all three arms. Use the
 separately trained Inkling Fixed Loop checkpoint only for a separately
 identified model comparison.
 
-Freeze the exact software and checkpoint revisions, tokenizer,
-hardware, KV capacity, graph mode, parallel sizes, server limits,
-sampling, and arrival order. For synthetic workloads, hold the
-generated token budget fixed. For natural workloads, log EOS and
-lengths as well as errors. Warm each configuration and retain at least
-three unprofiled repetitions. Preserve the raw results and record
-effective settings, including any padding or fallback.
+The comparison can use different physical GPUs. Reporting the GPU model
+and count for each configuration helps readers assess hardware differences.
+To isolate the change, try to match the software and checkpoint revisions,
+tokenizer, KV capacity, graph mode, parallel sizes, server limits,
+sampling, and arrival order. For synthetic workloads, hold the generated
+token budget fixed. For natural workloads, log EOS, lengths, and errors.
+
+After warmup, two independent runs per configuration with profiling off
+can be enough when results are stable. If the variation between runs is
+as large as the difference between configurations, consider more runs.
+Report individual results and effective settings, including any padding
+or fallback.
 
 ## Metrics
 

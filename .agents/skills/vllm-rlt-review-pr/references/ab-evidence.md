@@ -31,10 +31,10 @@ For a stacked PR, use its immediate prerequisite stack as A.
 | Dimension | Evidence to inspect |
 | --- | --- |
 | Accuracy | Correct counts, paired losses/gains, answer disagreements, parse failures and length-limited outputs. |
-| Speed | Output tokens/s, TTFT, TPOT, token gaps and request completion latency; both measured observations and their ranges. |
+| Speed | Output tokens/s, TTFT, TPOT, token gaps and request completion latency for each run, plus the observed ranges. |
 | Reliability | Failed requests, timeouts, incomplete streams, missing/duplicate outputs and nonfinite values. |
 | Memory | Peak allocated/reserved GPU bytes, occupied/reserved KV, request cleanup and task-owned memory after shutdown. |
-| Comparison controls | Source/model/data/client pins, actual dtype and accumulation, exact GPU, CPU/NUMA affinity, prompts, output lengths, loop policy, capacity, cache state and measurement order. |
+| Comparison controls | Source/model/data/client pins, actual dtype and accumulation, GPU model and count, CPU/NUMA affinity, prompts, output lengths, loop policy, capacity, cache state and measurement order. |
 | Changed behavior | Relevant KV ownership, request isolation, exit and RNG invariants; existing-client compatibility for interface changes. |
 
 For quick iteration, a fixed ten-question subset of GSM8K-87 can serve as the
@@ -133,10 +133,11 @@ historical score, merge SHA or local proposed threshold into the review.
 - Fixed-depth accuracy and synthetic token/exit replay do not qualify live
   adaptive quality. Compare adaptive history against the same last-exited
   semantics; official/full-depth recomputation can have different KV history.
-- Speed A/B must isolate the PR change, use matching workloads and declared
-  arithmetic, exact devices, CPU/NUMA placement, package/client code, capacity
-  and cache controls. Check the actual measured order against the frozen plan;
-  ABBA means A1/B1/B2/A2, paired by repetition. Disclose any restarts and warmups.
+- For speed A/B, assess whether the comparison isolates the PR change.
+  A and B can use different physical GPUs. Consider how hardware, CPU/NUMA
+  placement, workload, arithmetic, client, capacity, cache state, run order,
+  restarts and warmups affect the result. Two stable runs per configuration
+  can be enough. If the spread obscures the difference, explain the uncertainty.
 - Exclude feasibility, first-request diagnostics, warmups and profiling from
   measured timings. Require complete successful requests and correct token/work
   accounting; failed, truncated or selectively resumed runs cannot enter a

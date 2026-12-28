@@ -7,10 +7,10 @@ measurement, output agreement, and task accuracy are separate checks.
 
 ## Serving Benchmarks
 
-Use one local Inkling VarLoop checkpoint for the native and RLT arms.
-Record its revision and the tokenizer revision. On the same GPU, run
-one server at a time with the following common eager configuration. Use
-a smaller cache budget only if you apply it to every arm.
+The native and RLT examples use one local Inkling VarLoop checkpoint
+and a common eager configuration. The servers can run on different GPUs.
+Recording the model and tokenizer revisions, GPU model and count, and
+effective KV budget helps readers compare the results.
 
 ```bash
 checkpoint=/path/to/inkling-varloop
@@ -22,8 +22,8 @@ common=(--served-model-name inkling --language-model-only --enforce-eager
 VLLM_PLUGINS="" vllm serve "$checkpoint" "${common[@]}"
 ```
 
-For arms B and C, stop the native server and start RLT with the same
-checkpoint and flags.
+For arms B and C, start RLT with the same checkpoint and flags.
+If you reuse the native server's address, stop that server first.
 
 ```bash
 vllm-rlt serve "$checkpoint" "${common[@]}"
@@ -52,7 +52,7 @@ same seed in both cases. Those requests allow natural EOS. These
 commands match the workload shapes and can sample different prompt
 IDs from historical replays.
 
-Run W1–W7 for each arm after choosing the appropriate server above.
+The following example runs W1–W7 for one arm on the selected server.
 Use distinct output directories for different checkpoints or settings.
 
 ```bash
@@ -64,9 +64,13 @@ for workload in W1 W2 W3 W4 W5 W6 W7; do
 done
 ```
 
-The client performs eight warmups and saves three detailed JSON
-repetitions per workload and arm under `bench-results/`. Review
-failures, actual lengths, latency distributions, and variability
+The script defaults to two runs per workload and arm. Each run includes
+eight warmup requests and saves a separate JSON file under `bench-results/`.
+Two runs can be enough when results are stable. For more or fewer runs,
+set `RLT_BENCH_REPETITIONS` to a positive integer, for example
+`export RLT_BENCH_REPETITIONS=4` before the loop.
+
+Review failures, actual lengths, latency distributions, and variability
 before comparing runs. Use [the service smoke tests](../docs/testing.md#real-service-e2e)
 for token and depth agreement. Use [Profiling](../docs/profiling.md) to
 collect separate execution evidence.
