@@ -95,10 +95,25 @@ with submitted spans. Draft samples remain separate until verification.
 
 ## Async Execution and Resource Lifetime
 
-Device execution and CPU receipt are separate events. In eligible ordinary
-decode, the runner can fill a successor input from the device sample before
-the CPU receipt commits it. The scheduler owns acceptance, stop handling,
-and release decisions. Input source buffers used through unified virtual
+Device execution and CPU receipt are separate events. With
+`--no-async-scheduling`, the scheduler waits for each runner receipt.
+An intermediate receipt can arrive while its kernels are still running.
+
+For asynchronous Inkling decode, Coda at position 8 can feed its device
+sample directly to Prelude at position 9 while the host reads the sample.
+Core[0] at position 9 still needs the host to commit the sample and confirm
+that generation continues. It can launch while the Prelude receipt is
+outstanding because the compute stream orders their device work.
+
+For one running request with a single ready, reserved decode Core and no
+speculation or adaptive exit, the async scheduler skips building a ready
+queue. It still finalizes the plan with current token counts and KV changes.
+A new arrival restores normal batch selection. The runner can also skip
+partitioning a single ordinary Core row while retaining the usual graph
+replay and eager launch checks. These shortcuts reduce host work between
+launches. Measure any remaining gap on the [GPU timeline](profiling.md).
+
+Input source buffers used through unified virtual
 addressing (UVA) stay alive through recorded CUDA completion events.
 Graph replay stages compatible data into captured buffers, whose addresses
 must survive the replay. The runner applies finished-request and discarded

@@ -90,7 +90,7 @@ def has_multiple_depths(work: Sequence[ReadyWork]) -> bool:
     return any(item.depth != first_depth for item in it)
 
 
-def _uniform_stage_op(
+def uniform_stage_op(
     scheduler: LoopScheduler, stage: LoopOp, tokens: int, spans: int
 ) -> ScheduleOp:
     if stage is LoopOp.CODA:
@@ -152,7 +152,7 @@ def select_fast_path_op(
     ):
         return None
     if len(ready) == 1:
-        return _uniform_stage_op(scheduler, stage, first.token_count, 1)
+        return uniform_stage_op(scheduler, stage, first.token_count, 1)
 
     blockwise = scheduler._block_verification_enabled
     merge_core = scheduler.piggyback_draft_coda
@@ -200,7 +200,7 @@ def select_fast_path_op(
 
     # Every row fits the same execution class. A single stage provides
     # no merge target, and there is no overdue work to promote.
-    return _uniform_stage_op(scheduler, stage, tokens, len(ready))
+    return uniform_stage_op(scheduler, stage, tokens, len(ready))
 
 
 class LoopBatchBuilder:

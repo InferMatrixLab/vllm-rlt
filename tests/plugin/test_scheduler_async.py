@@ -39,7 +39,7 @@ def test_async_prior_result_does_not_enqueue_coda_twice(scheduler_factory):
     assert complete(scheduler, coda)[0].outputs[0].new_token_ids == [42]
 
 
-@pytest.mark.parametrize("outcome", ["continue", "stop", "abort", "length"])
+@pytest.mark.parametrize("outcome", ["continue", "stop", "eos", "abort", "length"])
 @pytest.mark.parametrize("speculate", (False, True))
 def test_async_decode_uses_coda_device_token_before_cpu_output(
     scheduler_factory,
@@ -59,6 +59,8 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
         max_tokens=2 if outcome == "length" else 3,
         stop_token_ids=[43] if outcome == "stop" else None,
     )
+    if outcome == "eos":
+        requested.sampling_params.update_from_generation_config({}, eos_token_id=43)
     scheduler.add_request(requested)
     for _ in range(5):
         complete(scheduler, scheduler.schedule())
@@ -93,6 +95,8 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
     else:
         assert outputs[0].outputs[0].new_token_ids == [43]
         assert requested.num_computed_tokens == 4
+    if outcome != "continue":
+        assert scheduler.schedule().op is None
     assert not complete(scheduler, prelude)
 
     if outcome == "continue":
@@ -102,6 +106,75 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
     else:
         assert not scheduler.has_request("a")
         assert scheduler.schedule().finished_req_ids == {"a"}
+
+
+def _pending_decode_boundary(scheduler, loops=3):
+    scheduler.add_request(request("a", loops=loops, prompt=[1] * 8, max_tokens=4))
+    # Finish the prompt, then run Prelude and all Cores at position 8.
+    for _ in range(scheduler.layout.num_loops + 2 + 1 + loops):
+        complete(scheduler, scheduler.schedule())
+    coda = scheduler.schedule()
+    prelude = scheduler.schedule()
+    assert coda.op is LoopOp.CODA and coda.spans[0].token_start == 8
+    assert prelude.op is LoopOp.PRELUDE and prelude.spans[0].token_start == 9
+    return coda, prelude
+
+
+@pytest.mark.parametrize("slots, loops", [(1, 1), (4, 3)])
+def test_solo_core_matches_policy_with_prelude_still_in_flight(
+    scheduler_factory, monkeypatch, slots, loops
+):
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    def unexpected(*args):
+        pytest.fail("an uncontested reserved Core should skip ready queue construction")
+
+    def run(fast):
+        scheduler = scheduler_factory(async_scheduling=True, max_num_seqs=slots)
+        coda, prelude = _pending_decode_boundary(scheduler, loops)
+        complete(scheduler, coda, token=43)
+        with monkeypatch.context() as patch:
+            if fast:
+                patch.setattr(scheduler, "_collect_ready_work", unexpected)
+            else:
+                patch.setattr(type(scheduler), "_schedule_step", LoopScheduler._schedule_step)
+            core = scheduler.schedule()
+        assert core.op is LoopOp.CORE and core.spans[0].depth == 0
+        assert core.scheduled_cached_reqs.num_output_tokens == [2]
+        assert core.scheduled_cached_reqs.num_computed_tokens == [9]
+        assert scheduler._request_states["a"].num_in_flight_spans == 2
+        selected = scheduler.last_selected_op
+        complete(scheduler, prelude)
+        complete(scheduler, core)
+        return core, selected, scheduler.schedule()
+
+    assert run(True) == run(False)
+
+
+@pytest.mark.parametrize("action", ["pause", "abort", "arrival"])
+def test_solo_core_rechecks_state_after_coda(scheduler_factory, action):
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.request import RequestStatus
+
+    scheduler = scheduler_factory(async_scheduling=True, policy="priority")
+    coda, prelude = _pending_decode_boundary(scheduler)
+    complete(scheduler, coda, token=43)
+    if action == "pause":
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        assert scheduler.schedule().op is None
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+        assert scheduler.schedule().op is LoopOp.CORE
+    elif action == "abort":
+        blocks = scheduler._kv_cache_manager.get_block_ids("a")
+        scheduler.finish_requests("a", RequestStatus.FINISHED_ABORTED)
+        assert scheduler.schedule().op is None
+        assert scheduler._kv_cache_manager.get_block_ids("a") == blocks
+        complete(scheduler, prelude)
+        assert scheduler.schedule().finished_req_ids == {"a"}
+    else:
+        scheduler.add_request(request("b", priority=-1))
+        plan = scheduler.schedule()
+        assert plan.op is LoopOp.PRELUDE and plan.spans[0].request_id == "b"
 
 
 @pytest.mark.parametrize("abort", [False, True], ids=["continue", "abort"])

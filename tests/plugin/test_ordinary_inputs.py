@@ -545,10 +545,43 @@ def test_ordinary_decode_pack_rebuilds_after_ineligible_inputs(
     assert after.query_start_loc_np.tolist() == [0, 1, 2, 2, 2]
 
 
+@pytest.mark.parametrize("depth", [0, 2])
+def test_solo_async_core_matches_general_group_and_receipt(ordinary_runner, monkeypatch, depth):
+    from vllm_rlt.core.output import LoopSchedulerOutput
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    runner = ordinary_runner
+    runner._prefill_pipeline = runner.model.rlt_partition_core_variants = True
+    runner.max_model_len = 64
+    span = LoopSpan("a", 9, 1, depth, last_core=depth == 2)
+    plan = LoopSchedulerOutput.for_step(LoopOp.CORE, [span])
+    groups = MagicMock(wraps=runner._build_execution_groups)
+    monkeypatch.setattr(runner, "_build_execution_groups", groups)
+    steps = []
+
+    def submit(output):
+        assert output is plan
+        steps.append(loop_execution.get())
+        runner.execute_model_state = object()
+
+    monkeypatch.setattr(runner, "_submit_forward", submit)
+    receipts = []
+    for asynchronous in (False, True):
+        runner._async_scheduling = asynchronous
+        assert runner.execute_model(plan) is None
+        assert runner.execute_model_state is None
+        assert loop_execution.get() is None
+        receipts.append(runner.sample_tokens(None))
+    assert groups.call_count == 1
+    assert steps[0] == steps[1] and steps[1].decode_slot_capacity == runner.max_num_reqs
+    assert receipts[0] == receipts[1] and receipts[1].req_ids == ["a"]
+
+
 @pytest.mark.parametrize("eplb", [False, True])
 @pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("partition_core", [False, True])
 def test_decode_core_replay_follows_real_scheduler_plans(
-    scheduler_factory, ordinary_runner, async_scheduling, eplb
+    scheduler_factory, ordinary_runner, async_scheduling, eplb, partition_core
 ):
     """Use actual scheduler deltas, row preparation and forward context on CPU."""
     from vllm.config.compilation import CUDAGraphMode
@@ -565,6 +598,8 @@ def test_decode_core_replay_follows_real_scheduler_plans(
     scheduler = scheduler_factory(async_scheduling=async_scheduling, decode_graph_sizes=(1, 4))
     scheduler.add_request(request("a", prompt=[1, 2], max_tokens=8))
     runner = ordinary_runner
+    runner._async_scheduling = async_scheduling
+    runner._prefill_pipeline = partition_core
     runner.parallel_config.data_parallel_size = runner.parallel_config.tensor_parallel_size = 1
     runner.block_tables.cp_size = 1
     runner.block_tables.num_kv_cache_groups = 0
@@ -600,7 +635,7 @@ def test_decode_core_replay_follows_real_scheduler_plans(
     runner.model = MagicMock(
         rlt_loop_ops=True,
         rlt_core_samples=False,
-        rlt_partition_core_variants=False,
+        rlt_partition_core_variants=partition_core,
         side_effect=forward,
     )
     runner._loop_input_builder.configure_core_replay(runner)

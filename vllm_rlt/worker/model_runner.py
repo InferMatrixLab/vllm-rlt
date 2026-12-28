@@ -138,6 +138,7 @@ class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
 
     _piggyback_draft_coda: bool = False
+    _async_scheduling: bool = False
     _cross_depth_decode: bool = True
     _packed_cross_depth_decode: bool = True
 
@@ -546,6 +547,35 @@ class LoopModelRunner(GPUModelRunner):
             and self._supports_input_layout(scheduler_output.spans)
         )
         first_span = scheduler_output.spans[0]
+        # An ordinary single-row decode Core needs no partitioning or sampling.
+        # Keep the regular replay eligibility, UVA and error handling at launch.
+        if (
+            op is LoopOp.CORE
+            and self._async_scheduling
+            and ordinary_decode
+            and not core_samples
+            and len(scheduler_output.spans) == 1
+            and not scheduler_output.force_eager
+            and not first_span.explicit_position
+        ):
+            step = LoopExecution(
+                op,
+                scheduler_output.spans,
+                self._loop_states,
+                self._draft_states,
+                self._loop_cudagraph_manager,
+            )
+            step.max_model_len = getattr(self, "max_model_len", None)
+            step.decode_slot_capacity = self.max_num_reqs
+            result = self._execute_loop_group(
+                step, scheduler_output, args, kwargs, single_group=True
+            )
+            if result is None:
+                self.execute_model_state = None
+                self._pending_loop_output = LoopModelRunnerOutput(
+                    req_ids=[first_span.request_id], sampled_token_ids=[[]], exit_depths=(None,)
+                )
+            return result
         piggyback_merge_core = (
             self._piggyback_draft_coda
             and decode_pipeline_eligible

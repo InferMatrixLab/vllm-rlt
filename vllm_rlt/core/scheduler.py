@@ -313,14 +313,16 @@ class LoopScheduler(SchedulerInterface):
         self._kv_cache_manager.new_step_starts()
         self._refresh_num_running()
         try:
-            capacity = self._prefill_capacity()
-            ready = self._collect_ready_work(throttle_prefills, capacity)
-            selected, selected_op, admitted_ids = self._select_and_reserve_batch(
-                ready, capacity, throttle_prefills
-            )
-            return self._finalize_schedule_output(selected, selected_op, admitted_ids)
+            return self._schedule_step(throttle_prefills, self._prefill_capacity())
         finally:
             self._cached_num_running = None
+
+    def _schedule_step(self, throttle_prefills: bool, capacity: int) -> LoopSchedulerOutput:
+        ready = self._collect_ready_work(throttle_prefills, capacity)
+        selected, selected_op, admitted_ids = self._select_and_reserve_batch(
+            ready, capacity, throttle_prefills
+        )
+        return self._finalize_schedule_output(selected, selected_op, admitted_ids)
 
     def _prefill_hits(self, request: LoopRequest) -> tuple[int, int]:
         """Local and external tokens at first admission, before the first span runs."""

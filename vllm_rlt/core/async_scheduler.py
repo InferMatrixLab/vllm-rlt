@@ -2,15 +2,44 @@
 
 from collections.abc import Callable
 
+from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.request import RequestStatus
 
+from vllm_rlt.core.batch_builder import uniform_stage_op
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.core.output import LoopSchedulerOutput
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduler import LoopScheduler
 from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 
 class LoopAsyncScheduler(LoopScheduler):
+    def _schedule_step(self, throttle_prefills: bool, capacity: int) -> LoopSchedulerOutput:
+        # A solitary, reserved decode Core has no competing admission, merge
+        # or KV decision. Its Prelude receipt can still be in the batch queue.
+        if (
+            len(self._request_states) == 1
+            and self.layout.has_prelude
+            and self.layout.has_coda
+            and not self.self_speculation
+            and self._pause_state != PauseState.PAUSED_ALL
+        ):
+            state = next(iter(self._request_states.values()))
+            if state.request.status == RequestStatus.RUNNING and len(state.spans) == 1:
+                work = next(iter(state.spans.values()))
+                if (
+                    work.next_op is LoopOp.CORE
+                    and work.awaiting_commit_at is None
+                    and not work.prefill
+                    and not work.adaptive
+                    and work.token_count == 1
+                    and work.ready_since_dispatch is None
+                ):
+                    self._last_selected_op = uniform_stage_op(self, LoopOp.CORE, 1, 1)
+                    span = self._make_span(state.request, work, LoopOp.CORE)
+                    return self._finalize_schedule_output([(state, span)], LoopOp.CORE, set())
+        return super()._schedule_step(throttle_prefills, capacity)
+
     @property
     def _optimistic_adaptive_enabled(self) -> bool:
         return self._packed_cross_depth_decode and not self.trace_steps
