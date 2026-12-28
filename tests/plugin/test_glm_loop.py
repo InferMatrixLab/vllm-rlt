@@ -2022,3 +2022,467 @@ def test_glm_loop_dp_dummy_forward_executes_stage_without_touching_states(
         (("core", 1, False), (1, 3, 8), 1),
         (("coda",), (1, 3, 8), 0),
     ]
+
+
+def test_glm_loop_full_graph_metadata_interleaved_batch_restaging() -> None:
+    """Interleaving batch Y between batch X's stages re-stages X's metadata cleanly."""
+    from dataclasses import dataclass
+
+    from vllm_rlt.models.glm_loop.graph import GlmLoopGraphCapture
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def make_cuda(vals: list[int]) -> torch.Tensor:
+        return torch.tensor(vals, dtype=torch.int32).as_subclass(_FakeCudaTensor)
+
+    @dataclass
+    class _Meta:
+        seq_lens: torch.Tensor
+        sched: torch.Tensor
+        num_decode_tokens: int = 2
+
+    seq_buf = make_cuda([0, 0])
+    persistent = {seq_buf.untyped_storage().data_ptr()}
+    capture = GlmLoopGraphCapture(disabled=False)
+
+    meta_cap = _Meta(seq_lens=seq_buf, sched=make_cuda([1, 2]))
+    stager = capture.full_metadata({"l0": meta_cap}, persistent)
+    assert stager is not None
+
+    meta_x = _Meta(seq_lens=seq_buf, sched=make_cuda([10, 20]))
+    meta_y = _Meta(seq_lens=seq_buf, sched=make_cuda([30, 40]))
+
+    staged_x1 = stager.stage({"l0": meta_x})
+    assert staged_x1 is not None
+    assert torch.equal(staged_x1["l0"].sched, meta_x.sched)
+
+    staged_y = stager.stage({"l0": meta_y})
+    assert staged_y is not None
+    assert torch.equal(staged_y["l0"].sched, meta_y.sched)
+
+    # Returning to batch X must detect source switch (meta_y -> meta_x) and copy X back.
+    staged_x2 = stager.stage({"l0": meta_x})
+    assert staged_x2 is not None
+    assert torch.equal(staged_x2["l0"].sched, meta_x.sched)
+
+
+def test_glm_loop_full_graph_metadata_fp8_mixed_and_separate_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`GlmLoopGraphCapture` stages FP8 mixed-batch & separate P/D safely and fails closed."""
+    from dataclasses import dataclass, field
+
+    import vllm_rlt.models.glm_loop.graph as graph_mod
+    from vllm_rlt.models.glm_loop.graph import GlmLoopGraphCapture
+    from vllm_rlt.worker.cuda_graph import _FullGraphMetadata, _metadata_layout
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self) -> bool:
+            return True
+
+    def make_cuda(*shape: int, fill: int = 0) -> torch.Tensor:
+        return torch.full(shape, fill, dtype=torch.int32).as_subclass(_FakeCudaTensor)
+
+    class _FakeSchedMeta:
+        def __init__(self) -> None:
+            self.initialized_tag: str | None = None
+
+    @dataclass
+    class _FakeDataclassSchedMeta:
+        tile_scheduler_metadata: torch.Tensor | None = None
+        have_initialized: bool = False
+
+    # Production `_new_isolated_sched_meta` must fail closed on unknown arbitrary types.
+    assert graph_mod._new_isolated_sched_meta(_FakeSchedMeta()) is None
+    assert graph_mod._new_isolated_sched_meta(_FakeDataclassSchedMeta()) is None
+    assert graph_mod._new_isolated_sched_meta(0) is None
+
+    def _fake_sched_factory(val: Any) -> Any | None:
+        if type(val) in (_FakeSchedMeta, _FakeDataclassSchedMeta):
+            return type(val)()
+        return None
+
+    monkeypatch.setattr(graph_mod, "_new_isolated_sched_meta", _fake_sched_factory)
+
+    @dataclass
+    class _FakeFP8KernelMeta:
+        scheduler_metadata: _FakeSchedMeta
+        dummy_block_table: torch.Tensor
+        cache_lens: torch.Tensor
+        chunk_scheduler_metadata: dict[int, _FakeSchedMeta] = field(default_factory=dict)
+
+    @dataclass
+    class _FakeFP8SeparateDecode:
+        seq_lens: torch.Tensor
+        kernel_metadata: _FakeFP8KernelMeta
+        decode_query_len: int = 1
+
+    @dataclass
+    class _FakeFP8Separate:
+        decode: _FakeFP8SeparateDecode | None = None
+        prefill: object | None = None
+
+    @dataclass
+    class _FakeFlashMLAMeta:
+        num_actual_tokens: int
+        num_decodes: int
+        num_decode_tokens: int
+        num_prefills: int = 0
+        num_prefill_tokens: int = 0
+        fp8_use_mixed_batch: bool = True
+        fp8_extra_metadata: Any = None
+        bank_scheduler_metadata: dict[tuple[int, int], _FakeSchedMeta] | None = field(
+            default_factory=dict
+        )
+
+    @dataclass
+    class _FakeTensorSchedMeta:
+        scheduler_metadata: torch.Tensor
+        num_decode_tokens: int = 4
+
+    capture = GlmLoopGraphCapture(disabled=False)
+    dummy_bt = make_cuda(4, 1, fill=0)
+    cache_lens = make_cuda(4, fill=8192)
+    seq_lens = make_cuda(4, fill=16)
+    sched_tensor = make_cuda(4, 2, fill=3)
+    persistent = {
+        dummy_bt.untyped_storage().data_ptr(),
+        cache_lens.untyped_storage().data_ptr(),
+        seq_lens.untyped_storage().data_ptr(),
+        sched_tensor.untyped_storage().data_ptr(),
+    }
+
+    # 0. Synthetic tensor-valued `scheduler_metadata` (distinct from indexer's
+    #    `schedule_metadata` tensor) stays a borrowed tensor instead of invoking the
+    #    lazy `FlashMLASchedMeta` isolator.
+    tensor_stager = capture.full_metadata(
+        {"indexer.0": _FakeTensorSchedMeta(scheduler_metadata=sched_tensor)}, persistent
+    )
+    assert isinstance(tensor_stager, _FullGraphMetadata)
+    assert tensor_stager.metadata["indexer.0"].scheduler_metadata is sched_tensor
+
+    # 1. Mixed-batch mode (TP4/TP8): isolated FlashMLASchedMeta + bank_scheduler_metadata.
+    live_sched_cap = _FakeSchedMeta()
+    live_meta_cap = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=_FakeFP8KernelMeta(
+            scheduler_metadata=live_sched_cap,
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+        ),
+    )
+    stager = capture.full_metadata({"layer.0": live_meta_cap}, persistent)
+    assert isinstance(stager, _FullGraphMetadata)
+    staged = stager.metadata["layer.0"]
+    assert staged.fp8_extra_metadata.scheduler_metadata is not live_sched_cap
+    assert staged.bank_scheduler_metadata is not live_meta_cap.bank_scheduler_metadata
+
+    # Simulate FULL-mode warmup populating staged lazy scheduler & CORE[1] bank schedulers.
+    staged.fp8_extra_metadata.scheduler_metadata.initialized_tag = "warmed"
+    staged.bank_scheduler_metadata[(2048, 4)] = _FakeSchedMeta()
+    staged.bank_scheduler_metadata[(128, 4)] = _FakeSchedMeta()
+
+    # Live replay builds fresh uninitialized FlashMLASchedMeta + empty bank_scheduler_metadata.
+    live_meta_rep = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=_FakeFP8KernelMeta(
+            scheduler_metadata=_FakeSchedMeta(),
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+        ),
+    )
+    out = stager.stage({"layer.0": live_meta_rep})
+    assert out is stager.metadata
+    assert out["layer.0"].fp8_extra_metadata.scheduler_metadata.initialized_tag == "warmed"
+    assert set(out["layer.0"].bank_scheduler_metadata.keys()) == {(2048, 4), (128, 4)}
+
+    # Non-empty chunk_scheduler_metadata on live replay fails closed.
+    live_meta_chunked = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=_FakeFP8KernelMeta(
+            scheduler_metadata=_FakeSchedMeta(),
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+            chunk_scheduler_metadata={8192: _FakeSchedMeta()},
+        ),
+    )
+    assert stager.stage({"layer.0": live_meta_chunked}) is None
+
+    # 2. Separate P/D mode (DP4/DP8): borrows decode seq_lens + validates decode_query_len,
+    #    fails closed on prefill != None or decode_query_len change.
+    sep_cap = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=False,
+        fp8_extra_metadata=_FakeFP8Separate(
+            decode=_FakeFP8SeparateDecode(
+                seq_lens=seq_lens,
+                kernel_metadata=_FakeFP8KernelMeta(
+                    scheduler_metadata=_FakeSchedMeta(),
+                    dummy_block_table=dummy_bt,
+                    cache_lens=cache_lens,
+                ),
+                decode_query_len=1,
+            ),
+            prefill=None,
+        ),
+    )
+    sep_stager = capture.full_metadata({"layer.0": sep_cap}, persistent)
+    assert isinstance(sep_stager, _FullGraphMetadata)
+    assert _metadata_layout({"layer.0": live_meta_cap}) != _metadata_layout({"layer.0": sep_cap})
+    assert sep_stager.schema.signature({"layer.0": sep_cap}) != stager.schema.signature(
+        {"layer.0": live_meta_cap}
+    )
+
+    sep_bad_qlen = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=False,
+        fp8_extra_metadata=_FakeFP8Separate(
+            decode=_FakeFP8SeparateDecode(
+                seq_lens=seq_lens,
+                kernel_metadata=_FakeFP8KernelMeta(
+                    scheduler_metadata=_FakeSchedMeta(),
+                    dummy_block_table=dummy_bt,
+                    cache_lens=cache_lens,
+                ),
+                decode_query_len=2,
+            ),
+            prefill=None,
+        ),
+    )
+    assert sep_stager.stage({"layer.0": sep_bad_qlen}) is None
+
+    sep_prefill = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=False,
+        fp8_extra_metadata=_FakeFP8Separate(
+            decode=sep_cap.fp8_extra_metadata.decode, prefill=object()
+        ),
+    )
+    assert capture.full_metadata({"layer.0": sep_prefill}, persistent) is None
+
+    # 3. Dataclass `scheduler_metadata` (matching FlashMLASchedMeta dataclass struct)
+    #    must be isolated rather than descended into or aliased, and builtin types fail closed.
+    @dataclass
+    class _FakeFP8DataclassKernelMeta:
+        scheduler_metadata: Any
+        dummy_block_table: torch.Tensor
+        cache_lens: torch.Tensor
+
+    dc_sched_cap = _FakeDataclassSchedMeta()
+    dc_meta_cap = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=_FakeFP8DataclassKernelMeta(
+            scheduler_metadata=dc_sched_cap,
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+        ),
+    )
+    dc_stager = capture.full_metadata({"layer.0": dc_meta_cap}, persistent)
+    assert isinstance(dc_stager, _FullGraphMetadata)
+    dc_staged_sched = dc_stager.metadata["layer.0"].fp8_extra_metadata.scheduler_metadata
+    assert isinstance(dc_staged_sched, _FakeDataclassSchedMeta)
+    assert dc_staged_sched is not dc_sched_cap
+    dc_staged_sched.have_initialized = True
+    assert dc_sched_cap.have_initialized is False
+
+    dc_meta_rep = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=_FakeFP8DataclassKernelMeta(
+            scheduler_metadata=_FakeDataclassSchedMeta(),
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+        ),
+    )
+    dc_out = dc_stager.stage({"layer.0": dc_meta_rep})
+    assert dc_out is dc_stager.metadata
+    assert dc_out["layer.0"].fp8_extra_metadata.scheduler_metadata.have_initialized is True
+
+    # Builtin scalar/container `scheduler_metadata` must fail closed instead of calling `cls()`.
+    bad_builtin_sched = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=_FakeFP8DataclassKernelMeta(
+            scheduler_metadata=0,
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+        ),
+    )
+    assert capture.full_metadata({"layer.0": bad_builtin_sched}, persistent) is None
+
+    # 4. `metadata is self.source` identity cache hit, X -> Y(fail) -> X(recover),
+    #    and independent `None -> non-None` fail-closed guards on optional attributes.
+    none_cap = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=True,
+        fp8_extra_metadata=None,
+        bank_scheduler_metadata=None,
+    )
+    cap_dict = {"layer.0": none_cap}
+    none_stager = capture.full_metadata(cap_dict, persistent)
+    assert isinstance(none_stager, _FullGraphMetadata)
+    assert none_stager.stage(cap_dict) is none_stager.metadata
+    # Transitioning `fp8_extra_metadata` from None -> non-None (holding
+    # `bank_scheduler_metadata=None` constant) fails closed and caches None.
+    bad_dict = {
+        "layer.0": _FakeFlashMLAMeta(
+            num_actual_tokens=4,
+            num_decodes=4,
+            num_decode_tokens=4,
+            fp8_use_mixed_batch=True,
+            fp8_extra_metadata=live_meta_cap.fp8_extra_metadata,
+            bank_scheduler_metadata=None,
+        )
+    }
+    assert none_stager.stage(bad_dict) is None
+    assert none_stager.stage(bad_dict) is None
+    # Transitioning `bank_scheduler_metadata` from None -> {} fails closed too.
+    bad_bank_dict = {
+        "layer.0": _FakeFlashMLAMeta(
+            num_actual_tokens=4,
+            num_decodes=4,
+            num_decode_tokens=4,
+            fp8_use_mixed_batch=True,
+            fp8_extra_metadata=None,
+            bank_scheduler_metadata={},
+        )
+    }
+    assert none_stager.stage(bad_bank_dict) is None
+    # Passing a fresh valid dict recovers cleanly (`X -> Y(fail) -> X(recover)`).
+    assert none_stager.stage(cap_dict) is none_stager.metadata
+
+    # 5. Tensor-valued dict fields and opaque nested `decode` / `kernel_metadata`
+    #    must fail closed rather than bypassing schema discovery or dict isolation.
+    bad_bank_tensor = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        bank_scheduler_metadata=torch.zeros(1),  # type: ignore[arg-type]
+    )
+    assert capture.full_metadata({"layer.0": bad_bank_tensor}, persistent) is None
+
+    bad_chunk_tensor = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_extra_metadata=_FakeFP8KernelMeta(
+            scheduler_metadata=_FakeSchedMeta(),
+            dummy_block_table=dummy_bt[:1],
+            cache_lens=cache_lens[:1],
+            chunk_scheduler_metadata=torch.zeros(1),  # type: ignore[arg-type]
+        ),
+    )
+    assert capture.full_metadata({"layer.0": bad_chunk_tensor}, persistent) is None
+
+    bad_opaque_decode = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=False,
+        fp8_extra_metadata=_FakeFP8Separate(
+            decode=SimpleNamespace(seq_lens=seq_lens),  # type: ignore[arg-type]
+            prefill=None,
+        ),
+    )
+    assert capture.full_metadata({"layer.0": bad_opaque_decode}, persistent) is None
+
+    bad_opaque_kernel = _FakeFlashMLAMeta(
+        num_actual_tokens=4,
+        num_decodes=4,
+        num_decode_tokens=4,
+        fp8_use_mixed_batch=False,
+        fp8_extra_metadata=_FakeFP8Separate(
+            decode=_FakeFP8SeparateDecode(
+                seq_lens=seq_lens,
+                kernel_metadata=SimpleNamespace(scheduler_metadata=_FakeSchedMeta()),  # type: ignore[arg-type]
+            ),
+            prefill=None,
+        ),
+    )
+    assert capture.full_metadata({"layer.0": bad_opaque_kernel}, persistent) is None
+
+
+def test_prepared_batch_reused_and_promoted_from_explicit_position_prelude_to_core(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`CORE[0]` reuses and promotes `PreparedBatch` built by lookahead `PRELUDE`."""
+    import vllm_rlt.worker.input_batch as ib_mod
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+    from vllm_rlt.worker.loop_execution import PreparedBatch, loop_execution
+
+    builder = LoopInputBuilder()
+    row_keys = (("req-1", 0, 2048, 2048, True),)
+    batch_desc = SimpleNamespace(cg_mode="NONE", num_tokens=2048)
+    cached_batch = SimpleNamespace(req_ids=["req-1"], num_tokens=2048)
+    span_core = LoopSpan("req-1", 2048, 2048, 0, prefill=True)
+
+    # Simulate PreparedBatch created by explicit_positions=True PRELUDE (keep_model_state=False,
+    # packed_state=None because PRELUDE stored state in states_by_request).
+    prepared = PreparedBatch(
+        row_keys=row_keys,
+        descriptor=batch_desc,  # type: ignore[arg-type]
+        input_batch=cached_batch,  # type: ignore[arg-type]
+        keep_model_state=False,
+    )
+    builder.prepared_batch = prepared
+
+    monkeypatch.setattr(
+        builder,
+        "_resolve_input_rows",
+        lambda runner, step, state, loras, allow_drafts=True: (row_keys, (span_core,)),
+    )
+    rebuilt: list[int] = []
+    monkeypatch.setattr(
+        ib_mod,
+        "_prepare_base_inputs",
+        lambda *a, **kw: rebuilt.append(1) or cached_batch,
+    )
+
+    step = LoopExecution(LoopOp.CORE, (span_core,), {}, {}, None)
+    step.explicit_positions = False
+    runner = SimpleNamespace(_loop_cudagraph_manager=None)
+    tok = loop_execution.set(step)
+    try:
+        out = builder.prepare_inputs(
+            runner,  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+            SimpleNamespace(),  # type: ignore[arg-type]
+            batch_desc,  # type: ignore[arg-type]
+            0,
+        )
+    finally:
+        loop_execution.reset(tok)
+
+    assert out is cached_batch
+    assert rebuilt == []
+    assert prepared.keep_model_state is True
+    assert step.prepared_batch is prepared
+    assert step.ordered_spans == (span_core,)
