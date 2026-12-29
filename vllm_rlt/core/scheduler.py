@@ -568,6 +568,59 @@ class LoopScheduler(SchedulerInterface):
             self._prefill_chunk_alignment,
         )
 
+    def _reserve_entry(
+        self,
+        state: _RequestState,
+        token_count: int,
+        *,
+        running: bool,
+        allow_preemption: bool,
+        reserved_blocks: int | None,
+    ) -> tuple[_SpanProgress | None, int | None]:
+        if not running and self._reserve_full_input and reserved_blocks is None:
+            reserved_blocks = self._reserved_blocks_for_running_requests()
+        # Priority order can interleave an existing request with new admissions.
+        prior = self._remaining_kv_blocks(state) if running and reserved_blocks else 0
+        work = self._reserve_span(
+            state,
+            token_count,
+            [],
+            allow_preemption=allow_preemption,
+            reserved_blocks=reserved_blocks,
+        )
+        if work is not None and reserved_blocks is not None:
+            reserved_blocks += self._remaining_kv_blocks(state) - prior
+        return work, reserved_blocks
+
+    def _rollback_reservations(self, undo: list[tuple[EntryCheckpoint, _SpanProgress]]) -> None:
+        for checkpoint, work in reversed(undo):
+            checkpoint.rollback(self._kv_cache_manager, work)
+            self._num_active_prefill_spans -= work.prefill
+        if undo and self._cached_num_running is not None:
+            self._refresh_num_running()
+
+    def _extend_prelude_batch(
+        self,
+        builder: LoopBatchBuilder,
+        selected_work: list[ReadyWork],
+        selected_spans: ScheduledSpans,
+        prefill_reserved: int,
+        required_work: ReadyWork | None,
+        failed: dict[str, ReadyWork],
+    ) -> None:
+        # These contiguous chunks cannot reach CORE[0] before their
+        # predecessor, so appending them preserves an immediate refill.
+        capacity = builder.prefill_capacity - prefill_reserved
+        for item, count in builder.prelude_extensions(selected_work, capacity, required_work):
+            if item.request_id in failed:
+                continue
+            state = self._request_states[item.request_id]
+            tail = self._reserve_span(state, count, selected_spans, allow_preemption=False)
+            if tail is None:
+                failed[item.request_id] = item
+            else:
+                selected_spans.append((state, self._make_span(state.request, tail, LoopOp.PRELUDE)))
+
     def _retry_blocked_entries(self, failed: Iterable[ReadyWork]) -> _Selection:
         # A smaller legal entry can make progress under page pressure. Evict
         # only for running requests, after all non-preempting choices failed.
@@ -590,11 +643,13 @@ class LoopScheduler(SchedulerInterface):
         reserved_blocks = None
         for item, size, preempt in chain(minimum, reclaim):
             state = self._request_states[item.request_id]
-            admitting = state.request.status != RequestStatus.RUNNING
-            if admitting and self._reserve_full_input and reserved_blocks is None:
-                reserved_blocks = self._reserved_blocks_for_running_requests()
-            work = self._reserve_span(
-                state, size, [], allow_preemption=preempt, reserved_blocks=reserved_blocks
+            running = state.request.status == RequestStatus.RUNNING
+            work, reserved_blocks = self._reserve_entry(
+                state,
+                size,
+                running=running,
+                allow_preemption=preempt,
+                reserved_blocks=reserved_blocks,
             )
             if work is None:
                 discard_failed_entry(self._kv_cache_manager, state)
@@ -604,9 +659,14 @@ class LoopScheduler(SchedulerInterface):
                 if item.op is LoopOp.PRELUDE
                 else ScheduleOp.CORE_BEST_EFFORT
             )
-            admitted_ids = {item.request_id} if admitting else set()
+            admitted_ids = set() if running else {item.request_id}
             return [(state, self._make_span(state.request, work, item.op))], item.op, admitted_ids
         return [], None, set()
+
+    def _has_active_or_inflight_requests(self) -> bool:
+        return self._num_running_requests() > 0 or any(
+            other.num_in_flight_spans for other in self._request_states.values()
+        )
 
     def _reserve_batch(
         self,
@@ -623,14 +683,14 @@ class LoopScheduler(SchedulerInterface):
             ScheduleOp.CROSS_DEPTH_CORE_FULL,
             ScheduleOp.PRELUDE_FOR_CORE_REFILL,
         )
-        undo = []
+        undo: list[tuple[EntryCheckpoint, _SpanProgress]] = []
         mutated = False
         selected_work: list[ReadyWork] = []
         admitted_ids: set[str] = set()
         prefill_reserved = 0
         preempted = False
         # Start at the first admission. Rollback or preemption ends this admission sequence.
-        reserved_blocks = None
+        reserved_blocks: int | None = None
         coda_merge_enabled = builder.context.coda_merge_enabled
         for item in candidate.batch_work:
             state = self._request_states[item.request_id]
@@ -644,12 +704,12 @@ class LoopScheduler(SchedulerInterface):
             checkpoint = (
                 EntryCheckpoint.capture(self._kv_cache_manager, state) if conditional else None
             )
-            if not running and self._reserve_full_input and reserved_blocks is None:
-                reserved_blocks = self._reserved_blocks_for_running_requests()
-            # Priority order can interleave an existing request with new admissions.
-            prior = self._remaining_kv_blocks(state) if running and reserved_blocks else 0
-            work = self._reserve_span(
-                state, item.token_count, [], allow_preemption=False, reserved_blocks=reserved_blocks
+            work, reserved_blocks = self._reserve_entry(
+                state,
+                item.token_count,
+                running=running,
+                allow_preemption=False,
+                reserved_blocks=reserved_blocks,
             )
             fcfs_entry = self._core_fcfs and not state.num_in_flight_spans
             if work is None and fcfs_entry and running and not conditional:
@@ -668,14 +728,7 @@ class LoopScheduler(SchedulerInterface):
                 if (
                     fcfs_entry
                     and not running
-                    and (
-                        selected_work
-                        or any(
-                            other.request.status == RequestStatus.RUNNING
-                            or other.num_in_flight_spans
-                            for other in self._request_states.values()
-                        )
-                    )
+                    and (selected_work or self._has_active_or_inflight_requests())
                 ):
                     # Keep the blocked waiter at the head and dispatch work already selected.
                     break
@@ -687,8 +740,6 @@ class LoopScheduler(SchedulerInterface):
                     break
                 continue
 
-            if reserved_blocks is not None:
-                reserved_blocks += self._remaining_kv_blocks(state) - prior
             if checkpoint is not None:
                 undo.append((checkpoint, work))
                 if work.token_count != item.token_count or op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
@@ -710,29 +761,18 @@ class LoopScheduler(SchedulerInterface):
         if not selected_work or (
             changed and not builder.is_candidate_valid(op, candidate, selected_work)
         ):
-            for checkpoint, work in reversed(undo):
-                checkpoint.rollback(self._kv_cache_manager, work)
-                self._num_active_prefill_spans -= work.prefill
-            if undo and self._cached_num_running is not None:
-                self._refresh_num_running()
+            self._rollback_reservations(undo)
             return [], set()
         selected_spans = self._make_reserved_spans(selected_work)
         if selected_work[0].op is LoopOp.PRELUDE:
-            # These contiguous chunks cannot reach CORE[0] before their
-            # predecessor, so appending them preserves an immediate refill.
-            capacity = builder.prefill_capacity - prefill_reserved
-            for item, count in builder.prelude_extensions(
-                selected_work, capacity, candidate.required_work
-            ):
-                if item.request_id in failed:
-                    continue
-                ext_state = self._request_states[item.request_id]
-                tail = self._reserve_span(ext_state, count, selected_spans, allow_preemption=False)
-                if tail is None:
-                    failed[item.request_id] = item
-                else:
-                    span = self._make_span(ext_state.request, tail, LoopOp.PRELUDE)
-                    selected_spans.append((ext_state, span))
+            self._extend_prelude_batch(
+                builder,
+                selected_work,
+                selected_spans,
+                prefill_reserved,
+                candidate.required_work,
+                failed,
+            )
         return selected_spans, admitted_ids
 
     def _make_reserved_spans(self, ready: list[ReadyWork]) -> ScheduledSpans:
