@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from tests.reference import glm54_ascend as toy
+from vllm_rlt.config import AscendPrefillBucket
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
@@ -432,8 +433,9 @@ def stage_graphs(adapter, monkeypatch):
     monkeypatch.setitem(
         sys.modules, "vllm_ascend.attention.indexer", NS(AscendSFAIndexerBackend=Indexer)
     )
-    model = toy.build(adapter)
+    model = toy.build(adapter, capacity=257)
     config = model.vllm_config
+    config.model_config.max_model_len = 4096
     config.model_config.enforce_eager = False
     config.model_config.enable_sleep_mode = False
     config.model_config.dtype = torch.float32
@@ -464,9 +466,32 @@ def stage_graphs(adapter, monkeypatch):
         prepare_dummy_attn=lambda batch: ((), None),
     )
 
-    def dummy(*, num_tokens, **kwargs):
+    def dummy(*, num_tokens, num_reqs, max_query_len, **kwargs):
+        import numpy as np
+
         ids = torch.zeros(num_tokens, dtype=torch.long)
-        return NS(input_ids=ids, positions=ids.clone(), is_padding=ids.bool())
+        return NS(
+            input_ids=ids,
+            positions=ids.clone(),
+            is_padding=ids.bool(),
+            num_reqs=num_reqs,
+            num_reqs_after_padding=num_reqs,
+            num_tokens=num_tokens,
+            num_tokens_after_padding=num_tokens,
+            num_scheduled_tokens=np.zeros(num_reqs, dtype=np.int32),
+            num_computed_tokens_np=np.zeros(num_reqs, dtype=np.int32),
+            num_computed_prefill_tokens_np=np.zeros(num_reqs, dtype=np.int32),
+            query_start_loc_np=np.zeros(num_reqs + 1, dtype=np.int32),
+            query_start_loc=torch.zeros(num_reqs + 1, dtype=torch.int32),
+            logits_indices=torch.zeros(num_reqs, dtype=torch.int32),
+            seq_lens_np=np.zeros(num_reqs, dtype=np.int32),
+            seq_lens_cpu_upper_bound=torch.zeros(num_reqs, dtype=torch.int32),
+            seq_lens=torch.zeros(num_reqs, dtype=torch.int32),
+            max_query_len=max_query_len,
+            has_prefill=False,
+            prefill_len_np=np.zeros(num_reqs, dtype=np.int32),
+            is_prefilling_np=np.zeros(num_reqs, dtype=bool),
+        )
 
     def context(metadata, *args, **kwargs):
         return override_forward_context(
@@ -518,6 +543,7 @@ def test_graph_stage_replay_with_rebatch_and_poison(stage_graphs, embeds):
     runner.uses_inputs_embeds = embeds
     manager.warmup(runner, layout)
     assert len(manager.stage_graphs) == 8
+    before = manager.stage_replay_stats()
     assert len(manager.capture_inventory(layout)) == 2
     runner.parallel_config.tensor_parallel_size = 8
     builder = LoopInputBuilder()
@@ -578,9 +604,13 @@ def test_graph_stage_replay_with_rebatch_and_poison(stage_graphs, embeds):
             assert not store and prepared.packed_state is None
             assert len(model.ranges) == (4 if prefill else 0)
             torch.testing.assert_close(out[:live], expected[:live], rtol=0, atol=0)
-    assert all(
-        e.replays == (2 if size == 1 else 1) for (_, _, size), e in manager.stage_graphs.items()
-    )
+    assert all(row["replays"] == 0 for row in before)
+    stats = manager.stage_replay_stats()
+    assert len(stats) == len(before) == 8
+    for row in stats:
+        counts = row["replays"], row["live_rows"], row["padding_rows"]
+        assert counts == ((2, 2, 0) if row["size"] == 1 else (1, 3, 1))
+    assert {row["depth"] for row in stats if row["op"] == "core"} == {0, 1}
 
 
 def test_sleep_mode_rejected_before_stage_capture(stage_graphs):
@@ -605,6 +635,7 @@ def test_stage_profile_disposal_and_partial_capture(monkeypatch, stage_graphs):
     assert manager.stage_graphs and not manager.capture_inventory(layout)
     manager.discard_profile_captures()
     assert not manager.stage_graphs and manager.graph_pool is None
+    assert manager.stage_replay_stats() == []
     model.fail_at = model.loop_layout.first_loop_end
     with pytest.raises(RuntimeError, match="synthetic layer failure"):
         manager.warmup(runner, layout)
@@ -772,3 +803,606 @@ def test_shared_glm_plan_and_variable_graph_depth(adapter, monkeypatch):
         (LoopOp.CODA, 0),
     )
     assert graph_stages(layout, 1) == ((LoopOp.PRELUDE, 0), (LoopOp.CORE, 0), (LoopOp.CODA, 0))
+
+
+@pytest.fixture
+def prefill_graphs(stage_graphs, monkeypatch):
+    from vllm.forward_context import get_forward_context
+
+    model, runner, manager, layout = stage_graphs
+    model.vllm_config.additional_config = {"rlt_ascend_prefill_tokens": 128}
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.attention_v1",
+        NS(AscendAttentionState=NS(PrefillNoCache="fresh", ChunkedPrefill="mixed")),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.rotary_embedding", NS(update_cos_sin=Mock()))
+    sfa = NS(
+        num_actual_tokens=128,
+        num_decode_tokens=0,
+        block_table=torch.zeros(1, 1),
+        slot_mapping=torch.arange(128),
+    )
+    metadata = {"sfa": sfa, "alias": sfa}
+
+    def prepare(batch, *args, **kwargs):
+        if batch.max_query_len > 1:
+            assert batch.attn_state == "fresh" and batch.is_prefilling_np.tolist() == [True]
+            assert batch.has_prefill and not batch.decode_graph_eligible
+            assert batch.prefill_len_np.tolist() == [batch.max_query_len]
+            assert not batch.is_padding.any()
+            assert batch.num_reqs == 1
+            torch.testing.assert_close(batch.positions, torch.arange(batch.max_query_len))
+            sfa.num_actual_tokens = batch.max_query_len
+            runner.model_state.attn_metadata = metadata
+        else:
+            runner.model_state.attn_metadata = {}
+        return runner.model_state.attn_metadata
+
+    # Make the CPU recording consume a mutable KV page index, not just token IDs.
+    native_embed = model.embed_input_ids
+
+    def embed(ids):
+        item = get_forward_context().attn_metadata.get("sfa")
+        hidden = native_embed(ids)
+        return hidden if item is None else hidden + item.block_table[0, 0]
+
+    monkeypatch.setattr(model, "embed_input_ids", embed)
+    monkeypatch.setattr(runner.model_state, "prepare_attn", prepare)
+    return model, runner, manager, layout, metadata
+
+
+def test_exact_prefill_static_replay_and_page_rebinding(prefill_graphs):
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import override_forward_context
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+
+    model, runner, manager, layout, metadata = prefill_graphs
+    manager.warmup(runner, layout)
+    assert (
+        manager.prefill_buckets == (AscendPrefillBucket(128),) and len(manager.prefill_graphs) == 4
+    )
+    assert len(manager.stage_graphs) == 8
+    runner.parallel_config.tensor_parallel_size = 8
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = True
+    ctx = NS(attn_metadata=metadata, all_moe_layers=None, moe_layer_index=0)
+    for page, length in enumerate((128, 127, 129, 128)):
+        ids = torch.arange(length) + page
+        positions = torch.arange(length).expand(3, -1)
+        metadata["sfa"].block_table.fill_(page)
+        metadata["sfa"].num_actual_tokens = length
+        store = {}
+        prepared = PreparedBatch((), NS(), NS())
+        with override_forward_context(ctx):
+            expected = model(ids, positions)
+            model.ranges.clear()
+            for op, depth in toy.STAGES:
+                spans = (LoopSpan(str(page), 0, length, depth, prefill=True),)
+                step = LoopExecution(op, spans, store, {}, manager)
+                step.ordered_spans = spans
+                step.prepared_batch = prepared
+                desc = builder._pad_graph_inputs(
+                    runner,
+                    step,
+                    NS(num_tokens=length, has_prefill=True),
+                    BatchExecutionDescriptor(CUDAGraphMode.NONE, length, 1),
+                    spans,
+                )
+                assert (desc.cg_mode is CUDAGraphMode.FULL) == (length == 128)
+                if length == 128:
+                    assert (desc.num_reqs, desc.uniform_token_count, desc.num_tokens) == (
+                        1,
+                        128,
+                        128,
+                    )
+                tok = loop_execution.set(step)
+                try:
+                    out = model(ids, positions)
+                finally:
+                    loop_execution.reset(tok)
+                if op is LoopOp.CORE and depth == 0:
+                    for buf in model._rlt.buffers.values():
+                        buf.fill_(toy.POISON)
+            torch.testing.assert_close(out, expected, rtol=0, atol=0)
+            assert len(model.ranges) == (0 if length == 128 else 4)
+            assert not store
+    assert {e.replays for e in manager.prefill_graphs.values()} == {2}
+    assert not any(e.replays for e in manager.stage_graphs.values())
+    metadata["sfa"].block_table = metadata["sfa"].block_table.clone()
+    with pytest.raises(RuntimeError, match="block_table"):
+        manager.replay_stage(
+            LoopOp.PRELUDE,
+            0,
+            positions,
+            ids,
+            metadata,
+            live_rows=128,
+            bucket=AscendPrefillBucket(128),
+        )
+
+
+@pytest.mark.parametrize("peer_has_prefill", [False, True])
+def test_prefill_inventory_does_not_alias_decode(prefill_graphs, monkeypatch, peer_has_prefill):
+    from vllm.config import CUDAGraphMode
+
+    from vllm_rlt.worker import parallel_graph
+
+    model, runner, manager, layout, metadata = prefill_graphs
+    model.vllm_config.additional_config["rlt_ascend_prefill_tokens"] = 4
+    metadata["sfa"].num_actual_tokens = 4
+    manager.warmup(runner, layout)
+    local = (manager.mode, manager.capture_inventory(layout))
+    assert ("prefill", AscendPrefillBucket(4)) in local[1] and (CUDAGraphMode.FULL, 4) in local[1]
+    peer = {
+        key: value for key, value in local[1].items() if (key[0] == "prefill") == peer_has_prefill
+    }
+    runner.parallel_config.tensor_parallel_size = 8
+    monkeypatch.setattr(parallel_graph, "_tp_graph_ineligibility_reason", lambda _: None)
+    monkeypatch.setattr(parallel_graph, "get_tp_group", lambda: NS(cpu_group="tp"))
+
+    def gather(peers, plan, *, group):
+        peers[:] = [plan] * 7 + [(manager.mode, peer)]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    assert parallel_graph.coordinate_tp_graphs(runner, manager, layout)
+
+    assert manager.prefill_buckets == ((AscendPrefillBucket(4),) if peer_has_prefill else ())
+    assert manager.full_decode_sizes == (() if peer_has_prefill else (1, 4))
+    assert manager.sizes == frozenset(manager.full_decode_sizes)
+    peer.clear()
+    assert not parallel_graph.coordinate_tp_graphs(runner, manager, layout)
+    assert not manager.prefill_buckets and not manager.sizes
+    manager.discard_profile_captures()
+    assert not manager.prefill_graphs
+
+
+def test_prefill_rejects_cached_and_unconfigured_layouts():
+    from vllm.config import CUDAGraphMode
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = True
+    from vllm_rlt.worker.ascend_prefill import PrefillPlan
+
+    plan = PrefillPlan((AscendPrefillBucket(128),))
+    graphs = NS(
+        mode=CUDAGraphMode.FULL_DECODE_ONLY,
+        select_prefill_bucket=lambda spans: plan.resolve(spans, ())[0],
+    )
+    runner = NS(
+        dp_size=1, parallel_config=NS(tensor_parallel_size=8), _loop_cudagraph_manager=graphs
+    )
+    for spans in (
+        (LoopSpan("a", 128, 128, 0, prefill=True),),
+        (LoopSpan("a", 0, 64, 0, prefill=True), LoopSpan("b", 0, 64, 0, prefill=True)),
+        (LoopSpan("a", 0, 127, 0, prefill=True), LoopSpan("b", 75, 1, 0)),
+    ):
+        step = LoopExecution(LoopOp.PRELUDE, spans, {}, {}, graphs)
+        desc = BatchExecutionDescriptor(CUDAGraphMode.NONE, 128, len(spans))
+        assert (
+            builder._pad_graph_inputs(
+                runner, step, NS(num_tokens=128, has_prefill=True), desc, spans
+            )
+            is desc
+        )
+        assert step.cudagraph_mode_override is CUDAGraphMode.NONE
+
+
+def test_prefill_capacity_selection_and_live_state(prefill_graphs):
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import override_forward_context
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+
+    model, runner, manager, layout, metadata = prefill_graphs
+    config = model.vllm_config
+    runner.block_tables = NS(block_sizes=[128, 128])
+    config.additional_config = {"rlt_ascend_prefill_buckets": [128, 64, 64, 256]}
+    manager.warmup(runner, layout)
+    assert tuple(b.tokens for b in manager.prefill_buckets) == (64, 128, 256)
+
+    def capacity(n):
+        selected = manager.select_prefill_bucket((LoopSpan("q", 0, n, 0, prefill=True),))
+        return selected.tokens if selected else None
+
+    assert [capacity(n) for n in (1, 25, 64, 65, 127, 128, 129, 255, 256, 257)] == [
+        None,
+        64,
+        64,
+        128,
+        128,
+        128,
+        256,
+        256,
+        256,
+        None,
+    ]
+    runner.parallel_config.tensor_parallel_size = 8
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = True
+    ctx = NS(attn_metadata=metadata, all_moe_layers=None, moe_layer_index=0)
+    for page, (n, cap) in enumerate(
+        ((25, 64), (65, 128), (128, 128), (129, 256), (256, 256), (25, 64))
+    ):
+        pos = torch.arange(cap).expand(3, -1)
+        ids = torch.arange(cap) + page
+        metadata["sfa"].block_table.fill_(page)
+        metadata["sfa"].num_actual_tokens = cap
+        store = {}
+        with override_forward_context(ctx):
+            expected = model(ids[:n], pos[:, :n])
+            for op, depth in toy.STAGES:
+                spans = (LoopSpan("q", 0, n, depth, prefill=True),)
+                step = LoopExecution(op, spans, store, {}, manager)
+                step.ordered_spans = spans
+                desc = builder._pad_graph_inputs(
+                    runner,
+                    step,
+                    NS(num_tokens=n, has_prefill=True),
+                    BatchExecutionDescriptor(CUDAGraphMode.NONE, n, 1),
+                    spans,
+                )
+                assert (desc.cg_mode, desc.num_tokens, desc.num_reqs, desc.max_query_len) == (
+                    CUDAGraphMode.FULL,
+                    cap,
+                    1,
+                    cap,
+                )
+                assert step.prefill_bucket == AscendPrefillBucket(cap)
+                tok = loop_execution.set(step)
+                try:
+                    out = model(ids, pos)
+                finally:
+                    loop_execution.reset(tok)
+                if op is not LoopOp.CODA:
+                    assert store["q"][0].hidden.shape[0] == n
+                if op is LoopOp.CORE and depth == 0:
+                    for buf in model._rlt.buffers.values():
+                        buf.fill_(toy.POISON)
+            torch.testing.assert_close(out[:n], expected, rtol=0, atol=0)
+            assert not store
+    assert {e.replays for e in manager.prefill_graphs.values()} == {2}
+    assert all(row["replays"] == 2 for row in manager.stage_replay_stats(prefill=True))
+    manager.prefill_page_sizes = (64, 128)
+    manager.prefill_buckets = (AscendPrefillBucket(128),)
+    assert capacity(64) is None  # Cannot touch a new page.
+    manager.discard_profile_captures()
+    assert capacity(127) is None
+
+
+@pytest.mark.parametrize("decodes", [0, 1, 4])
+def test_fixed_width_prefill_preserves_offsets_and_refreshes_histories(adapter, decodes):
+    import numpy as np
+
+    state = adapter.LoopGlmAscendModelState()
+    widths = np.array([1] * decodes + [128] * 4, dtype=np.int32)
+    bucket = AscendPrefillBucket(512 + decodes, 4 + decodes, decodes, 128)
+    query = torch.tensor([0, *widths.cumsum()], dtype=torch.int32)
+    lengths = torch.from_numpy(widths.copy())
+    batch = NS(
+        num_scheduled_tokens=widths,
+        num_reqs_after_padding=bucket.requests,
+        num_tokens=bucket.tokens,
+        num_tokens_after_padding=bucket.tokens,
+        max_query_len=128,
+        query_start_loc=query,
+        seq_lens=lengths,
+    )
+    slots = torch.zeros(2, bucket.tokens, dtype=torch.int64)
+    captured = state._prefill_view(batch, slots)
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
+    step.prefill_bucket = bucket
+    token = loop_execution.set(step)
+    try:
+        for history in (511, 7, 43):
+            lengths[:decodes].fill_(history + 1)
+            current = state._prefill_view(batch, slots)
+            assert current.query_start_loc.data_ptr() == captured.query_start_loc.data_ptr()
+            assert current.seq_lens.data_ptr() == captured.seq_lens.data_ptr()
+            assert torch.equal(captured.seq_lens, lengths)
+            assert torch.equal(captured.query_start_loc, query)
+    finally:
+        loop_execution.reset(token)
+
+
+@pytest.mark.parametrize("limit", [128, 256])
+def test_prompt_capacity_keeps_native_rows_and_capture_pointers(adapter, limit):
+    import numpy as np
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+    state = adapter.LoopGlmAscendModelState()
+    bucket = AscendPrefillBucket(1024, 8, 0, limit, pad_rows=True)
+
+    def batch(lengths):
+        n = len(lengths)
+        padded = np.zeros(8, dtype=np.int32)
+        padded[:n] = lengths
+        ends = torch.tensor([0, *padded.cumsum()], dtype=torch.int32)
+        return NS(
+            num_reqs=n,
+            num_reqs_after_padding=8,
+            num_tokens=sum(lengths),
+            num_tokens_after_padding=1024,
+            max_query_len=limit,
+            num_scheduled_tokens=padded[:n],
+            seq_lens_cpu_upper_bound=torch.from_numpy(padded),
+            seq_lens=torch.from_numpy(padded.copy()),
+            seq_lens_np=padded,
+            query_start_loc_np=ends.numpy(),
+            query_start_loc=ends,
+            prefill_len_np=padded[:n],
+            is_prefilling_np=np.ones(n, dtype=bool),
+            logits_indices=ends[1 : n + 1] - 1,
+        )
+
+    slots = torch.zeros(2, 1024, dtype=torch.int32)
+    captured = state._prefill_view(batch([128] * 8), slots)
+    step = LoopExecution(LoopOp.PRELUDE, (), {}, {})
+    step.prefill_bucket = bucket
+    token = loop_execution.set(step)
+    try:
+        for n in (5, 8, 6, 7, 5):
+            lengths = [128] * n
+            if limit == 256 and n < 8:
+                lengths[-1] += 7
+            live = batch(lengths)
+            slots.fill_(43)
+            view = state._prefill_view(live, slots)
+            assert view.seq_lens.data_ptr() == captured.seq_lens.data_ptr()
+            assert view.query_start_loc.data_ptr() == captured.query_start_loc.data_ptr()
+            assert view.query_start_loc.diff().tolist() == view.seq_lens.tolist()
+            assert view.query_start_loc.tolist() == view.query_start_loc_np.tolist()
+            assert view.seq_lens.tolist() == view.seq_lens_cpu_upper_bound.tolist()
+            assert view.seq_lens[:n].tolist() == lengths
+            assert view.query_start_loc[-1].item() == 1024
+            assert view.is_prefilling_np.tolist() == [True] * 8
+            assert live.num_reqs == n and live.num_scheduled_tokens.tolist() == lengths
+            assert live.logits_indices.tolist() == (np.cumsum(lengths) - 1).tolist()
+            assert live.seq_lens[n:].count_nonzero() == 0
+            assert live.query_start_loc[n:].tolist() == [sum(lengths)] * (9 - n)
+            assert torch.all(slots[:, : sum(lengths)] == 43)
+            assert torch.all(slots[:, sum(lengths) :] == PAD_SLOT_ID)
+    finally:
+        loop_execution.reset(token)
+
+
+def test_padded_prefill_separates_sampling_and_cache_from_attention(adapter):
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+    state = adapter.LoopGlmAscendModelState()
+
+    def check(n, capacity):
+        offsets = torch.tensor([0, n], dtype=torch.int32)
+        slots = torch.arange(capacity).expand(3, -1).clone()
+        batch = NS(
+            num_tokens=n,
+            num_reqs_after_padding=1,
+            num_tokens_after_padding=capacity,
+            query_start_loc=offsets,
+            query_start_loc_np=offsets.numpy(),
+            seq_lens=offsets[1:],
+            seq_lens_np=offsets[1:].numpy(),
+            seq_lens_cpu_upper_bound=offsets[1:],
+            num_scheduled_tokens=offsets[1:].numpy(),
+            prefill_len_np=offsets[1:].numpy(),
+            max_query_len=capacity,
+            logits_indices=offsets[1:] - 1,
+        )
+        view = state._prefill_view(batch, slots)
+        assert view.query_start_loc.tolist() == [0, capacity]
+        assert view.seq_lens.tolist() == [capacity]
+        assert view.num_tokens == view.max_query_len == capacity
+        assert batch.query_start_loc.tolist() == [0, n] and batch.seq_lens.item() == n
+        assert batch.logits_indices.item() == n - 1 and batch.num_tokens == n
+        assert torch.all(slots[:, :n] == torch.arange(n))
+        assert torch.all(slots[:, n:] == PAD_SLOT_ID)
+        return view.query_start_loc
+
+    first = check(128, 128)
+    assert check(25, 128).data_ptr() == first.data_ptr()
+    assert check(129, 256).data_ptr() != first.data_ptr()
+
+
+@pytest.mark.parametrize("buckets", [[], [128, True], [0], [1], [2.0], 128, "128"])
+def test_invalid_prefill_buckets(buckets):
+    from vllm_rlt.config import LoopRuntimeConfig
+
+    with pytest.raises(ValueError, match="prefill_buckets"):
+        LoopRuntimeConfig.from_additional_config({"rlt_ascend_prefill_buckets": buckets})
+
+
+def test_incompatible_prefill_settings(prefill_graphs):
+    model, runner, manager, layout, _ = prefill_graphs
+    model.vllm_config.additional_config["rlt_ascend_prefill_buckets"] = [256]
+    with pytest.raises(ValueError, match="either"):
+        manager.warmup(runner, layout)
+    del model.vllm_config.additional_config["rlt_ascend_prefill_tokens"]
+    model.vllm_config.additional_config["rlt_ascend_prefill_buckets"] = [258]
+    with pytest.raises(ValueError, match="limit"):
+        manager.warmup(runner, layout)
+
+
+def test_ragged_prefill_and_mixed_replay_across_rebinding(stage_graphs, monkeypatch):
+    """Use FX graphs that consume the physical row offsets, decode lengths and KV pages."""
+    import numpy as np
+    from vllm.config import CUDAGraphMode
+    from vllm.forward_context import get_forward_context, override_forward_context
+    from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.worker.input_batch import LoopInputBuilder
+
+    model, runner, manager, layout = stage_graphs
+    config = model.vllm_config
+    config.scheduler_config.enable_chunked_prefill = True
+    config.additional_config = {
+        "rlt_ascend_prefill_layouts": [[16, 3, d] for d in range(3)],
+        "rlt_ascend_prefill_row_padding": True,
+    }
+    runner.block_tables = NS(block_sizes=[8, 16])
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_ascend.attention.attention_v1",
+        NS(AscendAttentionState=NS(PrefillNoCache="fresh", ChunkedPrefill="mixed")),
+    )
+    monkeypatch.setitem(sys.modules, "vllm_ascend.ops.rotary_embedding", NS(update_cos_sin=Mock()))
+    pages = torch.zeros(3, 4, dtype=torch.int32)
+    slots = torch.full((2, 16), PAD_SLOT_ID, dtype=torch.int64)
+    state = runner.model_state
+    native_embed = model.embed_input_ids
+
+    def embed(ids):
+        hidden = native_embed(ids)
+        m = get_forward_context().attn_metadata.get("main")
+        if m is None:
+            return hidden
+        rows = torch.searchsorted(
+            m.cum_query_lens, torch.arange(len(ids), dtype=torch.int32), right=True
+        )
+        history = m.seq_lens - m.query_start_loc.diff()
+        return hidden + (m.block_table[:, 0] + history)[rows, None].float()
+
+    def metadata(batch, d):
+        item = NS(
+            num_actual_tokens=batch.num_tokens,
+            num_decode_tokens=d,
+            block_table=pages[: len(batch.seq_lens)],
+            slot_mapping=slots[0],
+            seq_lens=batch.seq_lens,
+            query_start_loc=batch.query_start_loc,
+            cum_query_lens=batch.query_start_loc[1:],
+        )
+        indexer = NS(
+            **{
+                **vars(item),
+                "num_decode_tokens": 0,
+                "actual_seq_lengths_query": item.cum_query_lens,
+                "actual_seq_lengths_key": item.seq_lens,
+            }
+        )
+        return {"main": item, "window": item, "indexer": indexer}
+
+    def prepare(batch, *args, **kwargs):
+        if not batch.has_prefill:
+            return {}
+        d = int((~batch.is_prefilling_np).sum())
+        assert batch.attn_state == ("mixed" if d else "fresh")
+        state.attn_metadata = metadata(state._prefill_view(batch, slots), d)
+        return state.attn_metadata
+
+    monkeypatch.setattr(state, "prepare_attn", prepare)
+    monkeypatch.setattr(model, "embed_input_ids", embed)
+    manager.warmup(runner, layout)
+    assert len(manager.prefill_graphs) == 12
+    runner.parallel_config.tensor_parallel_size = 8
+    builder = LoopInputBuilder()
+    builder.tp_graph_padding = True
+    # Equal capacity with zero, one and two decodes, interleaved. Decoder
+    # histories, prompt splits and KV pages change on every live replay.
+    for page, (lengths, starts) in enumerate(
+        [
+            ([2, 6, 6], [0, 0, 0]),
+            ([3, 5], [0, 0]),
+            ([1, 4, 9], [9, 0, 0]),
+            ([1, 1, 14], [43, 23, 0]),
+            ([2, 3, 11], [0, 0, 0]),
+            ([1, 2, 13], [43, 0, 0]),
+            ([4, 9], [0, 0]),
+            ([1, 1, 13], [7, 512, 0]),
+            ([1, 5, 9], [13, 0, 0]),
+        ],
+        start=1,
+    ):
+        d = sum(start > 0 for start in starts)
+        n = sum(lengths)
+        counts = np.asarray(lengths, dtype=np.int32)
+        query = torch.tensor([0, *np.cumsum(counts)], dtype=torch.int32)
+        seq = torch.tensor(starts, dtype=torch.int32) + torch.from_numpy(counts)
+        batch = NS(
+            num_reqs_after_padding=3,
+            num_tokens=n,
+            num_tokens_after_padding=16,
+            query_start_loc=query,
+            query_start_loc_np=query.numpy(),
+            seq_lens=seq,
+            seq_lens_np=seq.numpy(),
+            seq_lens_cpu_upper_bound=seq,
+            prefill_len_np=counts,
+            num_scheduled_tokens=counts,
+            logits_indices=query[1:] - 1,
+        )
+        positions = torch.zeros(3, 16, dtype=torch.long)
+        positions[:, :n] = torch.cat(
+            [torch.arange(i, i + k) for i, k in zip(starts, lengths, strict=True)]
+        )
+        ids = torch.arange(16) + page
+        pages.zero_()
+        pages[: len(lengths), 0] = torch.arange(len(lengths)) * page + 1
+        slots[:] = torch.arange(16) + page * 16
+        ctx = NS(attn_metadata=metadata(batch, d), all_moe_layers=None, moe_layer_index=0)
+        with override_forward_context(ctx):
+            expected = model(ids[:n], positions[:, :n])
+            store = {}
+            for op, depth in toy.STAGES:
+                ordered = tuple(
+                    LoopSpan(str(i), starts[i], k, depth, prefill=i >= d)
+                    for i, k in enumerate(lengths)
+                )
+                step = LoopExecution(op, tuple(reversed(ordered)), store, {}, manager)
+                step.ordered_spans = ordered
+                req_state = NS(num_tokens=n, has_prefill=True)
+                desc = builder._pad_graph_inputs(
+                    runner,
+                    step,
+                    req_state,
+                    BatchExecutionDescriptor(CUDAGraphMode.NONE, n, len(lengths)),
+                )
+                assert (desc.num_tokens, desc.num_reqs, desc.uniform_token_count) == (16, 3, None)
+                assert step.prefill_bucket == AscendPrefillBucket(16, 3, d, pad_rows=d == 0)
+                rows = tuple(
+                    (s.request_id, i, s.token_start, s.token_count, s.prefill)
+                    for i, s in enumerate(ordered)
+                )
+                builder._check_graph_rows(runner, step, req_state, rows, transfer=False)
+                token = loop_execution.set(step)
+                try:
+                    view = state._prefill_view(batch, slots)
+                    assert view.seq_lens.tolist() == [
+                        lengths[0] + starts[0],
+                        lengths[1] + starts[1],
+                        (lengths[2] if len(lengths) == 3 else 0) + 16 - n,
+                    ]
+                    assert view.seq_lens.tolist() == view.seq_lens_np.tolist()
+                    assert view.query_start_loc.tolist() == view.query_start_loc_np.tolist()
+                    assert (
+                        view.query_start_loc[-1] == 16 and view.max_query_len == desc.max_query_len
+                    )
+                    assert batch.query_start_loc[-1] == n and batch.logits_indices[-1] == n - 1
+                    assert (
+                        batch.seq_lens[-1] == lengths[-1]
+                        and batch.prefill_len_np.tolist() == lengths
+                    )
+                    assert (slots[:, n:] == PAD_SLOT_ID).all() and (slots[:, :n] >= 0).all()
+                    ctx.attn_metadata = metadata(view, d)
+                    out = model(ids, positions)
+                finally:
+                    loop_execution.reset(token)
+                if op is LoopOp.CORE and depth == 0:
+                    for buf in model._rlt.buffers.values():
+                        buf.fill_(toy.POISON)
+            torch.testing.assert_close(out[:n], expected, rtol=0, atol=0)
+            assert not store
+    stats = manager.stage_replay_stats(prefill=True)
+    assert len(stats) == 12
+    assert {(r["decodes"], r["replays"], r["padding_rows"]) for r in stats} == {
+        (0, 4, 13),
+        (1, 3, 3),
+        (2, 2, 1),
+    }
+    assert not any(r["replays"] for r in manager.stage_replay_stats())

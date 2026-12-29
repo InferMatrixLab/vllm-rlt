@@ -2,8 +2,10 @@
 
 Use this experimental text-only path for a ModelSlim W4A8 checkpoint on one
 node with eight 64 GB Ascend 910B3 devices. It runs TP8 with EP8 and DP1.
-Both Core passes run for every token. Prefill runs eagerly and uniform decode
-can replay a separate ACLGraph for each stage.
+Both Core passes run for every token. Each stage can replay its own ACLGraph
+for uniform decode. Prefill runs eagerly unless you specify prompt layouts.
+On Ascend, GLM uses the scheduler's existing `prefer_running_core` policy
+under FCFS. Priority scheduling keeps its own ordering.
 
 ## Runtime
 
@@ -67,3 +69,57 @@ Keep the hybrid KV cache manager enabled. This recipe excludes multimodal
 inputs, prefix caching, DP or PP above one, context parallelism, speculative
 decoding, LoRA, KV transfer and variable depth. Numerical parity, full
 workload qualification and service-level recovery remain separate checks.
+
+## Opt-in Ascend prefill graphs
+
+Native dispatch stays in `FULL_DECODE_ONLY`. The GLM stage manager can also
+capture prompt steps. Start with a small plan and check the auto-sized KV
+cache and measured peak HBM before adding layouts.
+
+```bash
+--additional-config '{"rlt_ascend_prefill_buckets":[64,128,256,512],"rlt_ascend_prefill_layouts":[[512,4,0,256],[1024,8,0,128],[129,2,1],[132,5,4]]}'
+```
+
+Each single-query bucket or layout adds four graphs. Use
+`{"rlt_ascend_prefill_tokens":128}` alone for one exact-length capture.
+A layout specifies **total token capacity, exact request count, exact number
+of one-token decodes**. The remaining requests must be fresh prompts of at
+least two tokens. Enable chunked prefill for mixed layouts.
+The optional fourth integer limits each physical query, including padding.
+For example, `[1024,8,0,128]` only accepts eight 128-token prompts. This
+lets the graph reuse fixed offsets. Omit the limit to allow ragged shapes
+up to the largest legal query. Use a single limit per layout.
+
+| Layout | Example live queries in MRv2 order |
+| --- | --- |
+| `[512,4,0,256]` | 101, 102, 103 and 182 tokens, with 24 causal padding rows |
+| `[1024,8,0,128]` | Eight 128-token prompts |
+| `[129,2,1]` | One decoder with history and one new 128-token prompt |
+| `[132,5,4]` | Four decoders with history and one new 128-token prompt |
+| `[260,6,4,128]` | Four decoders and two new 128-token prompts |
+
+All TP ranks must have the same complete stage inventory for a shape.
+Following [#293](https://github.com/InferMatrixLab/vllm-rlt/pull/293), the
+worker chooses the smallest compatible capacity. Multi-request replay allows
+at most as many padded tokens as live tokens. Only the last, longest prompt
+can grow, within its last allocated page in every KV group. With 128-token
+pages, 511 can use 512 while 257 cannot. Intermediate lengths can use extra
+buckets such as 384 if memory permits. No request rows are invented.
+
+The native SFA and indexer receive updated query boundaries and sequence
+lengths through stable buffers. Padded rows have disabled slot writes.
+MRv2 keeps its live slot, logit and sampling offsets. Continuations, one-token
+prompts, irregular Core groups and unmatched shapes retain eager prefill.
+The two Core passes still save and restore their own Top-K state.
+
+Tune a high-concurrency layout such as `[2048,16,0,128]` separately. Count
+the observed stage batches, since 32 concurrent clients can produce several
+different row splits. Compare TTFT with the time between tokens for streams
+already in progress. Validate longer single prompts such as 1024 separately
+from eight prompts of length 128, even though both use 1024 token rows.
+
+Check `stage_replay_stats(prefill=True)` on every rank. Use the Prelude delta
+for hit counts and compare each subsequent stage separately, since admission
+can change between stages. Verify prompt boundaries and both directions of
+mixed rebatching with real weights. The CPU tests simulate replay using FX
+and cover page safety, metadata reuse and poisoned anchor restoration.
