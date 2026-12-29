@@ -19,6 +19,7 @@ from vllm_rlt.core.scheduler import LoopScheduler
 def make_mamba_scheduler(
     *,
     async_scheduling=False,
+    async_scheduling_depth=2,
     retention=None,
     attn_block_size=64,
     max_num_seqs=1,
@@ -26,7 +27,10 @@ def make_mamba_scheduler(
 ):
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(
-            max_num_seqs=max_num_seqs, max_num_batched_tokens=max_num_batched_tokens
+            max_num_seqs=max_num_seqs,
+            max_num_batched_tokens=max_num_batched_tokens,
+            async_scheduling=async_scheduling,
+            async_scheduling_depth=async_scheduling_depth,
         ),
         model_config=SimpleNamespace(
             architecture="Inkling2LoopForConditionalGeneration",
@@ -151,8 +155,9 @@ def test_mamba_release_cannot_join_shallow_state_to_full_depth_attention():
     assert full_decode_ends == shallow_decode_ends == []
 
 
-def test_mamba_async_decode_does_not_consume_lookahead_range():
-    scheduler, mamba = make_mamba_scheduler(async_scheduling=True)
+@pytest.mark.parametrize("depth", [2, 3])
+def test_mamba_async_decode_does_not_consume_lookahead_range(depth):
+    scheduler, mamba = make_mamba_scheduler(async_scheduling=True, async_scheduling_depth=depth)
     cache = scheduler._kv_cache_manager
     seed = make_seed("seed", max_tokens=4)
     scheduler.add_request(seed)
@@ -176,6 +181,10 @@ def test_mamba_async_decode_does_not_consume_lookahead_range():
     assert seed.num_computed_tokens == 64
     overwritten_range = mamba._req_chunk_ranges[seed.request_id]
     assert overwritten_range == (64, 66)
+    early = scheduler.schedule() if depth == 3 else None
+    if early is not None:
+        assert early.op is LoopOp.CORE and early.spans[0].token_start == 65
+        assert mamba._req_chunk_ranges[seed.request_id] == overwritten_range
 
     with (
         patch.object(cache, "cache_blocks", wraps=cache.cache_blocks) as publish,
@@ -188,6 +197,8 @@ def test_mamba_async_decode_does_not_consume_lookahead_range():
         consumed = [call.args[1:] for call in record.call_args_list]
         after_coda = mamba._req_chunk_ranges.get(seed.request_id)
         complete(scheduler, prelude)
+        if early is not None:
+            complete(scheduler, early)
         finish(scheduler, seed)
 
     decode_ends = publication_ends(publish)
@@ -220,6 +231,48 @@ def test_mamba_prefill_replay_keeps_prompt_boundary():
             complete(scheduler, plan)
 
     assert publication_ends(publish) == [64]
+
+
+@pytest.mark.parametrize("prompt_len,chunk_size", [(33, 32), (64, 32), (128, 64)])
+def test_async_prefill_preserves_mamba_state(prompt_len, chunk_size):
+    scheduler, _ = make_mamba_scheduler(
+        async_scheduling=True,
+        async_scheduling_depth=3,
+        attn_block_size=16,
+        max_num_batched_tokens=chunk_size,
+    )
+    cache = scheduler._kv_cache_manager
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(16, sha256)
+    prompt = list(range(prompt_len))
+    req = request("seed", prompt=prompt, block_hasher=hasher, max_tokens=3)
+    scheduler.add_request(req)
+    pending = []
+    copied_at = []
+    early = set()
+    for _ in range(48):
+        if not scheduler.has_request("seed"):
+            break
+        plan = scheduler.schedule()
+        if plan.spans:
+            (span,) = plan.spans
+            if plan.kv_cache_block_copies:
+                copied_at.append(span.token_start)
+            if span.token_start > req.num_computed_tokens:
+                early.add(span.token_start)
+        pending.append(plan)
+        if len(pending) == 3 or not plan.spans:
+            complete(scheduler, pending.pop(0))
+
+    assert req.is_finished()
+    if prompt_len == 33:
+        # Preserve state at 32 before the next chunk writes to the same page.
+        assert copied_at == [32]
+    if chunk_size == 64:
+        assert {64, 128} <= early
+    cache.new_step_starts()
+    probe = request("probe", prompt=prompt + [150], block_hasher=hasher, max_tokens=1)
+    assert cache.get_computed_blocks(probe)[1] == (32 if prompt_len == 33 else prompt_len)
 
 
 @pytest.mark.parametrize("async_scheduling", (False, True))

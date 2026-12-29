@@ -17,30 +17,31 @@ class LoopAsyncScheduler(LoopScheduler):
 
     def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         request = state.request
-        layout = self.layout
-        if len(state.spans) != 1 or not (layout.async_core_lookahead or layout.has_coda):
+        work = next(reversed(state.spans.values()), None)
+        if work is None or work.next_op is not None:
             return None
-        work = next(iter(state.spans.values()))
-        if work.next_op is not None:
+        # Prompt chunks can queue in order. Decode can run one position ahead.
+        if len(state.spans) > 1 and (
+            not work.prefill or state.num_in_flight_spans >= self._lookahead_depth
+        ):
             return None
-        if work.prefill:
+        if work.prefill and not work.produces_token:
             if (
                 self.async_prefill_lookahead
-                and not self.decode_pipeline
-                and not work.produces_token
                 and not request.num_output_tokens
+                and not self.decode_pipeline
                 and work.token_start + work.token_count < request.num_prompt_tokens
             ):
                 return work
-            if not layout.async_core_lookahead:
-                return None
+            return None
         if not self._can_lookahead_decode(request, work):
+            return None
+        if self.self_speculation and work.prefill and self.layout.has_coda:
             return None
         depth_limit, adaptive = self._decode_limits(request)
         if adaptive:
             if (
-                layout.async_core_lookahead
-                and self._optimistic_adaptive_enabled
+                self._optimistic_adaptive_enabled
                 and state.num_in_flight_spans == 1
                 and work.completed_depth == work.depth_limit - 2
             ):

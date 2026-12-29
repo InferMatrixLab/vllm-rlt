@@ -23,7 +23,6 @@ class LoopLayout:
     self_speculation: bool = False
     prefer_running_core: bool = False
     full_input_admission: bool = False
-    async_core_lookahead: bool = False
 
     @property
     def first_op(self) -> LoopOp:

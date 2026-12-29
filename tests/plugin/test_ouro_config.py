@@ -46,7 +46,6 @@ def test_ouro_config_registers_lazily_and_loads_without_trust_remote_code(tmp_pa
         early_exit=True,
         prefer_running_core=True,
         full_input_admission=True,
-        async_core_lookahead=True,
         self_speculation=True,
     )
     assert (

@@ -190,7 +190,7 @@ def test_arloop_loop_layout():
             architecture="ARLoopForCausalLM", hf_text_config=_arloop_text_config(loop_count=3)
         )
     )
-    assert layout == LoopLayout(3, False, False, False, async_core_lookahead=True)
+    assert layout == LoopLayout(3, False, False, False)
     assert layout.first_op is LoopOp.CORE
     assert layout.self_speculation is False
 
@@ -199,7 +199,7 @@ def test_arloop_loop_layout():
             architecture="ARLoopForCausalLM", hf_text_config=_arloop_text_config(loop_count=1)
         )
     )
-    assert single == LoopLayout(1, False, False, False, async_core_lookahead=False)
+    assert single == LoopLayout(1, False, False, False)
 
 
 def test_arloop_config_official_shapes_and_validation():
@@ -330,7 +330,7 @@ def test_arloop_scheduler_lifecycle_and_validation(scheduler_factory):
     scheduler = scheduler_factory(
         architecture="ARLoopForCausalLM", text_config=_arloop_text_config(loop_count=3)
     )
-    assert scheduler.layout == LoopLayout(3, False, False, False, async_core_lookahead=True)
+    assert scheduler.layout == LoopLayout(3, False, False, False)
 
     with pytest.raises(VLLMValidationError, match="fixed loop depth"):
         scheduler._validate_request(request("bad-target", loops=2))
@@ -880,7 +880,7 @@ def test_arloop_async_decode_lookahead(scheduler_factory, outcome):
         assert scheduler.schedule().finished_req_ids == {"a"}
 
 
-def test_arloop_async_lookahead_skips_single_loop(scheduler_factory):
+def test_arloop_async_lookahead_single_loop(scheduler_factory):
     single = scheduler_factory(
         async_scheduling=True,
         architecture="ARLoopForCausalLM",
@@ -891,4 +891,13 @@ def test_arloop_async_lookahead_skips_single_loop(scheduler_factory):
     complete(single, single.schedule())
     decode = single.schedule()
     assert decode.op is LoopOp.CORE and decode.spans[0].last_core and decode.spans[0].sample
+    ahead = single.schedule()
+    assert ahead.op is LoopOp.CORE and ahead.spans[0].sample
+    assert ahead.spans[0].token_start == decode.spans[0].token_end
+    assert req_single.num_output_placeholders == 2
     assert single.schedule().op is None
+    complete(single, decode, token=43)
+    complete(single, ahead, token=44)
+    assert list(req_single.output_token_ids) == [42, 43, 44]
+    assert req_single.num_output_placeholders == 0
+    assert not single.has_request("s")

@@ -95,11 +95,49 @@ with submitted spans. Draft samples remain separate until verification.
 
 ## Async Execution and Resource Lifetime
 
-Device execution and CPU receipt are separate events. In eligible ordinary
-decode, the runner can fill a successor input from the device sample before
-the CPU receipt commits it. The scheduler owns acceptance, stop handling,
-and release decisions. Input source buffers used through unified virtual
-addressing (UVA) stay alive through recorded CUDA completion events.
+Device execution and CPU receipt are separate events. With
+`--no-async-scheduling`, the scheduler waits for each runner receipt.
+An intermediate receipt can arrive while its kernels are still running.
+
+Prefill and decode share the same async queue. Once the worker has the
+last pass of a non-final prompt chunk, the scheduler can enqueue the next
+chunk in order. This also works without prefill pipelining. The host
+publishes each prefix only after its last pass returns. When a stateful
+cache needs to preserve a partial block or checkpoint, the next allocation
+waits for that receipt.
+
+The final prompt chunk produces the first token. As with later decode
+tokens, the worker can already use the device sample for the next position
+while the host checks for a stop.
+
+For asynchronous Inkling decode, Coda at position 8 can feed its device
+sample directly to Prelude at position 9. With the default queue depth of
+two, those operations fill both slots. The host collects the Coda result
+and checks for a stop before submitting Core[0] at position 9.
+
+With `--async-scheduling-depth 3`, an eligible request can use the third
+slot for Core[0] before the host reads token 43. The compute stream orders
+Core[0] after Prelude. Only the host can commit token 43. If it stops the
+request, the scheduler drains both early operations before freeing KV.
+
+![Inkling decode at queue depths two and three](assets/inference/inkling-async-depth.svg)
+
+Across loop models, fixed-depth decode without self-speculation can run
+one position ahead. The pending sample takes one queue slot. The remaining
+slots can hold the next position's passes, including the final Core or Coda
+that samples the next token. For example, a single-pass Core-only model
+can queue both samples at depth two. With a Prelude, one Core and a Coda,
+the same overlap takes four slots.
+
+The device runs the passes in order, including when they share KV. The
+host commits samples in order. If the earlier token stops the request or
+the request is cancelled, the scheduler discards the later result and
+waits for all submitted work to drain before freeing KV.
+
+Measure any remaining gap on the [GPU timeline](profiling.md).
+
+Input source buffers used through unified virtual addressing (UVA) stay
+alive through recorded CUDA completion events.
 Graph replay stages compatible data into captured buffers, whose addresses
 must survive the replay. The runner applies finished-request and discarded
 state records before delivering the next operation to the adapter.

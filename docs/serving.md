@@ -14,6 +14,11 @@ synchronous run. The matching scheduler, worker, and plugin must be selected
 explicitly when invoking upstream `vllm serve` directly.
 [Direct vLLM command](getting-started.md#use-the-vllm-cli-directly)
 
+Prefill and decode share `--async-scheduling-depth` (upstream default 2).
+At depth 3 the scheduler can queue an extra Core pass across prompt chunks
+or while the host checks a sampled token, including the first one.
+See [eligibility and stop handling](model-runner.md#async-execution-and-resource-lifetime).
+
 ## Launch Flags
 
 | RLT flag | Default | Effect |

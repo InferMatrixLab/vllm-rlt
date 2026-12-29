@@ -166,6 +166,9 @@ class LoopScheduler(SchedulerInterface):
         self.split_prefill_coda = (
             options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
         )
+        self._lookahead_depth = (
+            config.async_scheduling_depth if ordinary_tokens and config.async_scheduling else 0
+        )
         self._mixed_prefill_core = supports_prefill_pipeline(vllm_config, options)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda
@@ -999,18 +1002,42 @@ class LoopScheduler(SchedulerInterface):
             return (None,) if entry else ()
         return self._ready_pipelined_spans(state)
 
+    def _can_run_ahead(
+        self, state: _RequestState, previous: _SpanProgress, work: _SpanProgress
+    ) -> bool:
+        if previous.next_op is not None or state.num_in_flight_spans >= self._lookahead_depth:
+            return False
+        # A non-final prompt chunk needs no stop decision. Its terminal pass
+        # is already queued before the next chunk on the worker.
+        if work.prefill:
+            return (
+                self.async_prefill_lookahead and not previous.produces_token and not work.coda_tail
+            )
+        # The worker consumes the device sample in order. The host commits in order.
+        return (
+            work.next_op in (LoopOp.CORE, LoopOp.CODA)
+            and not work.adaptive
+            and work.token_count == 1
+            and (previous.prefill or previous.token_count == 1)
+            and previous.produces_token
+            and state.request.num_output_placeholders == 1
+        )
+
     def _ready_pipelined_spans(self, state: _RequestState) -> Iterator[_SpanProgress | None]:
-        if self._mixed_prefill_core and self._prefill_window_open(state):
+        if (self._mixed_prefill_core and self._prefill_window_open(state)) or (
+            self._get_pending_span_for_lookahead(state) is not None
+        ):
             yield None
         previous = None
         for work in state.spans.values():
-            if (
-                work.next_op is not None
-                and work.awaiting_commit_at is None
-                and (
-                    previous is None
-                    or (work.next_op is LoopOp.CORE and previous.completed_depth >= work.next_depth)
+            if work.next_op is not None and (
+                previous is None
+                or (
+                    work.awaiting_commit_at is None
+                    and work.next_op is LoopOp.CORE
+                    and previous.completed_depth >= work.next_depth
                 )
+                or self._can_run_ahead(state, previous, work)
             ):
                 yield work
             previous = work
@@ -1036,12 +1063,12 @@ class LoopScheduler(SchedulerInterface):
             draft_coda=work.draft_coda,
             input_token=work.input_token,
             chunk_id=work.chunk_id,
-            # Ouro's terminal pass updates the device cursor before an overlapping chunk.
-            # Other prefill pipelines can resume behind that cursor.
+            # Sequential chunks follow the device cursor advanced by Core or Coda.
+            # Interleaved prefill stages can resume behind that cursor.
             explicit_position=block is not None
             or (
                 work.prefill
-                and not (self.layout.async_core_lookahead and work.awaiting_commit_at is not None)
+                and (self._mixed_prefill_core or work.awaiting_commit_at is None)
                 and (
                     work.token_start != request.num_computed_tokens
                     or (self._mixed_prefill_core and work.token_count < request.num_prompt_tokens)
@@ -1354,6 +1381,12 @@ class LoopScheduler(SchedulerInterface):
         pending = None
         if state.spans:
             last = next(reversed(state.spans.values()))
+            if (
+                last.prefill
+                and isinstance(kv, LoopKVCacheManager)
+                and kv.needs_prefill_commit(last)
+            ):
+                return None
             start = last.token_start + last.token_count
             if last.next_op is None:
                 pending = self._get_pending_span_for_lookahead(state)

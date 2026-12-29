@@ -19,7 +19,7 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
         (
             "ARLoopForCausalLM",
             {"loop_count": 3},
-            LoopLayout(3, False, False, False, async_core_lookahead=True),
+            LoopLayout(3, False, False, False),
         ),
         (
             "OuroForCausalLM",
@@ -33,7 +33,6 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
                 self_speculation=True,
                 prefer_running_core=True,
                 full_input_admission=True,
-                async_core_lookahead=True,
             ),
         ),
         (
