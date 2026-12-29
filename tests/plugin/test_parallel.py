@@ -2265,3 +2265,95 @@ def test_dp_schedule_reuses_local_plan_without_rescanning(
     out_retry = tight.schedule()
     assert out_retry.op is LoopOp.PRELUDE
     assert [sp.request_id for sp in out_retry.spans] == ["small"]
+
+
+def test_dp_coalesce_prefill_core_merges_and_respects_guards(scheduler_factory) -> None:
+    """DP prefill CORE coalescing merges staggered bursts and respects budget/DP/layout guards."""
+    pytest.importorskip("vllm")
+    from dataclasses import replace
+
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    fns = _make_barrier_all_reduce(2)
+    coords = [DPStageCoordinator(r, 2, all_reduce_fn=fns[r]) for r in range(2)]
+    scheds = [
+        scheduler_factory(
+            architecture="GlmLoopForConditionalGeneration",
+            text_config=text_cfg,
+            sliding_window=128,
+            block_size=16,
+            num_kv_blocks=256,
+            max_num_batched_tokens=2048,
+            max_num_seqs=8,
+            max_model_len=2048,
+        )
+        for _ in range(2)
+    ]
+    for sched, coord in zip(scheds, coords, strict=True):
+        sched._dp_coordinator = coord
+
+    def _step_all():
+        def _run(idx: int):
+            out = scheds[idx].schedule()
+            if out.total_num_scheduled_tokens == 0:
+                coords[idx].take_or_negotiate_dummy_op()
+            return out
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outs = [f.result(timeout=5.0) for f in [pool.submit(_run, i) for i in range(2)]]
+        for sched, out in zip(scheds, outs, strict=True):
+            if out.spans:
+                complete(sched, out)
+        return outs
+
+    # Stage r0-early (21 tok) to CORE[1], then admit burst prefills (744 tok) to CORE[0].
+    scheds[0].add_request(request("r0-early", prompt=[1] * 21, max_tokens=2))
+    for _ in range(2):
+        _step_all()
+    for name, plen in (("r0-p1", 288), ("r0-p2", 92), ("r0-p3", 364)):
+        scheds[0].add_request(request(name, prompt=[2] * plen, max_tokens=2))
+    for name, plen in (("r1-p0", 91), ("r1-p1", 49)):
+        scheds[1].add_request(request(name, prompt=[3] * plen, max_tokens=2))
+    assert _step_all()[0].op is LoopOp.PRELUDE
+
+    # Negative guards on rank 0 (21 + 744 = 765 tok): overflow, DP=1, variable_depth.
+    s0, orig_layout = scheds[0], scheds[0].layout
+    ready = s0._collect_ready_work(False, s0._prefill_capacity())
+
+    def _pick() -> list[tuple[str, int]]:
+        b = LoopBatchBuilder(s0, ReadyQueueView(s0, ready), s0._prefill_capacity())
+        return [(it.request_id, it.depth) for it in b.best_core_pack]
+
+    s0.max_num_scheduled_tokens = 764
+    assert _pick() == [("r0-early", 1)]
+    s0.max_num_scheduled_tokens, s0._dp_coordinator = 2048, None
+    assert _pick() == [("r0-early", 1)]
+    s0._dp_coordinator, s0.layout = coords[0], replace(orig_layout, variable_depth=True)
+    assert _pick() == [("r0-early", 1)]
+    s0.layout = orig_layout
+
+    # Positive path: CORE[0](744) coalesces into unified CORE[1](765) -> unified 4-span CODA.
+    c0 = _step_all()
+    assert c0[0].op is LoopOp.CORE and [(s.request_id, s.depth) for s in c0[0].spans] == [
+        ("r0-p1", 0),
+        ("r0-p2", 0),
+        ("r0-p3", 0),
+    ]
+    assert c0[1].op is LoopOp.CORE and all(s.depth == 0 for s in c0[1].spans)
+    c1 = _step_all()
+    assert c1[0].op is LoopOp.CORE and c1[0].total_num_scheduled_tokens == 765
+    assert len(c1[0].spans) == 4 and all(s.depth == 1 for s in c1[0].spans)
+    coda = _step_all()
+    assert coda[0].op is LoopOp.CODA and len(coda[0].spans) == 4
+    assert all(s.sample for s in coda[0].spans)

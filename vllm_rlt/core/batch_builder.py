@@ -78,6 +78,17 @@ class _PackedBatch:
     has_multiple_depths: bool
 
 
+def _is_ordinary_prefill(item: ReadyWork) -> bool:
+    work = item.progress
+    return (
+        item.prefill
+        and work is not None
+        and not (work.adaptive or work.tentative or work.draft_coda or work.draft_eligible)
+        and work.speculative_block is None
+        and work.awaiting_commit_at is None
+    )
+
+
 def total_tokens(items: Iterable[ReadyWork]) -> int:
     return sum(item.token_count for item in items)
 
@@ -1002,14 +1013,16 @@ class LoopBatchBuilder:
             return [item for item in work if not item.prefill]
         return [item for item in work if not is_optimistic_adaptive_decode(item)]
 
-    def _coalesce_dp_decode_core_pack(self) -> list[ReadyWork] | None:
-        """Advance a shallower ordinary-decode CORE group when it merges into depth + 1.
+    def _coalesce_dp_core_pack(self) -> list[ReadyWork] | None:
+        """Advance a shallower homogeneous CORE cohort when it merges into depth + 1.
 
         Under DP stage lockstep on models without cross-depth CORE packing, draining
         `CORE[d+1]` before `CORE[d]` causes two depth-staggered decode cohorts to
-        alternate indefinitely at half rate (`CORE[1](B) -> CORE[0](A) -> CODA(B)`).
-        Advancing `CORE[d](A)` first lets the next CORE step execute `CORE[d+1](A+B)`
-        and `CODA(A+B)` together without mixing physical depths in one forward.
+        alternate indefinitely at half rate (`CORE[1](B) -> CORE[0](A) -> CODA(B)`),
+        and causes cold-start burst prefills staggered behind an early `CORE[1]` span
+        to miss the cluster-wide `CODA` wave. Advancing `CORE[d](A)` first lets the
+        next CORE step execute `CORE[d+1](A+B)` and `CODA(A+B)` together without
+        mixing physical depths or prefill/decode cohorts.
         """
         s = self.scheduler
         if (
@@ -1031,16 +1044,25 @@ class LoopBatchBuilder:
             shallower = by_depth.get(depth - 1)
             if shallower is None:
                 continue
-            if not (
-                all(is_ordinary_decode(item) for item in deeper.work)
+            decode_pair = all(is_ordinary_decode(item) for item in deeper.work) and all(
+                is_ordinary_decode(item)
+                and item.progress is not None
+                and item.depth + 1 < item.progress.depth_limit
+                and not item.progress.draft_eligible
+                for item in shallower.work
+            )
+            prefill_pair = (
+                not decode_pair
+                and not s.layout.variable_depth
+                and all(_is_ordinary_prefill(item) for item in deeper.work)
                 and all(
-                    is_ordinary_decode(item)
+                    _is_ordinary_prefill(item)
                     and item.progress is not None
                     and item.depth + 1 < item.progress.depth_limit
-                    and not item.progress.draft_eligible
                     for item in shallower.work
                 )
-            ):
+            )
+            if not (decode_pair or prefill_pair):
                 continue
             combined_spans = len(deeper.work) + len(shallower.work)
             combined_tokens = deeper.token_count + shallower.token_count
@@ -1050,13 +1072,16 @@ class LoopBatchBuilder:
             if any(item.request_id in owners for item in shallower.work):
                 continue
             packed = self._pack_in_order(shallower.work)
-            if len(packed.work) == len(shallower.work):
+            if (
+                len(packed.work) == len(shallower.work)
+                and packed.token_count == shallower.token_count
+            ):
                 return packed.work
         return None
 
     @cached_property
     def best_core_pack(self) -> list[ReadyWork]:
-        if (coalesced := self._coalesce_dp_decode_core_pack()) is not None:
+        if (coalesced := self._coalesce_dp_core_pack()) is not None:
             return coalesced
         return next(self._core_packs(cross=self.allow_cross_depth_best_effort), [])
 
