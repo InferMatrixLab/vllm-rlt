@@ -161,6 +161,7 @@ class CoreReplayController:
             batch.input_batch,
             metadata,
             state.slot_mappings_by_layer,
+            batch.model_positions,
         )
 
     def matches(

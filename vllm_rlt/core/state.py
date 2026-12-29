@@ -33,6 +33,7 @@ class _SpanProgress:
     chunk_id: int = 0
     speculative_block: _SpeculativeBlock | None = None
     ready_since_dispatch: int | None = None
+    encoder_inputs: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)

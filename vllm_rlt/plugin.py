@@ -12,6 +12,8 @@ from vllm_rlt.models.looped_qwen4.layout import looped_qwen4_layout
 from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
 from vllm_rlt.models.looped_qwen35.layout import looped_qwen35_layout
 from vllm_rlt.models.ouro.layout import ouro_layout
+from vllm_rlt.models.sensenova import SENSENOVA_ARCH, VL_ARCHITECTURE
+from vllm_rlt.models.sensenova.layout import sensenova_layout
 
 LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
     "Inkling2LoopForConditionalGeneration": (
@@ -31,6 +33,14 @@ LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
         "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
         glm_loop_layout,
     ),
+    SENSENOVA_ARCH: (
+        "vllm_rlt.models.sensenova.model:LoopSenseNovaForConditionalGeneration",
+        sensenova_layout,
+    ),
+    VL_ARCHITECTURE: (
+        "vllm_rlt.models.sensenova.multimodal:SenseNovaLoopVLForConditionalGeneration",
+        sensenova_layout,
+    ),
 }
 
 
@@ -49,6 +59,7 @@ def register() -> None:
     from vllm_rlt.models.arloop.config import ARLoopConfig
     from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
     from vllm_rlt.models.ouro.config import OuroConfig
+    from vllm_rlt.models.sensenova import register_sensenova
 
     register_loop_layouts()
     patch_ascend_additional_config()
@@ -58,3 +69,4 @@ def register() -> None:
     for architecture, (model_import_path, _) in LOOP_MODELS.items():
         ModelRegistry.register_model(architecture, model_import_path)
     register_looped_qwen4()
+    register_sensenova()

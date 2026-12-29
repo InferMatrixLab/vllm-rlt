@@ -33,6 +33,47 @@ def test_long_prefill_threshold_leaves_batch_capacity_for_other_requests(schedul
     assert all(span.prefill for span in plan.spans)
 
 
+@pytest.mark.parametrize("ouro", [False, True])
+def test_adaptive_prefill_applies_to_other_loop_layouts(scheduler_factory, ouro):
+    scheduler = scheduler_factory(
+        ouro=ouro,
+        max_num_batched_tokens=16,
+        long_prefill_token_threshold=4,
+        long_prefill_token_threshold_adaptive=True,
+    )
+    scheduler.add_request(request("r", prompt=[1] * 23))
+    assert scheduler.schedule().spans[0].token_count == 16
+
+
+def test_aligned_prefill_packs_whole_chunks_and_keeps_a_multitoken_tail(scheduler_factory):
+    scheduler = scheduler_factory(long_prefill_token_threshold=8)
+    scheduler._prefill_chunk_alignment = 4
+    scheduler.add_request(request("a", prompt=[1] * 5))
+    scheduler.add_request(request("b", prompt=[2] * 9))
+    scheduler.add_request(request("c", prompt=[3] * 12))
+
+    plan = scheduler.schedule()
+    assert plan.op is LoopOp.PRELUDE
+    assert plan.num_scheduled_tokens == {"a": 5, "b": 4, "c": 4}
+
+    # Two prefill requests still have work. Neither gets cut at a non-final
+    # position to use the three unused token slots in the previous batch.
+    complete(scheduler, plan)
+    for _ in range(5):
+        plan = scheduler.schedule()
+        if plan.op is LoopOp.PRELUDE:
+            break
+        assert plan.op is not None
+        complete(scheduler, plan)
+    assert plan.op is LoopOp.PRELUDE
+    assert {
+        (span.request_id, span.token_start, span.token_count) for span in plan.spans if span.prefill
+    } == {
+        ("b", 4, 5),
+        ("c", 4, 8),
+    }
+
+
 @pytest.mark.parametrize("async_scheduling", (False, True))
 @pytest.mark.parametrize(
     ("slots", "chunks_per_request"),

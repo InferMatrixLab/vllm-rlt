@@ -45,6 +45,7 @@ class CoreReplayFrame:
     input_batch: InputBatch
     attn_metadata: dict[str, object]
     slot_mapping: dict[str, torch.Tensor]
+    model_positions: torch.Tensor | None = None
 
 
 @dataclass(slots=True)
@@ -60,6 +61,7 @@ class PreparedBatch:
     decode_slots_prepared: bool = False
     keep_model_state: bool = True
     replay_frame: CoreReplayFrame | None = None
+    model_positions: torch.Tensor | None = None
 
     def unpack_state(self) -> None:
         if self.packed_state is not None:
@@ -133,6 +135,9 @@ class LoopExecution:
     core_row_positions: NDArray[np.int32] | None = field(init=False, default=None)
     core_groups: tuple[CompactCoreGroup, ...] = field(init=False, default=())
     packed_core_metadata: tuple = field(init=False, default=())
+    sensenova_grouped_core: tuple[list[tuple[int, slice]], dict[str, torch.Tensor]] | None = field(
+        init=False, default=None
+    )
     decode_slot_capacity: int = field(init=False, default=0)
     # Span order follows the physical InputBatch layout.
     ordered_spans: tuple[LoopSpan, ...] = field(init=False, default=())

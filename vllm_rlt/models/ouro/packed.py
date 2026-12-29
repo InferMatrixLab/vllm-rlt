@@ -77,32 +77,12 @@ class _MetaRing:
 
 class _OuroGraphCapture(LoopGraphCapture):
     def __init__(self, runner, model, packed: bool):
-        # TritonAttentionMetadataBuilder owns persistent scratch buffers; avoid
-        # copying them during replay metadata staging.
-        storage = set()
-        for group_list in getattr(runner, "attn_groups", ()) or ():
-            for group in group_list:
-                builders = getattr(group, "metadata_builders", None) or ()
-                if (
-                    not builders
-                    and (single := getattr(group, "metadata_builder", None)) is not None
-                ):
-                    builders = (single,)
-                for builder in builders:
-                    for attr in ("softmax_segm_output", "softmax_segm_max", "softmax_segm_expsum"):
-                        tensor = getattr(builder, attr, None)
-                        if isinstance(tensor, torch.Tensor):
-                            storage.add(tensor.untyped_storage().data_ptr())
-        self._persistent_storage = storage
         if packed:
             layers, layer_ptrs = model.packed_decode.build_layers()
             if layers and _has_single_shared_attn_group(
                 layers, getattr(runner, "attn_groups", None)
             ):
                 self.full_packed_decode = partial(model.packed_decode.warm, layers, layer_ptrs)
-
-    def persistent_metadata_storage(self) -> set[int]:
-        return self._persistent_storage
 
     def supports_verify(self, requests: int, query_len: int) -> bool:
         return True

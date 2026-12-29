@@ -513,7 +513,13 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch, has_outer_ops)
     calls = []
 
     graphs._warm_shape(
-        runner, None, LoopLayout(2, has_outer_ops, has_outer_ops, True), 2, 11, True, (2,)
+        runner,
+        loop_graph.LoopGraphCapture(),
+        LoopLayout(2, has_outer_ops, has_outer_ops, True),
+        2,
+        11,
+        True,
+        (2,),
     )
 
     expected = [LoopOp.CORE, LoopOp.CORE]

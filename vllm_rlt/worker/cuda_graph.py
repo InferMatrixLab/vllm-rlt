@@ -65,6 +65,9 @@ class LoopGraphCapture:
     full_packed_decode: Callable[[LoopExecution, torch.Tensor, torch.Tensor], None] | None = None
     builder_persistent_attrs: tuple[str, ...] = ()
 
+    def capture_positions(self, runner, requests, tokens):
+        return runner.input_buffers.positions[:tokens]
+
     def persistent_metadata_storage(self) -> set[int]:
         return set()
 
@@ -164,7 +167,14 @@ def _persistent_metadata_storage(runner, capture):
     builder_attrs = capture.builder_persistent_attrs
     for groups in getattr(runner, "attn_groups", None) or ():
         for group in groups:
-            for builder in getattr(group, "metadata_builders", ()) or ():
+            builders = getattr(group, "metadata_builders", None) or ()
+            if not builders and (single := getattr(group, "metadata_builder", None)) is not None:
+                builders = (single,)
+            for builder in builders:
+                for name in ("softmax_segm_output", "softmax_segm_max", "softmax_segm_expsum"):
+                    scratch = getattr(builder, name, None)
+                    if isinstance(scratch, torch.Tensor):
+                        owners.append(scratch)
                 sched = getattr(builder, "scheduler_metadata", None)
                 if getattr(builder, "_rlt_full_graph_splits", False) and isinstance(
                     sched, torch.Tensor
@@ -874,12 +884,13 @@ class _GraphEntry:
         persistent_inputs,
         positions_index,
         shared_stack=None,
+        persistent_positions=None,
     ):
         self.positions_index = positions_index
         positions = inputs[positions_index]
-        self.borrowed_positions = persistent_inputs is not None and same_tensor_view(
-            positions, persistent_inputs.positions[: positions.numel()]
-        )
+        if persistent_positions is None and persistent_inputs is not None:
+            persistent_positions = persistent_inputs.positions[: positions.numel()]
+        self.borrowed_positions = same_tensor_view(positions, persistent_positions)
         self.borrowed_padding = (
             persistent_inputs is not None
             and padding is not None
@@ -976,6 +987,8 @@ class _PreparedGraphCache:
 
 
 class LoopCudaGraphManager:
+    _capture_positions: torch.Tensor | None = None
+
     def __init__(self, config, mode):
         self.config = config
         self._configure_mode(mode)
@@ -1292,6 +1305,7 @@ class LoopCudaGraphManager:
         finally:
             _capturing_full_graph.reset(token)
         inputs = runner.input_buffers
+        positions = capture.capture_positions(runner, requests, tokens)
         # Match MRv2 InputBatch.make_dummy's distribution, including the remainder.
         rows = [
             LoopSpan(str(index), 0, query_len + (index >= requests - extra), 0, prefill=prefill)
@@ -1304,11 +1318,13 @@ class LoopCudaGraphManager:
             storage = set()
             if runner.pcp_manager is None and runner.dcp_size == 1 and runner.ubatch_runner is None:
                 self._capture_inputs = inputs
+                self._capture_positions = positions
                 storage = _persistent_metadata_storage(runner, capture)
             if mode is CUDAGraphMode.FULL:
                 self._capture_metadata = capture.full_metadata(attn.attn_metadata, storage)
                 if self._capture_metadata is None:
                     self._capture_inputs = None
+                    self._capture_positions = None
                     return False
             else:
                 self._capture_metadata = capture.piecewise_metadata(
@@ -1356,7 +1372,7 @@ class LoopCudaGraphManager:
                         try:
                             model(
                                 input_ids=inputs.input_ids[:tokens],
-                                positions=inputs.positions[:tokens],
+                                positions=positions,
                             )
                         finally:
                             loop_execution.reset(context)
@@ -1379,6 +1395,7 @@ class LoopCudaGraphManager:
         finally:
             self._capture_metadata = None
             self._capture_inputs = None
+            self._capture_positions = None
         return True
 
     def _has_full_graph(self, query_len: int, tokens: int) -> bool:
@@ -1467,6 +1484,7 @@ class LoopCudaGraphManager:
             padding=padding,
             persistent_inputs=self._capture_inputs,
             shared_stack=stack,
+            persistent_positions=self._capture_positions,
             positions_index=positions_index,
         )
         entry.batch_descriptor = BatchDescriptor(num_tokens=tokens)

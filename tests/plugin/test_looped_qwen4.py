@@ -294,7 +294,7 @@ def test_real_vllm_qwen4_exp_registration_and_class_hierarchy(monkeypatch: pytes
 
 def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     from vllm_rlt import plugin
-    from vllm_rlt.models import looped_qwen4
+    from vllm_rlt.models import looped_qwen4, sensenova
 
     registered_models: dict[str, str] = {}
     config_calls: list[tuple[str, object]] = []
@@ -351,6 +351,7 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
         orig_register()
 
     monkeypatch.setattr(looped_qwen4, "register_looped_qwen4", _wrapped_register)
+    monkeypatch.setattr(sensenova, "register_sensenova", lambda: None)
 
     plugin.register()
     plugin.register()

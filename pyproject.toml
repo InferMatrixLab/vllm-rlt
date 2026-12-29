@@ -84,6 +84,7 @@ files = [
     "vllm_rlt/models/looped_qwen35",
     "vllm_rlt/models/looped_qwen4",
     "vllm_rlt/models/ouro/layout.py",
+    "vllm_rlt/models/sensenova",
 ]
 
 [[tool.mypy.overrides]]
