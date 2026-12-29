@@ -865,7 +865,6 @@ def test_empty_control_step_runs_connector_once_without_forward(control_runner):
         ("finished_req_ids", {"a"}),
         ("scheduled_new_reqs", [object()]),
         ("preempted_req_ids", {"a"}),
-        ("discarded_states", {"a": (1,)}),
         ("new_block_ids_to_zero", [1]),
         ("kv_cache_block_copies", [object()]),
         ("scheduled_spec_decode_tokens", {"a": [2]}),

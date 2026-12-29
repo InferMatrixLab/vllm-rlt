@@ -296,20 +296,6 @@ def test_policy_cross_depth_full_vs_coda_continuation(batch_scheduler_factory, o
         assert dispatch(s, Op.CROSS_DEPTH_CORE_FULL).total_num_scheduled_tokens == 8
 
 
-def test_split_prefill_coda_respects_worker_depth(scheduler_factory):
-    s = scheduler_factory(
-        policy="priority",
-        max_num_batched_tokens=8,
-        split_prefill_coda=True,
-        runtime_overrides={"unified_coda": False},
-    )
-    seed(s, "decode", CODA, decode=True, depth=0, loops=1, priority=-1)
-    prompt = seed(s, "prompt", CODA, 8, depth=2)
-    step = s.schedule()
-    assert step.op is CODA and step.num_scheduled_tokens == {"decode": 1}
-    assert prompt.spans[0].token_count == 8
-
-
 def test_same_owner_dependency_and_contiguous_preludes(batch_scheduler_factory):
     s = batch_scheduler_factory(tokens=12, slots=3, long_prefill_token_threshold=4)
     seed(s, "request", PRE, 12)

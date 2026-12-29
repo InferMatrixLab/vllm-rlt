@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from dataclasses import replace
 from itertools import chain
 from typing import TYPE_CHECKING, Any, cast
 
@@ -214,27 +213,15 @@ class LoopScheduler(SchedulerInterface):
         self._cached_num_running: int | None = None
         self.block_speculation = options.block_speculation
         self.trace_steps = options.trace_steps
-        self.decode_pipeline = options.decode_pipeline
         self.async_prefill_lookahead = options.async_prefill_lookahead
-        ordinary_tokens = not (self.self_speculation or self.decode_pipeline)
-        self.split_prefill_coda = (
-            options.split_prefill_coda and ordinary_tokens and self.layout.has_coda
-        )
         self._lookahead_depth = (
-            config.async_scheduling_depth if ordinary_tokens and config.async_scheduling else 0
+            config.async_scheduling_depth
+            if not self.self_speculation and config.async_scheduling
+            else 0
         )
         self._mixed_prefill_core = supports_prefill_wavefront(vllm_config, options, self.layout)
         self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
         self._unified_coda = options.unified_coda and self.layout.has_coda
-        if self.decode_pipeline and (
-            not self.self_speculation
-            or self.block_speculation
-            or not config.async_scheduling
-            or getattr(model_config.hf_text_config, "loop_share_cache", False)
-        ):
-            raise ValueError(
-                "Decode pipelining requires async single-draft speculation and per-pass KV"
-            )
         if self.self_speculation and (
             not self.layout.self_speculation
             or (self.speculative_tokens == 1 and not self.layout.has_coda)
@@ -299,7 +286,6 @@ class LoopScheduler(SchedulerInterface):
         self._submissions_by_output_id: dict[int, tuple[_Submission, ...]] = {}
         self._cow_retained_by_output_id: dict[int, list[KVCacheBlock]] = {}
         self._req_ids_to_remove_from_worker: set[str] = set()
-        self._discarded_states: dict[str, tuple[int, ...]] = {}
         self._finished_req_ids_by_client: dict[int, set[str]] = defaultdict(set)
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
@@ -402,7 +388,6 @@ class LoopScheduler(SchedulerInterface):
             self._req_ids_to_remove_from_worker,
             set(),
         )
-        output.discarded_states, self._discarded_states = self._discarded_states, {}
         if self._encoder is not None:
             if selected_op is LoopOp.PRELUDE:
                 output.scheduled_encoder_inputs = self._encoder.commit(selected)
@@ -559,9 +544,7 @@ class LoopScheduler(SchedulerInterface):
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
         for op in ops:
-            if op is ScheduleOp.CODA_SUBMIT and (
-                self._block_verification_enabled or self.decode_pipeline
-            ):
+            if op is ScheduleOp.CODA_SUBMIT and self._block_verification_enabled:
                 fallback = iter(builder.fallback_order())
             if fallback is not None:
                 op = next(fallback)
@@ -777,14 +760,10 @@ class LoopScheduler(SchedulerInterface):
     def _make_reserved_spans(self, ready: list[ReadyWork]) -> ScheduledSpans:
         stage = ready[0].op
         # Every entry either had a reservation or acquired one during selection.
-        selected = [
+        return [
             (item.state, self._make_span(item.state.request, item.progress, stage))  # type: ignore[arg-type]
             for item in ready
         ]
-        if stage is LoopOp.CODA and self.split_prefill_coda:
-            budget = self.max_num_scheduled_tokens - sum(item.token_count for item in ready)
-            self._append_split_prefill_coda(selected, ready, budget)
-        return selected
 
     def _ready_reserved_spans(self) -> list[tuple[_RequestState, _SpanProgress]]:
         if self._pause_state == PauseState.PAUSED_ALL:
@@ -792,9 +771,7 @@ class LoopScheduler(SchedulerInterface):
         return [
             (state, work)
             for state in self._request_states.values()
-            if state.request.status == RequestStatus.RUNNING
-            and state.spans
-            and not (self.decode_pipeline and state.num_in_flight_spans)
+            if state.request.status == RequestStatus.RUNNING and state.spans
             for work in self._ready_spans(state)
             if work is not None
         ]
@@ -841,8 +818,6 @@ class LoopScheduler(SchedulerInterface):
             update_ready_since=update_ready_since,
             is_held_waiting=is_held_waiting,
         ):
-            if self.decode_pipeline and state.num_in_flight_spans:
-                continue
             for work in self._ready_spans(state):
                 if work is None:
                     if state.request.request_id in failed_entries:
@@ -950,24 +925,6 @@ class LoopScheduler(SchedulerInterface):
             priority_key,
             ready_since_dispatch,
         )
-
-    def _append_split_prefill_coda(
-        self, selected: ScheduledSpans, batch_work: list[ReadyWork], budget: int
-    ) -> None:
-        if not budget or len(selected) >= self.max_num_seqs:
-            return
-        picked = {item.request_id for item in batch_work}
-        depth = batch_work[0].depth
-        for state, work in self._ready_reserved_spans():
-            if (
-                work.next_op is LoopOp.CODA
-                and work.token_count > budget
-                and state.request.request_id not in picked
-                and (self._unified_coda or work.next_depth == depth)
-                and self._can_split_prefill_coda(state, work)
-            ):
-                selected.append((state, self._split_prefill_coda(state, work, budget)))
-                break
 
     def _holds_waiting_kv(self, request: LoopRequest) -> bool:
         """Whether a waiting request already owns KV that must drain under PAUSED_NEW."""
@@ -1078,17 +1035,11 @@ class LoopScheduler(SchedulerInterface):
             active = spans.values()
             work = next(iter(active))
             entry = (
-                (
-                    self._mixed_prefill_core
-                    and work.prefill
-                    and self.layout.num_loops > 1
-                    and work.token_start + work.token_count < state.request.num_prompt_tokens
-                )
-                or (self.decode_pipeline and self._get_lookahead_draft_token(state) is not None)
-                or (
-                    work.next_op is None and self._get_pending_span_for_lookahead(state) is not None
-                )
-            )
+                self._mixed_prefill_core
+                and work.prefill
+                and self.layout.num_loops > 1
+                and work.token_start + work.token_count < state.request.num_prompt_tokens
+            ) or (work.next_op is None and self._get_pending_span_for_lookahead(state) is not None)
             if work.next_op is not None and work.awaiting_commit_at is None:
                 return (None, work) if entry else active
             return (None,) if entry else ()
@@ -1102,9 +1053,7 @@ class LoopScheduler(SchedulerInterface):
         # A non-final prompt chunk needs no stop decision. Its terminal pass
         # is already queued before the next chunk on the worker.
         if work.prefill:
-            return (
-                self.async_prefill_lookahead and not previous.produces_token and not work.coda_tail
-            )
+            return self.async_prefill_lookahead and not previous.produces_token
         # The worker consumes the device sample in order. The host commits in order.
         return (
             work.next_op in (LoopOp.CORE, LoopOp.CODA)
@@ -1153,7 +1102,6 @@ class LoopScheduler(SchedulerInterface):
             min_loops=request.loop_params.min_loops or 1,
             propose_draft=op is LoopOp.CORE and self._proposes_draft(request, work),
             draft_coda=work.draft_coda,
-            input_token=work.input_token,
             chunk_id=work.chunk_id,
             # Sequential chunks follow the device cursor advanced by Core or Coda.
             # Interleaved prefill stages can resume behind that cursor.
@@ -1280,7 +1228,6 @@ class LoopScheduler(SchedulerInterface):
             self.self_speculation
             and not work.prefill
             and work.next_depth == 0
-            and not work.tentative
             and work.depth_limit > 1
         ):
             return False
@@ -1307,50 +1254,6 @@ class LoopScheduler(SchedulerInterface):
             and 2 <= self._num_running_requests() <= self.options.piggyback_max_active_seqs
             and self._has_piggyback_bus()
         )
-
-    @staticmethod
-    def _can_split_prefill_coda(state: _RequestState, work: _SpanProgress) -> bool:
-        return (
-            work.prefill
-            and not work.coda_tail
-            and state.num_in_flight_spans == 0
-            and len(state.spans) == 1
-            and work.token_start == state.request.num_computed_tokens
-            and work.token_start + work.token_count <= state.request.num_prompt_tokens
-            and work.completed_depth + 1 == work.depth_limit
-        )
-
-    def _split_prefill_coda(
-        self, state: _RequestState, work: _SpanProgress, count: int
-    ) -> LoopSpan:
-        tail = replace(
-            work,
-            token_start=work.token_start + count,
-            token_count=work.token_count - count,
-            awaiting_commit_at=work.token_start,
-            coda_tail=True,
-            ready_since_dispatch=None,
-        )
-        state.spans[tail.token_start] = tail
-        self._num_active_prefill_spans += 1
-        work.token_count = count
-        work.produces_token = False
-        return replace(
-            self._make_span(state.request, work, LoopOp.CODA),
-            coda_remainder=tail.token_count,
-        )
-
-    def _get_lookahead_draft_token(self, state: _RequestState) -> int | None:
-        request = state.request
-        first = next(iter(state.spans.values()))
-        if (
-            first.prefill
-            or first.tentative
-            or request.num_output_tokens + 1 >= request.max_tokens
-            or first.token_start + first.token_count >= self.max_model_len
-        ):
-            return None
-        return first.draft_token
 
     def _get_pending_span_for_lookahead(self, state: _RequestState) -> _SpanProgress | None:
         return None
@@ -1401,12 +1304,7 @@ class LoopScheduler(SchedulerInterface):
     ) -> _SpanProgress | None:
         """Describe the entry without taking KV or advancing the request."""
         request = state.request
-        input_token = (
-            self._get_lookahead_draft_token(state)
-            if self.decode_pipeline and start >= request.num_tokens and len(state.spans) == 1
-            else None
-        )
-        produces_token = input_token is not None or (pending is not None and pending.produces_token)
+        produces_token = pending is not None and pending.produces_token
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         encoder_inputs: tuple[int, ...] = ()
         if start < request.num_prompt_tokens:
@@ -1445,8 +1343,6 @@ class LoopScheduler(SchedulerInterface):
             produces,
             adaptive,
             self.layout.first_op,
-            input_token=input_token,
-            tentative=input_token is not None,
             awaiting_commit_at=pending.token_start if pending is not None else None,
             chunk_id=state.next_chunk_id,
             speculative_block=block,
@@ -1824,20 +1720,6 @@ class LoopScheduler(SchedulerInterface):
                         logprobs = model_runner_output.logprobs.slice_request(
                             row_indices[span.request_id], len(tokens)
                         )
-                if self.decode_pipeline and (lookahead := state.spans.get(span.token_end)):
-                    retained = lookahead.input_token == tokens[0]
-                    if self.trace_steps:
-                        logger.info(
-                            "rlt pipeline request=%s position=%d retained=%s",
-                            span.request_id,
-                            span.token_end,
-                            retained,
-                        )
-                    if retained:
-                        lookahead.tentative = False
-                    else:
-                        del state.spans[span.token_end]
-                        self._discarded_states[span.request_id] = (span.token_end,)
                 committed = self._commit_tokens(request, tokens, grouped, logprobs=logprobs)
                 if _PACKED_ENGINE_LOGPROBS and logprobs is not None:
                     outputs = grouped[request.client_index]

@@ -18,7 +18,6 @@ class LoopSchedulerOutput(SchedulerOutput):
     force_eager: bool = False
     # True when optimistic adaptive execution relies on GPU-masked packed decode.
     requires_async_masking: bool = False
-    discarded_states: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
     if TYPE_CHECKING:
         # vLLM constructs using cls even though its return type names the base class.

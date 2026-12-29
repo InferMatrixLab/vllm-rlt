@@ -134,7 +134,6 @@ class ARLoopPackedDecode:
                 or not 0 <= span.depth < model.config.loop_count
                 or span.check_exit
                 or span.block_start is not None
-                or span.input_token is not None
                 or span.propose_draft
                 or span.draft_coda
                 for span in spans

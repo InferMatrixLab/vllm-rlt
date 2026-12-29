@@ -66,7 +66,6 @@ def _dispatch_record(
         new_reqs,
         cached_deltas,
         tuple(sorted(plan.finished_req_ids)),
-        tuple(sorted(plan.discarded_states.items())),
         can_run_transfer_only(plan),
     )
 
@@ -182,7 +181,6 @@ def replay_scheduler(
             has_activity = bool(
                 plan.spans
                 or plan.finished_req_ids
-                or plan.discarded_states
                 or plan.kv_connector_metadata is not None
                 or plan.has_pending_kv_transfers
             )
@@ -205,7 +203,7 @@ def replay_scheduler(
         consume_one_receipt()
     if scheduler._req_ids_to_remove_from_worker:
         cleanup = scheduler.schedule()
-        if cleanup.finished_req_ids or cleanup.discarded_states:
+        if cleanup.finished_req_ids:
             dispatches.append(_dispatch_record(sub_id, cleanup, ()))
             policy_labels.append((sub_id, scheduler.last_selected_op))
 

@@ -40,7 +40,6 @@ def test_arloop_npu_accepts_only_exact_decode_batches():
     assert not check(replace(span, prefill=True))
     assert not check(replace(span, token_count=2))
     assert not check(replace(span, depth=3))
-    assert not check(replace(span, input_token=123))
     assert not check(replace(span, exit_threshold=0.5))
     assert not check(replace(span, block_start=17))
 

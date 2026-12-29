@@ -188,14 +188,12 @@ def scheduler_factory(scheduler_config_factory):
         text_config=None,
         architecture=None,
         speculate=False,
-        pipeline=False,
         prefill_lookahead=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
         long_prefill_token_threshold_adaptive=False,
         prefill_window=None,
         policy="fcfs",
-        split_prefill_coda=False,
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
@@ -248,9 +246,7 @@ def scheduler_factory(scheduler_config_factory):
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
         overrides = {
             "prefill_window": prefill_window,
-            "decode_pipeline": pipeline,
             "async_prefill_lookahead": prefill_lookahead,
-            "split_prefill_coda": split_prefill_coda,
             **(runtime_overrides or {}),
         }
         options = replace(

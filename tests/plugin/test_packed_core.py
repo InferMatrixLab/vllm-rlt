@@ -128,7 +128,7 @@ def test_cross_depth_core_keeps_one_logical_receipt(
     runner._loop_states = {}
     runner._draft_states = {}
     runner._prefill_pipeline = prefill_pipeline
-    runner._decode_pipeline = runner._trace_steps = False
+    runner._trace_steps = False
     monkeypatch.setattr(runner, "_supports_input_layout", lambda spans, **_: supports_layout)
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.fast_prefill = None

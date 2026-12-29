@@ -71,7 +71,7 @@ def is_ordinary_decode(item: ReadyWork) -> bool:
         not item.prefill
         and item.token_count == 1
         and work is not None
-        and not (work.adaptive or work.tentative or work.draft_coda)
+        and not (work.adaptive or work.draft_coda)
         and work.speculative_block is None
     )
 

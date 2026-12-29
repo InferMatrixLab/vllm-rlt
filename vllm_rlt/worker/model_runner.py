@@ -164,7 +164,6 @@ class LoopModelRunner(GPUModelRunner):
         self._early_uva_release = self._use_early_uva_release(vllm_config, options)
         self._coda_tail_moe = self._use_coda_tail_moe(vllm_config, options)
         self._trace_steps = options.trace_steps
-        self._decode_pipeline = options.decode_pipeline
         self._piggyback_draft_coda = options.piggyback_draft_coda
         self._prefill_pipeline = supports_prefill_wavefront(vllm_config, options, layout)
         self._block_draft_slots = 0
@@ -200,12 +199,7 @@ class LoopModelRunner(GPUModelRunner):
         prefill_lookahead = (
             layout.has_coda and options.async_prefill_lookahead and self._async_scheduling
         )
-        if (
-            self._prefill_pipeline
-            or self._decode_pipeline
-            or prefill_lookahead
-            or self._block_draft_slots > 0
-        ):
+        if self._prefill_pipeline or prefill_lookahead or self._block_draft_slots > 0:
             # MRv2 already uses its own write pool when admitting requests.
             # These pools rotate at most once per physical forward, matching
             # the lifetime tracked by _submit_forward.
@@ -224,7 +218,6 @@ class LoopModelRunner(GPUModelRunner):
             and (not options.self_speculation or options.block_speculation)
             and not vllm_config.cache_config.enable_prefix_caching
             and not getattr(self.model_config, "enable_return_routed_experts", False)
-            and not options.decode_pipeline
         )
 
     def _use_early_uva_release(self, vllm_config: VllmConfig, options: LoopRuntimeConfig) -> bool:
@@ -348,7 +341,7 @@ class LoopModelRunner(GPUModelRunner):
     def update_requests(self, scheduler_output: SchedulerOutput) -> None:
         super().update_requests(scheduler_output)
         step = loop_execution.get()
-        if step is None or not (step.explicit_positions or self._decode_pipeline):
+        if step is None or not step.explicit_positions:
             return
         req_states = self.req_states
         starts: dict[str, int] = {}
@@ -549,14 +542,14 @@ class LoopModelRunner(GPUModelRunner):
                 )
             )
         )
-        decode_pipeline_eligible = (
+        decode_fast_eligible = (
             self._prefill_pipeline
             and partition_core
             and not contains_prefill
             and not scheduler_output.scheduled_spec_decode_tokens
         )
         ordinary_decode = (
-            decode_pipeline_eligible
+            decode_fast_eligible
             and all(
                 span.token_count == 1 and not span.check_exit and span.block_start is None
                 for span in scheduler_output.spans
@@ -566,7 +559,7 @@ class LoopModelRunner(GPUModelRunner):
         first_span = scheduler_output.spans[0]
         piggyback_merge_core = (
             self._piggyback_draft_coda
-            and decode_pipeline_eligible
+            and decode_fast_eligible
             and op is LoopOp.CORE
             and not mixed_depth
             and all(not span.check_exit for span in scheduler_output.spans)
@@ -775,11 +768,6 @@ class LoopModelRunner(GPUModelRunner):
         for request_id in scheduler_output.preempted_req_ids or ():
             self._loop_states.pop(request_id, None)
             self._draft_states.pop(request_id, None)
-        for request_id, positions in scheduler_output.discarded_states.items():
-            for states in (self._loop_states, self._draft_states):
-                if request_id in states:
-                    for position in positions:
-                        states[request_id].pop(position, None)
 
     def _build_execution_groups(
         self,

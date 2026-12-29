@@ -26,7 +26,6 @@ def _pb_runner():
     r.__dict__.update(
         _piggyback_draft_coda=True,
         _early_uva_release=True,
-        _decode_pipeline=False,
         _trace_steps=False,
         _loop_cudagraph_manager=None,
         _pending_loop_output=None,

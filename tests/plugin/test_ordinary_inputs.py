@@ -375,7 +375,7 @@ def ordinary_runner(monkeypatch, ordinary_inputs):
     runner._loop_states, runner._draft_states = {}, {}
     runner._loop_cudagraph_manager = runner._pending_loop_output = None
     runner.speculator = runner.pcp_manager = runner.ubatch_runner = runner.fast_prefill = None
-    runner._decode_pipeline = runner._prefill_pipeline = False
+    runner._prefill_pipeline = False
     runner._coda_tail_moe = runner._trace_steps = runner.use_pp = False
     runner.dcp_size = runner.decode_query_len = 1
     runner._early_uva_release = True

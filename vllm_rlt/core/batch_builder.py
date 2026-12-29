@@ -105,7 +105,7 @@ def _uniform_stage_op(
 def select_fast_path_op(
     scheduler: LoopScheduler, ready: list[ReadyWork], *, sole_request: bool = False
 ) -> ScheduleOp | None:
-    if scheduler.decode_pipeline or len(ready) > scheduler.max_num_seqs:
+    if len(ready) > scheduler.max_num_seqs:
         return None
     first = ready[0]
     stage = first.op
@@ -218,7 +218,6 @@ class LoopBatchBuilder:
         self.packed_decode = self._plan_packed_decode()
         self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
             scheduler._mixed_prefill_core
-            or scheduler.decode_pipeline
             or self.packed_decode.enabled
             or self.packed_decode.interleave_prefill
         )
@@ -684,17 +683,7 @@ class LoopBatchBuilder:
                             or self._in_speculative_block(anchor)
                         ):
                             continue
-                        if s.decode_pipeline:
-                            # Pipeline CORE candidates have reserved progress.
-                            parent = owners.get(owner)
-                            if (
-                                parent is None
-                                or parent.progress.tentative  # type: ignore[union-attr]
-                                or not item.progress.tentative  # type: ignore[union-attr]
-                                or parent.progress.token_start >= item.progress.token_start  # type: ignore[union-attr]
-                            ):
-                                continue
-                        elif (
+                        if (
                             self.packed_decode.enabled
                             and not anchor.prefill
                             and not item.prefill
@@ -715,7 +704,7 @@ class LoopBatchBuilder:
                         continue
                     if (
                         (different or mixed_depth)
-                        and not (s.decode_pipeline or self.packed_decode.interleave_prefill)
+                        and not self.packed_decode.interleave_prefill
                         and not (
                             contains_prefill
                             or item.prefill
@@ -734,12 +723,9 @@ class LoopBatchBuilder:
                         continue
                     if owner in owners and not (
                         different
-                        and (
-                            s.decode_pipeline
-                            or s._mixed_prefill_core
-                            and owners[owner].prefill
-                            and item.prefill
-                        )
+                        and s._mixed_prefill_core
+                        and owners[owner].prefill
+                        and item.prefill
                     ):
                         continue
                 elif owner in owners or (
@@ -1009,25 +995,7 @@ class LoopBatchBuilder:
 
     def fallback_order(self) -> tuple[ScheduleOp, ...]:
         q = self.queues
-        if self.scheduler.decode_pipeline:
-            # A requested one-token pipeline prepares its own draft input
-            # before validating the parent. It does not require a CORE refill.
-            if (
-                q.ready_core_work
-                and not q.coda.ordered_work
-                and any(
-                    i.state.spans
-                    and i.priority_key <= q.ready_core_work[0].priority_key
-                    and self.scheduler._get_lookahead_draft_token(i.state) is not None
-                    for i in self.prelude_pack
-                )
-            ):
-                return (
-                    ScheduleOp.CODA_SUBMIT,
-                    ScheduleOp.PRELUDE_SUBMIT,
-                    ScheduleOp.CORE_BEST_EFFORT,
-                )
-        elif self.scheduler.piggyback_draft_coda:
+        if self.scheduler.piggyback_draft_coda:
             packs = (self.coda_pack, self.best_core_pack, self.prelude_pack)
             non_empty = [(op, work) for op, work in zip(FALLBACK_OPS, packs, strict=True) if work]
             if len(non_empty) > 1:
@@ -1138,7 +1106,6 @@ class LoopBatchBuilder:
         return not (
             not w.produces_token
             or w.draft_coda
-            or w.tentative
             or w.speculative_block is not None
             or self.scheduler.self_speculation
             and not self.scheduler.piggyback_draft_coda

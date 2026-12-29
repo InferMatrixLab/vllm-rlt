@@ -96,8 +96,7 @@ shapes and fall back to eager for other shapes. Trace with
 `--rlt-trace-steps` to see draft and block verdicts. Treat the hit rate and
 accepted tokens per target as workload-dependent measurements.
 
-The experimental `decode_pipeline` path is disabled by default and is an
-internal setting. The supported launch controls are the flags above.
+The supported launch controls are the flags above.
 [Scheduling policy](scheduling-policy.md#operation-selection) · [CUDA Graphs](cuda-graphs.md)
 
 ## Historical experiment: drafting an alternate suffix

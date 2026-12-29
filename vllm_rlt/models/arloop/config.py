@@ -91,7 +91,6 @@ def supports_packed_decode(config: Any, options: Any = None) -> bool:
         and options.cross_depth_decode
         and options.scheduler_enable_cross_depth
         and not options.self_speculation
-        and not options.decode_pipeline
         and model.hf_text_config.loop_count == 3
         and not getattr(model, "enable_sleep_mode", False)
         and getattr(model, "quantization", None) is None

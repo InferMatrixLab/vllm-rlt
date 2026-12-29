@@ -30,11 +30,9 @@ class LoopRuntimeConfig:
     # Kept below self-speculation scheduler_aging_steps=4 so solo verify coalesces safely.
     piggyback_verify_coalesce_steps: int = 3
     prefill_window: int | None = None
-    decode_pipeline: bool = False
     async_prefill_lookahead: bool = True
     unified_coda: bool = True
     cross_depth_decode: bool = True
-    split_prefill_coda: bool = False
     scheduler_policy_order: str = "policy_a"
     scheduler_enable_merge: bool = True
     scheduler_enable_coda_for_prelude_merge: bool = True
@@ -94,7 +92,7 @@ def block_speculation_plugins() -> tuple[str, ...]:
 
 
 def supports_block_speculation(config, options: LoopRuntimeConfig) -> bool:
-    if not options.self_speculation or options.decode_pipeline:
+    if not options.self_speculation:
         return False
     model = config.model_config
     parallel = config.parallel_config
@@ -120,7 +118,6 @@ def supports_prefill_wavefront(config, options: LoopRuntimeConfig, layout: LoopL
     return (
         layout.supports_prefill_wavefront
         and not getattr(text, "loop_share_cache", False)
-        and not options.decode_pipeline
         and (not options.self_speculation or options.block_speculation)
         and config.kv_transfer_config is None
         and config.lora_config is None

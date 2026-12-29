@@ -1143,41 +1143,6 @@ def test_eager_coda_skips_loopcd_below_min_passes_while_full_graph_keeps_mask(mo
     assert len(calls) == 1 and calls[0] is not None and not calls[0].any()
 
 
-@torch.inference_mode()
-def test_split_prefill_coda_slices_and_retains_remainder():
-    model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
-    ids = torch.tensor([2, 4, 6, 8], dtype=torch.long)
-    pos = torch.tensor([0, 1, 2, 3], dtype=torch.long)
-    expected = model.model.forward(ids, pos)
-
-    states: dict[str, dict[int, object]] = {}
-    drafts: dict[str, dict[int, object]] = {}
-
-    def _run(op: LoopOp, spans: tuple[LoopSpan, ...], cur_ids: torch.Tensor, cur_pos: torch.Tensor):
-        step = LoopExecution(op, spans, states, drafts)
-        step.ordered_spans = spans
-        tok = loop_execution.set(step)
-        try:
-            return model(cur_ids, cur_pos)
-        finally:
-            loop_execution.reset(tok)
-
-    _run(LoopOp.PRELUDE, (LoopSpan("p", 0, 4, 0, prefill=True),), ids, pos)
-    for d in range(3):
-        _run(LoopOp.CORE, (LoopSpan("p", 0, 4, d, prefill=True, last_core=d == 2),), ids, pos)
-
-    out1 = _run(
-        LoopOp.CODA,
-        (LoopSpan("p", 0, 3, 2, prefill=True, coda_remainder=1),),
-        ids[:3],
-        pos[:3],
-    )
-    assert 3 in states["p"]
-    out2 = _run(LoopOp.CODA, (LoopSpan("p", 3, 1, 2, prefill=True),), ids[3:], pos[3:])
-    assert states == {}
-    torch.testing.assert_close(torch.cat([out1, out2], dim=0), expected, atol=1e-6, rtol=1e-6)
-
-
 def test_prepare_cached_attn_metadata_reuses_and_invalidates():
     from vllm.config.compilation import CUDAGraphMode
 

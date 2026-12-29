@@ -373,7 +373,6 @@ def test_unified_input_builder_reuses_prepared_batch_and_pads_full_graph_on_npu(
 
     runner = object.__new__(FakeNPURunner)
     runner.device = SimpleNamespace(type="npu")
-    runner._decode_pipeline = False
     runner._early_uva_release = False
     runner._first_op = LoopOp.CORE
     runner.parallel_config = SimpleNamespace(
@@ -676,7 +675,6 @@ def test_loop_model_runner_update_requests_explicit_positions_without_uva():
 
     runner = object.__new__(FakeNPULoopRunner)
     runner.device = torch.device("cpu")
-    runner._decode_pipeline = False
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r1": 1},
         num_computed_tokens_np=np.array([0, 0, 0], dtype=np.int32),
