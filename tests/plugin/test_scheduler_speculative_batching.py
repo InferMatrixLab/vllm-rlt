@@ -63,7 +63,7 @@ def test_block_prefill_fallback_order(
     seed(s, "core", CORE, core_rows, depth=1, priority=core_priority)
     if coda_ready:
         seed(s, "coda", CODA, depth=2)
-    order = LoopBatchBuilder(s, view(s), s._prefill_capacity()).fallback_order()
+    order = LoopBatchBuilder(s._dispatch_context(s._prefill_capacity()), view(s)).fallback_order()
     assert order[:2] == (Op.CODA_SUBMIT, second)
 
 

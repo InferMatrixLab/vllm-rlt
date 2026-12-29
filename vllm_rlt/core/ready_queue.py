@@ -2,47 +2,95 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
-
-from vllm.v1.request import RequestStatus
+from typing import NamedTuple
 
 from vllm_rlt.core.loop_types import LoopOp
-from vllm_rlt.core.scheduling_policy import ScheduleOp
-from vllm_rlt.core.state import _RequestState, _SpanProgress
-
-if TYPE_CHECKING:
-    from vllm_rlt.core.scheduler import LoopScheduler
 
 
-@dataclass(slots=True)
-class ReadyWork:
-    """A reserved span or an entry eligible for KV reservation."""
+class DispatchContext(NamedTuple):
+    """Read-only per-dispatch scheduling parameters and limits."""
 
-    state: _RequestState
-    progress: _SpanProgress | None
+    num_loops: int
+    has_coda: bool
+    variable_depth: bool
+    max_num_tokens: int
+    max_num_spans: int
+    prefill_chunk_size: int
+    prefill_capacity: int
+    num_dispatches: int
+    base_aging_steps: int
+    base_aging_cutoff: int
+    block_aging_cutoff: int
+    priority_policy: bool
+    core_fcfs: bool
+    block_verification_enabled: bool
+    piggyback_draft_coda: bool
+    mixed_prefill_core: bool
+    packed_cross_depth_decode: bool
+    optimistic_adaptive_enabled: bool
+    coda_merge_enabled: bool
+    has_inflight_prefill: bool
+    piggyback_bus_available: bool
+    prefill_chunk_alignment: int = 1
+
+
+class ReadyWork(NamedTuple):
+    """Read-only snapshot of a reserved span or an entry eligible for KV reservation."""
+
+    request_id: str
     op: LoopOp
     depth: int
     token_count: int
     prefill: bool
     priority_key: tuple[int, int]
     ready_since_dispatch: int
-
-    @property
-    def request_id(self) -> str:
-        return self.state.request.request_id
+    arrival_time: float
+    chunk_id: int
+    token_start: int
+    running: bool
+    reserved: bool
+    depth_limit: int
+    adaptive: bool = False
+    completed_depth: int = -1
+    produces_token: bool = False
+    draft_eligible: bool = False
+    draft_coda: bool = False
+    in_speculative_block: bool = False
+    is_head_span: bool = False
+    proposes_standalone_draft: bool = False
+    can_enter_core0: bool = False
+    continues_to_prelude: bool = False
+    waiter_chunk: int = 0
+    prefill_tail: tuple[int, int, int, int] | None = None
+    prefill_clip: tuple[int, int] | None = None
 
     def request_sort_key(self) -> tuple[tuple[int, int], float, int]:
-        chunk = self.state.next_chunk_id if self.progress is None else self.progress.chunk_id
-        return self.priority_key, self.state.request.arrival_time, chunk
+        return self.priority_key, self.arrival_time, self.chunk_id
+
+
+def align_prefill_tokens(
+    start: int,
+    num_tokens: int,
+    budget: int,
+    prefill_chunk_size: int,
+    alignment: int,
+) -> int:
+    count = min(budget, prefill_chunk_size, num_tokens - start)
+    if alignment == 1 or start + count == num_tokens:
+        return count
+    end = (start + count) // alignment * alignment
+    if end == num_tokens - 1:
+        end -= alignment
+    return max(0, end - start)
 
 
 CodaKey = tuple[int | None, bool]
 
 
 def block_batch_key(item: ReadyWork, *, merge_core: bool = False) -> tuple[int, bool] | None:
-    work = item.progress
-    if work is None or work.speculative_block is None:
+    if not (item.reserved and item.in_speculative_block):
         return None
     if merge_core and item.op is LoopOp.CORE:
         # Merge depth-0 draft rows with ordinary decode, and terminal/continuing verify CORE.
@@ -52,37 +100,30 @@ def block_batch_key(item: ReadyWork, *, merge_core: bool = False) -> tuple[int, 
     # Draft and verification Coda use different samplers. Verification
     # graphs require uniform query widths and CORE terminal variants.
     if item.op is LoopOp.CODA:
-        return item.token_count, work.draft_coda
-    return item.token_count, item.depth + 1 == work.depth_limit
+        return item.token_count, item.draft_coda
+    return item.token_count, item.depth + 1 == item.depth_limit
 
 
 def coda_key(item: ReadyWork, draft: bool) -> CodaKey:
     # The successor's sampler can differ even for single-token speculation.
-    work = item.progress
-    return (
-        item.token_count if work is not None and work.speculative_block is not None else None,
-        draft,
-    )
+    return (item.token_count if item.reserved and item.in_speculative_block else None, draft)
 
 
 def is_ordinary_decode(item: ReadyWork) -> bool:
-    work = item.progress
     return (
         not item.prefill
         and item.token_count == 1
-        and work is not None
-        and not (work.adaptive or work.draft_coda)
-        and work.speculative_block is None
+        and item.reserved
+        and not (item.adaptive or item.draft_coda or item.in_speculative_block)
     )
 
 
 def is_optimistic_adaptive_decode(item: ReadyWork) -> bool:
-    work = item.progress
     return (
         not item.prefill
-        and work is not None
-        and work.adaptive
-        and work.completed_depth < item.depth - 1
+        and item.reserved
+        and item.adaptive
+        and item.completed_depth < item.depth - 1
     )
 
 
@@ -162,7 +203,13 @@ class PackedCoreSummary:
     eligible_decode_limits: set[int] = field(default_factory=set)
     eligible_decode_adaptive: bool = False
 
-    def add(self, item: ReadyWork, scheduler: LoopScheduler, *, prio_policy: bool) -> None:
+    def add(
+        self,
+        item: ReadyWork,
+        *,
+        prio_policy: bool,
+        block_verification_enabled: bool,
+    ) -> None:
         """Accumulate one CORE item (priority_key-ordered when prio_policy is True)."""
         if item.prefill:
             if prio_policy:
@@ -173,24 +220,19 @@ class PackedCoreSummary:
                     and item.priority_key > self.highest_decode_priority
                 ):
                     return
-            if item.state.request.status == RequestStatus.RUNNING:
+            if item.running:
                 self.has_running_prefill = True
             else:
                 self.waiting_prefill_tokens += item.token_count
             return
-        if scheduler._is_speculative_block_work(item):
+        if block_verification_enabled and item.in_speculative_block:
             if prio_policy and self.highest_block_priority is None:
                 self.highest_block_priority = item.priority_key
             return
         if item.token_count != 1:
             self.has_multi_token_decode = True
             return
-        work = item.progress
-        limit, adaptive = (
-            scheduler._decode_limits(item.state.request)
-            if work is None
-            else (work.depth_limit, work.adaptive)
-        )
+        limit, adaptive = item.depth_limit, item.adaptive
         if prio_policy:
             if self.highest_decode_priority is None:
                 self.highest_decode_priority = item.priority_key
@@ -213,13 +255,10 @@ class PackedCoreSummary:
 class ReadyQueueView:
     """Ordered dispatch-local views for stage packing and aging."""
 
-    def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]) -> None:
-        self_speculation = scheduler.self_speculation
-        build_coda_exits = (
-            scheduler.layout.has_coda and ScheduleOp.CORE_FOR_CODA_MERGE in scheduler._schedule_ops
-        )
+    def __init__(self, context: DispatchContext, ready: Sequence[ReadyWork]) -> None:
+        build_coda_exits = context.coda_merge_enabled
         self.prelude = PrefillDecodeQueue()
-        self.core_by_depth = [PrefillDecodeQueue() for _ in range(scheduler.layout.num_loops)]
+        self.core_by_depth = [PrefillDecodeQueue() for _ in range(context.num_loops)]
         self.nonempty_core_queues: list[PrefillDecodeQueue] = []
         self.coda = PrefillDecodeQueue()
         self.core_stats = QueueStats()
@@ -229,49 +268,50 @@ class ReadyQueueView:
         self.coda_may_continue = False
         self._overdue: ReadyWork | None = None
         self.aged_waiting_prefill: ReadyWork | None = None
-        packed_summary = PackedCoreSummary() if scheduler._packed_cross_depth_decode else None
+        packed_summary = PackedCoreSummary() if context.packed_cross_depth_decode else None
         self.packed_core_summary: PackedCoreSummary | None = packed_summary
-        prio_policy = scheduler._priority_policy
-        base_cutoff, block_cutoff = scheduler.aging_cutoffs()
-        fcfs_entries = scheduler._core_fcfs and all(item.progress is None for item in ready)
-        if scheduler._core_fcfs:
-            # Native FCFS services running requests before
-            # admitting waiters, including a running request's next prefill chunk.
-            ready = sorted(
-                ready,
-                key=lambda item: (
-                    item.state.request.status != RequestStatus.RUNNING,
-                    item.request_sort_key(),
-                ),
-            )
-        else:
-            ready = sorted(ready, key=ReadyWork.request_sort_key)
+        prio_policy = context.priority_policy
+        block_verification = context.block_verification_enabled
+        base_cutoff = context.base_aging_cutoff
+        block_cutoff = context.block_aging_cutoff
+        core_fcfs = context.core_fcfs
+        fcfs_entries = core_fcfs and all(not item.reserved for item in ready)
+        if len(ready) > 1:
+            if core_fcfs:
+                # Native FCFS services running requests before
+                # admitting waiters, including a running request's next prefill chunk.
+                ready = sorted(
+                    ready,
+                    key=lambda item: (not item.running, item.request_sort_key()),
+                )
+            else:
+                ready = sorted(ready, key=ReadyWork.request_sort_key)
         for item in ready:
-            work = item.progress
             if item.op is LoopOp.CORE:
                 queue = self.core_by_depth[item.depth]
                 if not queue.ordered_work:
                     self.nonempty_core_queues.append(queue)
                 self.ready_core_work.append(item)
                 if packed_summary is not None:
-                    packed_summary.add(item, scheduler, prio_policy=prio_policy)
-                if build_coda_exits and work is not None:
-                    draft = self_speculation and scheduler._proposes_standalone_draft(
-                        item.state.request, work
+                    packed_summary.add(
+                        item,
+                        prio_policy=prio_policy,
+                        block_verification_enabled=block_verification,
                     )
+                if build_coda_exits and item.reserved:
+                    draft = item.proposes_standalone_draft
                     if draft or (
-                        item.depth + 1 == work.depth_limit
-                        and not work.adaptive
-                        and not work.draft_eligible
+                        item.depth + 1 == item.depth_limit
+                        and not item.adaptive
+                        and not item.draft_eligible
                     ):
                         key = coda_key(item, draft)
                         self.exits_by_coda.setdefault(key, []).append(item)
             elif item.op is LoopOp.CODA:
                 queue = self.coda
-                assert work is not None
-                key = coda_key(item, work.draft_coda)
+                key = coda_key(item, item.draft_coda)
                 self.coda_by_key.setdefault(key, []).append(item)
-                if work.produces_token and work.speculative_block is None and not work.draft_coda:
+                if item.produces_token and not item.in_speculative_block and not item.draft_coda:
                     self.coda_may_continue = True
             else:
                 queue = self.prelude
@@ -279,15 +319,9 @@ class ReadyQueueView:
             cutoff = base_cutoff if item.prefill else block_cutoff
             if item.ready_since_dispatch <= cutoff:
                 # Ouro FCFS ages only work already admitted to KV.
-                if not fcfs_entries and (
-                    not scheduler._core_fcfs or item.state.request.status == RequestStatus.RUNNING
-                ):
+                if not fcfs_entries and (not core_fcfs or item.running):
                     self._overdue = _older(self._overdue, item)
-                if (
-                    item.op is LoopOp.CORE
-                    and item.prefill
-                    and item.state.request.status != RequestStatus.RUNNING
-                ):
+                if item.op is LoopOp.CORE and item.prefill and not item.running:
                     self.aged_waiting_prefill = _older(self.aged_waiting_prefill, item)
 
         for queue in self.nonempty_core_queues:
