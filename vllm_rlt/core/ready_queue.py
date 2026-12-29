@@ -146,37 +146,71 @@ class QueueStats:
         )
 
 
-@dataclass(slots=True)
 class PrefillDecodeQueue:
-    prefill: list[ReadyWork] = field(default_factory=list)
-    decode: list[ReadyWork] = field(default_factory=list)
-    prefill_stats: QueueStats = field(default_factory=QueueStats)
-    decode_stats: QueueStats = field(default_factory=QueueStats)
-    ordered_work: list[ReadyWork] = field(default_factory=list)
+    __slots__ = (
+        "prefill",
+        "decode",
+        "ordered_work",
+        "prefill_tokens",
+        "prefill_spans",
+        "prefill_oldest",
+        "decode_tokens",
+        "decode_spans",
+        "decode_oldest",
+    )
+
+    def __init__(self) -> None:
+        self.prefill: list[ReadyWork] = []
+        self.decode: list[ReadyWork] = []
+        self.ordered_work: list[ReadyWork] = []
+        self.prefill_tokens = 0
+        self.prefill_spans = 0
+        self.prefill_oldest: int | None = None
+        self.decode_tokens = 0
+        self.decode_spans = 0
+        self.decode_oldest: int | None = None
 
     @property
     def num_ready_tokens(self) -> int:
-        return self.prefill_stats.num_ready_tokens + self.decode_stats.num_ready_tokens
+        return self.prefill_tokens + self.decode_tokens
+
+    @property
+    def prefill_stats(self) -> QueueStats:
+        return QueueStats(self.prefill_tokens, self.prefill_spans, self.prefill_oldest)
+
+    @property
+    def decode_stats(self) -> QueueStats:
+        return QueueStats(self.decode_tokens, self.decode_spans, self.decode_oldest)
 
     @property
     def stats(self) -> QueueStats:
-        return self.prefill_stats.combined(self.decode_stats)
+        spans = self.prefill_spans + self.decode_spans
+        if not spans:
+            return QueueStats()
+        if not self.prefill_spans:
+            oldest = self.decode_oldest
+        elif not self.decode_spans:
+            oldest = self.prefill_oldest
+        else:
+            # Both partitions are nonempty so both oldest dispatches are recorded.
+            oldest = min(self.prefill_oldest, self.decode_oldest)  # type: ignore[type-var]
+        return QueueStats(self.prefill_tokens + self.decode_tokens, spans, oldest)
 
     def add(self, item: ReadyWork) -> None:
+        self.ordered_work.append(item)
+        age = item.ready_since_dispatch
         if item.prefill:
             self.prefill.append(item)
-            stats = self.prefill_stats
+            self.prefill_tokens += item.token_count
+            self.prefill_spans += 1
+            if self.prefill_oldest is None or age < self.prefill_oldest:
+                self.prefill_oldest = age
         else:
             self.decode.append(item)
-            stats = self.decode_stats
-        self.ordered_work.append(item)
-        stats.num_ready_tokens += item.token_count
-        stats.num_ready_spans += 1
-        if (
-            stats.oldest_ready_dispatch is None
-            or item.ready_since_dispatch < stats.oldest_ready_dispatch
-        ):
-            stats.oldest_ready_dispatch = item.ready_since_dispatch
+            self.decode_tokens += item.token_count
+            self.decode_spans += 1
+            if self.decode_oldest is None or age < self.decode_oldest:
+                self.decode_oldest = age
 
 
 def _older(current: ReadyWork | None, item: ReadyWork) -> ReadyWork:
@@ -255,13 +289,32 @@ class PackedCoreSummary:
 class ReadyQueueView:
     """Ordered dispatch-local views for stage packing and aging."""
 
+    __slots__ = (
+        "prelude",
+        "core_by_depth",
+        "nonempty_core_queues",
+        "coda",
+        "core_tokens",
+        "core_spans",
+        "core_oldest",
+        "ready_core_work",
+        "exits_by_coda",
+        "coda_by_key",
+        "coda_may_continue",
+        "_overdue",
+        "aged_waiting_prefill",
+        "packed_core_summary",
+    )
+
     def __init__(self, context: DispatchContext, ready: Sequence[ReadyWork]) -> None:
         build_coda_exits = context.coda_merge_enabled
         self.prelude = PrefillDecodeQueue()
         self.core_by_depth = [PrefillDecodeQueue() for _ in range(context.num_loops)]
         self.nonempty_core_queues: list[PrefillDecodeQueue] = []
         self.coda = PrefillDecodeQueue()
-        self.core_stats = QueueStats()
+        core_tokens = 0
+        core_spans = 0
+        core_oldest: int | None = None
         self.ready_core_work: list[ReadyWork] = []
         self.exits_by_coda: dict[CodaKey, list[ReadyWork]] = {}
         self.coda_by_key: dict[CodaKey, list[ReadyWork]] = {}
@@ -287,11 +340,16 @@ class ReadyQueueView:
             else:
                 ready = sorted(ready, key=ReadyWork.request_sort_key)
         for item in ready:
-            if item.op is LoopOp.CORE:
+            op = item.op
+            if op is LoopOp.CORE:
                 queue = self.core_by_depth[item.depth]
                 if not queue.ordered_work:
                     self.nonempty_core_queues.append(queue)
                 self.ready_core_work.append(item)
+                core_tokens += item.token_count
+                core_spans += 1
+                if core_oldest is None or item.ready_since_dispatch < core_oldest:
+                    core_oldest = item.ready_since_dispatch
                 if packed_summary is not None:
                     packed_summary.add(
                         item,
@@ -307,7 +365,7 @@ class ReadyQueueView:
                     ):
                         key = coda_key(item, draft)
                         self.exits_by_coda.setdefault(key, []).append(item)
-            elif item.op is LoopOp.CODA:
+            elif op is LoopOp.CODA:
                 queue = self.coda
                 key = coda_key(item, item.draft_coda)
                 self.coda_by_key.setdefault(key, []).append(item)
@@ -321,11 +379,15 @@ class ReadyQueueView:
                 # Ouro FCFS ages only work already admitted to KV.
                 if not fcfs_entries and (not core_fcfs or item.running):
                     self._overdue = _older(self._overdue, item)
-                if item.op is LoopOp.CORE and item.prefill and not item.running:
+                if op is LoopOp.CORE and item.prefill and not item.running:
                     self.aged_waiting_prefill = _older(self.aged_waiting_prefill, item)
+        self.core_tokens = core_tokens
+        self.core_spans = core_spans
+        self.core_oldest = core_oldest
 
-        for queue in self.nonempty_core_queues:
-            self.core_stats = self.core_stats.combined(queue.stats)
+    @property
+    def core_stats(self) -> QueueStats:
+        return QueueStats(self.core_tokens, self.core_spans, self.core_oldest)
 
     def aging_candidates(self, *, promote_waiter: bool = False) -> tuple[ReadyWork, ...]:
         overdue = self._overdue

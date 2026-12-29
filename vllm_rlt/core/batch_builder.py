@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property
 from itertools import chain
 
 from vllm_rlt.core.loop_types import LoopOp
@@ -54,6 +53,9 @@ class PackedDecodePlan:
     eligible_decode_count: int = 0
 
 
+_EMPTY_PACKED_DECODE_PLAN = PackedDecodePlan()
+
+
 @dataclass(frozen=True, slots=True)
 class _CoreGroup:
     """One ready CORE execution group with precomputed token count."""
@@ -101,11 +103,17 @@ class LoopBatchBuilder:
             or self.packed_decode.enabled
             or self.packed_decode.interleave_prefill
         )
+        self._has_ready_verify_cache: bool | None = None
+        self._has_piggyback_candidates_cache: bool | None = None
+        self._core_groups_cache: list[_CoreGroup] | None = None
+        self._prelude_pack_cache: _PackedBatch | None = None
+        self._coda_pack_cache: list[ReadyWork] | None = None
+        self._best_core_pack_cache: list[ReadyWork] | None = None
 
     def _plan_packed_decode(self) -> PackedDecodePlan:
         summary = self.queues.packed_core_summary
         if summary is None or summary.has_multi_token_decode:
-            return PackedDecodePlan()
+            return _EMPTY_PACKED_DECODE_PLAN
         c = self.context
         fixed_depth = not c.variable_depth
         # Admit new prompts alongside decoding requests without making pure
@@ -217,20 +225,26 @@ class LoopBatchBuilder:
             for peer in chain(self.queues.prelude.decode, self.queues.ready_core_work)
         )
 
-    @cached_property
+    @property
     def _has_ready_verify(self) -> bool:
-        return any(
-            self._is_verify_work(i)
-            for i in chain(self.queues.ready_core_work, self.queues.coda.ordered_work)
-        )
+        if self._has_ready_verify_cache is None:
+            self._has_ready_verify_cache = any(
+                self._is_verify_work(i)
+                for i in chain(self.queues.ready_core_work, self.queues.coda.ordered_work)
+            )
+        return self._has_ready_verify_cache
 
-    @cached_property
+    @property
     def _has_piggyback_candidates(self) -> bool:
-        return (
-            self.context.piggyback_bus_available
-            and len(self.queues.core_by_depth) > 1
-            and any(i.reserved and i.draft_eligible for i in self.queues.core_by_depth[1].decode)
-        )
+        if self._has_piggyback_candidates_cache is None:
+            self._has_piggyback_candidates_cache = (
+                self.context.piggyback_bus_available
+                and len(self.queues.core_by_depth) > 1
+                and any(
+                    i.reserved and i.draft_eligible for i in self.queues.core_by_depth[1].decode
+                )
+            )
+        return self._has_piggyback_candidates_cache
 
     def _is_deferrable_target_coda_for_verify(self, work: Sequence[ReadyWork]) -> bool:
         return (
@@ -265,8 +279,10 @@ class LoopBatchBuilder:
             and item.depth + 1 == item.depth_limit
         )
 
-    @cached_property
+    @property
     def core_groups(self) -> list[_CoreGroup]:
+        if self._core_groups_cache is not None:
+            return self._core_groups_cache
         if not self.context.block_verification_enabled:
             groups = [
                 _CoreGroup(d.ordered_work, d.ordered_work[0].depth, d.num_ready_tokens)
@@ -287,25 +303,27 @@ class LoopBatchBuilder:
                 _CoreGroup(items, depth, tokens, bkey)
                 for (depth, bkey), (items, tokens) in by_key.items()
             ]
-        if self.context.core_fcfs:
-            # ReadyQueueView already inserts Ouro candidates in FCFS order.
-            return groups
-        # Among equally entitled heads, choose the one waiting longest.
-        return sorted(
-            groups,
-            key=lambda group: (
-                group.work[0].priority_key,
-                group.work[0].ready_since_dispatch,
-                group.work[0].request_sort_key(),
-            ),
-        )
+        if len(groups) > 1 and not self.context.core_fcfs:
+            # Among equally entitled heads, choose the one waiting longest.
+            groups.sort(
+                key=lambda group: (
+                    group.work[0].priority_key,
+                    group.work[0].ready_since_dispatch,
+                    group.work[0].request_sort_key(),
+                )
+            )
+        self._core_groups_cache = groups
+        return groups
 
-    @cached_property
+    @property
     def _prelude_pack_batch(self) -> _PackedBatch:
-        queue = self.queues.prelude
-        if not queue.prefill:
-            return self._pack_in_order(queue.decode)
-        return self._pack_batch(queue.ordered_work, reserve=True)
+        if self._prelude_pack_cache is None:
+            queue = self.queues.prelude
+            if not queue.prefill:
+                self._prelude_pack_cache = self._pack_in_order(queue.decode)
+            else:
+                self._prelude_pack_cache = self._pack_batch(queue.ordered_work, reserve=True)
+        return self._prelude_pack_cache
 
     @property
     def prelude_pack(self) -> list[ReadyWork]:
@@ -317,13 +335,16 @@ class LoopBatchBuilder:
         chosen: list[ReadyWork] = []
         prefill_capacity = self.prefill_capacity
         budget = self.max_num_tokens
-        keys: set[tuple[str, int]] = set()
+        keys: set[tuple[str, int]] | None = (
+            None if isinstance(candidates, list) and len(candidates) <= 1 else set()
+        )
         for item in candidates:
             if not budget or len(chosen) == self.max_num_spans:
                 break
-            key = item.request_id, item.depth
-            if key in keys:
-                continue
+            if keys is not None:
+                key = item.request_id, item.depth
+                if key in keys:
+                    continue
             if (
                 guard_waiter_window
                 and not item.reserved
@@ -341,7 +362,8 @@ class LoopBatchBuilder:
                 )
             if not 0 < num_tokens <= budget:
                 continue
-            keys.add(key)
+            if keys is not None:
+                keys.add(key)
             chosen.append(
                 item if num_tokens == item.token_count else item._replace(token_count=num_tokens)
             )
@@ -355,8 +377,10 @@ class LoopBatchBuilder:
             False,
         )
 
-    @cached_property
+    @property
     def coda_pack(self) -> list[ReadyWork]:
+        if self._coda_pack_cache is not None:
+            return self._coda_pack_cache
         groups = self.queues.coda_by_key
         group = self.queues.coda.ordered_work
         if len(groups) > 1:
@@ -372,7 +396,8 @@ class LoopBatchBuilder:
                 ),
             )
         # One sampler class and at most the oldest ready CODA per request.
-        return self._pack_in_order(group).work
+        self._coda_pack_cache = self._pack_in_order(group).work
+        return self._coda_pack_cache
 
     def _count_reserved_decode_slots(
         self, candidates: list[ReadyWork], required_work: ReadyWork | None
@@ -669,6 +694,31 @@ class LoopBatchBuilder:
             )
         return groups
 
+    def _append_other_depths(
+        self,
+        ordered: list[ReadyWork],
+        anchor_depth: int,
+        *,
+        filter_packed: bool,
+        sort_by_priority: bool,
+    ) -> list[ReadyWork]:
+        preserve_draft = self._has_piggyback_candidates and any(
+            self._produces_ordinary_target_coda(i) for i in ordered
+        )
+        merged = [
+            *ordered,
+            *(
+                i
+                for i in self.queues.ready_core_work
+                if i.depth != anchor_depth
+                and (not filter_packed or self._eligible_packed_decode(i))
+                and not (preserve_draft and i.reserved and i.draft_eligible)
+            ),
+        ]
+        if sort_by_priority:
+            merged.sort(key=lambda i: i.priority_key)
+        return merged
+
     def _pack_cross_depth_decode_group(
         self, group: _CoreGroup, *, needs_filter: bool, require_multiple_depths: bool
     ) -> _PackedBatch:
@@ -681,21 +731,12 @@ class LoopBatchBuilder:
         if not ordered:
             return _PackedBatch([], 0, False, False)
         if len(group.work) < len(q.ready_core_work):
-            preserve_draft = self._has_piggyback_candidates and any(
-                self._produces_ordinary_target_coda(i) for i in ordered
+            ordered = self._append_other_depths(
+                ordered,
+                group.depth,
+                filter_packed=needs_filter,
+                sort_by_priority=self.context.priority_policy,
             )
-            ordered = [
-                *ordered,
-                *(
-                    i
-                    for i in q.ready_core_work
-                    if i.depth != group.depth
-                    and (not needs_filter or self._eligible_packed_decode(i))
-                    and not (preserve_draft and i.reserved and i.draft_eligible)
-                ),
-            ]
-            if self.context.priority_policy:
-                ordered.sort(key=lambda i: i.priority_key)
         # Each packed decode has one single-token row per request.
         limit = min(self.max_num_tokens, self.max_num_spans)
         work = ordered[:limit]
@@ -718,22 +759,15 @@ class LoopBatchBuilder:
         q = self.queues
         ordered = group.work
         if cross and len(group.work) < len(q.ready_core_work):
-            preserve_draft = self._has_piggyback_candidates and any(
-                self._produces_ordinary_target_coda(i) for i in ordered
-            )
-            ordered = [
-                *ordered,
-                *(
-                    i
-                    for i in q.ready_core_work
-                    if i.depth != group.depth
-                    and not (preserve_draft and i.reserved and i.draft_eligible)
+            ordered = self._append_other_depths(
+                ordered,
+                group.depth,
+                filter_packed=False,
+                sort_by_priority=(
+                    self.context.priority_policy
+                    and (self.packed_decode.enabled or self.packed_decode.interleave_prefill)
                 ),
-            ]
-            if self.context.priority_policy and (
-                self.packed_decode.enabled or self.packed_decode.interleave_prefill
-            ):
-                ordered.sort(key=lambda i: i.priority_key)
+            )
         if preferred:
             ordered = sorted(ordered, key=lambda i: id(i) not in preferred)
         if required_work is not None:
@@ -763,7 +797,7 @@ class LoopBatchBuilder:
             if packed:
                 tokens = spans = self.packed_decode.eligible_decode_count
             else:
-                tokens, spans = q.core_stats.num_ready_tokens, q.core_stats.num_ready_spans
+                tokens, spans = q.core_tokens, q.core_spans
                 summary = q.packed_core_summary
                 if self.context.core_fcfs and summary is not None:
                     # Waiting prefill entries are each clipped against the same
@@ -781,8 +815,7 @@ class LoopBatchBuilder:
             self.packed_decode.guard_waiter_window and required_work is None and not cross
         )
         isolate_optimistic = self.context.optimistic_adaptive_enabled and any(
-            d.prefill or d.decode_stats.num_ready_tokens != d.decode_stats.num_ready_spans
-            for d in q.nonempty_core_queues
+            d.prefill or d.decode_tokens != d.decode_spans for d in q.nonempty_core_queues
         )
         for group in groups:
             if require_prefill and not q.core_by_depth[group.depth].prefill:
@@ -848,9 +881,11 @@ class LoopBatchBuilder:
             return [item for item in work if not item.prefill and item.token_count == 1]
         return [item for item in work if not is_optimistic_adaptive_decode(item)]
 
-    @cached_property
+    @property
     def best_core_pack(self) -> list[ReadyWork]:
-        return next(self._core_packs(cross=self.allow_cross_depth), [])
+        if self._best_core_pack_cache is None:
+            self._best_core_pack_cache = next(self._core_packs(cross=self.allow_cross_depth), [])
+        return self._best_core_pack_cache
 
     def fallback_order(self) -> tuple[ScheduleOp, ...]:
         q = self.queues
@@ -1182,7 +1217,7 @@ class LoopBatchBuilder:
     def _coda_for_prelude_merge_candidates(self) -> Iterator[BatchCandidate]:
         q = self.queues
         op = ScheduleOp.CODA_FOR_PRELUDE_MERGE
-        if not q.prelude.prefill and q.prelude.decode_stats.num_ready_spans >= min(
+        if not q.prelude.prefill and q.prelude.decode_spans >= min(
             self.max_num_tokens, self.max_num_spans
         ):
             return  # Ready one-token decode entries already fill the next PRELUDE.
@@ -1244,55 +1279,100 @@ class LoopBatchBuilder:
             )
         return True
 
-    def candidates(self, op: ScheduleOp) -> Iterator[BatchCandidate]:
-        """Yield pre-reservation valid candidates for ``op`` in priority order."""
+    def _aging_candidates(self) -> Iterator[BatchCandidate]:
         q = self.queues
-        if op is ScheduleOp.AGING_SUBMIT:
-            packed = self.packed_decode
-            for aged in q.aging_candidates(promote_waiter=packed.aged_waiter is not None):
-                if aged.op is LoopOp.CORE:
-                    cross = self.allow_cross_depth and not (
-                        packed.enabled and (aged.prefill or not self._eligible_packed_decode(aged))
-                    )
-                    for work in self._core_packs(cross=cross, required_work=aged):
-                        if self._contains_required_work(work, aged):
-                            yield BatchCandidate(work, required_work=aged)
-                else:
-                    items = (
-                        q.prelude.ordered_work
-                        if aged.op is LoopOp.PRELUDE
-                        else q.coda_by_key[coda_key(aged, aged.draft_coda)]
-                    )
-                    ordered = chain((aged,), (i for i in items if i is not aged))
-                    work = self.pack(ordered, reserve=True, required_work=aged)
+        packed = self.packed_decode
+        for aged in q.aging_candidates(promote_waiter=packed.aged_waiter is not None):
+            if aged.op is LoopOp.CORE:
+                cross = self.allow_cross_depth and not (
+                    packed.enabled and (aged.prefill or not self._eligible_packed_decode(aged))
+                )
+                for work in self._core_packs(cross=cross, required_work=aged):
                     if self._contains_required_work(work, aged):
                         yield BatchCandidate(work, required_work=aged)
-        elif op is ScheduleOp.SAME_DEPTH_CORE_FULL:
-            packed = self.packed_decode
-            has_deeper_core = len(q.nonempty_core_queues) > 1
-            for work in self._core_packs(cross=False, full_only=True):
-                if (
-                    packed.enabled
-                    and not packed.prefer_prefill
-                    and q.core_by_depth[work[0].depth].prefill
-                    and any(i.prefill for i in work)
-                ):
-                    continue
-                if packed.min_priority is not None and any(
-                    item.priority_key > peer.priority_key and item is not packed.aged_waiter
-                    for item, peer in zip(work, q.ready_core_work, strict=False)
-                ):
-                    continue
-                # Do not admit waiters at depth 0 ahead of mid-pass admitted work.
-                if (
-                    self.context.core_fcfs
-                    and work[0].depth == 0
-                    and has_deeper_core
-                    and not work[-1].running
-                ):
-                    continue
-                yield BatchCandidate(work)
-        elif op is ScheduleOp.CORE_BEST_EFFORT:
+            else:
+                items = (
+                    q.prelude.ordered_work
+                    if aged.op is LoopOp.PRELUDE
+                    else q.coda_by_key[coda_key(aged, aged.draft_coda)]
+                )
+                ordered = chain((aged,), (i for i in items if i is not aged))
+                work = self.pack(ordered, reserve=True, required_work=aged)
+                if self._contains_required_work(work, aged):
+                    yield BatchCandidate(work, required_work=aged)
+
+    def _same_depth_core_full_candidates(self) -> Iterator[BatchCandidate]:
+        q = self.queues
+        packed = self.packed_decode
+        has_deeper_core = len(q.nonempty_core_queues) > 1
+        for work in self._core_packs(cross=False, full_only=True):
+            if (
+                packed.enabled
+                and not packed.prefer_prefill
+                and q.core_by_depth[work[0].depth].prefill
+                and any(i.prefill for i in work)
+            ):
+                continue
+            if packed.min_priority is not None and any(
+                item.priority_key > peer.priority_key and item is not packed.aged_waiter
+                for item, peer in zip(work, q.ready_core_work, strict=False)
+            ):
+                continue
+            # Do not admit waiters at depth 0 ahead of mid-pass admitted work.
+            if (
+                self.context.core_fcfs
+                and work[0].depth == 0
+                and has_deeper_core
+                and not work[-1].running
+            ):
+                continue
+            yield BatchCandidate(work)
+
+    def _core_best_effort_candidates(self) -> Iterator[BatchCandidate]:
+        packed = self.packed_decode
+        for work in self._core_packs(
+            cross=False, required_work=packed.aged_waiter, require_prefill=True
+        ):
+            if any(
+                item.prefill
+                and (not packed.running_prefill_only or item.running)
+                and (
+                    packed.min_priority is None
+                    or item.priority_key <= packed.min_priority
+                    or item is packed.aged_waiter
+                )
+                for item in work
+            ):
+                has_running_prefill = any(item.prefill and item.running for item in work)
+                yield BatchCandidate(
+                    work,
+                    required_work=packed.aged_waiter,
+                    require_prefill=not has_running_prefill,
+                )
+                break
+        if self.best_core_pack:
+            yield BatchCandidate(self.best_core_pack)
+
+    def _cross_depth_core_full_candidates(self) -> Iterator[BatchCandidate]:
+        for work in self._core_packs(cross=True, full_only=True, require_multiple_depths=True):
+            yield BatchCandidate(work)
+
+    def candidates(self, op: ScheduleOp) -> Iterable[BatchCandidate]:
+        """Return pre-reservation valid candidates for ``op`` in priority order."""
+        q = self.queues
+        if op is ScheduleOp.AGING_SUBMIT:
+            if q._overdue is None and self.packed_decode.aged_waiter is None:
+                return ()
+            return self._aging_candidates()
+        if op is ScheduleOp.SAME_DEPTH_CORE_FULL:
+            if not q.ready_core_work or not is_full(
+                q.core_tokens, q.core_spans, self.max_num_tokens, self.max_num_spans
+            ):
+                return ()
+            return self._same_depth_core_full_candidates()
+        if op is ScheduleOp.CORE_BEST_EFFORT:
+            if not q.ready_core_work:
+                return ()
             packed = self.packed_decode
             # AGING_SUBMIT already tried the same KV-blocked FCFS head.
             if (
@@ -1300,50 +1380,37 @@ class LoopBatchBuilder:
                 and packed.prefer_prefill
                 and not (self.context.core_fcfs and packed.aged_waiter is not None)
             ):
-                for work in self._core_packs(
-                    cross=False, required_work=packed.aged_waiter, require_prefill=True
-                ):
-                    if any(
-                        item.prefill
-                        and (not packed.running_prefill_only or item.running)
-                        and (
-                            packed.min_priority is None
-                            or item.priority_key <= packed.min_priority
-                            or item is packed.aged_waiter
-                        )
-                        for item in work
-                    ):
-                        has_running_prefill = any(item.prefill and item.running for item in work)
-                        yield BatchCandidate(
-                            work,
-                            required_work=packed.aged_waiter,
-                            require_prefill=not has_running_prefill,
-                        )
-                        break
-            if self.best_core_pack:
-                yield BatchCandidate(self.best_core_pack)
-        elif op is ScheduleOp.CROSS_DEPTH_CORE_FULL:
+                return self._core_best_effort_candidates()
+            return (BatchCandidate(work),) if (work := self.best_core_pack) else ()
+        if op is ScheduleOp.CROSS_DEPTH_CORE_FULL:
             packed = self.packed_decode
             if (
                 not self.allow_cross_depth
                 or len(q.nonempty_core_queues) < 2
                 or (packed.enabled and packed.prefer_prefill)
             ):
-                return
-            for work in self._core_packs(cross=True, full_only=True, require_multiple_depths=True):
-                yield BatchCandidate(work)
-        elif op is ScheduleOp.CORE_FOR_CODA_MERGE:
+                return ()
+            return self._cross_depth_core_full_candidates()
+        if op is ScheduleOp.CORE_FOR_CODA_MERGE:
             if q.coda.ordered_work and q.ready_core_work:
-                yield from self._core_for_coda_merge_candidates()
-        elif op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
+                return self._core_for_coda_merge_candidates()
+            return ()
+        if op is ScheduleOp.PRELUDE_FOR_CORE_REFILL:
             if q.prelude.ordered_work and q.core_by_depth[0].ordered_work:
-                yield from self._prelude_for_core_refill_candidates()
-        elif op is ScheduleOp.CODA_FOR_PRELUDE_MERGE:
+                return self._prelude_for_core_refill_candidates()
+            return ()
+        if op is ScheduleOp.CODA_FOR_PRELUDE_MERGE:
             if q.coda_may_continue and q.prelude.ordered_work:
-                yield from self._coda_for_prelude_merge_candidates()
-        elif op is ScheduleOp.CODA_SUBMIT:
-            if q.coda.ordered_work and (work := self.coda_pack):
-                yield BatchCandidate(work)
-        elif op is ScheduleOp.PRELUDE_SUBMIT:
-            if q.prelude.ordered_work and (work := self.prelude_pack):
-                yield BatchCandidate(work)
+                return self._coda_for_prelude_merge_candidates()
+            return ()
+        if op is ScheduleOp.CODA_SUBMIT:
+            return (
+                (BatchCandidate(work),) if q.coda.ordered_work and (work := self.coda_pack) else ()
+            )
+        if op is ScheduleOp.PRELUDE_SUBMIT:
+            return (
+                (BatchCandidate(work),)
+                if q.prelude.ordered_work and (work := self.prelude_pack)
+                else ()
+            )
+        return ()
