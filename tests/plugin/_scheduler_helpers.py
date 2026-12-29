@@ -77,16 +77,8 @@ def seed(s, name, op, rows=1, *, depth=0, decode=False, prompt=None, **kwargs):
 
 def view(s, capacity=None):
     cap = s._prefill_capacity() if capacity is None else capacity
-    return ReadyQueueView(s._dispatch_context(cap), s._collect_ready_work(False, cap))
-
-
-def batch_builder(s, queue=None, capacity=None):
-    from vllm_rlt.core.batch_builder import LoopBatchBuilder
-
-    cap = s._prefill_capacity() if capacity is None else capacity
-    ctx = s._dispatch_context(cap)
-    q = ReadyQueueView(ctx, s._collect_ready_work(False, cap)) if queue is None else queue
-    return LoopBatchBuilder(ctx, q)
+    ready = s._collect_ready_work(False, cap)
+    return ReadyQueueView(s._dispatch_context(cap, ready), ready)
 
 
 def dispatch(s, expected):

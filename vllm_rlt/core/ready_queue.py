@@ -13,7 +13,6 @@ class DispatchContext(NamedTuple):
     """Read-only per-dispatch scheduling parameters and limits."""
 
     num_loops: int
-    has_coda: bool
     variable_depth: bool
     max_num_tokens: int
     max_num_spans: int
@@ -54,7 +53,6 @@ class ReadyWork(NamedTuple):
     depth_limit: int
     adaptive: bool = False
     completed_depth: int = -1
-    produces_token: bool = False
     draft_eligible: bool = False
     draft_coda: bool = False
     in_speculative_block: bool = False
@@ -62,8 +60,8 @@ class ReadyWork(NamedTuple):
     proposes_standalone_draft: bool = False
     can_enter_core0: bool = False
     continues_to_prelude: bool = False
-    waiter_chunk: int = 0
     prefill_tail: tuple[int, int, int, int] | None = None
+    waiter_chunk: int = 0
     prefill_clip: tuple[int, int] | None = None
 
     def request_sort_key(self) -> tuple[tuple[int, int], float, int]:
@@ -369,7 +367,7 @@ class ReadyQueueView:
                 queue = self.coda
                 key = coda_key(item, item.draft_coda)
                 self.coda_by_key.setdefault(key, []).append(item)
-                if item.produces_token and not item.in_speculative_block and not item.draft_coda:
+                if item.continues_to_prelude:
                     self.coda_may_continue = True
             else:
                 queue = self.prelude

@@ -177,8 +177,9 @@ def test_ouro_packed_decode_waiter_coalescing_aging_and_prefill_priority(batch_s
     s4 = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16))
     for rid, d, loops in (("r0", 0, 2), ("r1", 1, 3), ("r2", 2, 4), ("r3", 3, 4)):
         seed(s4, rid, CORE, 1, depth=d, decode=True, loops=loops)
-    ctx4 = s4._dispatch_context(0)
-    b4 = LoopBatchBuilder(ctx4, ReadyQueueView(ctx4, s4._collect_ready_work(False, 0)))
+    ready4 = s4._collect_ready_work(False, 0)
+    ctx4 = s4._dispatch_context(0, ready4)
+    b4 = LoopBatchBuilder(ctx4, ReadyQueueView(ctx4, ready4))
     assert b4.packed_decode.enabled is True
     assert b4.packed_decode.prefer_prefill is False
     assert b4.packed_decode.eligible_decode_count == 4
@@ -241,8 +242,9 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
         seed(sq, "d1", CORE, 1, depth=1, decode=True, loops=3, priority=0)
         sq.add_request(request("w", prompt=[1, 2], max_tokens=4, priority=0))
         cap_q = sq._prefill_capacity()
-        ctx_q = sq._dispatch_context(cap_q)
-        q = ReadyQueueView(ctx_q, sq._collect_ready_work(False, cap_q))
+        ready_q = sq._collect_ready_work(False, cap_q)
+        ctx_q = sq._dispatch_context(cap_q, ready_q)
+        q = ReadyQueueView(ctx_q, ready_q)
         assert q.packed_core_summary is not None
         assert q.packed_core_summary.eligible_decode_count == 2
         if policy == "fcfs":
@@ -266,10 +268,8 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     s_non_packed = batch_scheduler_factory(ouro=False, slots=4, tokens=16)
     seed(s_non_packed, "i0", CORE, 1, depth=0, decode=True, loops=2)
     cap_np = s_non_packed._prefill_capacity()
-    q_non_packed = ReadyQueueView(
-        s_non_packed._dispatch_context(cap_np),
-        s_non_packed._collect_ready_work(False, cap_np),
-    )
+    ready_np = s_non_packed._collect_ready_work(False, cap_np)
+    q_non_packed = ReadyQueueView(s_non_packed._dispatch_context(cap_np, ready_np), ready_np)
     assert q_non_packed.packed_core_summary is None
 
     # Config-layer capability gates packed cross-depth decode.
@@ -292,15 +292,13 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     s_tie.add_request(request("w_tie", prompt=[1, 2], max_tokens=4))
     s_tie._request_states["w_tie"].ready_since_dispatch = 10
     cap_tie = s_tie._prefill_capacity()
-    q_tie = ReadyQueueView(
-        s_tie._dispatch_context(cap_tie), s_tie._collect_ready_work(False, cap_tie)
-    )
+    ready_tie = s_tie._collect_ready_work(False, cap_tie)
+    q_tie = ReadyQueueView(s_tie._dispatch_context(cap_tie, ready_tie), ready_tie)
     assert [i.request_id for i in q_tie.aging_candidates(promote_waiter=False)] == ["r1"]
     assert [i.request_id for i in q_tie.aging_candidates(promote_waiter=True)] == ["r1", "w_tie"]
     s_tie._request_states["w_tie"].ready_since_dispatch = 8
-    q_older = ReadyQueueView(
-        s_tie._dispatch_context(cap_tie), s_tie._collect_ready_work(False, cap_tie)
-    )
+    ready_older = s_tie._collect_ready_work(False, cap_tie)
+    q_older = ReadyQueueView(s_tie._dispatch_context(cap_tie, ready_older), ready_older)
     assert [i.request_id for i in q_older.aging_candidates(promote_waiter=True)] == ["w_tie", "r1"]
 
     # SAME_DEPTH_CORE_FULL compares candidate priorities pairwise against the first N entries of
@@ -328,10 +326,9 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     s_pure = _enable_packed(batch_scheduler_factory(ouro=True, slots=4, tokens=16))
     for rid, d, loops in (("p0", 0, 2), ("p1", 1, 3), ("p2", 2, 4), ("p3", 3, 4)):
         seed(s_pure, rid, CORE, 1, depth=d, decode=True, loops=loops)
-    ctx_pure = s_pure._dispatch_context(16)
-    b_pure = LoopBatchBuilder(
-        ctx_pure, ReadyQueueView(ctx_pure, s_pure._collect_ready_work(False, 16))
-    )
+    ready_pure = s_pure._collect_ready_work(False, 16)
+    ctx_pure = s_pure._dispatch_context(16, ready_pure)
+    b_pure = LoopBatchBuilder(ctx_pure, ReadyQueueView(ctx_pure, ready_pure))
     monkeypatch.setattr(
         b_pure,
         "_eligible_packed_decode",
@@ -354,8 +351,9 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     for rid, d, loops in (("d1", 1, 2), ("d2", 2, 3), ("d3", 3, 4)):
         seed(s_pf, rid, CORE, 1, depth=d, decode=True, loops=loops)
     s_pf.add_request(request("w_full", prompt=list(range(8)), max_tokens=4))
-    ctx_pf = s_pf._dispatch_context(8)
-    b_pf = LoopBatchBuilder(ctx_pf, ReadyQueueView(ctx_pf, s_pf._collect_ready_work(False, 8)))
+    ready_pf = s_pf._collect_ready_work(False, 8)
+    ctx_pf = s_pf._dispatch_context(8, ready_pf)
+    b_pf = LoopBatchBuilder(ctx_pf, ReadyQueueView(ctx_pf, ready_pf))
     yielded_packs.clear()
     pf_cand = next(b_pf.candidates(Op.CORE_BEST_EFFORT))
     assert [i.request_id for i in pf_cand.batch_work] == ["w_full"]

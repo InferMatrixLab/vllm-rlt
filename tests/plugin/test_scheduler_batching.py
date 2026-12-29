@@ -50,7 +50,7 @@ def test_same_depth_full_skips_impossible_shared_prefill_pack(batch_scheduler_fa
     scheduler.add_request(request("Q", prompt=list(range(8)), max_tokens=1))
 
     ready = scheduler._collect_ready_work(False, 24)
-    ctx = scheduler._dispatch_context(24)
+    ctx = scheduler._dispatch_context(24, ready)
     queue = ReadyQueueView(ctx, ready)
     builder = LoopBatchBuilder(ctx, queue)
 
@@ -75,8 +75,9 @@ def test_shared_prefill_capacity_allows_a_true_full_token_batch(batch_scheduler_
         seed(scheduler, f"decode-{index}", CORE, decode=True, loops=2 + index % 3)
     scheduler.add_request(request("prefill", prompt=list(range(24)), max_tokens=1))
 
-    ctx = scheduler._dispatch_context(24)
-    queue = ReadyQueueView(ctx, scheduler._collect_ready_work(False, 24))
+    ready = scheduler._collect_ready_work(False, 24)
+    ctx = scheduler._dispatch_context(24, ready)
+    queue = ReadyQueueView(ctx, ready)
     builder = LoopBatchBuilder(ctx, queue)
     packs = list(builder._core_packs(cross=False, full_only=True))
 
@@ -97,8 +98,9 @@ def test_same_depth_full_can_be_satisfied_by_request_slots(batch_scheduler_facto
     for index in range(4):
         seed(scheduler, f"decode-{index}", CORE, decode=True, loops=2 + index % 2)
 
-    ctx = scheduler._dispatch_context(0)
-    queue = ReadyQueueView(ctx, scheduler._collect_ready_work(False, 0))
+    ready = scheduler._collect_ready_work(False, 0)
+    ctx = scheduler._dispatch_context(0, ready)
+    queue = ReadyQueueView(ctx, ready)
     builder = LoopBatchBuilder(ctx, queue)
     packs = list(builder._core_packs(cross=False, full_only=True))
 
@@ -400,6 +402,7 @@ def test_uniform_batch_preserves_request_order(batch_scheduler_factory, stage, t
 
 def test_core_block_groups_do_not_falsely_fill_same_depth_core(batch_scheduler_factory):
     from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
     from vllm_rlt.core.state import _SpeculativeBlock
 
     sb = batch_scheduler_factory(
@@ -408,8 +411,10 @@ def test_core_block_groups_do_not_falsely_fill_same_depth_core(batch_scheduler_f
     seed(sb, "ordinary", CORE, 4, depth=1)
     b_work = next(iter(seed(sb, "block", CORE, 4, depth=1).spans.values()))
     b_work.speculative_block = _SpeculativeBlock(token_start=b_work.token_start, token_count=4)
-    ctx = sb._dispatch_context(sb._prefill_capacity())
-    builder = LoopBatchBuilder(ctx, view(sb))
+    cap_b = sb._prefill_capacity()
+    ready_b = sb._collect_ready_work(False, cap_b)
+    ctx = sb._dispatch_context(cap_b, ready_b)
+    builder = LoopBatchBuilder(ctx, ReadyQueueView(ctx, ready_b))
     assert list(builder.candidates(Op.SAME_DEPTH_CORE_FULL)) == []
 
 
@@ -420,6 +425,7 @@ def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 
     from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
 
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
@@ -454,8 +460,10 @@ def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
     seed(s_same, "a0", CORE, 4, depth=0)
     seed(s_same, "a1", CORE, 4, depth=0)
     seed(s_same, "b1", CORE, 1, depth=1, decode=True)
-    ctx_same = s_same._dispatch_context(s_same._prefill_capacity())
-    b_same = LoopBatchBuilder(ctx_same, view(s_same))
+    cap_same = s_same._prefill_capacity()
+    ready_same = s_same._collect_ready_work(False, cap_same)
+    ctx_same = s_same._dispatch_context(cap_same, ready_same)
+    b_same = LoopBatchBuilder(ctx_same, ReadyQueueView(ctx_same, ready_same))
     cands = list(b_same.candidates(Op.CROSS_DEPTH_CORE_FULL))
     assert cands and all(len({i.depth for i in c.batch_work}) > 1 for c in cands)
 

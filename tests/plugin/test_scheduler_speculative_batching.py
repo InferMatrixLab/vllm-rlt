@@ -7,6 +7,7 @@ import pytest
 
 from tests.plugin._scheduler_helpers import CODA, CORE, PRE, complete, dispatch, request, seed, view
 from vllm_rlt.core.batch_builder import LoopBatchBuilder
+from vllm_rlt.core.ready_queue import ReadyQueueView
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
@@ -63,7 +64,10 @@ def test_block_prefill_fallback_order(
     seed(s, "core", CORE, core_rows, depth=1, priority=core_priority)
     if coda_ready:
         seed(s, "coda", CODA, depth=2)
-    order = LoopBatchBuilder(s._dispatch_context(s._prefill_capacity()), view(s)).fallback_order()
+    cap = s._prefill_capacity()
+    ready = s._collect_ready_work(False, cap)
+    ctx = s._dispatch_context(cap, ready)
+    order = LoopBatchBuilder(ctx, ReadyQueueView(ctx, ready)).fallback_order()
     assert order[:2] == (Op.CODA_SUBMIT, second)
 
 

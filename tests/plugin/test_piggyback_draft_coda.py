@@ -263,11 +263,36 @@ def test_piggyback_caches_running_count_and_refreshes_on_admission_and_preemptio
         return orig_counts(self)
 
     monkeypatch.setattr(scheduler_mod.LoopScheduler, "get_request_counts", counted_counts)
+    monkeypatch.setattr(
+        scheduler_mod.LoopScheduler,
+        "_has_active_speculative_block",
+        lambda self: (_ for _ in ()).throw(
+            AssertionError("active-block scan must be skipped above PIGGYBACK_MAX_ACTIVE_SEQS")
+        ),
+    )
     plan = s.schedule()
     assert len(plan.spans) == 16
     assert not any(sp.propose_draft for sp in plan.spans)
     assert scans == 1
     assert s._cached_num_running is None
+
+    # Below PIGGYBACK_MAX_ACTIVE_SEQS, dispatches with no draft-eligible work also skip the scan.
+    s3 = scheduler_factory(
+        async_scheduling=True,
+        max_num_seqs=16,
+        max_num_batched_tokens=64,
+        max_model_len=64,
+        num_kv_blocks=64,
+        additional_config=PB_CFG,
+    )
+    for i in range(4):
+        seed(s3, f"u-{i}", CORE, depth=0, decode=True, loops=3, prompt=[1, 2], max_tokens=16)
+    s3.add_request(request("w0", loops=3, prompt=[1, 2], max_tokens=16))
+    plan3 = s3.schedule()
+    assert [sp.request_id for sp in plan3.spans] == ["w0"]
+    plan4 = s3.schedule()
+    assert len(plan4.spans) == 5
+    assert not any(sp.propose_draft for sp in plan4.spans)
 
     # Admission and preemption update the cached running count mid-pass.
     s2 = scheduler_factory(

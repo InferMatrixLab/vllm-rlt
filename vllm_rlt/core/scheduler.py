@@ -499,7 +499,7 @@ class LoopScheduler(SchedulerInterface):
         ):
             return [], None, set()
         failed: dict[str, ReadyWork] = {}
-        ctx = self._dispatch_context(capacity)
+        ctx = self._dispatch_context(capacity, ready)
         builder = LoopBatchBuilder(ctx, ReadyQueueView(ctx, ready))
         fallback = None
         for op in self._schedule_ops:
@@ -514,7 +514,12 @@ class LoopScheduler(SchedulerInterface):
                     if selected:
                         self._last_selected_op = op
                         stage = candidate.batch_work[0].op
-                        self._attach_piggyback_draft_coda(builder.queues, selected, stage)
+                        self._attach_piggyback_draft_coda(
+                            builder.queues,
+                            selected,
+                            stage,
+                            piggyback_bus_available=builder.context.piggyback_bus_available,
+                        )
                         return selected, stage, admitted_ids
                     if len(failed) != before:
                         break
@@ -523,7 +528,7 @@ class LoopScheduler(SchedulerInterface):
                 # A failed admission leaves an active-request slot available
                 # for the next waiter, even if the first view had only one slot.
                 available = self._collect_ready_work(throttle_prefills, capacity, failed)
-                ctx = self._dispatch_context(capacity)
+                ctx = self._dispatch_context(capacity, available)
                 builder = LoopBatchBuilder(ctx, ReadyQueueView(ctx, available))
                 # A basic submission can still run another entry from the same
                 # queue. An optimization that lost its witness yields priority.
@@ -536,36 +541,40 @@ class LoopScheduler(SchedulerInterface):
 
         return self._retry_blocked_entries(failed.values())
 
-    def _dispatch_context(self, prefill_capacity: int) -> DispatchContext:
+    def _dispatch_context(
+        self, prefill_capacity: int, ready: Sequence[ReadyWork]
+    ) -> DispatchContext:
         base_cutoff, block_cutoff = self.aging_cutoffs()
         piggyback_bus = (
             self.piggyback_draft_coda
-            and not self._has_active_speculative_block()
             and self._num_running_requests() <= PIGGYBACK_MAX_ACTIVE_SEQS
+            and any(item.draft_eligible for item in ready)
+            and not self._has_active_speculative_block()
         )
         return DispatchContext(
-            self.layout.num_loops,
-            self.layout.has_coda,
-            self.layout.variable_depth,
-            self.max_num_scheduled_tokens,
-            self.max_num_seqs,
-            self.prefill_chunk_size,
-            prefill_capacity,
-            self._num_dispatches,
-            self._base_aging_steps,
-            base_cutoff,
-            block_cutoff,
-            self._priority_policy,
-            self._core_fcfs,
-            self._block_verification_enabled,
-            self.piggyback_draft_coda,
-            self._mixed_prefill_core,
-            self._packed_cross_depth_decode,
-            self._optimistic_adaptive_enabled,
-            self.layout.has_coda and ScheduleOp.CORE_FOR_CODA_MERGE in self._schedule_ops,
-            self._num_active_prefill_spans > 0,
-            piggyback_bus,
-            self._prefill_chunk_alignment,
+            num_loops=self.layout.num_loops,
+            variable_depth=self.layout.variable_depth,
+            max_num_tokens=self.max_num_scheduled_tokens,
+            max_num_spans=self.max_num_seqs,
+            prefill_chunk_size=self.prefill_chunk_size,
+            prefill_capacity=prefill_capacity,
+            num_dispatches=self._num_dispatches,
+            base_aging_steps=self._base_aging_steps,
+            base_aging_cutoff=base_cutoff,
+            block_aging_cutoff=block_cutoff,
+            priority_policy=self._priority_policy,
+            core_fcfs=self._core_fcfs,
+            block_verification_enabled=self._block_verification_enabled,
+            piggyback_draft_coda=self.piggyback_draft_coda,
+            mixed_prefill_core=self._mixed_prefill_core,
+            packed_cross_depth_decode=self._packed_cross_depth_decode,
+            optimistic_adaptive_enabled=self._optimistic_adaptive_enabled,
+            coda_merge_enabled=(
+                self.layout.has_coda and ScheduleOp.CORE_FOR_CODA_MERGE in self._schedule_ops
+            ),
+            has_inflight_prefill=self._num_active_prefill_spans > 0,
+            piggyback_bus_available=piggyback_bus,
+            prefill_chunk_alignment=self._prefill_chunk_alignment,
         )
 
     def _reserve_entry(
@@ -867,9 +876,6 @@ class LoopScheduler(SchedulerInterface):
         continues_to_prelude = (
             op is LoopOp.CODA
             and self.layout.has_prelude
-            and work.produces_token
-            and not work.draft_coda
-            and work.speculative_block is None
             and self._span_continues_to_prelude(state, work)
         )
         prefill_tail = None
@@ -892,12 +898,11 @@ class LoopScheduler(SchedulerInterface):
             request.arrival_time,
             work.chunk_id,
             work.token_start,
-            request.status == RequestStatus.RUNNING,
+            request.status is RequestStatus.RUNNING,
             True,
             work.depth_limit,
             work.adaptive,
             work.completed_depth,
-            work.produces_token,
             work.draft_eligible,
             work.draft_coda,
             work.speculative_block is not None,
@@ -905,7 +910,6 @@ class LoopScheduler(SchedulerInterface):
             proposes_standalone_draft,
             can_enter_core0,
             continues_to_prelude,
-            0,
             prefill_tail,
         )
 
@@ -1025,10 +1029,9 @@ class LoopScheduler(SchedulerInterface):
             else state.ready_since_dispatch
         )
         priority_key = (request.priority, 0) if self._priority_policy else (0, 0)
-        if not prefill and (self._packed_cross_depth_decode or self._block_verification_enabled):
-            depth_limit, adaptive = self._decode_limits(request)
-        else:
-            depth_limit, adaptive = self.layout.num_loops, False
+        depth_limit, adaptive = (
+            (self.layout.num_loops, False) if prefill else self._decode_limits(request)
+        )
         in_speculative_block = (
             not prefill
             and num_tokens == 1
@@ -1087,19 +1090,12 @@ class LoopScheduler(SchedulerInterface):
             running,
             False,
             depth_limit,
-            adaptive,
-            -1,
-            False,
-            False,
-            False,
-            in_speculative_block,
-            False,
-            False,
-            can_enter_core0,
-            False,
-            waiter_chunk,
-            prefill_tail,
-            prefill_clip,
+            adaptive=adaptive,
+            in_speculative_block=in_speculative_block,
+            can_enter_core0=can_enter_core0,
+            waiter_chunk=waiter_chunk,
+            prefill_tail=prefill_tail,
+            prefill_clip=prefill_clip,
         )
 
     def _holds_waiting_kv(self, request: LoopRequest) -> bool:
@@ -1343,18 +1339,21 @@ class LoopScheduler(SchedulerInterface):
         )
 
     def _attach_piggyback_draft_coda(
-        self, queues: ReadyQueueView, selected: ScheduledSpans, stage: LoopOp
+        self,
+        queues: ReadyQueueView,
+        selected: ScheduledSpans,
+        stage: LoopOp,
+        *,
+        piggyback_bus_available: bool,
     ) -> None:
         if (
-            not self.piggyback_draft_coda
+            not piggyback_bus_available
             or stage is not LoopOp.CODA
             or len(queues.core_by_depth) <= 1
             or not all(
                 not span.prefill and span.token_count == 1 and not span.draft_coda
                 for _, span in selected
             )
-            or self._num_running_requests() > PIGGYBACK_MAX_ACTIVE_SEQS
-            or self._has_active_speculative_block()
         ):
             return
         cap = min(self.max_num_seqs, self.max_num_scheduled_tokens)
@@ -1533,6 +1532,7 @@ class LoopScheduler(SchedulerInterface):
         if start >= request.num_prompt_tokens:
             return budget
         return self._prefill_entry_tokens(request, start, budget)
+
     def _reserved_blocks_for_running_requests(self) -> int:
         """Unallocated KV blocks needed by running requests for remaining tokens."""
         return sum(
