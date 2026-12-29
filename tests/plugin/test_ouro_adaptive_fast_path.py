@@ -641,9 +641,9 @@ def test_ouro_optimistic_masking_tracing_confirmed_and_kv_block_fallback(
     assert kv_d1.requires_async_masking is True
 
 
-@pytest.mark.parametrize("via_fast_path", [True, False], ids=["fast_path", "builder"])
+@pytest.mark.parametrize("with_waiter", [False, True], ids=["no_waiter", "with_waiter"])
 def test_ouro_optimistic_adaptive_isolated_from_multi_token_decode(
-    batch_scheduler_factory, via_fast_path
+    batch_scheduler_factory, with_waiter
 ):
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import RequestStatus
@@ -674,8 +674,7 @@ def test_ouro_optimistic_adaptive_isolated_from_multi_token_decode(
     assert out0.requires_async_masking is True
     # Seed a preempted-recompute multi-token decode (prefill=False, token_count=2) at d=1.
     seed_recompute_decode("b_multi", depth=1)
-    if not via_fast_path:
-        # Add a waiting request so select_fast_path_op returns None and _core_packs runs.
+    if with_waiter:
         s.add_request(request("waiter", prompt=[1, 2, 3], max_tokens=5, priority=10))
 
     out1 = s.schedule()
@@ -693,7 +692,7 @@ def test_ouro_optimistic_adaptive_isolated_from_multi_token_decode(
     assert out_age.requires_async_masking is True
 
     # Once a0's predecessor confirms, confirmed adaptive decode can batch with multi-token decode.
-    s.finish_requests(["b_multi2", *(("waiter",) if not via_fast_path else ())], aborted())
+    s.finish_requests(["b_multi2", *(("waiter",) if with_waiter else ())], aborted())
     s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
     s.update_from_output(out_age, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
     out_confirmed = s.schedule()

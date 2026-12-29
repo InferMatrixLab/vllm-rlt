@@ -95,21 +95,13 @@ def test_core_only_and_two_stage_schedulers_visit_only_applicable_policies(
     assert visited == [*head, *((merge_op,) if merge_op else ()), expected]
 
 
-def test_block_spec_decode_fast_path_uses_block_aging_cutoff(batch_scheduler_factory, monkeypatch):
-    from vllm_rlt.core import scheduler as scheduler_module
-
+def test_block_spec_decode_uses_block_aging_cutoff(batch_scheduler_factory):
     s = batch_scheduler_factory(
         tokens=16, slots=4, speculate=True, additional_config={"rlt_speculative_tokens": 4}
     )
     st = seed(s, "blk", CORE, 1, depth=1, decode=True, loops=3)
     next(iter(st.spans.values())).ready_since_dispatch = 0
     s._num_dispatches = 6  # >= base_age (4) but < block_age (15)
-
-    def unexpected_build(*args, **kwargs):
-        pytest.fail("fast path should bypass ReadyQueueView and LoopBatchBuilder")
-
-    monkeypatch.setattr(scheduler_module, "ReadyQueueView", unexpected_build)
-    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_build)
     plan = dispatch(s, Op.CORE_BEST_EFFORT)
     assert plan.op is CORE and plan.num_scheduled_tokens == {"blk": 1}
 

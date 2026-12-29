@@ -36,7 +36,7 @@ from vllm_rlt.config import (
     supports_packed_cross_depth_decode,
     supports_prefill_wavefront,
 )
-from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder, select_fast_path_op
+from vllm_rlt.core.batch_builder import BatchCandidate, LoopBatchBuilder
 from vllm_rlt.core.encoder import LoopEncoder
 from vllm_rlt.core.kv_reservation import (
     EntryCheckpoint,
@@ -494,39 +494,9 @@ class LoopScheduler(SchedulerInterface):
         ):
             return [], None, set()
         failed: dict[str, ReadyWork] = {}
-        ops = self._schedule_ops
-        sole_request = len(ready) == 1 and len(self._request_states) == 1
-        fast_op = select_fast_path_op(self, ready, sole_request=sole_request)
-        if fast_op is not None:
-            if len(ready) > 1:
-                ready.sort(key=ReadyWork.request_sort_key)
-            first = ready[0]
-            stage = first.op
-            if stage is not LoopOp.PRELUDE:
-                self._last_selected_op = fast_op
-                return self._make_reserved_spans(ready), stage, set()
-            if first.prefill:
-                state = first.state
-                admitting = state.request.status != RequestStatus.RUNNING
-                work = self._reserve_span(state, first.token_count, [], allow_preemption=False)
-                if work is None:
-                    discard_failed_entry(self._kv_cache_manager, state)
-                    # The sole failed entry was the last ordinary policy option.
-                    return self._retry_blocked_entries((first,))
-                admitted_ids = {first.request_id} if admitting else set()
-                self._last_selected_op = fast_op
-                return [(state, self._make_span(state.request, work, stage))], stage, admitted_ids
-            selected = self._reserve_decode_preludes(ready, failed)
-            if selected:
-                self._last_selected_op = fast_op
-                return selected, stage, set()
-            # Match the failed PRELUDE_SUBMIT retry, including reconsidering
-            # waiting entries and reclaiming pages after all ordinary choices.
-            ready = self._collect_ready_work(throttle_prefills, capacity, failed)
-            ops = (fast_op,)
         builder = LoopBatchBuilder(self, ReadyQueueView(self, ready), capacity)
         fallback = None
-        for op in ops:
+        for op in self._schedule_ops:
             if op is ScheduleOp.CODA_SUBMIT and self._block_verification_enabled:
                 fallback = iter(builder.fallback_order())
             if fallback is not None:
@@ -558,19 +528,6 @@ class LoopScheduler(SchedulerInterface):
                     break
 
         return self._retry_blocked_entries(failed.values())
-
-    def _reserve_decode_preludes(
-        self, ready: list[ReadyWork], failed: dict[str, ReadyWork]
-    ) -> ScheduledSpans:
-        selected: ScheduledSpans = []
-        for item in ready:
-            state = item.state
-            work = self._reserve_span(state, 1, selected, allow_preemption=False)
-            if work is None:
-                failed[item.request_id] = item
-            else:
-                selected.append((state, self._make_span(state.request, work, LoopOp.PRELUDE)))
-        return selected
 
     def _retry_blocked_entries(self, failed: Iterable[ReadyWork]) -> _Selection:
         # A smaller legal entry can make progress under page pressure. Evict

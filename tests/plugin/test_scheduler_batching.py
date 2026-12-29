@@ -385,22 +385,13 @@ def test_cached_prelude_publishes_only_real_block_deltas(
         (CODA, 4, 4, Op.CODA_SUBMIT),
     ],
 )
-def test_uniform_batch_bypasses_builder_in_request_order(
-    batch_scheduler_factory, monkeypatch, stage, tokens, slots, op
-):
-    from vllm_rlt.core import scheduler as scheduler_module
-
+def test_uniform_batch_preserves_request_order(batch_scheduler_factory, stage, tokens, slots, op):
     s = batch_scheduler_factory(tokens=tokens, slots=slots, policy="priority")
     for name, priority in (("last", 1), ("first", 0)):
         state = seed(s, name, CODA if stage is PRE else stage, decode=True, priority=priority)
         state.request.arrival_time = 0
     if stage is PRE:
         complete(s, dispatch(s, Op.CODA_SUBMIT))
-
-    def unexpected_builder(*args):
-        pytest.fail("eligible uniform work should bypass batch construction")
-
-    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
     assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
 
 
