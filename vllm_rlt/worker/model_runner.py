@@ -514,6 +514,11 @@ class LoopModelRunner(GPUModelRunner):
             and not self._trace_steps
             and any(span.check_exit for span in scheduler_output.spans)
         )
+        if scheduler_output.requires_async_masking and not async_adaptive_gate:
+            raise RuntimeError(
+                "rlt dispatch requires async adaptive masking, but the worker "
+                "cannot execute packed masked decode for this batch"
+            )
         packed_decode = async_adaptive_gate or (can_pack and mixed_depth)
         mixed_prefill = (
             op is LoopOp.CORE and contains_prefill and self._prefill_pipeline and mixed_depth

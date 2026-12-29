@@ -123,6 +123,32 @@ def test_async_adaptive_gate_respects_packed_cross_depth_decode_flag(
     assert observed == [(packed_enabled, packed_enabled)]
 
 
+def test_worker_rejects_required_async_masking_when_packed_decode_unavailable(
+    monkeypatch, core_sampling_runner
+):
+    from vllm_rlt.core.output import LoopSchedulerOutput
+
+    runner = core_sampling_runner
+    runner._async_scheduling = True
+    runner._packed_cross_depth_decode = True
+    runner.model.can_pack_decode = lambda groups: False
+    executed = False
+
+    def execute_group(*args, **kwargs):
+        nonlocal executed
+        executed = True
+
+    monkeypatch.setattr(runner, "_execute_loop_group", execute_group)
+    plan = LoopSchedulerOutput.for_step(
+        LoopOp.CORE,
+        [LoopSpan("a", 7, 1, 0, last_core=False, sample=False, exit_threshold=0.5)],
+    )
+    plan.requires_async_masking = True
+    with pytest.raises(RuntimeError, match="async adaptive masking"):
+        runner.execute_model(plan)
+    assert not executed
+
+
 @pytest.mark.parametrize("learned_exit", [False, True], ids=["multiple-groups", "early-exit"])
 def test_core_sampling_collects_group_receipts(monkeypatch, core_sampling_runner, learned_exit):
     from vllm.v1.outputs import ModelRunnerOutput

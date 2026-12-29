@@ -165,7 +165,7 @@ def select_fast_path_op(
     tokens = first.token_count
     owners = {first.state.request.request_id}
     check_optimistic = scheduler._optimistic_adaptive_enabled and stage is LoopOp.CORE
-    has_prefill = check_optimistic and first.prefill
+    has_incompatible = check_optimistic and (first.prefill or first.token_count != 1)
     has_optimistic_adaptive = check_optimistic and is_optimistic_adaptive_decode(first)
     for item in ready[1:]:
         work = item.progress
@@ -177,11 +177,11 @@ def select_fast_path_op(
         ):
             return None
         if check_optimistic:
-            if item.prefill:
-                has_prefill = True
+            if item.prefill or item.token_count != 1:
+                has_incompatible = True
             elif is_optimistic_adaptive_decode(item):
                 has_optimistic_adaptive = True
-            if has_prefill and has_optimistic_adaptive:
+            if has_incompatible and has_optimistic_adaptive:
                 return None
         if stage is LoopOp.CODA:
             if coda_key(item, work.draft_coda, unified=scheduler._unified_coda) != first_key:
@@ -936,7 +936,8 @@ class LoopBatchBuilder:
             self.packed_decode.guard_waiter_window and required_work is None and not cross
         )
         isolate_optimistic = self.scheduler._optimistic_adaptive_enabled and any(
-            d.prefill for d in q.nonempty_core_queues
+            d.prefill or d.decode_stats.num_ready_tokens != d.decode_stats.num_ready_spans
+            for d in q.nonempty_core_queues
         )
         for group in groups:
             if require_prefill and not q.core_by_depth[group.depth].prefill:
@@ -993,13 +994,13 @@ class LoopBatchBuilder:
     def _isolate_optimistic_adaptive_decode(
         self, work: list[ReadyWork], required_work: ReadyWork | None
     ) -> list[ReadyWork]:
-        """Keep unconfirmed optimistic adaptive decodes out of mixed prefill batches."""
-        if not any(item.prefill for item in work) or not any(
+        """Keep unconfirmed optimistic adaptive decodes out of incompatible batches."""
+        if not any(item.prefill or item.token_count != 1 for item in work) or not any(
             is_optimistic_adaptive_decode(item) for item in work
         ):
             return work
         if required_work is not None and is_optimistic_adaptive_decode(required_work):
-            return [item for item in work if not item.prefill]
+            return [item for item in work if not item.prefill and item.token_count == 1]
         return [item for item in work if not is_optimistic_adaptive_decode(item)]
 
     @cached_property
