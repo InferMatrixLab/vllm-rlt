@@ -167,8 +167,7 @@ def test_c12_basic_fallback_order_and_slot_full(batch_scheduler_factory):
 def test_best_effort_core_wave_size_depth_and_request_priority(
     batch_scheduler_factory, shallow, deep, priority, expected_depth
 ):
-    s = batch_scheduler_factory(policy="priority")
-    s._cross_depth_decode = False
+    s = batch_scheduler_factory(policy="priority", shared_kv=True)
     for i in range(shallow):
         state = seed(s, f"shallow-{i}", CORE, decode=True, priority=priority)
         next(iter(state.spans.values())).ready_since_dispatch = 0
@@ -200,11 +199,13 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(
     )
 
 
-@pytest.mark.parametrize("shared_kv", [False, True])
-def test_c13_no_unsupported_or_disabled_cross_depth(batch_scheduler_factory, shared_kv):
-    s = batch_scheduler_factory(tokens=2, shared_kv=shared_kv)
-    if not shared_kv:
-        s._cross_depth_decode = False
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"shared_kv": True}, {"ouro": True}],
+    ids=["shared-kv", "ouro-no-packed"],
+)
+def test_c13_no_unsupported_or_disabled_cross_depth(batch_scheduler_factory, kwargs):
+    s = batch_scheduler_factory(tokens=2, **kwargs)
     seed(s, "a", CORE, decode=True)
     seed(s, "b", CORE, depth=1, decode=True)
     step = dispatch(s, Op.CORE_BEST_EFFORT)

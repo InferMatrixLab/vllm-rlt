@@ -643,7 +643,7 @@ class LoopBatchBuilder:
             assert anchor.progress is not None
             coda = coda_key(anchor, anchor.progress.draft_coda)
         mixed_depth = contains_prefill = False
-        ordinary = stage is LoopOp.CORE and cross and s._cross_depth_decode
+        ordinary = stage is LoopOp.CORE and cross and s._mixed_prefill_core
         deferred: list[ReadyWork] = []
         # A prefill admitted later in the first pass can legalize cross-depth
         # decode num_tokens even when the worker has no pure cross-depth decode path.
@@ -708,7 +708,7 @@ class LoopBatchBuilder:
                                 and not anchor.prefill
                                 and not item.prefill
                             )
-                            or s._cross_depth_decode
+                            or s._mixed_prefill_core
                             and ordinary
                             and is_ordinary_decode(item)
                         )

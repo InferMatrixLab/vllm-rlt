@@ -56,6 +56,15 @@ def test_checkpoint_layout(architecture, fields, expected):
     assert LoopLayout.from_model_config(config) == expected
 
 
+def test_loop_layout_positional_compatibility():
+    # Positional arguments from existing adapters must retain exact field meaning.
+    layout = LoopLayout(3, True, True, False, False, False, True, False, False, True)
+    assert layout.prefer_running_core is True
+    assert layout.full_input_admission is False
+    assert layout.supports_multimodal is False
+    assert layout.supports_prefill_wavefront is True
+
+
 @pytest.mark.parametrize(
     "architecture",
     [

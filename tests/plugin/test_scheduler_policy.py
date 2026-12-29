@@ -38,7 +38,7 @@ def test_integer_metrics_and_slot_limit():
 @pytest.mark.parametrize(
     ("has_prelude", "has_coda"), [(False, False), (True, False), (False, True), (True, True)]
 )
-def make_policy_order_filters_unsupported_stage_ops_while_preserving_order(has_prelude, has_coda):
+def test_policy_order_filters_unsupported_stage_ops_while_preserving_order(has_prelude, has_coda):
     layout = LoopLayout(4, has_prelude=has_prelude, has_coda=has_coda, variable_depth=False)
     full_order = policy_order()
     filtered = policy_order(layout)

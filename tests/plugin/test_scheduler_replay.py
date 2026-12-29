@@ -1,7 +1,8 @@
 """Deterministic scheduling replay baseline for structural and policy changes (P1).
 
-Keeps all replay recording strictly in test code: plain tuples, stable per-instance
-request identities, logical dispatch vs diagnostic policy separation, and drain checks.
+Keeps all replay recording strictly in test code: chronological interleaved dispatch and
+receipt events, stable per-instance request identities, logical dispatch vs diagnostic
+policy separation, and drain checks for local scheduler/KV contracts (no live PD transfer).
 """
 
 from __future__ import annotations
@@ -17,10 +18,17 @@ from tests.plugin._scheduler_helpers import aborted, request
 
 
 class ReplayTrace(NamedTuple):
-    dispatches: tuple[tuple[Any, ...], ...]
+    events: tuple[tuple[str, int, tuple[Any, ...]], ...]
     policy_labels: tuple[tuple[int, Any], ...]
-    commits: tuple[tuple[Any, ...], ...]
     drain: tuple[Any, ...]
+
+    @property
+    def dispatches(self) -> tuple[tuple[Any, ...], ...]:
+        return tuple(rec for kind, _, rec in self.events if kind == "dispatch")
+
+    @property
+    def commits(self) -> tuple[tuple[Any, ...], ...]:
+        return tuple(rec for kind, _, rec in self.events if kind == "commit")
 
 
 def _span_record(span: Any, instance_id: tuple[str, int]) -> tuple[Any, ...]:
@@ -33,7 +41,9 @@ def _span_record(span: Any, instance_id: tuple[str, int]) -> tuple[Any, ...]:
         span.prefill,
         span.last_core,
         span.sample,
-        span.check_exit,
+        span.exit_threshold,
+        span.min_loops,
+        span.explicit_position,
         span.propose_draft,
         span.draft_coda,
         span.block_start,
@@ -83,7 +93,6 @@ def _default_result(sub_id: int, plan: Any, _instances: tuple[tuple[str, int], .
             draft_tokens[span.request_id] = tok
         elif span.sample:
             if span.verifies_block:
-                # Deterministic partial/full acceptance bounded by block width.
                 width = span.token_count
                 accept = max(1, min(width, (sub_id % width) + 1))
                 sampled.append([tok + j for j in range(accept)])
@@ -106,16 +115,15 @@ def replay_scheduler(
     make_result: Callable[[int, Any, tuple[tuple[str, int], ...]], Any] | None = None,
     max_steps: int = 400,
 ) -> ReplayTrace:
-    """Run deterministic arrivals, aborts, KV pressure, and receipts to full drain."""
+    """Run deterministic arrivals, aborts, and receipts to full drain."""
     result_fn = make_result or _default_result
     pending_events = deque(sorted(events, key=lambda e: e[0]))
     in_flight: deque[tuple[int, Any, tuple[tuple[str, int], ...]]] = deque()
     generations: dict[str, int] = {}
     active_instance: dict[str, tuple[str, int]] = {}
     arrival_seq = 0
-    dispatches: list[tuple[Any, ...]] = []
+    trace_events: list[tuple[str, int, tuple[Any, ...]]] = []
     policy_labels: list[tuple[int, Any]] = []
-    commits: list[tuple[Any, ...]] = []
     sub_id = 0
     step = 0
     pool = scheduler._kv_cache_manager.block_pool
@@ -150,7 +158,9 @@ def replay_scheduler(
             )
             for rid, st in scheduler._request_states.items()
         )
-        commits.append((sid, committed, live_after, pool.get_num_free_blocks()))
+        trace_events.append(
+            ("commit", sid, (sid, committed, live_after, pool.get_num_free_blocks()))
+        )
 
     while step < max_steps and (
         pending_events
@@ -186,7 +196,9 @@ def replay_scheduler(
             )
             if has_activity:
                 span_instances = tuple(active_instance[span.request_id] for span in plan.spans)
-                dispatches.append(_dispatch_record(sub_id, plan, span_instances))
+                trace_events.append(
+                    ("dispatch", sub_id, _dispatch_record(sub_id, plan, span_instances))
+                )
                 policy_labels.append((sub_id, scheduler.last_selected_op))
                 if plan.spans:
                     in_flight.append((sub_id, plan, span_instances))
@@ -204,9 +216,10 @@ def replay_scheduler(
     if scheduler._req_ids_to_remove_from_worker:
         cleanup = scheduler.schedule()
         if cleanup.finished_req_ids:
-            dispatches.append(_dispatch_record(sub_id, cleanup, ()))
+            trace_events.append(("dispatch", sub_id, _dispatch_record(sub_id, cleanup, ())))
             policy_labels.append((sub_id, scheduler.last_selected_op))
 
+    assert not pending_events, f"replay hit max_steps={max_steps} with pending events remaining"
     drain = (
         scheduler.has_requests(),
         len(scheduler._request_states),
@@ -216,27 +229,33 @@ def replay_scheduler(
         len(scheduler._submissions_by_output_id),
         len(scheduler._cow_retained_by_output_id),
     )
-    return ReplayTrace(tuple(dispatches), tuple(policy_labels), tuple(commits), drain)
+    return ReplayTrace(tuple(trace_events), tuple(policy_labels), drain)
 
 
 def first_trace_diff(
     left: ReplayTrace, right: ReplayTrace, *, include_policy_labels: bool = False
 ) -> tuple[str, int, Any, Any, Any] | None:
     """Return ``(section, index, preceding, left_item, right_item)`` for first mismatch."""
-    sections = ["dispatches", "commits"]
-    if include_policy_labels:
-        sections.append("policy_labels")
-    for name in sections:
-        seq_l = getattr(left, name)
-        seq_r = getattr(right, name)
-        for idx in range(max(len(seq_l), len(seq_r))):
-            item_l = seq_l[idx] if idx < len(seq_l) else None
-            item_r = seq_r[idx] if idx < len(seq_r) else None
-            if item_l != item_r:
-                prev = seq_l[idx - 1] if idx > 0 and idx - 1 < len(seq_l) else None
-                return (name, idx, prev, item_l, item_r)
+    for idx in range(max(len(left.events), len(right.events))):
+        item_l = left.events[idx] if idx < len(left.events) else None
+        item_r = right.events[idx] if idx < len(right.events) else None
+        if item_l != item_r:
+            prev = left.events[idx - 1] if idx > 0 and idx - 1 < len(left.events) else None
+            return ("events", idx, prev, item_l, item_r)
     if left.drain != right.drain:
-        return ("drain", 0, None, left.drain, right.drain)
+        prev = left.events[-1] if left.events else None
+        return ("drain", 0, prev, left.drain, right.drain)
+    if include_policy_labels:
+        for idx in range(max(len(left.policy_labels), len(right.policy_labels))):
+            item_l = left.policy_labels[idx] if idx < len(left.policy_labels) else None
+            item_r = right.policy_labels[idx] if idx < len(right.policy_labels) else None
+            if item_l != item_r:
+                prev = (
+                    left.policy_labels[idx - 1]
+                    if idx > 0 and idx - 1 < len(left.policy_labels)
+                    else None
+                )
+                return ("policy_labels", idx, prev, item_l, item_r)
     return None
 
 
@@ -376,6 +395,20 @@ def _scenario_specs(scheduler_factory, scheduler_config_factory):
             2,
             None,
         ),
+        "inkling_spec_k1_greedy_and_stochastic": lambda: (
+            scheduler_factory(
+                async_scheduling=True,
+                speculate=True,
+                max_num_seqs=4,
+                max_num_batched_tokens=16,
+            ),
+            [
+                (0, "add", make_temp_req("g1", 0.0, loops=3, prompt=[1, 2, 3], max_tokens=4)),
+                (0, "add", make_temp_req("s1", 0.7, loops=3, prompt=[4, 5, 6], max_tokens=4)),
+            ],
+            2,
+            None,
+        ),
         "inkling_piggyback_k1": lambda: (
             scheduler_factory(
                 async_scheduling=True,
@@ -418,6 +451,7 @@ def _scenario_specs(scheduler_factory, scheduler_config_factory):
         "kv_pressure_retry_and_preemption": lambda: (
             scheduler_factory(
                 async_scheduling=True,
+                speculate=True,
                 max_num_seqs=4,
                 max_num_batched_tokens=8,
                 block_size=4,
@@ -425,8 +459,8 @@ def _scenario_specs(scheduler_factory, scheduler_config_factory):
                 reserve_full_input=False,
             ),
             [
-                (0, "add", make_req("p1", loops=2, prompt=[1, 2, 3, 4], max_tokens=3)),
-                (1, "add", make_req("p2", loops=2, prompt=[7, 8, 9, 10, 11, 12], max_tokens=2)),
+                (0, "add", make_req("p1", loops=3, prompt=[1, 2, 3, 4], max_tokens=3)),
+                (1, "add", make_req("p2", loops=3, prompt=[7, 8, 9, 10, 11, 12], max_tokens=2)),
             ],
             2,
             None,
@@ -455,6 +489,7 @@ SCENARIO_NAMES = (
     "priority_and_aging",
     "ouro_early_exit_and_p0_mixed_block",
     "inkling_block_k2",
+    "inkling_spec_k1_greedy_and_stochastic",
     "inkling_piggyback_k1",
     "prefix_cache_hits",
     "kv_pressure_retry_and_preemption",
@@ -468,12 +503,12 @@ def test_scheduler_replay_is_deterministic_and_drains_cleanly(
 ):
     specs = _scenario_specs(scheduler_factory, scheduler_config_factory)
 
-    def run_once() -> ReplayTrace:
+    def run_once() -> tuple[Any, ReplayTrace]:
         sched, events, depth, result_fn = specs[name]()
-        return replay_scheduler(sched, events, queue_depth=depth, make_result=result_fn)
+        return sched, replay_scheduler(sched, events, queue_depth=depth, make_result=result_fn)
 
-    first = run_once()
-    second = run_once()
+    sched, first = run_once()
+    _, second = run_once()
     assert first_trace_diff(first, second, include_policy_labels=True) is None
     assert first.dispatches and first.commits
     _assert_clean_drain(first)
@@ -483,23 +518,51 @@ def test_scheduler_replay_is_deterministic_and_drains_cleanly(
 
         assert any(lbl is ScheduleOp.AGING_SUBMIT for _, lbl in first.policy_labels)
 
+    if name == "inkling_block_k2":
+        for rid, expected_width in (("b1", 3), ("b2", 2)):
+            req_spans = [sp for disp in first.dispatches for sp in disp[2] if sp[0][0] == rid]
+            assert any(sp[11] and sp[13] is not None for sp in req_spans)  # propose_draft in Block
+            assert any(sp[13] is not None and sp[3] == expected_width for sp in req_spans)
+
+    if name == "inkling_spec_k1_greedy_and_stochastic":
+        g1_spans = [sp for disp in first.dispatches for sp in disp[2] if sp[0][0] == "g1"]
+        s1_spans = [sp for disp in first.dispatches for sp in disp[2] if sp[0][0] == "s1"]
+        # Greedy K=1 uses single-token draft CODA (no Block); stochastic K=1 uses width-2 Block.
+        assert any(sp[12] and sp[13] is None for sp in g1_spans)
+        assert all(sp[13] is None for sp in g1_spans)
+        assert any(sp[13] is not None and sp[3] == 2 for sp in s1_spans)
+
     if name == "inkling_piggyback_k1":
-        assert any(sp[10] for disp in first.dispatches for sp in disp[2])  # draft_coda fired
-        assert any(
-            sp[11] is not None and sp[3] > 1 for disp in first.dispatches for sp in disp[2]
-        )  # stochastic width-2 verify fired
+        g1_spans = [sp for disp in first.dispatches for sp in disp[2] if sp[0][0] == "g1"]
+        s1_spans = [sp for disp in first.dispatches for sp in disp[2] if sp[0][0] == "s1"]
+        # Piggyback applies to greedy g1 (draft CODA + width-2 verify); stochastic s1 falls back.
+        assert any(sp[12] for sp in g1_spans)
+        assert any(sp[13] is not None and sp[3] == 2 for sp in g1_spans)
+        assert all(not sp[12] and sp[13] is None for sp in s1_spans)
 
     if name == "prefix_cache_hits":
+        from vllm.utils.hashing import sha256
+        from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+
         assert any(
             sp[0][0] == "hit" and sp[5] and sp[2] == 4
             for disp in first.dispatches
             for sp in disp[2]
         )
+        # Both 4-token blocks stay published after clean drain (0 active refs, full free pool).
+        init_none_hash(sha256)
+        probe = request(
+            "probe",
+            prompt=[*range(8), 99],
+            max_tokens=1,
+            block_hasher=get_request_block_hasher(4, sha256),
+        )
+        _, cached_tokens, _ = sched._kv_cache_manager.get_computed_blocks(probe)
+        assert cached_tokens == 8
 
     if name == "kv_pressure_retry_and_preemption":
         from vllm_rlt.core.loop_types import LoopOp
 
-        # Tight KV forces BOTH a 1-token prefill retry AND preemption + recompute of p2.
         p2_preludes = [
             (sp[2], sp[3])
             for disp in first.dispatches
@@ -524,17 +587,27 @@ def test_scheduler_replay_is_deterministic_and_drains_cleanly(
         assert sum(len(t) for t in committed_gen1) == 2
 
     if name == "ouro_early_exit_and_p0_mixed_block":
-        # P0 invariant: no dispatch may require masking while also carrying Block draft/verify.
+        # P0 invariant: no masking dispatch carries Block work, and while a mixed adaptive+Block
+        # dispatch is in flight, no adaptive successor for A may be submitted before its receipt.
         assert any(disp[3] for disp in first.dispatches)
-        assert any(
-            any(sp[8] for sp in disp[2]) and any(sp[9] or sp[11] is not None for sp in disp[2])
-            for disp in first.dispatches
-        )
-        for disp in first.dispatches:
-            spans, requires_masking = disp[2], disp[3]
+        mixed_sub_ids: set[int] = set()
+        saw_mixed = False
+        for kind, sid, rec in first.events:
+            if kind == "commit":
+                mixed_sub_ids.discard(sid)
+                continue
+            spans, requires_masking = rec[2], rec[3]
             if requires_masking:
-                assert all(not sp[9] and sp[11] is None for sp in spans)
-        # Early exit commits A's tokens without leaking placeholders or KV.
+                assert all(not sp[11] and sp[13] is None for sp in spans)
+            if mixed_sub_ids:
+                assert all(not (sp[0][0] == "A" and sp[8] is not None) for sp in spans)
+            if any(sp[8] is not None for sp in spans) and any(
+                sp[11] or sp[13] is not None for sp in spans
+            ):
+                assert not requires_masking
+                saw_mixed = True
+                mixed_sub_ids.add(sid)
+        assert saw_mixed
         committed_a = sum(
             len(toks)
             for _, committed, _, _ in first.commits
@@ -544,11 +617,15 @@ def test_scheduler_replay_is_deterministic_and_drains_cleanly(
         assert committed_a == 3
 
 
-def test_first_trace_diff_locates_first_mismatch_and_ignores_policy_labels_by_default():
+def test_first_trace_diff_reports_chronological_first_mismatch_and_ignores_policy_labels():
     base = ReplayTrace(
-        dispatches=((0, "core", (("a", 0),)), (1, "coda", (("a", 0),))),
+        events=(
+            ("dispatch", 0, (0, "core", (("a", 0),))),
+            ("commit", 0, (0, (), (), 10)),
+            ("dispatch", 1, (1, "coda", (("a", 0),))),
+            ("commit", 1, (1, ((("a", 0), (42,), None),), (), 10)),
+        ),
         policy_labels=((0, "core_best_effort"), (1, "coda_submit")),
-        commits=((0, (), (), 10), (1, ((("a", 0), (42,), None),), (), 10)),
         drain=(False, 0, 10, 10, (), 0, 0),
     )
     relabeled = base._replace(policy_labels=((0, "same_depth_core_full"), (1, "coda_submit")))
@@ -561,13 +638,19 @@ def test_first_trace_diff_locates_first_mismatch_and_ignores_policy_labels_by_de
         (0, "same_depth_core_full"),
     )
 
+    # Modifying commit 0 AND dispatch 1 must report commit 0 first with dispatch 0 as preceding.
     diverged = base._replace(
-        dispatches=((0, "core", (("a", 0),)), (1, "core", (("a", 0),))),
+        events=(
+            base.events[0],
+            ("commit", 0, (0, (), (), 9)),
+            ("dispatch", 1, (1, "core", (("a", 0),))),
+            base.events[3],
+        )
     )
     assert first_trace_diff(base, diverged) == (
-        "dispatches",
+        "events",
         1,
-        (0, "core", (("a", 0),)),
-        (1, "coda", (("a", 0),)),
-        (1, "core", (("a", 0),)),
+        base.events[0],
+        base.events[1],
+        ("commit", 0, (0, (), (), 9)),
     )

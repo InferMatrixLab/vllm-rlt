@@ -168,7 +168,7 @@ class LoopScheduler(SchedulerInterface):
         self._reserve_full_input = self.layout.full_input_admission and getattr(
             config, "scheduler_reserve_full_isl", False
         )
-        self.options = options = LoopRuntimeConfig.from_additional_config(
+        options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
         )
         self._coalesce_adaptive_batches = coalesce_adaptive_batches(vllm_config, kv_cache_config)
@@ -221,7 +221,6 @@ class LoopScheduler(SchedulerInterface):
             else 0
         )
         self._mixed_prefill_core = supports_prefill_wavefront(vllm_config, options, self.layout)
-        self._cross_depth_decode = self._mixed_prefill_core
         if self.self_speculation and (
             not self.layout.self_speculation
             or (self.speculative_tokens == 1 and not self.layout.has_coda)
@@ -747,17 +746,6 @@ class LoopScheduler(SchedulerInterface):
         return [
             (item.state, self._make_span(item.state.request, item.progress, stage))  # type: ignore[arg-type]
             for item in ready
-        ]
-
-    def _ready_reserved_spans(self) -> list[tuple[_RequestState, _SpanProgress]]:
-        if self._pause_state == PauseState.PAUSED_ALL:
-            return []
-        return [
-            (state, work)
-            for state in self._request_states.values()
-            if state.request.status == RequestStatus.RUNNING and state.spans
-            for work in self._ready_spans(state)
-            if work is not None
         ]
 
     def _prefill_capacity(self) -> int:
