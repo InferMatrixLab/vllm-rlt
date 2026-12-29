@@ -94,6 +94,7 @@ class LoopRuntimeConfig:
     ascend_prefill_tokens: int | None = None
     ascend_prefill_buckets: tuple[int, ...] = ()
     ascend_prefill_layouts: tuple[AscendPrefillBucket, ...] = ()
+    ascend_piecewise_sizes: tuple[int, ...] = ()
 
     # Internal execution choices. The public parser accepts only the settings above.
     # Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
@@ -125,6 +126,7 @@ class LoopRuntimeConfig:
         ascend_prefill_tokens = None
         ascend_prefill_buckets: tuple[int, ...] = ()
         ascend_prefill_layouts: tuple[AscendPrefillBucket, ...] = ()
+        ascend_piecewise_sizes: tuple[int, ...] = ()
         pad_prompt_rows = False
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
@@ -133,14 +135,18 @@ class LoopRuntimeConfig:
                 if type(value) is not int or value <= 1:
                     raise ValueError(f"{key} must be an integer greater than one")
                 ascend_prefill_tokens = value
-            elif key == "rlt_ascend_prefill_buckets":
+            elif key in ("rlt_ascend_prefill_buckets", "rlt_ascend_piecewise_sizes"):
                 if (
                     not isinstance(value, (list, tuple))
                     or not value
                     or any(type(n) is not int or n <= 1 for n in value)
                 ):
                     raise ValueError(f"{key} requires a nonempty list of integers greater than one")
-                ascend_prefill_buckets = tuple(sorted(set(value)))
+                sizes = tuple(sorted(set(value)))
+                if key == "rlt_ascend_piecewise_sizes":
+                    ascend_piecewise_sizes = sizes
+                else:
+                    ascend_prefill_buckets = sizes
             elif key == "rlt_ascend_prefill_layouts":
                 ascend_prefill_layouts = AscendPrefillBucket.parse_layouts(value)
             elif key == "rlt_ascend_prefill_row_padding":
@@ -187,6 +193,7 @@ class LoopRuntimeConfig:
             ascend_prefill_tokens=ascend_prefill_tokens,
             ascend_prefill_buckets=ascend_prefill_buckets,
             ascend_prefill_layouts=ascend_prefill_layouts,
+            ascend_piecewise_sizes=ascend_piecewise_sizes,
             async_prefill_lookahead=not self_speculation or speculative_tokens > 1,
             scheduler_aging_steps=4 if self_speculation else 16,
         )

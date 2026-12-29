@@ -3,7 +3,7 @@
 Use this experimental text-only path for a ModelSlim W4A8 checkpoint on one
 node with eight 64 GB Ascend 910B3 devices. It runs TP8 with EP8 and DP1.
 Both Core passes run for every token. Each stage can replay its own ACLGraph
-for uniform decode. Prefill runs eagerly unless you specify prompt layouts.
+for uniform decode. Prefill graphs are opt-in.
 On Ascend, GLM uses the scheduler's existing `prefer_running_core` policy
 under FCFS. Priority scheduling keeps its own ordering.
 
@@ -72,54 +72,61 @@ workload qualification and service-level recovery remain separate checks.
 
 ## Opt-in Ascend prefill graphs
 
-Native dispatch stays in `FULL_DECODE_ONLY`. The GLM stage manager can also
-capture prompt steps. Start with a small plan and check the auto-sized KV
-cache and measured peak HBM before adding layouts.
+Keep the engine in `FULL_DECODE_ONLY`. To enable prefill replay inside
+each stage, append the following flag to the example above.
 
 ```bash
---additional-config '{"rlt_ascend_prefill_buckets":[64,128,256,512],"rlt_ascend_prefill_layouts":[[512,4,0,256],[1024,8,0,128],[129,2,1],[132,5,4]]}'
+--additional-config '{"rlt_ascend_prefill_buckets":[64,128,256,512,1024],"rlt_ascend_prefill_layouts":[[256,2,0,254],[512,4,0,256],[1024,8,0,256]],"rlt_ascend_prefill_row_padding":true,"rlt_ascend_piecewise_sizes":[128,256,512,1024]}'
 ```
 
-Each single-query bucket or layout adds four graphs. Use
-`{"rlt_ascend_prefill_tokens":128}` alone for one exact-length capture.
-A layout specifies **total token capacity, exact request count, exact number
-of one-token decodes**. The remaining requests must be fresh prompts of at
-least two tokens. Enable chunked prefill for mixed layouts.
-The optional fourth integer limits each physical query, including padding.
-For example, `[1024,8,0,128]` only accepts eight 128-token prompts. This
-lets the graph reuse fixed offsets. Omit the limit to allow ragged shapes
-up to the largest legal query. Use a single limit per layout.
+This example adds 32 FULL prefill graphs and 16 PIECEWISE stage
+recordings per rank. Each PIECEWISE recording can contain several graph
+segments. Start with fewer widths on devices with limited free memory.
+The largest capture width and the scheduler's token budget are independent.
 
-| Layout | Example live queries in MRv2 order |
-| --- | --- |
-| `[512,4,0,256]` | 101, 102, 103 and 182 tokens, with 24 causal padding rows |
-| `[1024,8,0,128]` | Eight 128-token prompts |
-| `[129,2,1]` | One decoder with history and one new 128-token prompt |
-| `[132,5,4]` | Four decoders with history and one new 128-token prompt |
-| `[260,6,4,128]` | Four decoders and two new 128-token prompts |
+### Dispatch order
 
-All TP ranks must have the same complete stage inventory for a shape.
-Following [#293](https://github.com/InferMatrixLab/vllm-rlt/pull/293), the
-worker chooses the smallest compatible capacity. Multi-request replay allows
-at most as many padded tokens as live tokens. Only the last, longest prompt
-can grow, within its last allocated page in every KV group. With 128-token
-pages, 511 can use 512 while 257 cannot. Intermediate lengths can use extra
-buckets such as 384 if memory permits. No request rows are invented.
+1. Uniform decode keeps the existing decode graphs. For a direct prefill
+   group, the worker first looks for the smallest compatible FULL layout.
+   The single-request buckets cover fresh prompts. Use
+   `{"rlt_ascend_prefill_tokens":128}` alone for an exact-length capture.
+2. When no FULL layout fits, the worker can use a PIECEWISE recording.
+   The width covers all live tokens, including any ongoing decodes.
+   Omit `rlt_ascend_piecewise_sizes` to disable this path.
+3. Ineligible groups and groups larger than all compatible captures run
+   eagerly. The worker never splits a request to force a graph hit.
 
-The native SFA and indexer receive updated query boundaries and sequence
-lengths through stable buffers. Padded rows have disabled slot writes.
-MRv2 keeps its live slot, logit and sampling offsets. Continuations, one-token
-prompts, irregular Core groups and unmatched shapes retain eager prefill.
-The two Core passes still save and restore their own Top-K state.
+### FULL layout constraints
 
-Tune a high-concurrency layout such as `[2048,16,0,128]` separately. Count
-the observed stage batches, since 32 concurrent clients can produce several
-different row splits. Compare TTFT with the time between tokens for streams
-already in progress. Validate longer single prompts such as 1024 separately
-from eight prompts of length 128, even though both use 1024 token rows.
+A layout gives the token capacity, physical request count, number of
+one-token decodes and an optional per-query limit including padding.
+For example, `[512,4,0,256]` accepts four fresh prompts of lengths
+101, 102, 103 and 182. The longest prompt can take the 24 extra tokens
+within its final KV page. This check applies to every KV group.
 
-Check `stage_replay_stats(prefill=True)` on every rank. Use the Prelude delta
-for hit counts and compare each subsequent stage separately, since admission
-can change between stages. Verify prompt boundaries and both directions of
-mixed rebatching with real weights. The CPU tests simulate replay using FX
-and cover page safety, metadata reuse and poisoned anchor restoration.
+With `rlt_ascend_prefill_row_padding`, the same layout can also accept
+three 128-token prompts and one dummy row. Dummy slots cannot write to
+the cache. Row padding applies only to groups of multiple fresh prompts.
+Mixed FULL layouts require an exact split and chunked prefill. For
+example, `[260,6,4,128]` fits four decodes and two 128-token prompts.
+The native SFA and indexer use stable buffers for updated sequence
+lengths and query boundaries. Sampling and Top-K restoration use live rows.
+
+### Breakable graph requirements
+
+PIECEWISE uses Ascend MRv2's `BreakableACLGraphWrapper` and eager breaks
+in `mla_forward`. Attention reads live positions, query splits, pages
+and slot mappings. This handles mixed batches and continuation chunks
+without a separate capture for each request count. Capture fails if the
+required attention breaks are missing.
+
+Normally capacity cannot exceed twice the live token count. A group of
+single-token rows containing a cached prefill tail may use the smallest
+bucket even above this ratio. A fresh one-token prompt is ineligible.
+Check tail latency separately because padding can dominate these calls.
+
+Check `stage_replay_stats(prefill=True)` and `piecewise_replay_stats()`
+on every rank. Compare deltas separately for Prelude, each Core pass
+and Coda, since the scheduler can regroup requests between stages.
+Verify TTFT, inter-token latency, output alignment and peak HBM under
+the intended workload before expanding the graph inventory.

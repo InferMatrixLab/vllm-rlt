@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 
 def capture_plan(
     config: Any, runner: Any
-) -> tuple[tuple[AscendPrefillBucket, ...], tuple[int, ...]]:
+) -> tuple[tuple[AscendPrefillBucket, ...], tuple[int, ...], tuple[int, ...]]:
     """Validate the opt-in layouts before the TP plan vote."""
     options = LoopRuntimeConfig.from_additional_config(getattr(config, "additional_config", None))
     buckets: tuple[AscendPrefillBucket, ...]
@@ -30,7 +30,8 @@ def capture_plan(
         layouts = list(options.ascend_prefill_layouts)
         layouts.extend(AscendPrefillBucket(n) for n in options.ascend_prefill_buckets)
         buckets = tuple(sorted(layouts))
-    for bucket in buckets:
+    sizes = options.ascend_piecewise_sizes
+    for bucket in (*buckets, *(AscendPrefillBucket(size) for size in sizes)):
         scheduler = config.scheduler_config
         if (
             bucket.max_query_len > runner.model_config.max_model_len
@@ -45,32 +46,16 @@ def capture_plan(
         pages = tuple(sorted(set(runner.block_tables.block_sizes)))
         if not pages or pages[0] < 1:
             raise ValueError("Expected positive KV page sizes")
-    return buckets, pages
+    return buckets, pages, sizes
 
 
 class PrefillPlan:
-    """Route fresh prompts to the smallest safe physical token capacity.
+    """Choose the smallest safe layout using only the TP-shared spans."""
 
-    The multi-prompt policy never changes single-query or mixed dispatch.
-    Disabling it requires both the row and token counts to match exactly
-    for packed prompts. Captured bucket identities stay unchanged.
-    """
-
-    def __init__(
-        self,
-        buckets: tuple[AscendPrefillBucket, ...],
-        *,
-        allow_row_padding: bool = True,
-        allow_multi_padding: bool = True,
-    ):
+    def __init__(self, buckets: tuple[AscendPrefillBucket, ...]):
         self.buckets = tuple(sorted(buckets))
         self.enabled = frozenset(buckets)
-        self.allow_multi_padding = allow_multi_padding
-        self._capacities = (
-            tuple(b for b in self.buckets if b.pad_rows)
-            if allow_multi_padding and allow_row_padding
-            else ()
-        )
+        self._capacities = tuple(b for b in self.buckets if b.pad_rows)
         self._splits: dict[tuple[int, int], list[AscendPrefillBucket]] = {}
         for bucket in self.buckets:
             self._splits.setdefault((bucket.requests, bucket.decodes), []).append(bucket)
@@ -130,8 +115,6 @@ class PrefillPlan:
             # Only the last (longest) causal query can grow. Larger buckets
             # may relax the query bound but cannot repair a page crossing.
             if padding:
-                if not self.allow_multi_padding and rows > 1 and not decodes:
-                    return None, "exact_only"
                 if bucket.requests > 1 and padding > tokens:
                     return None, "padding"
                 if not pages or any(

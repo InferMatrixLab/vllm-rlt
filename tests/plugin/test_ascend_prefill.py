@@ -149,7 +149,7 @@ def test_capacity_fallback_keeps_decode_split_and_real_pages():
     assert plan.resolve((*batch[:2], LoopSpan("d", 3, 1, 0)), pages)[0] is None
     assert plan.resolve((*batch[:2], prompt(128, start=1)), pages)[0] is None
     assert plan.resolve((*batch[:2], prompt(1)), pages)[0] is None
-    assert PrefillPlan((b4,), allow_row_padding=False).resolve(batch[:3], pages)[0] is None
+    assert PrefillPlan((Bucket(512, 4, 0, 256),)).resolve(batch[:3], pages)[0] is None
     # The original exact-width bucket always wins, even when padding is enabled.
     exact = Bucket(384, 3)
     assert PrefillPlan((b4, exact)).resolve(batch[:3], pages) == (exact, "exact")
@@ -160,17 +160,19 @@ def test_multi_policy_changes_only_fresh_packed_prefill():
     pair = Bucket(256, 2, 0, 254, pad_rows=True)
     multi = Bucket(512, 4, 0, 256, pad_rows=True)
     pages = (128,)
-    for padding in (False, True):
-        plan = PrefillPlan((single, pair, multi), allow_multi_padding=padding)
+    for packed in ((), (pair, multi)):
+        plan = PrefillPlan((single, *packed))
         assert plan.resolve((prompt(90),), pages) == (single, "padded")
         # A single request must not be routed through a packed capture.
         assert plan.resolve((prompt(160),), pages)[0] is None
+        if not packed:
+            continue
         exact = (prompt(150, "a"), prompt(106, "b"))
         assert plan.resolve(exact, pages) == (pair, "exact")
         tail = (prompt(150, "a"), prompt(90, "b"))
-        assert plan.resolve(tail, pages) == ((pair, "padded") if padding else (None, "exact_only"))
+        assert plan.resolve(tail, pages) == (pair, "padded")
         short = (*tail, prompt(154, "c"))
-        assert plan.resolve(short, pages)[0] == (multi if padding else None)
+        assert plan.resolve(short, pages)[0] == multi
         assert plan.resolve((*short, LoopSpan("d", 2, 1, 0)), pages)[0] is None
         assert plan.resolve((*tail, prompt(154, "c", start=1)), pages)[0] is None
 
@@ -341,7 +343,7 @@ def test_capture_plan_rejects_overcommit_before_capture():
         with pytest.raises(ValueError, match="limit|chunked"):
             capture_plan(config, runner)
     config.scheduler_config.enable_chunked_prefill = True
-    assert capture_plan(config, runner) == ((Bucket(128, 3, 1),), (128,))
+    assert capture_plan(config, runner) == ((Bucket(128, 3, 1),), (128,), ())
 
 
 def test_tp_disagrees_on_one_mixed_layout_only(monkeypatch):
@@ -382,3 +384,60 @@ def test_tp_disagrees_on_one_mixed_layout_only(monkeypatch):
     op, depth = graph_stages(layout)[0]
     del manager.prefill_graphs[op, depth, pure]
     assert not manager.capture_inventory(layout)
+
+
+def test_piecewise_only_pads_compute_rows():
+    from vllm_rlt.worker.ascend_piecewise import prefill_capacity
+
+    key = "rlt_ascend_piecewise_sizes"
+    config = LoopRuntimeConfig.from_additional_config
+    assert config({}).ascend_piecewise_sizes == ()
+    sizes = config({key: [256, 128, 128]}).ascend_piecewise_sizes
+    assert sizes == (128, 256)
+    for invalid in (None, [], 128, [True], [1], [128.0]):
+        with pytest.raises(ValueError, match=key):
+            config({key: invalid})
+    assert prefill_capacity(sizes, (prompt(43), prompt(73, "b"))) == 128
+    assert prefill_capacity(sizes, (prompt(129, start=256),)) == 256
+    for spans in (
+        (),
+        (prompt(63),),
+        (prompt(257),),
+        (prompt(64), prompt(64, start=64)),
+        (prompt(64), prompt(1, "b")),
+        (prompt(64), LoopSpan("d", 0, 1, 0)),
+        (prompt(64), LoopSpan("d", 8, 2, 0)),
+        (prompt(64), LoopSpan("p", 64, 1, 0)),
+        (LoopSpan("d", 8, 1, 0),),
+    ):
+        assert prefill_capacity(sizes, spans) is None
+
+
+def test_piecewise_selects_by_total_tokens_without_reordering_the_batch():
+    from vllm_rlt.worker.ascend_piecewise import prefill_capacity
+
+    sizes = (128, 256, 512, 1024, 2048)
+    decodes = tuple(LoopSpan(str(i), i + 1, 1, 0) for i in range(7))
+    for start in (0, 2048):
+        group = (*decodes, prompt(128, start=start))
+        assert prefill_capacity(sizes, group) == 256
+        assert prefill_capacity(sizes, group[::-1]) == 256
+    assert prefill_capacity(sizes, (*decodes, prompt(2041, start=1024))) == 2048
+    assert prefill_capacity(sizes, (*decodes, prompt(2042))) is None
+    assert prefill_capacity(sizes, (*decodes, prompt(56))) is None
+    assert prefill_capacity(sizes, (*decodes, prompt(57))) == 128
+    assert prefill_capacity(sizes, decodes) is None
+
+
+def test_piecewise_one_token_requires_history_and_keeps_prefill_identity():
+    from vllm_rlt.worker.ascend_piecewise import prefill_capacity
+
+    sizes = (128, 256)
+    tail = prompt(1, start=2048)
+    decode = LoopSpan("d", 4, 1, 0)
+    for group in ((tail,), (decode, tail), (tail, prompt(127, "b"))):
+        assert prefill_capacity(sizes, group) == 128
+    assert tail.prefill and tail.token_start == 2048
+    assert prefill_capacity(sizes, (prompt(1),)) is None
+    assert prefill_capacity(sizes, (tail, prompt(2, "b"))) is None
+    assert prefill_capacity((), (tail,)) is None

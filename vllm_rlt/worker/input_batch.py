@@ -953,7 +953,20 @@ class LoopInputBuilder:
                 uniform_token_count=bucket.tokens if bucket.requests == 1 else None,
                 max_query_len=bucket.max_query_len,
             )
-        if verify_requests is not None:
+        # A staged backend may own a narrower PIECEWISE route independently
+        # of the engine mode. The complete FULL layout above gets first choice.
+        if (
+            mode is CUDAGraphMode.NONE
+            and not uniform_decode
+            and not transfer
+            and (piecewise := getattr(graphs, "select_piecewise_prefill", None)) is not None
+            and (shared or _direct_group_ineligibility_reason(step) is None)
+            and (capacity := piecewise(step.spans)) is not None
+        ):
+            mode = CUDAGraphMode.PIECEWISE
+            tokens = capacity
+            step.cudagraph_mode_override = mode
+        elif verify_requests is not None:
             tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode:
             if not shared and batch_req_state.has_prefill:

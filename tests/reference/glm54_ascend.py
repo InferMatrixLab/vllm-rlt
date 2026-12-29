@@ -92,7 +92,7 @@ def build(
                 ]
             )
             self.vllm_config = NS(
-                model_config=NS(enforce_eager=True),
+                model_config=NS(enforce_eager=True, dtype=torch.float32),
                 parallel_config=NS(
                     data_parallel_size=1,
                     pipeline_parallel_size=1,

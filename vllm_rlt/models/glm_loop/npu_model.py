@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -28,6 +30,7 @@ from vllm_rlt.models.glm_loop.state import (
     restore_stage,
     save_stage,
 )
+from vllm_rlt.worker.ascend_piecewise import BreakableRegion
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 from vllm_rlt.worker.npu_graph import AscendStagePlan, LoopAscendGraphManager
 
@@ -201,7 +204,16 @@ class LoopGlmModel(Glm54Model):
             self.hidden_size,
             self._run_region,
             (self._rlt.stages, self._rlt.topk.cycle0_anchors, self._rlt.moe_offsets),
+            piecewise=BreakableRegion(
+                self._bind_region, self._attention_count, self._compute_region
+            ),
         )
+
+    def _attention_count(self, op: LoopOp, depth: int) -> int:
+        # Both regular SFA and second-pass window attention use native mla_forward.
+        assert self._rlt is not None
+        start, end = slot_range_for_op(self._rlt.stages, op, depth)
+        return end - start
 
     def _run_region(
         self,
@@ -211,39 +223,54 @@ class LoopGlmModel(Glm54Model):
         hidden: torch.Tensor,
     ) -> torch.Tensor:
         """Pure stage boundary shared by Eager and capture. No request bookkeeping."""
+        with self._bind_region(op, depth, positions, hidden):
+            return self._compute_region(op, depth, positions, hidden)
+
+    @contextmanager
+    def _bind_region(
+        self, op: LoopOp, depth: int, positions: torch.Tensor, hidden: torch.Tensor
+    ) -> Iterator[None]:
+        """Eager MLA breaks must see this call's MRoPE and stage offsets."""
         runtime = self._rlt
         assert runtime is not None
-        start, end = slot_range_for_op(runtime.stages, op, depth)
-        if op is LoopOp.PRELUDE and hidden.ndim == 1:
-            hidden = self.embed_input_ids(hidden)
+        start, _ = slot_range_for_op(runtime.stages, op, depth)
         ctx = get_forward_context() if is_forward_context_available() else None
         previous = ctx.moe_layer_index if ctx is not None else 0
         try:
             if ctx is not None and ctx.all_moe_layers is not None:
                 ctx.moe_layer_index = runtime.moe_offsets[start]
             if self.rope_frequency is not None:
-                rope = interleaved_rope(
-                    positions, self.rope_frequency, self.rope_axes, hidden.dtype
-                )
+                dtype = self.vllm_config.model_config.dtype if hidden.ndim == 1 else hidden.dtype
+                rope = interleaved_rope(positions, self.rope_frequency, self.rope_axes, dtype)
                 for impl in self.attention_impls:
                     impl.position_rope = rope
-            pos = positions[0] if positions.ndim == 2 else positions
-            # Native decoder layers can mutate the residual stream. Preserve
-            # the original inputs for DampGate, which computes its own beta.
-            core = op is LoopOp.CORE
-            output, residual = self._run_layers(
-                pos, hidden.clone() if core else hidden, None, start, end
-            )
-            if op is LoopOp.CODA:
-                output = self.norm(output) if residual is None else self.norm(output, residual)[0]
-                residual = None
-            output = self._finish_region(output, residual, pos.shape[0])
-            return self.damp_gates[depth](hidden, output) if core else output
+            yield
         finally:
             if ctx is not None:
                 ctx.moe_layer_index = previous
             for impl in self.attention_impls:
                 impl.position_rope = None
+
+    def _compute_region(
+        self, op: LoopOp, depth: int, positions: torch.Tensor, hidden: torch.Tensor
+    ) -> torch.Tensor:
+        runtime = self._rlt
+        assert runtime is not None
+        start, end = slot_range_for_op(runtime.stages, op, depth)
+        if op is LoopOp.PRELUDE and hidden.ndim == 1:
+            hidden = self.embed_input_ids(hidden)
+        pos = positions[0] if positions.ndim == 2 else positions
+        # Native decoder layers can mutate the residual stream. Preserve
+        # the original inputs for DampGate, which computes its own beta.
+        core = op is LoopOp.CORE
+        output, residual = self._run_layers(
+            pos, hidden.clone() if core else hidden, None, start, end
+        )
+        if op is LoopOp.CODA:
+            output = self.norm(output) if residual is None else self.norm(output, residual)[0]
+            residual = None
+        output = self._finish_region(output, residual, pos.shape[0])
+        return self.damp_gates[depth](hidden, output) if core else output
 
     def forward(
         self,
@@ -300,6 +327,16 @@ class LoopGlmModel(Glm54Model):
                 live_rows=live_rows,
                 bucket=step.prefill_bucket,
             )
+        elif step.cudagraph_mode_override is CUDAGraphMode.PIECEWISE:
+            manager = step.cudagraph_manager
+            if (
+                not isinstance(manager, LoopAscendGraphManager)
+                or step.is_uniform_decode
+                or step.prefill_bucket is not None
+            ):
+                raise RuntimeError("Invalid GLM Ascend PIECEWISE stage dispatch")
+            output = manager.replay_piecewise(step.op, depth, positions, hidden, live_rows)
+            replay = True
         else:
             output = self._run_region(step.op, depth, positions, hidden)
         if step.op is not LoopOp.CODA:
