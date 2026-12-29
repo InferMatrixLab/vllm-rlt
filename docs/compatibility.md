@@ -57,14 +57,12 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   asynchronous chunked prefill requires the `LoopModelRunner` lookahead
   position-pool allocation fix.
 - Cross-depth CODA batching is decoupled from the Inkling prefill pipeline and
-  is controlled by `LoopRuntimeConfig.unified_coda` (default `True`) for any
-  model with a CODA stage (`layout.has_coda`), including Inkling (even when
-  the prefill pipeline is disabled) and Looped Qwen3.8-27B.
+  is enabled for any model with a CODA stage (`layout.has_coda`), including
+  Inkling (even when the prefill pipeline is disabled) and Looped Qwen3.8-27B.
 - `LoopedQwen3_5ForCausalLM` (`Looped Qwen3.8-27B (v3.1)`) supports
   request-level `rlt_target_loops` (`variable_depth=True`, `early_exit=False`),
-  coalesces mixed-depth decode cohorts into a single `CODA` pass under
-  `LoopRuntimeConfig.unified_coda`, batches same-depth `CORE` spans across
-  mixed `last_core` flags, and captures per-op `FULL_DECODE_ONLY` loop CUDA
+  coalesces mixed-depth decode cohorts into a single `CODA` pass, batches
+  same-depth `CORE` spans across mixed `last_core` flags, and captures per-op `FULL_DECODE_ONLY` loop CUDA
   Graphs on single-GPU (`TP=PP=DP=PCP=DCP=1`, `use_ubatching=False`)
   deployments. `PIECEWISE` capture falls back to eager. Prefix caching
   (`--no-enable-prefix-caching` required) is rejected in

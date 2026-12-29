@@ -5,15 +5,16 @@ import pytest
 from tests.plugin._scheduler_helpers import (
     CODA,
     CORE,
+    POLICY_ORDERS,
     PRE,
     aborted,
     complete,
     dispatch,
+    make_policy_order,
     request,
     seed,
     view,
 )
-from vllm_rlt.config import POLICY_ORDERS
 from vllm_rlt.core.ready_queue import QueueStats
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
@@ -143,10 +144,7 @@ def test_c12_basic_fallback_order_and_slot_full(batch_scheduler_factory):
     s = batch_scheduler_factory(
         tokens=64,
         slots=4,
-        runtime_overrides={
-            "scheduler_enable_full_core": False,
-            "scheduler_enable_merge": False,
-        },
+        schedule_ops=make_policy_order("policy_a", enable_full_core=False, enable_merge=False),
     )
     seed(s, "core", CORE, decode=True)
     seed(s, "entry", PRE)
@@ -169,7 +167,8 @@ def test_c12_basic_fallback_order_and_slot_full(batch_scheduler_factory):
 def test_best_effort_core_wave_size_depth_and_request_priority(
     batch_scheduler_factory, shallow, deep, priority, expected_depth
 ):
-    s = batch_scheduler_factory(policy="priority", runtime_overrides={"cross_depth_decode": False})
+    s = batch_scheduler_factory(policy="priority")
+    s._cross_depth_decode = False
     for i in range(shallow):
         state = seed(s, f"shallow-{i}", CORE, decode=True, priority=priority)
         next(iter(state.spans.values())).ready_since_dispatch = 0
@@ -201,19 +200,11 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(
     )
 
 
-@pytest.mark.parametrize(
-    "runtime_overrides, shared_kv",
-    [
-        ({"cross_depth_decode": False}, False),
-        ({"scheduler_enable_cross_depth": False}, False),
-        ({"scheduler_enable_full_core": False}, False),
-        ({}, True),
-    ],
-)
-def test_c13_no_unsupported_or_disabled_cross_depth(
-    batch_scheduler_factory, runtime_overrides, shared_kv
-):
-    s = batch_scheduler_factory(tokens=2, runtime_overrides=runtime_overrides, shared_kv=shared_kv)
+@pytest.mark.parametrize("shared_kv", [False, True])
+def test_c13_no_unsupported_or_disabled_cross_depth(batch_scheduler_factory, shared_kv):
+    s = batch_scheduler_factory(tokens=2, shared_kv=shared_kv)
+    if not shared_kv:
+        s._cross_depth_decode = False
     seed(s, "a", CORE, decode=True)
     seed(s, "b", CORE, depth=1, decode=True)
     step = dispatch(s, Op.CORE_BEST_EFFORT)
@@ -285,7 +276,7 @@ def test_c18_async_cancellation_removes_ready_work_and_waits_to_free_kv(batch_sc
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
 def test_policy_cross_depth_full_vs_coda_continuation(batch_scheduler_factory, order):
-    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": order})
+    s = batch_scheduler_factory(tokens=8, schedule_ops=make_policy_order(order))
     seed(s, "d0", CORE, 4)
     seed(s, "d1", CORE, 4, depth=1)
     seed(s, "coda", CODA, decode=True, depth=2, max_tokens=5)

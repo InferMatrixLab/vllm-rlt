@@ -1287,25 +1287,23 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
         )
 
 
-def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
+def test_unified_coda_works_without_prefill_pipeline(
     scheduler_config_factory,
     scheduler_factory,
 ):
     from tests.plugin._scheduler_helpers import complete, request
     from vllm_rlt.core.scheduler import LoopScheduler
 
-    # 1. Inkling with shared_kv=True (_mixed_prefill_core=False) obeys unified_coda.
-    inkling_on = scheduler_factory(shared_kv=True, runtime_overrides={"unified_coda": True})
-    assert not inkling_on._mixed_prefill_core
-    assert inkling_on._unified_coda
-    inkling_off = scheduler_factory(shared_kv=True, runtime_overrides={"unified_coda": False})
-    assert not inkling_off._unified_coda
+    # 1. Inkling with shared_kv=True disables prefill pipeline while keeping CODA layout.
+    inkling = scheduler_factory(shared_kv=True)
+    assert not inkling._mixed_prefill_core
+    assert inkling.layout.has_coda
 
-    # 2. Models without CODA (Ouro) keep _unified_coda disabled.
+    # 2. Models without CODA (Ouro) do not advertise CODA.
     ouro = scheduler_factory(ouro=True)
-    assert not ouro._unified_coda
+    assert not ouro.layout.has_coda
 
-    # 3. Looped Qwen obeys the same LoopRuntimeConfig.unified_coda switch without prefill pipeline.
+    # 3. Looped Qwen coalesces mixed-depth CODA without prefill pipeline.
     text_cfg = SimpleNamespace(
         model_type="qwen3_5_text",
         num_hidden_layers=64,
@@ -1325,19 +1323,7 @@ def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
     )
     scheduler = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
     assert not scheduler._mixed_prefill_core
-    assert scheduler._unified_coda
-
-    from unittest.mock import patch
-
-    from vllm_rlt.config import LoopRuntimeConfig
-
-    with patch.object(
-        LoopRuntimeConfig,
-        "from_additional_config",
-        return_value=LoopRuntimeConfig(unified_coda=False),
-    ):
-        qwen_off = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
-    assert not qwen_off._unified_coda
+    assert scheduler.layout.has_coda
 
     for name, loops in (("r1", 1), ("r2", 2), ("r3", 3)):
         scheduler.add_request(request(name, prompt=[1, 2, 3, 4], loops=loops, max_tokens=3))

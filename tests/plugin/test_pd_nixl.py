@@ -835,7 +835,6 @@ def control_runner(monkeypatch):
 
     runner = object.__new__(LoopModelRunner)
     runner._uva_capacity = 1
-    runner._cross_depth_decode = False
     runner._loop_cudagraph_manager = None
     runner.vllm_config = Mock()
     runner.vllm_config.scheduler_config.get_scheduler_cls.return_value = InklingNixlScheduler

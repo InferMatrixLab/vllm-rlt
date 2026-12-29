@@ -138,7 +138,6 @@ class LoopModelRunner(GPUModelRunner):
     """Coordinate loop operations and submit their physical MRv2 forwards."""
 
     _piggyback_draft_coda: bool = False
-    _cross_depth_decode: bool = True
     _packed_cross_depth_decode: bool = True
 
     def __init__(
@@ -192,10 +191,7 @@ class LoopModelRunner(GPUModelRunner):
                     (self.max_num_reqs, draft_slots), dtype=torch.long, device=self.device
                 )
         self._async_scheduling = bool(vllm_config.scheduler_config.async_scheduling)
-        self._cross_depth_decode = options.cross_depth_decode
-        self._packed_cross_depth_decode = (
-            self._cross_depth_decode and supports_packed_cross_depth_decode(vllm_config)
-        )
+        self._packed_cross_depth_decode = supports_packed_cross_depth_decode(vllm_config)
         prefill_lookahead = (
             layout.has_coda and options.async_prefill_lookahead and self._async_scheduling
         )
@@ -281,11 +277,8 @@ class LoopModelRunner(GPUModelRunner):
     def initialize_kv_cache(self, *args: Any, **kwargs: Any) -> None:
         with _loop_uva_defaults(self._uva_capacity):
             super().initialize_kv_cache(*args, **kwargs)
-        self._packed_cross_depth_decode = (
-            self._cross_depth_decode
-            and supports_packed_cross_depth_decode(
-                self.vllm_config, getattr(self, "kv_cache_config", None)
-            )
+        self._packed_cross_depth_decode = supports_packed_cross_depth_decode(
+            self.vllm_config, getattr(self, "kv_cache_config", None)
         )
         if self.kv_connector is not NO_OP_KV_CONNECTOR:
             scheduler = self.vllm_config.scheduler_config.get_scheduler_cls()

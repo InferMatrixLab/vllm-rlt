@@ -30,7 +30,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_rlt.config import (
     LoopRuntimeConfig,
-    block_speculation_plugins,
+    block_speculation_error,
     coalesce_adaptive_batches,
     supports_block_speculation,
     supports_packed_cross_depth_decode,
@@ -52,7 +52,13 @@ from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork
 from vllm_rlt.core.request import LoopRequest
-from vllm_rlt.core.scheduling_policy import ScheduleOp, policy_order
+from vllm_rlt.core.scheduling_policy import (
+    DEFAULT_AGING_STEPS,
+    PIGGYBACK_MAX_ACTIVE_SEQS,
+    SPECULATIVE_AGING_STEPS,
+    ScheduleOp,
+    policy_order,
+)
 from vllm_rlt.core.state import (
     ScheduledSpans,
     _RequestState,
@@ -166,11 +172,10 @@ class LoopScheduler(SchedulerInterface):
             cast(Mapping[str, object], vllm_config.additional_config)
         )
         self._coalesce_adaptive_batches = coalesce_adaptive_batches(vllm_config, kv_cache_config)
-        self._packed_cross_depth_decode = (
-            options.cross_depth_decode
-            and supports_packed_cross_depth_decode(vllm_config, kv_cache_config)
+        self._packed_cross_depth_decode = supports_packed_cross_depth_decode(
+            vllm_config, kv_cache_config
         )
-        self._schedule_ops = policy_order(options, self.layout)
+        self._schedule_ops = policy_order(self.layout)
         self._num_dispatches = 0
         self._last_selected_op: ScheduleOp | None = None
         threshold = getattr(config, "long_prefill_token_threshold", 0)
@@ -199,11 +204,7 @@ class LoopScheduler(SchedulerInterface):
         self._adaptive_prefill = chunked_prefill and getattr(
             config, "long_prefill_token_threshold_adaptive", False
         )
-        self.prefill_window = options.prefill_window or (
-            2 * self.max_num_scheduled_tokens * self.layout.num_loops
-        )
-        if self.prefill_window < self.prefill_chunk_size * self.layout.num_loops:
-            raise ValueError("RLT prefill window must fit a full chunk through all CORE rounds")
+        self.prefill_window = 2 * self.max_num_scheduled_tokens * self.layout.num_loops
         self._prefill_window_blocked = False
         self._priority_policy = getattr(config, "policy", "fcfs") == "priority"
         self._core_fcfs = self.layout.prefer_running_core and not self._priority_policy
@@ -220,8 +221,7 @@ class LoopScheduler(SchedulerInterface):
             else 0
         )
         self._mixed_prefill_core = supports_prefill_wavefront(vllm_config, options, self.layout)
-        self._cross_depth_decode = options.cross_depth_decode and self._mixed_prefill_core
-        self._unified_coda = options.unified_coda and self.layout.has_coda
+        self._cross_depth_decode = self._mixed_prefill_core
         if self.self_speculation and (
             not self.layout.self_speculation
             or (self.speculative_tokens == 1 and not self.layout.has_coda)
@@ -229,36 +229,20 @@ class LoopScheduler(SchedulerInterface):
             raise ValueError("This model does not support RLT self-speculation.")
         if model_config.return_sampling_mask:
             raise ValueError("rlt scheduler does not yet support --return-sampling-mask")
+        self._base_aging_steps = (
+            SPECULATIVE_AGING_STEPS if self.self_speculation else DEFAULT_AGING_STEPS
+        )
         if self.block_speculation:
             draft_stages = int(self.layout.has_prelude) + 1 + int(self.layout.has_coda)
             self._decode_aging_steps = (
-                options.scheduler_aging_steps
+                self._base_aging_steps
                 + draft_stages * (self.speculative_tokens - 1)
                 + (self.layout.num_loops - 1)
             )
-            if (
-                vllm_config.parallel_config.tensor_parallel_size != 1
-                or getattr(vllm_config.parallel_config, "pipeline_parallel_size", 1) != 1
-                or getattr(vllm_config.parallel_config, "data_parallel_size", 1) != 1
-                or getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1) != 1
-                or getattr(vllm_config.parallel_config, "decode_context_parallel_size", 1) != 1
-                or vllm_config.kv_transfer_config is not None
-                or vllm_config.lora_config is not None
-                or vllm_config.speculative_config is not None
-                or getattr(model_config, "logits_processors", None)
-                or getattr(model_config.hf_text_config, "loop_share_cache", False)
-            ):
-                raise ValueError(
-                    "rlt block speculation requires single-GPU execution with per-pass KV"
-                )
-            if plugins := block_speculation_plugins():
-                names = ", ".join(plugins)
-                raise ValueError(
-                    "rlt block speculation does not support custom logits processor plugins: "
-                    f"{names}"
-                )
+            if (error := block_speculation_error(vllm_config)) is not None:
+                raise ValueError(error)
         else:
-            self._decode_aging_steps = options.scheduler_aging_steps
+            self._decode_aging_steps = self._base_aging_steps
         self._block_verification_enabled = self.block_speculation or (
             self.layout.has_coda and supports_block_speculation(vllm_config, options)
         )
@@ -298,7 +282,7 @@ class LoopScheduler(SchedulerInterface):
     def aging_cutoffs(self) -> tuple[int, int]:
         """Return (prefill_cutoff, decode_cutoff) dispatch thresholds for aging."""
         return (
-            self._num_dispatches - self.options.scheduler_aging_steps,
+            self._num_dispatches - self._base_aging_steps,
             self._num_dispatches - self._decode_aging_steps,
         )
 
@@ -1013,7 +997,7 @@ class LoopScheduler(SchedulerInterface):
         # Hold fresh arrivals across one speculative verify burst (~num_loops + 3 dispatches)
         # so they do not fragment active verification, but always release overdue waiters so
         # prolonged or staggered speculative bursts cannot starve waiting prefills.
-        max_defer = max(self.options.scheduler_aging_steps, self.layout.num_loops + 4)
+        max_defer = max(self._base_aging_steps, self.layout.num_loops + 4)
         for state in deferred:
             ready_since = (
                 dispatch if state.ready_since_dispatch is None else state.ready_since_dispatch
@@ -1177,7 +1161,7 @@ class LoopScheduler(SchedulerInterface):
                 not span.prefill and span.token_count == 1 and not span.draft_coda
                 for _, span in selected
             )
-            or self._num_running_requests() > self.options.piggyback_max_active_seqs
+            or self._num_running_requests() > PIGGYBACK_MAX_ACTIVE_SEQS
             or self._has_active_speculative_block()
         ):
             return
@@ -1251,7 +1235,7 @@ class LoopScheduler(SchedulerInterface):
             and self.max_num_scheduled_tokens >= 2
             and request.max_tokens - request.num_output_tokens >= 2
             and self.max_model_len - (work.token_start + 1) >= 2
-            and 2 <= self._num_running_requests() <= self.options.piggyback_max_active_seqs
+            and 2 <= self._num_running_requests() <= PIGGYBACK_MAX_ACTIVE_SEQS
             and self._has_piggyback_bus()
         )
 

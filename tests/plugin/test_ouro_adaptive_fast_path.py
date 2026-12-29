@@ -546,7 +546,7 @@ def test_ouro_optimistic_adaptive_decode_isolated_from_prefill(batch_scheduler_f
     s_age._packed_cross_depth_decode = True
     seed(s_age, "a_aged", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
     s_age.schedule()
-    s_age._num_dispatches = s_age.options.scheduler_aging_steps + 20
+    s_age._num_dispatches = s_age._base_aging_steps + 20
     next(iter(s_age._request_states["a_aged"].spans.values())).ready_since_dispatch = 1
     seed(s_age, "pf_d1", CORE, 2, depth=1, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
     seed(s_age, "d_other", CORE, 1, depth=2, decode=True, max_tokens=5, threshold=0.5)
@@ -684,7 +684,7 @@ def test_ouro_optimistic_adaptive_isolated_from_multi_token_decode(
     assert out1.requires_async_masking is False
 
     # Aging an unconfirmed optimistic decode strips the multi-token decode and keeps masking.
-    s._num_dispatches = s.options.scheduler_aging_steps + 20
+    s._num_dispatches = s._base_aging_steps + 20
     next(iter(s._request_states["a0"].spans.values())).ready_since_dispatch = 1
     seed_recompute_decode("b_multi2", depth=1)
     out_age = s.schedule()

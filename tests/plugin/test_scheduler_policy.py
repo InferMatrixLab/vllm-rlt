@@ -4,8 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.plugin._scheduler_helpers import CODA, CORE, PRE, dispatch, seed, view
-from vllm_rlt.config import POLICY_ORDERS, LoopRuntimeConfig
+from tests.plugin._scheduler_helpers import (
+    CODA,
+    CORE,
+    POLICY_ORDERS,
+    PRE,
+    dispatch,
+    make_policy_order,
+    seed,
+    view,
+)
 from vllm_rlt.core.batch_builder import LoopBatchBuilder
 from vllm_rlt.core.loop_types import LoopLayout
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
@@ -28,40 +36,12 @@ def test_integer_metrics_and_slot_limit():
 
 
 @pytest.mark.parametrize(
-    ("merge", "full", "reservation"),
-    [
-        (False, False, False),
-        (True, False, False),
-        (False, True, False),
-        (True, True, False),
-        (True, True, True),
-    ],
-)
-def test_ablation_switches(merge, full, reservation):
-    config = LoopRuntimeConfig(
-        scheduler_enable_merge=merge,
-        scheduler_enable_full_core=full,
-        scheduler_enable_decode_reservation=reservation,
-    )
-    order = policy_order(config)
-    assert order[0] is Op.AGING_SUBMIT
-    assert order[-3:] == (Op.CODA_SUBMIT, Op.CORE_BEST_EFFORT, Op.PRELUDE_SUBMIT)
-    assert (Op.SAME_DEPTH_CORE_FULL in order) == (Op.CROSS_DEPTH_CORE_FULL in order) == full
-    assert (Op.CORE_FOR_CODA_MERGE in order) == (Op.PRELUDE_FOR_CORE_REFILL in order) == merge
-    assert (Op.CODA_FOR_PRELUDE_MERGE in order) == merge
-
-
-@pytest.mark.parametrize("policy_name", POLICY_ORDERS)
-@pytest.mark.parametrize(
     ("has_prelude", "has_coda"), [(False, False), (True, False), (False, True), (True, True)]
 )
-def test_policy_order_filters_unsupported_stage_ops_while_preserving_order(
-    policy_name, has_prelude, has_coda
-):
-    config = LoopRuntimeConfig(scheduler_policy_order=policy_name)
+def make_policy_order_filters_unsupported_stage_ops_while_preserving_order(has_prelude, has_coda):
     layout = LoopLayout(4, has_prelude=has_prelude, has_coda=has_coda, variable_depth=False)
-    full_order = policy_order(config)
-    filtered = policy_order(config, layout)
+    full_order = policy_order()
+    filtered = policy_order(layout)
     assert [full_order.index(op) for op in filtered] == sorted(
         full_order.index(op) for op in filtered
     )
@@ -70,6 +50,14 @@ def test_policy_order_filters_unsupported_stage_ops_while_preserving_order(
     assert (Op.CORE_FOR_CODA_MERGE in filtered) is has_coda
     assert (Op.CODA_SUBMIT in filtered) is has_coda
     assert (Op.CODA_FOR_PRELUDE_MERGE in filtered) is (has_prelude and has_coda)
+
+
+@pytest.mark.parametrize("policy_name", POLICY_ORDERS)
+def test_make_policy_orders_filter_consistently(policy_name):
+    layout = LoopLayout(4, has_prelude=True, has_coda=True, variable_depth=False)
+    order = make_policy_order(policy_name, layout)
+    assert order[0] is Op.AGING_SUBMIT
+    assert order[-3:] == (Op.CODA_SUBMIT, Op.CORE_BEST_EFFORT, Op.PRELUDE_SUBMIT)
 
 
 @pytest.mark.parametrize(
@@ -135,7 +123,7 @@ def test_ready_queue_skips_coda_exit_work_when_merge_cannot_use_it(
         slots=8,
         ouro=ouro,
         speculate=not ouro,
-        runtime_overrides=None if ouro else {"scheduler_enable_merge": False},
+        schedule_ops=None if ouro else make_policy_order("policy_a", enable_merge=False),
     )
     depth = s.layout.num_loops - 1
     for idx in range(4):

@@ -56,6 +56,111 @@ def test_checkpoint_layout(architecture, fields, expected):
     assert LoopLayout.from_model_config(config) == expected
 
 
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "LoopedQwen4ExpForCausalLM",
+        "LoopedQwen4ExpForConditionalGeneration",
+        "LoopedQwen4MoeForCausalLM",
+        "LoopedQwen4MoeForConditionalGeneration",
+    ],
+)
+@pytest.mark.parametrize(
+    "passes,control_t1,expected_loops", [(3, False, 3), (5, False, 5), (3, True, 1)]
+)
+def test_looped_qwen4_aliases_resolve_fixed_depth_checkpoint(
+    architecture, passes, control_t1, expected_loops
+):
+    config = SimpleNamespace(
+        architecture=architecture,
+        hf_overrides={"looped_qwen": {"num_passes": passes, "control_t1": control_t1}},
+    )
+    assert LoopLayout.from_model_config(config) == LoopLayout(expected_loops, True, True, False)
+
+
+def test_deployment_capability_combinations(scheduler_config_factory):
+    from vllm_rlt.config import (
+        LoopRuntimeConfig,
+        block_speculation_error,
+        supports_block_speculation,
+        supports_prefill_wavefront,
+    )
+
+    # Inkling supports prefill wavefront on single GPU with per-pass KV, not shared KV or TP>1.
+    cfg_ink, _ = scheduler_config_factory()
+    opts_default = LoopRuntimeConfig()
+    assert supports_prefill_wavefront(cfg_ink, opts_default)
+    cfg_ink_shared, _ = scheduler_config_factory(shared_kv=True)
+    assert not supports_prefill_wavefront(cfg_ink_shared, opts_default)
+    cfg_ink.parallel_config.tensor_parallel_size = 2
+    assert not supports_prefill_wavefront(cfg_ink, opts_default)
+
+    # Non-Inkling layouts (Ouro, Dory, Looped Qwen4) do not advertise prefill wavefront.
+    cfg_ouro, _ = scheduler_config_factory(ouro=True)
+    assert not supports_prefill_wavefront(cfg_ouro, opts_default)
+
+    # Block speculation eligibility shares one deployment check.
+    opts_k2 = LoopRuntimeConfig(self_speculation=True, speculative_tokens=2)
+    assert block_speculation_error(cfg_ouro) is None
+    assert supports_block_speculation(cfg_ouro, opts_k2)
+    cfg_ouro.parallel_config.tensor_parallel_size = 2
+    assert block_speculation_error(cfg_ouro) is not None
+    assert not supports_block_speculation(cfg_ouro, opts_k2)
+
+
+def test_ouro_k1_rejected_at_startup_and_k2_falls_back_per_request(scheduler_factory):
+    from tests.plugin._scheduler_helpers import complete, request
+
+    with pytest.raises(ValueError, match="self-speculation"):
+        scheduler_factory(ouro=True, speculate=True)
+
+    s = scheduler_factory(
+        ouro=True, speculate=True, additional_config={"rlt_speculative_tokens": 2}
+    )
+    s.add_request(request("adaptive", threshold=0.5, max_tokens=4))
+    s.add_request(request("single", loops=1, max_tokens=4))
+    s.add_request(request("fixed", loops=4, max_tokens=4))
+    for _ in range(4):
+        complete(s, s.schedule())
+    decode = s.schedule()
+    by_id = {sp.request_id: sp for sp in decode.spans}
+    assert by_id["adaptive"].block_start is None and not by_id["adaptive"].propose_draft
+    assert by_id["single"].block_start is None and not by_id["single"].propose_draft
+    assert by_id["fixed"].block_start is not None and by_id["fixed"].propose_draft
+
+
+def test_custom_fixed_depth_layout_schedules_without_model_branches(scheduler_factory):
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.loop_types import LoopOp
+
+    register_loop_layout(
+        "CustomFixedLoopForCausalLM",
+        lambda mc: LoopLayout(mc.hf_text_config.passes, True, True, False),
+    )
+    s = scheduler_factory(
+        architecture="CustomFixedLoopForCausalLM",
+        text_config=SimpleNamespace(model_type="custom_fixed", passes=2),
+    )
+    assert not s._mixed_prefill_core and not s._packed_cross_depth_decode
+    s.add_request(request("c1", prompt=[1, 2], max_tokens=2))
+    ops = []
+    while s.has_requests():
+        plan = s.schedule()
+        if plan.op is not None:
+            ops.append(plan.op)
+        complete(s, plan)
+    assert ops == [
+        LoopOp.PRELUDE,
+        LoopOp.CORE,
+        LoopOp.CORE,
+        LoopOp.CODA,
+        LoopOp.PRELUDE,
+        LoopOp.CORE,
+        LoopOp.CORE,
+        LoopOp.CODA,
+    ]
+
+
 @pytest.mark.parametrize("inputs", [0, 2])
 @pytest.mark.parametrize("outputs", [0, 3])
 def test_dory_stages_are_independent(inputs, outputs):

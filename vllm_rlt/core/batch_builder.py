@@ -22,6 +22,8 @@ from vllm_rlt.core.ready_queue import (
 )
 from vllm_rlt.core.scheduling_policy import (
     FALLBACK_OPS,
+    PIGGYBACK_MAX_ACTIVE_SEQS,
+    PIGGYBACK_VERIFY_COALESCE_STEPS,
     ScheduleOp,
     estimate_batches,
     estimate_dispatches_saved,
@@ -95,7 +97,7 @@ def _uniform_stage_op(
 ) -> ScheduleOp:
     if stage is LoopOp.CODA:
         return ScheduleOp.CODA_SUBMIT
-    if scheduler.options.scheduler_enable_full_core and is_full(
+    if ScheduleOp.SAME_DEPTH_CORE_FULL in scheduler._schedule_ops and is_full(
         tokens, spans, scheduler.max_num_scheduled_tokens, scheduler.max_num_seqs
     ):
         return ScheduleOp.SAME_DEPTH_CORE_FULL
@@ -159,7 +161,7 @@ def select_fast_path_op(
     depth = first.depth
     first_key: CodaKey | tuple[int, bool] | None = None
     if stage is LoopOp.CODA:
-        first_key = coda_key(first, work.draft_coda, unified=scheduler._unified_coda)
+        first_key = coda_key(first, work.draft_coda)
     elif blockwise:
         first_key = block_batch_key(first, merge_core=merge_core)
     tokens = first.token_count
@@ -184,7 +186,7 @@ def select_fast_path_op(
             if has_incompatible and has_optimistic_adaptive:
                 return None
         if stage is LoopOp.CODA:
-            if coda_key(item, work.draft_coda, unified=scheduler._unified_coda) != first_key:
+            if coda_key(item, work.draft_coda) != first_key:
                 return None
         elif item.depth != depth or (
             blockwise and block_batch_key(item, merge_core=merge_core) != first_key
@@ -211,18 +213,14 @@ class LoopBatchBuilder:
     ) -> None:
         self.scheduler = scheduler
         self.queues = queues
-        self.config = scheduler.options
         self.max_num_tokens = scheduler.max_num_scheduled_tokens
         self.max_num_spans = scheduler.max_num_seqs
         self.prefill_capacity = prefill_capacity
         self.packed_decode = self._plan_packed_decode()
-        self.allow_cross_depth = self.config.scheduler_enable_cross_depth and (
+        self.allow_cross_depth = (
             scheduler._mixed_prefill_core
             or self.packed_decode.enabled
             or self.packed_decode.interleave_prefill
-        )
-        self.allow_cross_depth_best_effort = (
-            self.allow_cross_depth and self.config.scheduler_enable_full_core
         )
 
     def _plan_packed_decode(self) -> PackedDecodePlan:
@@ -334,7 +332,7 @@ class LoopBatchBuilder:
         if (
             not self._is_verify_work(item)
             or self.scheduler._num_dispatches - item.ready_since_dispatch
-            >= self.config.piggyback_verify_coalesce_steps
+            >= PIGGYBACK_VERIFY_COALESCE_STEPS
         ):
             return False
         return any(
@@ -356,7 +354,7 @@ class LoopBatchBuilder:
             s.piggyback_draft_coda
             and len(self.queues.core_by_depth) > 1
             and not s._has_active_speculative_block()
-            and s._num_running_requests() <= self.config.piggyback_max_active_seqs
+            and s._num_running_requests() <= PIGGYBACK_MAX_ACTIVE_SEQS
             and any(
                 i.progress is not None and i.progress.draft_eligible
                 for i in self.queues.core_by_depth[1].decode
@@ -528,10 +526,7 @@ class LoopBatchBuilder:
                 stage is not LoopOp.CORE  # CODA candidates already share one sampler class.
                 or (
                     self._block_key(i) == self._block_key(first)
-                    and (
-                        i.depth == first.depth
-                        or (self.config.scheduler_enable_cross_depth and s._mixed_prefill_core)
-                    )
+                    and (i.depth == first.depth or s._mixed_prefill_core)
                 )
             )
         }
@@ -549,7 +544,7 @@ class LoopBatchBuilder:
         self, work: list[ReadyWork], required_work: ReadyWork | None = None
     ) -> tuple[int, int, int]:
         local = downstream = 0
-        if self.config.scheduler_enable_decode_reservation and any(i.prefill for i in work):
+        if any(i.prefill for i in work):
             local, downstream = self._count_reserved_decode_slots(work, required_work)
         return self.max_num_tokens - downstream, self.max_num_spans - downstream, local
 
@@ -646,7 +641,7 @@ class LoopBatchBuilder:
         coda = None
         if stage is LoopOp.CODA:
             assert anchor.progress is not None
-            coda = coda_key(anchor, anchor.progress.draft_coda, unified=s._unified_coda)
+            coda = coda_key(anchor, anchor.progress.draft_coda)
         mixed_depth = contains_prefill = False
         ordinary = stage is LoopOp.CORE and cross and s._cross_depth_decode
         deferred: list[ReadyWork] = []
@@ -729,8 +724,7 @@ class LoopBatchBuilder:
                     ):
                         continue
                 elif owner in owners or (
-                    stage is LoopOp.CODA
-                    and coda_key(item, item.progress.draft_coda, unified=s._unified_coda) != coda  # type: ignore[union-attr]
+                    stage is LoopOp.CODA and coda_key(item, item.progress.draft_coda) != coda  # type: ignore[union-attr]
                 ):
                     continue
                 taken = item if count == item.token_count else replace(item, token_count=count)
@@ -991,7 +985,7 @@ class LoopBatchBuilder:
 
     @cached_property
     def best_core_pack(self) -> list[ReadyWork]:
-        return next(self._core_packs(cross=self.allow_cross_depth_best_effort), [])
+        return next(self._core_packs(cross=self.allow_cross_depth), [])
 
     def fallback_order(self) -> tuple[ScheduleOp, ...]:
         q = self.queues
@@ -1096,7 +1090,7 @@ class LoopBatchBuilder:
                 and is_ordinary_decode(item)
                 and 0 < work.depth_limit - item.depth <= step_limit
             )
-        return exits and coda_key(item, draft, unified=self.scheduler._unified_coda) == target_key
+        return exits and coda_key(item, draft) == target_key
 
     def _continues_to_prelude(self, item: ReadyWork) -> bool:
         w, req = item.progress, item.state.request
@@ -1228,9 +1222,7 @@ class LoopBatchBuilder:
         if target_key is None:
             head = target[0]
             assert head.progress is not None
-            target_key = coda_key(
-                head, head.progress.draft_coda, unified=self.scheduler._unified_coda
-            )
+            target_key = coda_key(head, head.progress.draft_coda)
         incoming = [i for i in work if self._exits_to_coda(i, target_key, step_limit)]
         if not incoming or (step_limit > 1 and len(incoming) != len(work)):
             return False
@@ -1277,7 +1269,7 @@ class LoopBatchBuilder:
         scheduler = self.scheduler
         known_exits = bool(q.exits_by_coda)
         # Keep refill and first-token delivery eligible without another CORE round.
-        can_wait = scheduler._unified_coda and not (q.prelude.ordered_work or q.coda.prefill)
+        can_wait = not (q.prelude.ordered_work or q.coda.prefill)
         if not (known_exits or can_wait):
             return
         stats = q.coda.stats
@@ -1314,13 +1306,11 @@ class LoopBatchBuilder:
         # Leave a dispatch for CODA before the oldest waiter ages.
         assert stats.oldest_ready_dispatch is not None
         steps_left = (
-            stats.oldest_ready_dispatch
-            + self.config.scheduler_aging_steps
-            - scheduler._num_dispatches
+            stats.oldest_ready_dispatch + scheduler._base_aging_steps - scheduler._num_dispatches
         )
         step_limit = min(scheduler.layout.num_loops, steps_left - 1)
         if step_limit > 1:
-            key = coda_key(head, False, unified=scheduler._unified_coda)
+            key = coda_key(head, False)
             target = q.coda_by_key[key]
             target_tokens = total_tokens(target)
             for work in self._core_packs(cross=False):
@@ -1394,7 +1384,7 @@ class LoopBatchBuilder:
             return
         ready_rows = target_batch.token_count
         target_extent = self._prelude_target_extent(target, ready_rows)
-        for (_, width, draft), group in q.coda_by_key.items():
+        for (width, draft), group in q.coda_by_key.items():
             if width is not None or draft:
                 continue
             producers = [i for i in group if self._continues_to_prelude(i)]
@@ -1453,7 +1443,7 @@ class LoopBatchBuilder:
             packed = self.packed_decode
             for aged in q.aging_candidates(promote_waiter=packed.aged_waiter is not None):
                 if aged.op is LoopOp.CORE:
-                    cross = self.allow_cross_depth_best_effort and not (
+                    cross = self.allow_cross_depth and not (
                         packed.enabled and (aged.prefill or not self._eligible_packed_decode(aged))
                     )
                     for work in self._core_packs(cross=cross, required_work=aged):
@@ -1467,7 +1457,6 @@ class LoopBatchBuilder:
                             coda_key(
                                 aged,
                                 aged.progress.draft_coda,  # type: ignore[union-attr]
-                                unified=self.scheduler._unified_coda,
                             )
                         ]
                     )
@@ -1539,7 +1528,7 @@ class LoopBatchBuilder:
         elif op is ScheduleOp.CROSS_DEPTH_CORE_FULL:
             packed = self.packed_decode
             if (
-                not self.allow_cross_depth_best_effort
+                not self.allow_cross_depth
                 or len(q.nonempty_core_queues) < 2
                 or (packed.enabled and packed.prefer_prefill)
             ):
