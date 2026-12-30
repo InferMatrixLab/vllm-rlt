@@ -15,5 +15,5 @@ def huginn_layout(model_config: ModelConfig) -> LoopLayout:
         num_loops=model_config.hf_text_config.mean_recurrence,
         has_prelude=True,
         has_coda=True,
-        variable_depth=False,
+        variable_depth=True,
     )

@@ -61,14 +61,14 @@ def _attentions(model):
     return [module for module in model.modules() if isinstance(module, ReferenceAttention)]
 
 
-def test_layout_is_fixed_depth():
+def test_layout_lets_a_request_lower_its_decode_depth():
     config = _config(mean_recurrence=32)
 
     layout = LoopLayout.from_model_config(
         SimpleNamespace(architecture="RavenForCausalLM", hf_text_config=config)
     )
 
-    assert layout == LoopLayout(32, True, True, False)
+    assert layout == LoopLayout(32, True, True, True)
     assert not layout.early_exit and not layout.self_speculation
 
 

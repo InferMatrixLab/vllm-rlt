@@ -136,8 +136,6 @@ def test_the_check_names_every_problem_at_once(scheduler_config_factory):
 @pytest.mark.parametrize(
     "extra_args, message",
     [
-        ({"rlt_target_loops": 1}, "fixed loop depth"),
-        ({"rlt_target_loops": 31}, "fixed loop depth"),
         ({"rlt_target_loops": 33}, "at most 32"),
         ({"rlt_exit_threshold": 0.5}, "no adaptive exit gate"),
         ({"rlt_min_loops": 1}, "no adaptive exit gate"),
@@ -181,6 +179,32 @@ def test_prefill_chunks_run_every_pass(scheduler_config_factory):
         assert ops[0][:2] == (PRE, 0)
         assert ops[1:-1] == cores
         assert ops[-1][0] is CODA
+
+
+def test_each_request_decodes_at_its_own_depth_after_a_full_depth_prefill(
+    scheduler_config_factory,
+):
+    scheduler = make_huginn_scheduler(scheduler_config_factory)
+    for name, target in (("low", 3), ("full", None)):
+        extra = None if target is None else {"rlt_target_loops": target}
+        scheduler.add_request(huginn_request(name, max_tokens=3, extra_args=extra))
+
+    seen = {}
+    for _ in range(400):
+        if not scheduler.get_num_unfinished_requests():
+            break
+        plan = scheduler.schedule()
+        assert len({span.depth for span in plan.spans}) <= 1 or plan.op is not CORE
+        for span in plan.spans:
+            if plan.op is CORE:
+                key = (span.request_id, span.token_start)
+                seen.setdefault(key, []).append((span.depth, span.last_core))
+        complete(scheduler, plan)
+
+    full = [(depth, depth == 31) for depth in range(32)]
+    assert seen["low", 0] == seen["full", 0] == full  # the prompt
+    assert seen["low", 3] == seen["low", 4] == [(0, False), (1, False), (2, True)]
+    assert seen["full", 3] == seen["full", 4] == full
 
 
 SCHEDULER = "vllm_rlt.core.scheduler.LoopScheduler"

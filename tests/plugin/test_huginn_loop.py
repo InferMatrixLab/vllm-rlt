@@ -628,6 +628,39 @@ def test_runner_preemption_drops_state_before_replay(monkeypatch, weights, hugin
         _assert_request_matches_oracle(engine, model, weights, "a", 1)
 
 
+@torch.inference_mode()
+def test_runner_decodes_each_request_at_its_own_depth(monkeypatch, weights, huginn_scheduler):
+    """A lower decode depth reads only the KV histories of the passes it runs."""
+    targets = {"a": 2, "b": None, "c": 1}
+    prompts = {"a": [1, 2, 3], "b": [4, 5, 6, 7], "c": [8, 9]}
+    with _huginn(monkeypatch, weights) as model:
+        engine = _engine(monkeypatch, huginn_scheduler, model)
+        for seed, (name, target) in enumerate(targets.items()):
+            model.latents[name] = _latent_bank(seed + 1, 32)
+            extra = None if target is None else {"rlt_target_loops": target}
+            engine.requests[name] = huginn_request(
+                name, prompt=prompts[name], max_tokens=5, extra_args=extra
+            )
+            huginn_scheduler.add_request(engine.requests[name])
+        _drain(engine, huginn_scheduler)
+        assert engine.runner._loop_states == {}
+
+        for seed, (name, target) in enumerate(targets.items()):
+            count = len(engine.requests[name].all_token_ids) - 1
+            tokens = engine.requests[name].all_token_ids[:count]
+            depth = target or 4
+            expected = _oracle(weights, tokens, _latent_bank(seed + 1, 32), 4, (depth, 4))
+            prompt = len(prompts[name])
+            actual = model.compute_logits(
+                torch.stack([engine.outputs[name, p] for p in range(count)])
+            )
+            assert count > prompt
+            _close(actual[:prompt], expected[4][1][:prompt])
+            _close(actual[prompt:], expected[depth][1][prompt:])
+            if depth != 4:  # the tolerance separates the two depths
+                assert (expected[depth][1] - expected[4][1]).abs().max() > 100 * ATOL
+
+
 PROMPTS = {"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]}
 SEEDS = {"a": 11, "b": None}  # a client seed, and one derived from the request ID
 MAX_TOKENS = 7
