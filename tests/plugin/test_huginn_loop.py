@@ -680,7 +680,11 @@ def _serve_ahead(engine, scheduler, *, abort=None, window=2):
     from vllm.v1.request import RequestStatus
 
     queue, overlapped, steps = deque(), 0, 0
-    while scheduler.get_num_unfinished_requests() or scheduler.has_finished_requests() or queue:
+    while (
+        scheduler.get_num_unfinished_requests()
+        or scheduler.has_finished_requests()
+        or any(plan.spans or plan.finished_req_ids for plan in queue)
+    ):
         steps += 1
         assert steps < 1000, "the scheduler did not drain"
         if len(queue) < window:

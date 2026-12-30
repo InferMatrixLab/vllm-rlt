@@ -126,9 +126,7 @@ def test_the_check_names_every_problem_at_once(scheduler_config_factory):
 
     from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
 
-    config, _ = huginn_scheduler_config(
-        scheduler_config_factory, prefix=True
-    )
+    config, _ = huginn_scheduler_config(scheduler_config_factory, prefix=True)
     config.model_config.dtype = torch.float16
 
     with pytest.raises(ValueError, match="use --dtype bfloat16; pass --no-enable-prefix-caching"):
