@@ -12,12 +12,15 @@ position (``latent``), so chunking, batching and replay do not change it.
 """
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from vllm.config import VllmConfig
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -40,6 +43,12 @@ from vllm_rlt.worker.loop_execution import (
     PreparedBatch,
     loop_execution,
 )
+
+
+def _pad_rows(hidden: torch.Tensor, rows: int) -> torch.Tensor:
+    """Append zero rows up to the width of a padded batch."""
+    missing = rows - hidden.shape[0]
+    return hidden if missing == 0 else F.pad(hidden, (0, 0, 0, missing))
 
 
 @dataclass(slots=True)
@@ -168,22 +177,30 @@ class HuginnForCausalLM(nn.Module):
         if step is not None and step.op is LoopOp.CORE:
             return self._core_step(step, positions)
         if step is not None and step.op is LoopOp.CODA:
-            return self._coda(positions, self._pop_coda_latents(step))
+            latent = _pad_rows(self._pop_coda_latents(step), positions.shape[0])
+            return self._replayable(
+                step, ("coda",), lambda h, pos: self._coda(pos, h), latent, positions
+            )
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
-        injection = self._prelude(positions, inputs_embeds)
         if step is None:
             # vLLM profiling and warmup: one dense forward over every pass.
+            injection = self._prelude(positions, inputs_embeds)
             latent = self._initial_latent(positions, latent_seeds)
             for depth in range(self.config.mean_recurrence):
                 latent = self._core_pass(positions, latent, injection, depth)
             return self._coda(positions, latent)
-        if latent_seeds is None:
+        graphs = step.cudagraph_manager
+        if latent_seeds is None and not (graphs is not None and graphs.warming_up):
             raise RuntimeError("Huginn PRELUDE needs latent_seeds from HuginnModelState")
         prepared = self._live_prepared(step)
         if prepared is not None:
             prepared.unpack_state()
+        injection = self._replayable(
+            step, ("prelude",), lambda h, pos: self._prelude(pos, h), inputs_embeds, positions
+        )
+        # Outside the graph, so that a replay always sees this batch's seeds.
         latent = self._initial_latent(positions, latent_seeds)
         self._save_states(step, latent, injection)
         return injection
@@ -232,9 +249,52 @@ class HuginnForCausalLM(nn.Module):
             latent, injection = pending.latent, pending.injection
         else:
             latent, injection = self._pop_core_states(step)
-        latent = self._core_pass(positions, latent, injection, depths.pop())
+            latent = _pad_rows(latent, positions.shape[0])
+            injection = _pad_rows(injection, positions.shape[0])
+        depth = depths.pop()
+        latent = self._replayable(
+            step,
+            ("core", depth),
+            lambda h, inj, pos: self._core_pass(pos, h, inj, depth),
+            latent,
+            injection,
+            positions,
+        )
         self._save_states(step, latent, injection)
         return latent
+
+    @staticmethod
+    def _replayable(
+        step: LoopExecution,
+        variant: tuple,
+        function: Callable[..., torch.Tensor],
+        hidden: torch.Tensor,
+        *inputs: torch.Tensor,
+    ) -> torch.Tensor:
+        """Run ``function(hidden, *inputs)``, whose last input is the positions.
+
+        A FULL decode CUDA Graph replays it when this batch width was captured.
+        """
+        graphs = step.cudagraph_manager
+        if (
+            graphs is None
+            or graphs.mode_for(step) is not CUDAGraphMode.FULL
+            or not (graphs.warming_up or hidden.shape[0] in graphs.full_decode_sizes)
+        ):
+            return function(hidden, *inputs)
+        output, _ = graphs.run(
+            variant,
+            step,
+            lambda stack, *rest: function(stack[0], *rest),
+            hidden.unsqueeze(0),
+            *inputs,
+            mode=CUDAGraphMode.FULL,
+            stack_input_blocks=1,
+            stack_output_blocks=0,
+            positions_index=len(inputs),
+        )
+        # The graph owns its output, and the next replay overwrites it.
+        return output.clone()
 
     @staticmethod
     def _live_prepared(step: LoopExecution) -> PreparedBatch | None:

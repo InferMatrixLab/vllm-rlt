@@ -736,6 +736,87 @@ def test_async_scheduling_with_lookahead_matches_dense(
             assert any(r.num_preemptions for r in engine.requests.values())
 
 
+class _ReplayPool:
+    """Stands in for FULL decode graphs on CPU.
+
+    A graph's function is kept from its first call, its inputs are copied into
+    persistent buffers, and every graph writes its output to one shared buffer.
+    """
+
+    warming_up = False
+
+    def __init__(self, width):
+        self.full_decode_sizes = (width,)
+        self.graphs, self.calls = {}, []
+        self.pool = torch.empty(width, WIDTH)
+
+    def mode_for(self, step):
+        return CUDAGraphMode.FULL
+
+    def run(self, variant, step, function, *inputs, mode, positions_index, **stacks):
+        assert positions_index == len(inputs) - 1
+        if variant not in self.graphs:
+            self.graphs[variant] = function, [tensor.clone() for tensor in inputs]
+        function, buffers = self.graphs[variant]
+        for buffer, tensor in zip(buffers, inputs, strict=True):
+            buffer.copy_(tensor)
+        self.pool.copy_(function(*buffers))
+        self.calls.append(variant)
+        return self.pool, True
+
+
+@pytest.mark.parametrize("packed", [False, True])
+@torch.inference_mode()
+def test_replayed_graphs_with_padded_rows_match_dense(monkeypatch, weights, packed):
+    """Two batches take turns, so each replay overwrites what the last one returned."""
+    width = 4
+    groups = [[("a", 0, 1), ("b", 0, 1)], [("c", 0, 1)]]
+    tokens = {"a": [3], "b": [14], "c": [15]}
+    with _huginn(monkeypatch, weights, seeded=True) as model:
+        pool = _ReplayPool(width)
+        prepared = [_Prepared() if packed else None for _ in groups]
+        states = {}
+
+        def run(index, op, depth):
+            spans = [_span(model, chunk, depth) for chunk in groups[index]]
+            rows = len(spans)
+            step = LoopExecution(op, tuple(spans), states, {}, pool)
+            step.ordered_spans = tuple(spans)
+            if prepared[index] is not None:
+                prepared[index].bind(spans)
+                step.prepared_batch = prepared[index]
+            input_ids = seeds = None
+            if op is LoopOp.PRELUDE:
+                input_ids = torch.tensor(
+                    [tokens[s.request_id][0] for s in spans] + [0] * (width - rows)
+                )
+                seeds = torch.zeros(width, dtype=torch.int64)
+            HistoryAttention.rows = [(s.request_id, 0, 1) for s in spans] + [
+                (f"pad{index}{row}", 0, 1) for row in range(width - rows)
+            ]
+            context = loop_execution.set(step)
+            try:
+                positions = torch.zeros(width, dtype=torch.int64)
+                return model(input_ids, positions, latent_seeds=seeds)
+            finally:
+                loop_execution.reset(context)
+
+        outputs = {}
+        for index in range(2):
+            run(index, LoopOp.PRELUDE, 0)
+        for depth in range(4):
+            for index in range(2):
+                run(index, LoopOp.CORE, depth)
+        for index, group in enumerate(groups):
+            result = run(index, LoopOp.CODA, 3)
+            for row, (name, _, _) in enumerate(group):
+                outputs[name] = model.compute_logits(result[row : row + 1].clone())
+
+    assert set(pool.calls) == {("prelude",), ("coda",), *(("core", d) for d in range(4))}
+    for name, token in tokens.items():
+        _close(outputs[name], _oracle(weights, token, _seeded(0, [0]), 4, (4,))[4][1])
+
+
 PROMPTS = {"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]}
 SEEDS = {"a": 11, "b": None}  # a client seed, and one derived from the request ID
 MAX_TOKENS = 7

@@ -33,15 +33,6 @@ def _depth(depth):
     return mutate
 
 
-def _graphs(name):
-    def mutate(config):
-        from vllm.config.compilation import CUDAGraphMode
-
-        config.compilation_config.cudagraph_mode = CUDAGraphMode[name]
-
-    return mutate
-
-
 def _dtype(name):
     def mutate(config):
         import torch
@@ -81,10 +72,6 @@ REFUSED = {
         "pass --no-enable-prefix-caching",
     ),
     **{
-        f"graphs {mode}": (_graphs(mode), "CUDA graphs are unsupported; pass --enforce-eager")
-        for mode in ("PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
-    },
-    **{
         size: (_set("parallel_config", size, 2), f"--{size.replace('_', '-')} must be 1")
         for size in PARALLEL_SIZES
     },
@@ -105,20 +92,6 @@ def test_the_check_refuses_an_unsupported_option(scheduler_config_factory, case)
 
     with pytest.raises(ValueError, match=f"^Huginn: .*{re.escape(message)}"):
         validate_huginn_runtime(config)
-
-
-@pytest.mark.parametrize("eager, mode", [(True, None), (True, "PIECEWISE"), (False, "NONE")])
-def test_the_check_accepts_a_graph_free_engine(scheduler_config_factory, eager, mode):
-    """vLLM runs the hook before enforce_eager turns the graph mode off."""
-    from vllm.config.compilation import CUDAGraphMode
-
-    from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
-
-    config, _ = huginn_scheduler_config(scheduler_config_factory, max_model_len=4096)
-    config.model_config.enforce_eager = eager
-    config.compilation_config.cudagraph_mode = None if mode is None else CUDAGraphMode[mode]
-
-    validate_huginn_runtime(config)
 
 
 def test_the_check_names_every_problem_at_once(scheduler_config_factory):
@@ -292,6 +265,9 @@ overlapped = EngineArgs(
 LoopAsyncScheduler(overlapped, kv, None, 16, 16)
 print("ASYNC constructs")
 
+EngineArgs(**{**ALLOWED, "enforce_eager": False}).create_engine_config()
+print("GRAPHS accepted")
+
 CASES = [
     ({"runner": "pooling"}, "--runner must be generate, got pooling"),
     ({"convert": "embed"}, "--runner must be generate, got pooling"),
@@ -306,7 +282,6 @@ CASES = [
         {"speculative_config": {"method": "ngram", "num_speculative_tokens": 2}},
         "speculative_config is unsupported",
     ),
-    ({"enforce_eager": False}, "CUDA graphs are unsupported"),
     # What plain `vllm serve` passes when the RLT classes are left out.
     ({"scheduler_cls": None}, "pass --scheduler-cls"),
     ({"worker_cls": "auto"}, "pass --worker-cls"),

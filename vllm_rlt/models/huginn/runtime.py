@@ -5,7 +5,6 @@ before any weight is loaded. The hook also runs under another scheduler or worke
 it requires RLT's. What RLT itself refuses is not repeated here.
 """
 
-from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_rlt.models.huginn.limits import MAX_POSITIONS
@@ -53,11 +52,6 @@ def validate_huginn_runtime(vllm_config) -> None:
         problems.append("--kv-cache-dtype must be auto or bfloat16")
     if cache.enable_prefix_caching:
         problems.append("pass --no-enable-prefix-caching")
-    # The hook runs before enforce_eager turns the graph mode off, and an unset mode
-    # later means graphs.
-    graphs = getattr(vllm_config.compilation_config, "cudagraph_mode", None)
-    if not getattr(model, "enforce_eager", False) and graphs is not CUDAGraphMode.NONE:
-        problems.append("CUDA graphs are unsupported; pass --enforce-eager")
     if _class_path(scheduler.scheduler_cls) not in _SCHEDULERS:
         problems.append(f"pass --scheduler-cls {_SCHEDULERS[0]}, or use vllm-rlt serve")
     if _class_path(parallel.worker_cls) != _WORKER:

@@ -9,6 +9,7 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.huginn.latent import latent_seed
+from vllm_rlt.worker.cuda_graph import LoopGraphCapture
 from vllm_rlt.worker.loop_execution import (
     CachedAttnMetadataMixin,
     EarlyUvaReleaseMixin,
@@ -21,6 +22,14 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
     from vllm.v1.worker.gpu.states import RequestState
+
+    from vllm_rlt.worker.model_runner import LoopModelRunner
+
+
+class _HuginnGraphCapture(LoopGraphCapture):
+    """FULL decode graphs only: Huginn's layers have no breakable PIECEWISE form."""
+
+    supports_piecewise = False
 
 
 class SlotSeeds:
@@ -73,6 +82,11 @@ class HuginnModelState(EarlyUvaReleaseMixin, CachedAttnMetadataMixin, DefaultMod
     ) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
         self.seeds = SlotSeeds(self.max_num_reqs, self.max_num_tokens, self.device)
+
+    def create_loop_graph_capture(
+        self, runner: LoopModelRunner, *, has_prefill_shapes: bool
+    ) -> LoopGraphCapture:
+        return _HuginnGraphCapture()
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
