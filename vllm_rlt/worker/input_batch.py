@@ -975,9 +975,7 @@ class LoopInputBuilder:
         draft_inputs = []
         offset = 0
         for span in step.ordered_spans:
-            if span.input_token is not None:
-                batch.input_ids[offset] = span.input_token
-            elif (
+            if (
                 built_draft_inputs is None
                 and reads_block_input
                 and span.block_start is not None
@@ -1017,8 +1015,7 @@ class LoopInputBuilder:
         self, runner: LoopModelRunner, spans: tuple[LoopSpan, ...], *, allow_drafts: bool = False
     ) -> bool:
         return (
-            not runner._decode_pipeline
-            and (
+            (
                 not getattr(runner.model, "rlt_core_samples", False)
                 or getattr(runner.model, "rlt_core_fast_path", False)
             )
@@ -1026,11 +1023,7 @@ class LoopInputBuilder:
             and runner.dcp_size == 1
             and runner.ubatch_runner is None
             and runner.speculator is None
-            and not any(
-                span.input_token is not None
-                or (not allow_drafts and (span.propose_draft or span.draft_coda))
-                for span in spans
-            )
+            and (allow_drafts or not any(span.propose_draft or span.draft_coda for span in spans))
         )
 
     def _resolve_input_rows(

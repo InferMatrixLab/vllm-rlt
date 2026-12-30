@@ -102,7 +102,6 @@ def test_block_prepared_state_uses_the_corresponding_coda_route(monkeypatch):
     )
     runner = _make_runner()
     runner._loop_cudagraph_manager = None
-    runner._decode_pipeline = False
     runner.model = object()
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
     runner.dcp_size = 1

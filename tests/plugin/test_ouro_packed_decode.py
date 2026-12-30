@@ -137,9 +137,7 @@ def test_ouro_packed_decode_waiter_coalescing_aging_and_prefill_priority(batch_s
     seed(s3, "r0", CORE, 1, depth=0, decode=True, loops=2)
     seed(s3, "r1", CORE, 1, depth=1, decode=True, loops=4)
     s3.add_request(request("aged", prompt=[1, 2], max_tokens=4))
-    s3._request_states["aged"].ready_since_dispatch = (
-        s3._num_dispatches - s3.options.scheduler_aging_steps
-    )
+    s3._request_states["aged"].ready_since_dispatch = s3._num_dispatches - s3._base_aging_steps
     out3 = s3.schedule()
     assert s3.last_selected_op is Op.AGING_SUBMIT
     assert any(sp.request_id == "aged" for sp in out3.spans)
@@ -148,7 +146,7 @@ def test_ouro_packed_decode_waiter_coalescing_aging_and_prefill_priority(batch_s
     s3b = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=2))
     seed(s3b, "r0", CORE, 1, depth=0, decode=True, loops=2)
     seed(s3b, "r1", CORE, 1, depth=1, decode=True, loops=4)
-    s3b._num_dispatches = s3b.options.scheduler_aging_steps + 20
+    s3b._num_dispatches = s3b._base_aging_steps + 20
     next(iter(s3b._request_states["r1"].spans.values())).ready_since_dispatch = 15
     s3b.add_request(request("older_w", prompt=[1, 2], max_tokens=4))
     s3b._request_states["older_w"].ready_since_dispatch = 5
@@ -163,7 +161,7 @@ def test_ouro_packed_decode_waiter_coalescing_aging_and_prefill_priority(batch_s
     )
     seed(s3c, "r0", CORE, 1, depth=0, decode=True, loops=2)
     seed(s3c, "r1", CORE, 1, depth=1, decode=True, loops=4)
-    s3c._num_dispatches = s3c.options.scheduler_aging_steps + 20
+    s3c._num_dispatches = s3c._base_aging_steps + 20
     next(iter(s3c._request_states["r1"].spans.values())).ready_since_dispatch = 15
     s3c.add_request(request("huge_w", prompt=list(range(200)), max_tokens=4))
     s3c._request_states["huge_w"].ready_since_dispatch = 5
@@ -269,18 +267,7 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     )
     assert q_non_packed.packed_core_summary is None
 
-    s_disabled = _enable_packed(
-        batch_scheduler_factory(
-            ouro=True, slots=4, tokens=16, runtime_overrides={"scheduler_enable_cross_depth": False}
-        )
-    )
-    seed(s_disabled, "x0", CORE, 1, depth=0, decode=True, loops=2)
-    q_disabled = ReadyQueueView(
-        s_disabled, s_disabled._collect_ready_work(False, s_disabled._prefill_capacity())
-    )
-    assert q_disabled.packed_core_summary is None
-
-    # Config-layer capability gates packed cross-depth decode and respects cross_depth_decode=False.
+    # Config-layer capability gates packed cross-depth decode.
     from tests.plugin.test_ouro_adaptive_fast_path import _make_config
     from vllm_rlt.config import supports_packed_cross_depth_decode
 
@@ -289,17 +276,13 @@ def test_packed_decode_skips_underfilled_full_cross_depth_and_reuses_queue_summa
     non_ouro_cfg = _make_config()
     non_ouro_cfg.model_config.hf_text_config.model_type = "llama"
     assert not supports_packed_cross_depth_decode(non_ouro_cfg)
-    s_opt_off = batch_scheduler_factory(
-        ouro=True, slots=4, tokens=16, runtime_overrides={"cross_depth_decode": False}
-    )
-    assert s_opt_off._packed_cross_depth_decode is False
 
     # ReadyQueueView.aging_candidates preserves both distinct candidates oldest-first, keeps the
     # existing _overdue candidate first on ties, and omits aged_waiting_prefill unless promoted.
     s_tie = _enable_packed(batch_scheduler_factory(ouro=True, slots=8, tokens=16))
     seed(s_tie, "r0", CORE, 1, depth=0, decode=True, loops=2)
     seed(s_tie, "r1", CORE, 1, depth=1, decode=True, loops=4)
-    s_tie._num_dispatches = s_tie.options.scheduler_aging_steps + 20
+    s_tie._num_dispatches = s_tie._base_aging_steps + 20
     next(iter(s_tie._request_states["r1"].spans.values())).ready_since_dispatch = 10
     s_tie.add_request(request("w_tie", prompt=[1, 2], max_tokens=4))
     s_tie._request_states["w_tie"].ready_since_dispatch = 10
@@ -375,9 +358,7 @@ def test_ouro_packed_decode_running_prefill_blocks_waiter_preemption(batch_sched
     seed(s, "d1", CORE, 1, depth=1, decode=True, loops=3)
     seed(s, "p_run", CORE, 4, depth=2, decode=False, loops=4)
     s.add_request(request("w_aged", prompt=[1, 2, 3, 4], max_tokens=4))
-    s._request_states["w_aged"].ready_since_dispatch = (
-        s._num_dispatches - s.options.scheduler_aging_steps
-    )
+    s._request_states["w_aged"].ready_since_dispatch = s._num_dispatches - s._base_aging_steps
     out2 = s.schedule()
     assert s.last_selected_op is Op.CORE_BEST_EFFORT
     assert "p_run" in {sp.request_id for sp in out2.spans}
@@ -785,7 +766,7 @@ def test_ouro_prefill_window_guard_and_aging_precedence(batch_scheduler_factory)
     #    via AGING_SUBMIT (and same-depth FCFS also admits aged P(24)).
     for policy in ("fcfs", "priority"):
         s_wait, _ = _window_24(five_decodes, (("P", 128),), policy=policy)
-        age = s_wait.options.scheduler_aging_steps
+        age = s_wait._base_aging_steps
         s_wait._num_dispatches = age - 1
         s_wait._request_states["P"].ready_since_dispatch = 0
         assert set(s_wait.schedule().num_scheduled_tokens) == {"d0a", "d0b", "d1a", "d1b", "d2"}
@@ -809,7 +790,7 @@ def test_ouro_prefill_window_guard_and_aging_precedence(batch_scheduler_factory)
         assert s_fcfs.schedule().num_scheduled_tokens == expected
 
     s_d0_aged, _ = _window_24(two_d0, (("P", 128),))
-    s_d0_aged._num_dispatches = s_d0_aged.options.scheduler_aging_steps
+    s_d0_aged._num_dispatches = s_d0_aged._base_aging_steps
     s_d0_aged._request_states["P"].ready_since_dispatch = 0
     out_d0_aged = s_d0_aged.schedule()
     assert s_d0_aged.last_selected_op is Op.AGING_SUBMIT
@@ -819,7 +800,7 @@ def test_ouro_prefill_window_guard_and_aging_precedence(batch_scheduler_factory)
     # and once the window has fully recovered (32, guard_waiter_window off).
     two_d1 = (("A", 1, 2), ("B", 1, 4))
     s_d1_narrow, _ = _window_24(two_d1, (("P", 128),))
-    s_d1_narrow._num_dispatches = s_d1_narrow.options.scheduler_aging_steps
+    s_d1_narrow._num_dispatches = s_d1_narrow._base_aging_steps
     s_d1_narrow._request_states["P"].ready_since_dispatch = 0
     out_d1_narrow = s_d1_narrow.schedule()
     assert s_d1_narrow.last_selected_op is Op.AGING_SUBMIT
@@ -833,7 +814,7 @@ def test_ouro_prefill_window_guard_and_aging_precedence(batch_scheduler_factory)
     for rid, depth, loops in two_d1:
         seed(s_d1_full, rid, CORE, 1, depth=depth, decode=True, loops=loops)
     s_d1_full.add_request(request("P", prompt=list(range(128)), max_tokens=4))
-    s_d1_full._num_dispatches = s_d1_full.options.scheduler_aging_steps
+    s_d1_full._num_dispatches = s_d1_full._base_aging_steps
     s_d1_full._request_states["P"].ready_since_dispatch = 0
     out_d1_full = s_d1_full.schedule()
     assert s_d1_full.last_selected_op is Op.AGING_SUBMIT

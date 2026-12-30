@@ -134,38 +134,6 @@ def test_c15_draft_coda_saving_and_sampler_isolation(batch_scheduler_factory, sp
     assert {i.request_id for i in step.spans} == {"target"}
 
 
-@pytest.mark.parametrize("token", [42, 99], ids=["retain", "rollback"])
-def test_c18_pipeline_only_packs_its_own_tentative_successor(batch_scheduler_factory, token):
-    from vllm_rlt.core.output import LoopModelRunnerOutput
-
-    s = batch_scheduler_factory(async_scheduling=True, speculate=True, pipeline=True)
-    s.add_request(request("a", max_tokens=5))
-    for _ in range(7):
-        complete(s, s.schedule())
-    draft = s.schedule()
-    assert draft.spans[0].draft_coda
-    s.update_from_output(
-        draft,
-        LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[]], draft_tokens={"a": token}),
-    )
-    successor = dispatch(s, Op.PRELUDE_SUBMIT)
-    assert successor.spans[0].input_token == token
-    complete(s, successor)
-    pair = dispatch(s, Op.CORE_BEST_EFFORT)
-    assert [(i.token_start, i.depth) for i in pair.spans] == [(3, 1), (4, 0)]
-    complete(s, pair)
-    while (plan := s.schedule()).op is CORE:
-        complete(s, plan)
-    assert plan.op is CODA and len(plan.spans) == 1
-    complete(s, plan)
-    following = s.schedule()
-    if token == 99:
-        assert following.discarded_states == {"a": (4,)}
-        assert following.op is PRE and following.spans[0].input_token is None
-    else:
-        assert not following.discarded_states and following.op in (CORE, CODA)
-
-
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("verified", [[10], [10, 11, 12, 13, 14]])
 def test_spec4_verdict_only_commits_verified_prefix(

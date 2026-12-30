@@ -911,17 +911,6 @@ class LoopQwen3_5ForCausalLM(Qwen3_5ForCausalLMBase, WeightReloadValidator):
                 assert state.m_prev is not None
                 m_prev = state.m_prev
                 m_penult = state.m_penult
-                if span.coda_remainder:
-                    end = span.token_count + span.coda_remainder
-                    assert m_prev.shape[0] == end
-                    req_states[span.token_end] = _LoopedQwenState(
-                        anchor=None,
-                        m_prev=m_prev[span.token_count : end],
-                        m_penult=m_penult[span.token_count : end] if m_penult is not None else None,
-                        executed_passes=state.executed_passes,
-                    )
-                    m_prev = m_prev[: span.token_count]
-                    m_penult = m_penult[: span.token_count] if m_penult is not None else None
                 if not req_states:
                     step.states_by_request.pop(span.request_id, None)
                 prevs.append(m_prev)

@@ -26,7 +26,6 @@ def _pb_runner():
     r.__dict__.update(
         _piggyback_draft_coda=True,
         _early_uva_release=True,
-        _decode_pipeline=False,
         _trace_steps=False,
         _loop_cudagraph_manager=None,
         _pending_loop_output=None,
@@ -468,7 +467,7 @@ def test_piggyback_prefill_deferral_preserves_waiting_aging(scheduler_config_fac
     w1.speculative_block = _SpeculativeBlock(w1.token_start, 2)
     s2.add_request(request("overdue", 3, prompt=[7, 8, 9], max_tokens=4))
     waiter = s2._request_states["overdue"]
-    max_defer = max(s2.options.scheduler_aging_steps, s2.layout.num_loops + 4)
+    max_defer = max(s2._base_aging_steps, s2.layout.num_loops + 4)
 
     assert "overdue" not in [st.request.request_id for st in s2._iter_schedulable_requests(False)]
     assert waiter.ready_since_dispatch == s2._num_dispatches

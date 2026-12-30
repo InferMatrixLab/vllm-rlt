@@ -748,7 +748,6 @@ def test_loop_model_runner_arloop_core_receipt_contract(monkeypatch):
         runner._trace_steps = False
         runner._pending_loop_output = None
         runner._prefill_pipeline = False
-        runner._decode_pipeline = False
         runner.fast_prefill = None
         runner._loop_states = {}
         runner._draft_states = {}
@@ -857,7 +856,7 @@ def test_arloop_async_decode_lookahead(scheduler_factory, outcome):
         return
 
     assert lookahead.op is LoopOp.CORE and lookahead.spans[0].depth == 0
-    assert lookahead.spans[0].token_start == 4 and lookahead.spans[0].input_token is None
+    assert lookahead.spans[0].token_start == 4
     assert scheduler.schedule().op is None
 
     if outcome == "abort":

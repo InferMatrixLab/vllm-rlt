@@ -4,13 +4,23 @@ from collections import Counter, deque
 
 import pytest
 
-from tests.plugin._scheduler_helpers import CODA, CORE, PRE, complete, dispatch, request, seed, view
-from vllm_rlt.config import POLICY_ORDERS
+from tests.plugin._scheduler_helpers import (
+    CODA,
+    CORE,
+    POLICY_ORDERS,
+    PRE,
+    complete,
+    dispatch,
+    make_policy_order,
+    request,
+    seed,
+    view,
+)
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
 
 def test_c4_exit_first_despite_prelude_and_earlier_nonexit(batch_scheduler_factory):
-    s = batch_scheduler_factory(runtime_overrides={"scheduler_policy_order": "policy_c"})
+    s = batch_scheduler_factory(schedule_ops=make_policy_order("policy_c"))
     seed(s, "busy", CORE, 48, depth=0)
     seed(s, "target", CODA, 16, depth=2)
     seed(s, "exit", CORE, 48, depth=2)
@@ -51,7 +61,7 @@ def test_coda_for_prelude_merge_uses_its_own_producer_group(batch_scheduler_fact
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
 def test_policy_same_depth_full_vs_exit_merge(batch_scheduler_factory, order):
-    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": order})
+    s = batch_scheduler_factory(tokens=8, schedule_ops=make_policy_order(order))
     seed(s, "full", CORE, 8)
     seed(s, "exit", CORE, 3, depth=2)
     seed(s, "coda", CODA, 5, depth=2)
@@ -63,7 +73,7 @@ def test_policy_same_depth_full_vs_exit_merge(batch_scheduler_factory, order):
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
 def test_policy_cross_depth_full_vs_exit_merge(batch_scheduler_factory, order):
-    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": order})
+    s = batch_scheduler_factory(tokens=8, schedule_ops=make_policy_order(order))
     seed(s, "d0", CORE, 4)
     seed(s, "d1", CORE, 4, depth=1)
     seed(s, "exit", CORE, 3, depth=2)
@@ -80,7 +90,8 @@ def test_op5_dispatch_then_actually_merge_successor_with_waiting_entry(
     batch_scheduler_factory, enabled
 ):
     s = batch_scheduler_factory(
-        tokens=8, runtime_overrides={"scheduler_enable_coda_for_prelude_merge": enabled}
+        tokens=8,
+        schedule_ops=make_policy_order("policy_a", enable_coda_for_prelude_merge=enabled),
     )
     seed(s, "entry", PRE, 7)
     seed(s, "emits", CODA, depth=2, decode=True, max_tokens=4)
@@ -110,25 +121,16 @@ def test_op5_requires_known_continuation(batch_scheduler_factory, stop):
     assert dispatch(s, Op.CODA_SUBMIT).op is CODA
 
 
-@pytest.mark.parametrize("unified", [True, False])
 @pytest.mark.parametrize("loops", [2, 3, 4, 5])
-def test_variable_depth_coda_merge_requires_matching_worker_class(
-    batch_scheduler_factory, unified, loops
-):
-    s = batch_scheduler_factory(
-        num_loops=max(3, loops),
-        runtime_overrides={"unified_coda": unified},
-    )
+def test_variable_depth_coda_merge_coalesces_across_depths(batch_scheduler_factory, loops):
+    s = batch_scheduler_factory(num_loops=max(3, loops))
     seed(s, "coda", CODA, decode=True, depth=0, loops=1)
     seed(s, "ending", CORE, decode=True, depth=1, loops=loops)
-    if unified:
-        for depth in range(1, loops):
-            plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
-            assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", depth)]
-            complete(s, plan)
-        assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1, "ending": 1}
-    else:
-        assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1}
+    for depth in range(1, loops):
+        plan = dispatch(s, Op.CORE_FOR_CODA_MERGE)
+        assert [(span.request_id, span.depth) for span in plan.spans] == [("ending", depth)]
+        complete(s, plan)
+    assert dispatch(s, Op.CODA_SUBMIT).num_scheduled_tokens == {"coda": 1, "ending": 1}
 
 
 @pytest.mark.parametrize(("num_loops", "start_depth"), [(4, 0), (5, 1)])
@@ -162,7 +164,7 @@ def test_coda_merge_respects_request_priority(batch_scheduler_factory, loops, co
 
 @pytest.mark.parametrize("blocker", ["prelude", "aging"])
 def test_coda_lookahead_yields_to_refill_or_aging(batch_scheduler_factory, blocker):
-    s = batch_scheduler_factory(runtime_overrides={"scheduler_aging_steps": 4})
+    s = batch_scheduler_factory(aging_steps=4)
     coda = seed(s, "coda", CODA, decode=True, depth=0, loops=1, max_tokens=2)
     seed(s, "core", CORE, decode=True, depth=1, loops=3)
     if blocker == "prelude":
@@ -228,7 +230,7 @@ def test_prelude_does_not_refill_a_full_core0_queue_of_indivisible_spans(batch_s
 
 
 def test_refill_needs_room_in_core0_even_with_a_smaller_deeper_group(batch_scheduler_factory):
-    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": "policy_c"})
+    s = batch_scheduler_factory(tokens=8, schedule_ops=make_policy_order("policy_c"))
     seed(s, "core0", CORE, 7)
     seed(s, "deep", CORE, 1, depth=1)
     seed(s, "entry", PRE, 2)
@@ -236,8 +238,9 @@ def test_refill_needs_room_in_core0_even_with_a_smaller_deeper_group(batch_sched
 
 
 def test_compatible_exits_are_found_beyond_the_first_coda_class(batch_scheduler_factory):
-    s = batch_scheduler_factory(runtime_overrides={"unified_coda": False})
-    seed(s, "unrelated", CODA, depth=0, decode=True, loops=1)
+    s = batch_scheduler_factory(speculate=True)
+    draft = seed(s, "unrelated", CODA, depth=0, decode=True, loops=2)
+    next(iter(draft.spans.values())).draft_coda = True
     seed(s, "target", CODA, depth=1, decode=True, loops=2)
     seed(s, "exit", CORE, depth=1, decode=True, loops=2)
     q = view(s)

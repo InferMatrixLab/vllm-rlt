@@ -35,31 +35,6 @@ def test_draft_batch_snapshot_survives_source_reuse(order):
     assert torch.equal(result.bank, original[2:3, list(order)])
 
 
-def test_prefill_coda_keeps_the_exact_suffix_of_the_worker_state():
-    pytest.importorskip("vllm")
-    from vllm_rlt.models.inkling2.model import LoopInklingForConditionalGeneration
-    from vllm_rlt.models.inkling2.state import _InklingState
-    from vllm_rlt.worker.loop_execution import LoopExecution
-
-    stack = torch.arange(16).reshape(2, 8, 1)
-    original = _InklingState(stack, stack[0], stack[:1], None, 0, 1)
-    prefix = LoopSpan("prompt", 10, 7, 2, prefill=True, coda_remainder=1)
-    states = {"prompt": {10: original}}
-    step = LoopExecution(LoopOp.CODA, (prefix,), states, {})
-    step.ordered_spans = step.spans
-    actual = LoopInklingForConditionalGeneration._pop_batch_state(SimpleNamespace(), step)
-    assert torch.equal(actual.stack, stack[:, :7])
-    assert tuple(states["prompt"]) == (17,)
-    assert torch.equal(states["prompt"][17].stack, stack[:, 7:])
-
-    suffix = LoopSpan("prompt", 17, 1, 2, prefill=True, sample=True)
-    step = LoopExecution(LoopOp.CODA, (suffix,), states, {})
-    step.ordered_spans = step.spans
-    actual = LoopInklingForConditionalGeneration._pop_batch_state(SimpleNamespace(), step)
-    assert torch.equal(actual.inputs, stack[:1, 7:])
-    assert not states["prompt"]
-
-
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA Triton")
 def test_live_core_routes_reuse_kernel_across_batch_shapes():
     pytest.importorskip("vllm")

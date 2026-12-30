@@ -33,7 +33,7 @@ def make_continuation(*, tp, coordinated, dp=1, width=4):
     r = _make_runner()
     r._loop_states = {}
     r._draft_states = {}
-    r._trace_steps = r._prefill_pipeline = r._decode_pipeline = r._coda_tail_moe = False
+    r._trace_steps = r._prefill_pipeline = r._coda_tail_moe = False
     r._pending_loop_output = None
     r.model = SimpleNamespace(rlt_loop_ops=True)
     r.model_state = SimpleNamespace(supports_direct_core_replay=lambda runner: True)
@@ -236,7 +236,6 @@ def test_topology_change_rejects_saved_and_new_frames(continuation, change):
         ("scheduled_new_reqs", [object()]),
         ("finished_req_ids", {"other"}),
         ("preempted_req_ids", {"a"}),
-        ("discarded_states", {"a": (9,)}),
         ("kv_cache_block_copies", [object()]),
         ("new_block_ids_to_zero", [18]),
     ],
@@ -320,7 +319,6 @@ def test_cached_requests_match_the_frame(continuation, field, value):
         {"draft_coda": True},
         {"propose_draft": True},
         {"block_start": 0},
-        {"input_token": 0},
     ],
 )
 @pytest.mark.parametrize("row", [0, 1])
@@ -418,7 +416,6 @@ def test_frame_still_matches_mrv2(continuation, change):
         ("model_state", SimpleNamespace(supports_direct_core_replay=True)),
         ("model_state", SimpleNamespace(supports_direct_core_replay=lambda runner: False)),
         ("model_state", SimpleNamespace(supports_direct_core_replay=lambda runner: 1)),
-        ("_decode_pipeline", True),
         ("pcp_manager", object()),
         ("dcp_size", 2),
         ("speculator", object()),

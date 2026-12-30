@@ -29,7 +29,6 @@ class LoopAsyncScheduler(LoopScheduler):
             if (
                 self.async_prefill_lookahead
                 and not request.num_output_tokens
-                and not self.decode_pipeline
                 and work.token_start + work.token_count < request.num_prompt_tokens
             ):
                 return work
@@ -74,8 +73,6 @@ class LoopAsyncScheduler(LoopScheduler):
         work.draft_eligible = False
         if span.sample:
             state.request.num_output_placeholders += 1
-        if self.decode_pipeline:
-            return super()._update_span_after_schedule(state, work, op, span)
         if span.block_start is not None:
             if span.sample:
                 return super()._update_span_after_schedule(state, work, op, span)

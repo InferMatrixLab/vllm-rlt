@@ -26,10 +26,7 @@ class _SpanProgress:
     draft_eligible: bool = False
     draft_coda: bool = False
     draft_token: int | None = None
-    input_token: int | None = None
-    tentative: bool = False
     awaiting_commit_at: int | None = None
-    coda_tail: bool = False
     chunk_id: int = 0
     speculative_block: _SpeculativeBlock | None = None
     ready_since_dispatch: int | None = None

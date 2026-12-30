@@ -89,3 +89,52 @@ def aborted():
     from vllm.v1.request import RequestStatus
 
     return RequestStatus.FINISHED_ABORTED
+
+
+POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
+
+
+def make_policy_order(
+    order: str = "policy_a",
+    layout=None,
+    *,
+    enable_merge: bool = True,
+    enable_full_core: bool = True,
+    enable_cross_depth: bool = True,
+    enable_coda_for_prelude_merge: bool = True,
+):
+    """Build alternative policy orders and ablations for scheduler tests only."""
+    from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
+
+    has_prelude = True if layout is None else layout.has_prelude
+    has_coda = True if layout is None else layout.has_coda
+    same = (Op.SAME_DEPTH_CORE_FULL,) if enable_full_core else ()
+    cross = (Op.CROSS_DEPTH_CORE_FULL,) if same and enable_cross_depth else ()
+    refill = ()
+    if enable_merge:
+        refill = (
+            *((Op.CORE_FOR_CODA_MERGE,) if has_coda else ()),
+            *((Op.PRELUDE_FOR_CORE_REFILL,) if has_prelude else ()),
+        )
+    continuation = (
+        (Op.CODA_FOR_PRELUDE_MERGE,)
+        if (refill and has_prelude and has_coda and enable_coda_for_prelude_merge)
+        else ()
+    )
+    merge = refill + continuation
+    if order == "policy_a":
+        middle = same + cross + merge
+    elif order == "policy_b":
+        middle = same + merge + cross
+    elif order == "policy_c":
+        middle = merge + same + cross
+    elif order == "policy_d":
+        middle = same + refill + cross + continuation
+    else:
+        raise ValueError(f"Unknown test policy order {order!r}")
+    fallback = (
+        *((Op.CODA_SUBMIT,) if has_coda else ()),
+        Op.CORE_BEST_EFFORT,
+        *((Op.PRELUDE_SUBMIT,) if has_prelude else ()),
+    )
+    return (Op.AGING_SUBMIT, *middle, *fallback)

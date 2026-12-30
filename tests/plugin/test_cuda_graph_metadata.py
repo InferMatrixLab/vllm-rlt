@@ -146,7 +146,6 @@ def test_mixed_batch_reuses_mrv2_inputs_and_metadata_until_batch_changes(
     monkeypatch.setattr(DefaultModelState, "prepare_attn", build_metadata)
     runner = _make_runner()
     runner._loop_cudagraph_manager = None
-    runner._decode_pipeline = False
     runner.model = object()
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
     runner.dcp_size = 1
@@ -247,7 +246,6 @@ def test_prepared_hit_preserves_input_order_and_contiguous_prefill_chunks(monkey
     )
     runner = _make_runner()
     runner._loop_cudagraph_manager = None
-    runner._decode_pipeline = False
     runner.model = object()
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
     runner.dcp_size = 1
@@ -378,7 +376,6 @@ def test_graph_padding_preserves_actual_token_positions(
 
     runner = _make_runner()
     runner.parallel_config = SimpleNamespace(tensor_parallel_size=tp, data_parallel_size=1)
-    runner._decode_pipeline = False
     runner.model = object()
     runner.fast_prefill = runner.pcp_manager = runner.ubatch_runner = runner.speculator = None
     runner.dcp_size = 1

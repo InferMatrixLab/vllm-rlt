@@ -194,10 +194,9 @@ the same environment (both register `LoopedQwen3_5ForCausalLM`). Send
 after the first output token; prefill and the first token always run at full
 configured depth, and reduced-depth decode reuses the server's `num_passes`-folded
 `rem_idx` gates and Coda LoRAs while gating `LoopCD-Hidden` per token.
-Mixed-depth CODA batching is enabled whenever `LoopRuntimeConfig.unified_coda`
-is `True` (default) on models with a CODA stage, allowing mixed-depth decode
-cohorts to share a single batched `CODA` forward, and the model supports
-`FULL_DECODE_ONLY` per-op CUDA Graphs. Single-GPU (`TP=1`) only;
+Mixed-depth CODA batching is enabled for all models with a CODA stage,
+allowing mixed-depth decode cohorts to share a single batched `CODA` forward,
+and the model supports `FULL_DECODE_ONLY` per-op CUDA Graphs. Single-GPU (`TP=1`) only;
 `--no-enable-prefix-caching` is required (`_validate_runtime_config()` rejects
 prefix caching because `MambaManager.cache_blocks_on_free()` can still publish
 shallow-decode GDN blocks that contaminate a second full-depth continuation),

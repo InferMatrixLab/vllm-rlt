@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from vllm.v1.request import RequestStatus
 
 from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.scheduling_policy import ScheduleOp
 from vllm_rlt.core.state import _RequestState, _SpanProgress
 
 if TYPE_CHECKING:
@@ -36,7 +37,7 @@ class ReadyWork:
         return self.priority_key, self.state.request.arrival_time, chunk
 
 
-CodaKey = tuple[int | None, int | None, bool]
+CodaKey = tuple[int | None, bool]
 
 
 def block_batch_key(item: ReadyWork, *, merge_core: bool = False) -> tuple[int, bool] | None:
@@ -55,11 +56,10 @@ def block_batch_key(item: ReadyWork, *, merge_core: bool = False) -> tuple[int, 
     return item.token_count, item.depth + 1 == work.depth_limit
 
 
-def coda_key(item: ReadyWork, draft: bool, *, unified: bool) -> CodaKey:
+def coda_key(item: ReadyWork, draft: bool) -> CodaKey:
     # The successor's sampler can differ even for single-token speculation.
     work = item.progress
     return (
-        None if unified else item.depth,
         item.token_count if work is not None and work.speculative_block is not None else None,
         draft,
     )
@@ -71,7 +71,7 @@ def is_ordinary_decode(item: ReadyWork) -> bool:
         not item.prefill
         and item.token_count == 1
         and work is not None
-        and not (work.adaptive or work.tentative or work.draft_coda)
+        and not (work.adaptive or work.draft_coda)
         and work.speculative_block is None
     )
 
@@ -215,7 +215,9 @@ class ReadyQueueView:
 
     def __init__(self, scheduler: LoopScheduler, ready: list[ReadyWork]) -> None:
         self_speculation = scheduler.self_speculation
-        build_coda_exits = scheduler.layout.has_coda and scheduler.options.scheduler_enable_merge
+        build_coda_exits = (
+            scheduler.layout.has_coda and ScheduleOp.CORE_FOR_CODA_MERGE in scheduler._schedule_ops
+        )
         self.prelude = PrefillDecodeQueue()
         self.core_by_depth = [PrefillDecodeQueue() for _ in range(scheduler.layout.num_loops)]
         self.nonempty_core_queues: list[PrefillDecodeQueue] = []
@@ -227,12 +229,7 @@ class ReadyQueueView:
         self.coda_may_continue = False
         self._overdue: ReadyWork | None = None
         self.aged_waiting_prefill: ReadyWork | None = None
-        packed_summary = (
-            PackedCoreSummary()
-            if scheduler._packed_cross_depth_decode
-            and scheduler.options.scheduler_enable_cross_depth
-            else None
-        )
+        packed_summary = PackedCoreSummary() if scheduler._packed_cross_depth_decode else None
         self.packed_core_summary: PackedCoreSummary | None = packed_summary
         prio_policy = scheduler._priority_policy
         base_cutoff, block_cutoff = scheduler.aging_cutoffs()
@@ -267,12 +264,12 @@ class ReadyQueueView:
                         and not work.adaptive
                         and not work.draft_eligible
                     ):
-                        key = coda_key(item, draft, unified=scheduler._unified_coda)
+                        key = coda_key(item, draft)
                         self.exits_by_coda.setdefault(key, []).append(item)
             elif item.op is LoopOp.CODA:
                 queue = self.coda
                 assert work is not None
-                key = coda_key(item, work.draft_coda, unified=scheduler._unified_coda)
+                key = coda_key(item, work.draft_coda)
                 self.coda_by_key.setdefault(key, []).append(item)
                 if work.produces_token and work.speculative_block is None and not work.draft_coda:
                     self.coda_may_continue = True

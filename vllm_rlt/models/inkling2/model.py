@@ -344,14 +344,7 @@ class LoopInklingForConditionalGeneration(Inkling2LoopForConditionalGeneration):
             if span.verifies_block and step.op is LoopOp.CORE and span.depth == 1:
                 states.extend(positions.pop(i) for i in range(span.token_start, span.token_end))
                 continue
-            state = positions.pop(span.token_start)
-            if span.coda_remainder:
-                assert step.op is LoopOp.CODA and isinstance(state, _InklingState)
-                end = span.token_count + span.coda_remainder
-                assert state.prelude.shape[0] == end
-                positions[span.token_end] = state.slice_rows(span.token_count, end, copy=False)
-                state = state.slice_rows(0, span.token_count, copy=False)
-            states.append(state)
+            states.append(positions.pop(span.token_start))
         prepared = step.prepared_batch
         first = states[0]
         if isinstance(first, _InklingState) and first.frame is not None:

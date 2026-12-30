@@ -243,7 +243,7 @@ def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_fa
     from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
     from vllm.v1.metrics.stats import SchedulerStats
 
-    scheduler = scheduler_factory(sliding_window=8, runtime_overrides={})
+    scheduler = scheduler_factory(sliding_window=8)
     retained = [
         retained
         for manager, retained in scheduler._kv_cache_manager._reusable_groups
@@ -373,7 +373,6 @@ def test_unified_input_builder_reuses_prepared_batch_and_pads_full_graph_on_npu(
 
     runner = object.__new__(FakeNPURunner)
     runner.device = SimpleNamespace(type="npu")
-    runner._decode_pipeline = False
     runner._early_uva_release = False
     runner._first_op = LoopOp.CORE
     runner.parallel_config = SimpleNamespace(
@@ -676,7 +675,6 @@ def test_loop_model_runner_update_requests_explicit_positions_without_uva():
 
     runner = object.__new__(FakeNPULoopRunner)
     runner.device = torch.device("cpu")
-    runner._decode_pipeline = False
     runner.req_states = SimpleNamespace(
         req_id_to_index={"r1": 1},
         num_computed_tokens_np=np.array([0, 0, 0], dtype=np.int32),
@@ -1113,14 +1111,10 @@ def test_arloop_staggered_dispatches_keep_async_lookahead(scheduler_factory, slo
 
 
 def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config_factory):
-    from dataclasses import replace
-
     from vllm.platforms import current_platform
 
-    from vllm_rlt.config import LoopRuntimeConfig, supports_packed_cross_depth_decode
-    from vllm_rlt.models.arloop.config import supports_packed_decode
+    from vllm_rlt.config import supports_packed_cross_depth_decode
 
-    options = LoopRuntimeConfig()
     config, cache = scheduler_config_factory(
         async_scheduling=True,
         architecture="ARLoopForCausalLM",
@@ -1130,8 +1124,6 @@ def test_arloop_grouped_core_is_opt_in_per_backend(monkeypatch, scheduler_config
     assert supports_packed_cross_depth_decode(config, cache)
     multi = SimpleNamespace(kv_cache_groups=cache.kv_cache_groups * 2)
     assert not supports_packed_cross_depth_decode(config, multi)
-    for flag in ("scheduler_enable_cross_depth", "cross_depth_decode"):
-        assert not supports_packed_decode(config, replace(options, **{flag: False}))
     for kwargs in (
         {},
         {"ouro": True},

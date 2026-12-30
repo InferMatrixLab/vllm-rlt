@@ -205,7 +205,6 @@ class ARLoopAscendGraphManager(acl.LoopAscendGraphManager):
                 and span.token_count == 1
                 and not span.check_exit
                 and span.block_start is None
-                and span.input_token is None
                 for span in spans
             )
         ):
