@@ -96,6 +96,7 @@ def _make_adapter(layer):
     )
     adapter.num_loops = 2
     adapter.skip_loop_final_norm = False
+    adapter._compile_passes = False
     adapter._pass_fns = {0: None, 1: None}
     return adapter
 
@@ -189,6 +190,53 @@ def test_graph_execution_uses_op_depth_variant_and_default_mode(monkeypatch):
         loop_execution.reset(token)
     assert calls == [((LoopOp.CORE, 0), CUDAGraphMode.FULL, 3)]
     assert out.flatten().tolist() == [2]
+
+
+def test_disabled_compilation_uses_eager_path(monkeypatch):
+    from vllm_rlt.models.nanbeige import model as nanbeige_model
+
+    adapter = _make_adapter(lambda positions, hidden, residual, depth: (hidden + depth, residual))
+    monkeypatch.setattr(
+        nanbeige_model.torch,
+        "compile",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("torch.compile called")),
+    )
+    assert adapter._get_pass_fn(0) is None
+    assert adapter._get_pass_fn(1) is None
+    out = adapter(torch.tensor([1]), torch.tensor([0]))
+    assert out.flatten().tolist() == [6]
+
+
+def test_enabled_compilation_caches_one_pass_per_depth(monkeypatch):
+    from vllm_rlt.models.nanbeige import model as nanbeige_model
+
+    adapter = _make_adapter(lambda positions, hidden, residual, depth: (hidden + depth, residual))
+    adapter._compile_passes = True
+    adapter._pass_fns = {}
+    compiled_callables = []
+
+    def fake_compile(fn, dynamic):
+        assert dynamic is True
+        compiled_callables.append(fn)
+
+        def compiled(positions, hidden_states):
+            return fn(positions, hidden_states)
+
+        return compiled
+
+    monkeypatch.setattr(nanbeige_model.torch, "compile", fake_compile)
+    first = adapter._get_pass_fn(0)
+    assert first is not None and first is adapter._get_pass_fn(0)
+    second = adapter._get_pass_fn(1)
+    assert second is not None and second is adapter._get_pass_fn(1)
+    assert len(compiled_callables) == 2
+    assert [call.func for call in compiled_callables] == [
+        adapter._run_pass_eager,
+        adapter._run_pass_eager,
+    ]
+    assert [call.keywords for call in compiled_callables] == [{"depth": 0}, {"depth": 1}]
+    assert first(torch.tensor([0]), torch.tensor([1])).flatten().tolist() == [2]
+    assert second(torch.tensor([0]), torch.tensor([1])).flatten().tolist() == [4]
 
 
 def _serve(endpoint, model, max_tokens):

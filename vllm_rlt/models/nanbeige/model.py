@@ -14,11 +14,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
-from vllm.config.compilation import CUDAGraphMode
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.models.llama import LlamaDecoderLayer, LlamaForCausalLM
@@ -115,6 +116,13 @@ class LoopNanbeigeForCausalLM(LlamaForCausalLM):
         self.num_loops = max(getattr(config, "num_loops", 1), 1)
         self.skip_loop_final_norm = bool(getattr(config, "skip_loop_final_norm", False))
         self._pass_fns: dict[int, Callable[[torch.Tensor, torch.Tensor], torch.Tensor] | None] = {}
+        compilation = getattr(vllm_config, "compilation_config", None)
+        compilation_mode = (
+            getattr(compilation, "mode", CompilationMode.NONE)
+            if compilation is not None
+            else CompilationMode.NONE
+        )
+        self._compile_passes = compilation_mode not in (None, CompilationMode.NONE)
 
     def forward(
         self,
@@ -268,19 +276,10 @@ class LoopNanbeigeForCausalLM(LlamaForCausalLM):
         return output
 
     def _get_pass_fn(self, depth: int):
+        if not self._compile_passes:
+            return None
         if depth not in self._pass_fns:
-
-            def compiled_pass(positions, hidden_states):
-                hidden = hidden_states
-                residual = None
-                for layer in self.model.layers:
-                    hidden, residual = layer(positions, hidden, residual, depth)
-                if self.skip_loop_final_norm:
-                    return hidden + cast(torch.Tensor, residual)
-                output, _ = self.model.norm(hidden, residual)
-                return output
-
-            compiled = torch.compile(compiled_pass, dynamic=True)
+            compiled = torch.compile(partial(self._run_pass_eager, depth=depth), dynamic=True)
             from vllm.ir import enable_torch_wrap
             from vllm.ir.op import IrOp
 
