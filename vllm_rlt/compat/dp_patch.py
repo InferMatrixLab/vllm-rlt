@@ -41,6 +41,14 @@ def _bind_dp_group(engine_core: Any) -> None:
     coordinator.set_all_reduce(_all_reduce)
 
 
+def _will_enter_dummy_batch(engine_core: Any, scheduler: LoopScheduler) -> bool:
+    """Match `DPEngineCoreProc.run_busy_loop()`'s condition for calling `execute_dummy_batch()`."""
+    return bool(
+        (scheduler.has_unfinished_requests() or engine_core.engines_running)
+        and not engine_core.model_executor.is_sleeping
+    )
+
+
 def patch_dp_engine_core() -> None:
     """Install idempotent hooks on `DPEngineCoreProc` for DP loop stage lockstep.
 
@@ -78,6 +86,8 @@ def patch_dp_engine_core() -> None:
 
         chosen_op = coordinator.take_or_negotiate_dummy_op()
         if chosen_op is None:
+            if scheduler.has_requests():
+                engine_core_mod.time.sleep(0.001)
             return None
 
         executor = self.model_executor
@@ -102,46 +112,21 @@ def patch_dp_engine_core() -> None:
             pair = _dp_loop_scheduler(self)
             if pair is None:
                 return orig_process_engine_step(self)
-            scheduler, coordinator = pair
-            # Upstream `_process_engine_step` sleeps 1 ms when `not model_executed`
-            # and `scheduler.has_requests()` to yield the GIL for KV transfers. When
-            # this rank intentionally emitted an empty step to join an aligned DP
-            # dummy collective (`pending_dummy_op is not None`), sleeping stalls
-            # all peer DP ranks waiting in GPU/EP collectives. Only suppress
-            # `has_requests()` AFTER `self.step_fn()` returns so async
-            # `step_with_batch_queue` still sees true `should_schedule()` before
-            # exiting early without blocking on `batch_queue.pop()`.
-            has_instance_step_fn = "step_fn" in self.__dict__
-            has_instance_has_requests = "has_requests" in scheduler.__dict__
-            orig_step_fn = self.step_fn
-            orig_has_requests = scheduler.has_requests
-            step_done = False
-
-            def _step_fn_tracked() -> Any:
-                nonlocal step_done
-                try:
-                    return orig_step_fn()
-                finally:
-                    step_done = True
-
-            def _has_requests_unless_pending_dummy() -> bool:
-                if step_done and coordinator.pending_dummy_op is not None:
-                    return False
-                return orig_has_requests()
-
-            self.step_fn = _step_fn_tracked
-            scheduler.has_requests = _has_requests_unless_pending_dummy  # type: ignore[method-assign]
-            try:
-                return orig_process_engine_step(self)
-            finally:
-                if has_instance_step_fn:
-                    self.step_fn = orig_step_fn
-                else:
-                    self.__dict__.pop("step_fn", None)
-                if has_instance_has_requests:
-                    scheduler.has_requests = orig_has_requests  # type: ignore[method-assign]
-                else:
-                    scheduler.__dict__.pop("has_requests", None)
+            scheduler, _ = pair
+            engine_core_mod.get_watch_dog().feed()
+            outputs, model_executed = self.step_fn()
+            for output in outputs.items() if outputs else ():
+                self.output_queue.put_nowait(output)
+            self.post_step(model_executed)
+            # Defer upstream's 1 ms idle yield until after execute_dummy_batch()
+            # finishes the DP stage vote so peers never stall on a sleeping rank.
+            if (
+                not model_executed
+                and scheduler.has_requests()
+                and not _will_enter_dummy_batch(self, scheduler)
+            ):
+                engine_core_mod.time.sleep(0.001)
+            return model_executed
 
         dp_cls._process_engine_step = wrapped_process_engine_step
 

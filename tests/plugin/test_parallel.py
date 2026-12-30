@@ -1164,10 +1164,10 @@ def test_dp_continuous_arrivals_do_not_clear_stalled_prelude_into_dummy_storm(
     assert prelude_dummies <= 3
 
 
-def test_dp_patch_skips_1ms_sleep_when_pending_dummy_op_set(
+def test_dp_patch_defers_idle_sleep_until_after_stage_vote(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Stage-mismatched DP dummy steps must skip upstream `_process_engine_step`'s 1ms sleep."""
+    """Defer 1 ms idle sleep past DP stage voting on stage-mismatch and finishing ranks."""
     pytest.importorskip("vllm")
     from vllm.v1.engine import core as engine_core_mod
 
@@ -1186,34 +1186,91 @@ def test_dp_patch_skips_1ms_sleep_when_pending_dummy_op_set(
         lambda: SimpleNamespace(feed=lambda: None),
     )
 
-    coord = DPStageCoordinator(0, 4, all_reduce_fn=lambda t: None)
+    votes: list[list[int]] = []
+    peer_vote_op: list[LoopOp | None] = [LoopOp.CORE]
+
+    def _vote(buf: torch.Tensor) -> None:
+        votes.append(buf.tolist())
+        if peer_vote_op[0] is LoopOp.CORE:
+            buf[4] += 2
+
+    coord = DPStageCoordinator(0, 2, all_reduce_fn=_vote)
+    has_unfinished = [True]
+    has_finished = [False]
+
+    def _has_requests() -> bool:
+        return has_unfinished[0] or has_finished[0]
+
     sched = object.__new__(LoopScheduler)
     sched._dp_coordinator = coord
-    sched.has_requests = lambda: True  # type: ignore[method-assign]
+    sched.has_unfinished_requests = lambda: has_unfinished[0]  # type: ignore[method-assign]
+    sched.has_finished_requests = lambda: has_finished[0]  # type: ignore[method-assign]
+    sched.has_requests = _has_requests  # type: ignore[method-assign]
 
+    rpc_calls: list[tuple[str, tuple[str, ...]]] = []
     proc = object.__new__(dp_cls)
     proc.scheduler = sched
     proc.output_queue = SimpleNamespace(put_nowait=lambda item: None)
     proc.post_step = lambda executed: None
+    proc.engines_running = True
+    proc.model_executor = SimpleNamespace(
+        is_sleeping=False,
+        collective_rpc=lambda method, args=(), **_kw: (rpc_calls.append((method, args)), None)[1],
+    )
 
-    # Case 1: stage-mismatched empty step sets pending_dummy_op -> MUST NOT sleep,
-    # while `has_requests()` inside `step_fn` (e.g. `step_with_batch_queue`'s
-    # `should_schedule()` check) MUST remain True.
-    has_requests_inside_step: list[bool] = []
-
+    # Case 1: stage-mismatched active rank keeps real step_fn/has_requests intact and skips sleep.
     def _step_mismatch():
+        assert proc.step_fn is _step_mismatch
+        assert sched.has_requests is _has_requests
         coord.set_pending_dummy_op(LoopOp.CORE)
-        has_requests_inside_step.append(sched.has_requests())
         return None, False
 
     proc.step_fn = _step_mismatch
     assert proc._process_engine_step() is False
-    assert has_requests_inside_step == [True]
+    assert sleeps == []
+    assert proc.execute_dummy_batch() is None
+    assert votes == []  # Reused pending_dummy_op without a second vote.
+    assert rpc_calls == [("execute_dp_dummy_batch", ("core",))]
     assert sleeps == []
 
-    # Case 2: real empty step without pending_dummy_op -> preserves upstream 1ms yield.
-    coord.take_or_negotiate_dummy_op()
+    # Case 2: finishing rank (last token done, has_finished_requests=True, vote still pending).
+    has_unfinished[0], has_finished[0] = False, True
+    rpc_calls.clear()
     proc.step_fn = lambda: (None, False)
+    assert proc._process_engine_step() is False
+    assert sleeps == []
+    assert proc.execute_dummy_batch() is None
+    assert votes == [[0, 0, 0, 0, 0, 0]]
+    assert rpc_calls == [("execute_dp_dummy_batch", ("core",))]
+    assert sleeps == []
+
+    # Case 3: global vote returns None -> yield 1 ms only when scheduler still has work.
+    votes.clear()
+    rpc_calls.clear()
+    peer_vote_op[0] = None
+    assert proc._process_engine_step() is False
+    assert sleeps == []
+    assert proc.execute_dummy_batch() is None
+    assert votes == [[0, 0, 0, 0, 0, 0]]
+    assert rpc_calls == []
+    assert sleeps == [0.001]
+
+    # Case 4: global vote returns None with no remaining work -> no sleep.
+    sleeps.clear()
+    has_unfinished[0], has_finished[0] = False, False
+    assert proc._process_engine_step() is False
+    assert proc.execute_dummy_batch() is None
+    assert sleeps == []
+
+    # Case 5: outside the dummy path (sleeping or idle wave) preserves upstream 1 ms sleep.
+    has_unfinished[0], has_finished[0] = False, True
+    proc.engines_running = False
+    assert proc._process_engine_step() is False
+    assert sleeps == [0.001]
+
+    sleeps.clear()
+    proc.engines_running = True
+    proc.model_executor.is_sleeping = True
     assert proc._process_engine_step() is False
     assert sleeps == [0.001]
 
