@@ -87,15 +87,6 @@ def dummy_for_idle_rank(
     return DummyLoopStep(op, padded_rows)
 
 
-def _default_dp_cpu_all_reduce(tensor: torch.Tensor) -> None:
-    from vllm.distributed.parallel_state import get_dp_group
-    from vllm.v1.worker.dp_utils import should_skip_dp_coordination
-
-    if should_skip_dp_coordination():
-        return
-    get_dp_group().cpu_all_reduce_(tensor)
-
-
 class DPStageCoordinator:
     """Coordinate a single global `LoopOp` across DP ranks via a CPU collective.
 
@@ -125,7 +116,7 @@ class DPStageCoordinator:
             raise ValueError(f"dp_rank {dp_rank} out of range for dp_size {dp_size}")
         self.dp_rank = dp_rank
         self.dp_size = dp_size
-        self._all_reduce = all_reduce_fn or _default_dp_cpu_all_reduce
+        self._all_reduce: Callable[[torch.Tensor], None] | None = all_reduce_fn
         self._vote_buf = torch.zeros(6, dtype=torch.int32, device="cpu")
         self._pending_dummy_op: LoopOp | None | object = _UNNEGOTIATED
         self._stalled_ops: set[LoopOp] = set()
@@ -166,13 +157,19 @@ class DPStageCoordinator:
     ) -> LoopOp | None:
         if weight < 0 or aged_weight < 0:
             raise ValueError("DP stage proposal weights must be non-negative")
+        all_reduce = self._all_reduce
+        if all_reduce is None:
+            raise RuntimeError(
+                "DPStageCoordinator has no bound stage-vote all-reduce transport; "
+                "DPEngineCoreProc must bind engine_core.dp_group before stepping"
+            )
         buf = self._vote_buf
         buf.zero_()
         if aged_op is not None and aged_weight > 0:
             buf[_OP_INDEX[aged_op]] = aged_weight
         if preferred_op is not None and weight > 0:
             buf[3 + _OP_INDEX[preferred_op]] = weight
-        self._all_reduce(buf)
+        all_reduce(buf)
         aged_votes = buf[:3].tolist()
         if any(aged_votes):
             return choose_op(zip(_LOOP_OPS, aged_votes, strict=True))

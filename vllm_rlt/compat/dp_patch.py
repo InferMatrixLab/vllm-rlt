@@ -6,7 +6,6 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any
 
 import torch
-import torch.distributed as dist
 
 from vllm_rlt.core.scheduler import LoopScheduler
 
@@ -28,13 +27,16 @@ def _bind_dp_group(engine_core: Any) -> None:
     pair = _dp_loop_scheduler(engine_core)
     if pair is None:
         return
+    from vllm.distributed.utils import cpu_all_reduce_
+
+    dp_group = getattr(engine_core, "dp_group", None)
+    if dp_group is None:
+        raise RuntimeError("DPEngineCoreProc has no initialized dp_group for RLT lockstep")
+    timeout = engine_core.vllm_config.parallel_config.cpu_distributed_timeout
     _, coordinator = pair
 
     def _all_reduce(tensor: torch.Tensor) -> None:
-        dp_group = getattr(engine_core, "dp_group", None)
-        if dp_group is None:
-            raise RuntimeError("DPEngineCoreProc has no initialized dp_group for RLT lockstep")
-        dist.all_reduce(tensor, group=dp_group)
+        cpu_all_reduce_(tensor, dp_group, timeout=timeout)
 
     coordinator.set_all_reduce(_all_reduce)
 

@@ -1218,6 +1218,77 @@ def test_dp_patch_skips_1ms_sleep_when_pending_dummy_op_set(
     assert sleeps == [0.001]
 
 
+def test_dp_stage_vote_requires_bound_transport_and_uses_cpu_all_reduce(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unbound DP coordinator fails clearly; dp_patch binds dp_group + timeout once."""
+    pytest.importorskip("vllm")
+    from datetime import timedelta
+
+    from vllm.config import ParallelConfig
+    from vllm.distributed import utils as dist_utils
+    from vllm.v1.engine import core as engine_core_mod
+
+    from vllm_rlt.compat.dp_patch import _bind_dp_group, patch_dp_engine_core
+    from vllm_rlt.core.scheduler import LoopScheduler
+
+    unbound = DPStageCoordinator(0, 2)
+    with pytest.raises(RuntimeError, match="no bound stage-vote all-reduce transport"):
+        unbound.negotiate_op(LoopOp.CORE, 2)
+    with pytest.raises(RuntimeError, match="no bound stage-vote all-reduce transport"):
+        unbound.take_or_negotiate_dummy_op()
+
+    sched = object.__new__(LoopScheduler)
+    sched._dp_coordinator = unbound
+
+    # Missing dp_group fails immediately before the busy loop.
+    bad_proc = SimpleNamespace(
+        scheduler=sched,
+        dp_group=None,
+        vllm_config=SimpleNamespace(parallel_config=ParallelConfig(data_parallel_size=2)),
+    )
+    with pytest.raises(RuntimeError, match="no initialized dp_group"):
+        _bind_dp_group(bad_proc)
+
+    # Binding once captures dp_group + cpu_distributed_timeout and uses cpu_all_reduce_.
+    calls: list[tuple[list[int], object, timedelta | None]] = []
+
+    def _fake_cpu_all_reduce_(
+        tensor: torch.Tensor, group: Any, timeout: timedelta | None = None
+    ) -> torch.Tensor:
+        calls.append((tensor.tolist(), group, timeout))
+        if not any(tensor.tolist()):
+            # Simulate an active peer voting for CORE when this rank is idle.
+            tensor[4] = 3
+        return tensor
+
+    monkeypatch.setattr(dist_utils, "cpu_all_reduce_", _fake_cpu_all_reduce_)
+    fake_group = object()
+    parallel = ParallelConfig(data_parallel_size=2, cpu_distributed_timeout_seconds=45)
+    proc = object.__new__(engine_core_mod.DPEngineCoreProc)
+    proc.scheduler = sched
+    proc.dp_group = fake_group
+    proc.vllm_config = SimpleNamespace(parallel_config=parallel)
+    rpc_calls: list[tuple[str, tuple[str, ...]]] = []
+    proc.model_executor = SimpleNamespace(
+        collective_rpc=lambda method, args=(), **_kw: (rpc_calls.append((method, args)), None)[1]
+    )
+
+    patch_dp_engine_core()
+    _bind_dp_group(proc)
+    # Clear attributes on proc to prove _bind_dp_group captured them once upfront.
+    proc.dp_group = None
+    proc.vllm_config = None
+
+    assert unbound.negotiate_op(LoopOp.PRELUDE, 4) is LoopOp.PRELUDE
+    assert proc.execute_dummy_batch() is None
+    assert calls == [
+        ([0, 0, 0, 4, 0, 0], fake_group, timedelta(seconds=45)),
+        ([0, 0, 0, 0, 0, 0], fake_group, timedelta(seconds=45)),
+    ]
+    assert rpc_calls == [("execute_dp_dummy_batch", ("core",))]
+
+
 def test_dp_full_step_state_bridges_cached_attn_and_dummy_to_run_fullgraph(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
