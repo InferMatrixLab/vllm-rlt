@@ -327,7 +327,8 @@ def test_ouro_async_block_waits_for_prefill_and_traces_every_commit(scheduler_fa
         )
     final = result[0].outputs[0]
     assert final.new_token_ids == [7, 8]
-    assert final.kv_transfer_params == {"rlt_exit_depths": [4, 4, 4]}
+    assert final.exit_depths == [4, 4, 4]
+    assert final.kv_transfer_params is None
     commits = [r.getMessage() for r in caplog.records if "rlt commit" in r.getMessage()]
     assert commits == [f"rlt commit request=a position={start + i} depth=4" for i in (1, 2)]
 

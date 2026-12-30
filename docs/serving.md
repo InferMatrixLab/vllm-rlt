@@ -90,17 +90,19 @@ Check output quality and observed depth before selecting it for an application.
 ### Offline exit depths for training
 
 With vLLM 0.35.0rc0, an offline Ouro client can request the actual loop
-count for each sampled token. Use one completion per request, token-based
-stopping, and the final output from `LLM.generate`.
+count for each sampled token. Each completion has its own trace even when
+several answers to the same prompt finish out of order.
 
 ```python
 params = SamplingParams(
-    n=1, max_tokens=8, logprobs=0, detokenize=False,
+    n=2, temperature=1.0, max_tokens=8, logprobs=0, detokenize=False,
     extra_args={"rlt_exit_threshold": 0.5, "rlt_return_exit_depths": True},
 )
 result = llm.generate([{"prompt_token_ids": prompt_ids}], params)[0]
-depths = result.kv_transfer_params["rlt_exit_depths"]
-assert len(depths) == len(result.outputs[0].token_ids)
+for completion in result.outputs:
+    depths = completion.exit_depths
+    assert len(depths) == len(completion.token_ids) == len(completion.logprobs)
+    print(completion.index, depths)
 ```
 
 The flag must be a boolean and defaults to false. The first entry is the
@@ -108,11 +110,10 @@ full prefill depth. Later entries count completed core passes for the
 corresponding sampled tokens, including an accepted stop token. Only
 committed tokens are recorded. Intermediate outputs omit the trace.
 
-The plugin uses a namespaced key in the final request-level metadata
-mapping because this vLLM release has no per-completion loop field. This
-does not request a KV transfer. The mapping cannot distinguish multiple
-completions. This example does not cover KV connectors, string stops,
-streaming, or OpenAI response fields.
+Use the final output of `LLM.generate` with token-based stopping. With the
+flag off, completions keep their native vLLM type. The plugin leaves
+`kv_transfer_params` to KV connectors. String stops, streaming and OpenAI
+response fields are outside this offline interface.
 
 ## CUDA Graph Startup
 

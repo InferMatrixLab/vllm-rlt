@@ -55,6 +55,7 @@ def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
+    from vllm_rlt.compat.output_patch import patch_output_processor
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
     from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
@@ -64,6 +65,7 @@ def register() -> None:
     register_loop_layouts()
     patch_ascend_additional_config()
     replace_request_class()
+    patch_output_processor()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
     for architecture, (model_import_path, _) in LOOP_MODELS.items():

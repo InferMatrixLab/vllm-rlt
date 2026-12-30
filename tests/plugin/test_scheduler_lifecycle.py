@@ -397,17 +397,25 @@ def test_ouro_samples_fixed_budgets_on_their_own_core_pass(scheduler_factory):
 @pytest.mark.parametrize("trace", [None, False, True])
 @pytest.mark.parametrize("async_scheduling", [False, True])
 def test_training_depths_only_on_final_commit(scheduler_factory, trace, async_scheduling):
-    from vllm_rlt.core.output import LoopModelRunnerOutput
+    from vllm.v1.engine import EngineCoreOutput
+
+    from vllm_rlt.core.output import LoopEngineCoreOutput, LoopModelRunnerOutput
 
     scheduler = scheduler_factory(ouro=True, async_scheduling=async_scheduling)
     req = request("train", threshold=0.5, stop_token_ids=[43], return_exit_depths=trace)
     scheduler.add_request(req)
     for _ in range(4):
         result = complete(scheduler, scheduler.schedule())
-    assert result[0].outputs[0].kv_transfer_params is None
+    assert type(result[0].outputs[0]) is EngineCoreOutput
+    assert req.committed_depths == ([4] if trace else None)
     plan = scheduler.schedule()
     assert plan.spans[0].check_exit
     output = LoopModelRunnerOutput(req_ids=["train"], sampled_token_ids=[[43]], exit_depths=(0,))
     final = scheduler.update_from_output(plan, output)[0].outputs[0]
     assert final.new_token_ids == [43]
-    assert final.kv_transfer_params == ({"rlt_exit_depths": [4, 1]} if trace else None)
+    assert final.kv_transfer_params is None
+    if trace:
+        assert isinstance(final, LoopEngineCoreOutput)
+        assert final.exit_depths == [4, 1]
+    else:
+        assert type(final) is EngineCoreOutput

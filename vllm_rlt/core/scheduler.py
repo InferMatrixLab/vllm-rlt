@@ -50,7 +50,7 @@ from vllm_rlt.core.kv_reservation import (
     reset_preempted_request,
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
-from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+from vllm_rlt.core.output import LoopEngineCoreOutput, LoopModelRunnerOutput, LoopSchedulerOutput
 from vllm_rlt.core.ready_queue import ReadyQueueView, ReadyWork
 from vllm_rlt.core.request import LoopRequest
 from vllm_rlt.core.scheduling_policy import ScheduleOp, policy_order
@@ -1930,12 +1930,13 @@ class LoopScheduler(SchedulerInterface):
         if prefill_stats is not None and self._kv_cache_manager.enable_caching:
             prefill_stats.finalize(self._kv_cache_manager.estimate_cached_tokens(request))
         output_kwargs: dict[str, Any] = {}
+        output_type = EngineCoreOutput
         if request.committed_depths is not None:
             # Align with the same post-stop slice used for IDs and logprobs.
             request.committed_depths.extend([depth] * len(accepted))
             if request.is_finished():
-                # vLLM 0.35.0rc0 forwards this final mapping to RequestOutput.
-                output_kwargs["kv_transfer_params"] = {"rlt_exit_depths": request.committed_depths}
+                output_type = LoopEngineCoreOutput
+                output_kwargs["exit_depths"] = request.committed_depths
         if _ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS:
             output_kwargs["prefill_stats"] = prefill_stats
         if not _PACKED_ENGINE_LOGPROBS:
@@ -1943,7 +1944,7 @@ class LoopScheduler(SchedulerInterface):
                 logprobs.slice_request(0, len(accepted)) if logprobs is not None else None
             )
         grouped[request.client_index].append(
-            EngineCoreOutput(
+            output_type(
                 request.request_id,
                 accepted,
                 finish_reason=request.get_finished_reason(),
