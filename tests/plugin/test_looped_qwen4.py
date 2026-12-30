@@ -319,12 +319,14 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     vllm_cfg = ModuleType("vllm.config")
     vllm_engram = ModuleType("vllm.config.engram")
     compat_patch = ModuleType("vllm_rlt.compat.request_patch")
+    output_patch = ModuleType("vllm_rlt.compat.output_patch")
 
     vllm_models.ModelRegistry = _FakeModelRegistry
     vllm_models_cfg.Qwen4ExpForConditionalGenerationConfig = qwen4_cfg_cls
     vllm_models_cfg.register_model_config = _register_model_config
     vllm_engram._NGRAM_LAYER_FIELDS = ngram_fields
     compat_patch.replace_request_class = lambda: None
+    output_patch.patch_output_processor = lambda: None
 
     vllm_mod.model_executor = vllm_me
     vllm_me.models = vllm_models
@@ -340,6 +342,7 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
         ("vllm.config", vllm_cfg),
         ("vllm.config.engram", vllm_engram),
         ("vllm_rlt.compat.request_patch", compat_patch),
+        ("vllm_rlt.compat.output_patch", output_patch),
     ):
         monkeypatch.setitem(sys.modules, name, mod)
 

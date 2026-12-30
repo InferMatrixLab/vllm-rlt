@@ -228,9 +228,10 @@ class LoopNixlScheduler(LoopScheduler):
         tokens: list[int],
         grouped: dict[int, list[EngineCoreOutput]],
         *,
+        depth: int,
         logprobs: LogprobsLists | None,
     ) -> int:
-        committed = super()._commit_tokens(request, tokens, grouped, logprobs=logprobs)
+        committed = super()._commit_tokens(request, tokens, grouped, depth=depth, logprobs=logprobs)
         if not self._producer or request.kv_transfer_params is None:
             return committed
         rid = request.request_id

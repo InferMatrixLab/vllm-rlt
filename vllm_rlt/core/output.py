@@ -4,10 +4,27 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Self
 
+from vllm.outputs import CompletionOutput
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs
 from vllm.v1.outputs import LogprobsLists, ModelRunnerOutput
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+
+
+class LoopEngineCoreOutput(EngineCoreOutput):
+    # Append to vLLM's array-like wire format. Older rows omit this field.
+    exit_depths: list[int] | None = None
+
+
+class LoopEngineCoreOutputs(EngineCoreOutputs):
+    # The client decoder needs the concrete row type to retain trailing fields.
+    outputs: list[LoopEngineCoreOutput] = []  # type: ignore[assignment]
+
+
+@dataclass
+class LoopCompletionOutput(CompletionOutput):
+    exit_depths: list[int] | None = None
 
 
 @dataclass
