@@ -122,11 +122,10 @@ def huginn_scheduler_config(
     """Fixture config and KV layout for a Huginn setup the runtime check accepts."""
     from vllm.config.compilation import CUDAGraphMode
 
-    options = {"huginn_allow_test_depth": True} if depth != 32 else {}
     config, kv_cache_config = scheduler_config_factory(
         text_config=SimpleNamespace(model_type="huginn_raven", mean_recurrence=depth),
         architecture="RavenForCausalLM",
-        additional_config={**options, **(additional_config or {})},
+        additional_config=additional_config or {},
         **kwargs,
     )
     config.model_config.dtype = torch.bfloat16

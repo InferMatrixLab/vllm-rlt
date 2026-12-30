@@ -99,17 +99,10 @@ class HuginnMLP(nn.Module):
 
 
 class HuginnBlock(nn.Module):
-    """Sandwich block: the normalized sum is the next residual.
+    """Sandwich block: the normalized sum is the next residual."""
 
-    ``fused_norm`` uses vLLM's fused add and RMSNorm, which does not round the sum
-    to the activation dtype before normalizing and may overwrite its inputs.
-    """
-
-    def __init__(
-        self, config, cache_config, num_passes: int, prefix: str, fused_norm: bool = False
-    ) -> None:
+    def __init__(self, config, cache_config, num_passes: int, prefix: str) -> None:
         super().__init__()
-        self.fused_norm = fused_norm
         self.norm_1 = RMSNorm(config.hidden_size, eps=config.norm_eps)
         self.norm_2 = RMSNorm(config.hidden_size, eps=config.norm_eps)
         self.norm_3 = RMSNorm(config.hidden_size, eps=config.norm_eps)
@@ -119,15 +112,8 @@ class HuginnBlock(nn.Module):
         )
         self.mlp = HuginnMLP(config, maybe_prefix(prefix, "mlp"))
 
-    def _add_norm(self, norm, update, residual):
-        if self.fused_norm:
-            # The second result is the un-normalized sum, which is not Huginn's residual.
-            normalized, _ = norm(update, residual)
-            return normalized
-        return norm(update + residual)
-
     def forward(self, positions, hidden_states, depth: int = 0):
         attended = self.self_attn(positions, self.norm_1(hidden_states), depth)
-        hidden_states = self._add_norm(self.norm_2, attended, hidden_states)
+        hidden_states = self.norm_2(attended + hidden_states)
         update = self.mlp(self.norm_3(hidden_states))
-        return self._add_norm(self.norm_4, update, hidden_states)
+        return self.norm_4(update + hidden_states)

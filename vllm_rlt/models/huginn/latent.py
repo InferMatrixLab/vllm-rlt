@@ -7,6 +7,7 @@ truncated normal's inverse CDF. The distribution is Raven's; its random sequence
 not reproduced. This module imports torch only.
 """
 
+import hashlib
 import math
 
 import torch
@@ -22,6 +23,16 @@ _MIX_1 = _int64(0xBF58476D1CE4E5B9)
 _MIX_2 = _int64(0x94D049BB133111EB)
 _LOWER = 0.5 * math.erfc(3.0 / math.sqrt(2.0))  # Phi(-3)
 _ROWS_PER_CHUNK = 256  # bounds the int64 and float64 temporaries
+
+
+def latent_seed(request_id: str, user_seed: int | None) -> int:
+    """Return a signed 64-bit value from the client's seed, else from the request ID.
+
+    It needs no stored state, so a preempted and replayed request gets it again.
+    """
+    material = f"seed:{user_seed}" if user_seed is not None else f"request:{request_id}"
+    digest = hashlib.blake2b(material.encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=True)
 
 
 def _shift(value: torch.Tensor, bits: int) -> torch.Tensor:

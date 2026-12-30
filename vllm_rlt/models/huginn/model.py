@@ -33,15 +33,13 @@ from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.huginn.latent import initial_latent
 from vllm_rlt.models.huginn.layers import HuginnBlock
 from vllm_rlt.models.huginn.limits import MAX_POSITIONS
-from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
-
-
-@dataclass(slots=True)
-class _Batch:
-    """The tensors of one forward, shared by the states cut from it."""
-
-    latent: torch.Tensor
-    injection: torch.Tensor
+from vllm_rlt.models.huginn.model_state import HuginnModelState
+from vllm_rlt.worker.loop_execution import (
+    LoopExecution,
+    LoopStateStore,
+    PreparedBatch,
+    loop_execution,
+)
 
 
 @dataclass(slots=True)
@@ -50,12 +48,55 @@ class _HuginnState:
 
     latent: torch.Tensor
     injection: torch.Tensor | None
-    batch: _Batch | None = None
-    offset: int = 0  # first row of this span in ``batch``
+
+
+def _store_states(
+    states_by_request: LoopStateStore,
+    spans: tuple[LoopSpan, ...],
+    latent: torch.Tensor,
+    injection: torch.Tensor,
+    finished: tuple[bool, ...],
+) -> None:
+    """Cut a forward's ``[rows, hidden]`` tensors into states that own their rows.
+
+    A finished span keeps its latent only, so that nothing keeps the injection
+    alive until CODA.
+    """
+    whole = len(spans) == 1 and latent.shape[0] == spans[0].token_count
+    offset = 0
+    for span, last in zip(spans, finished, strict=True):
+        end = offset + span.token_count
+        part = latent if whole else latent[offset:end].clone()
+        kept = None
+        if not last:
+            kept = injection if whole else injection[offset:end].clone()
+        states_by_request.setdefault(span.request_id, {})[span.token_start] = _HuginnState(
+            part, kept
+        )
+        offset = end
+
+
+@dataclass(slots=True)
+class _HuginnBatchState:
+    """The packed state kept across passes while a PreparedBatch stays live."""
+
+    latent: torch.Tensor
+    injection: torch.Tensor
+    spans: tuple[LoopSpan, ...]
+    states_by_request: LoopStateStore
+
+    def unpack(self) -> None:
+        _store_states(
+            self.states_by_request,
+            self.spans,
+            self.latent,
+            self.injection,
+            (False,) * len(self.spans),
+        )
 
 
 class _HuginnBackbone(nn.Module):
-    def __init__(self, config, cache_config, prefix: str, fused_norm: bool) -> None:
+    def __init__(self, config, cache_config, prefix: str) -> None:
         super().__init__()
         self.embed_tokens = VocabParallelEmbedding(
             config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "embed_tokens")
@@ -69,7 +110,6 @@ class _HuginnBackbone(nn.Module):
                 cache_config,
                 config.mean_recurrence if first_core <= index < first_coda else 1,
                 maybe_prefix(prefix, f"layers.{index}"),
-                fused_norm,
             )
             for index in range(config.num_hidden_layers)
         )
@@ -91,13 +131,9 @@ class HuginnForCausalLM(nn.Module):
         super().__init__()
         config = vllm_config.model_config.hf_config
         config.check_supported()
-        if vllm_config.model_config.max_model_len > MAX_POSITIONS:
-            raise ValueError(f"Huginn supports max_model_len <= {MAX_POSITIONS}")
-        fused_norm = self._switch(vllm_config, "huginn_fused_norm")
-        self.state_reuse = self._switch(vllm_config, "huginn_state_reuse")
         self.config = config
         self.model = _HuginnBackbone(
-            config, vllm_config.cache_config, maybe_prefix(prefix, "model"), fused_norm
+            config, vllm_config.cache_config, maybe_prefix(prefix, "model")
         )
         lm_head = ParallelLMHead(
             config.vocab_size,
@@ -114,17 +150,20 @@ class HuginnForCausalLM(nn.Module):
                 raise ValueError(f"Huginn requires --attention-backend FLASH_ATTN, got {backend}")
 
     @staticmethod
-    def _switch(vllm_config: VllmConfig, name: str) -> bool:
-        options = vllm_config.additional_config
-        value = options.get(name, False) if isinstance(options, dict) else False
-        if type(value) is not bool:
-            raise ValueError(f"{name} must be a boolean")
-        return value
+    def get_model_state_cls() -> type[HuginnModelState]:
+        return HuginnModelState
 
     def _blocks(self) -> list[HuginnBlock]:
         return cast(list[HuginnBlock], list(self.model.layers))
 
-    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+    def forward(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        latent_seeds=None,
+    ):
         step = loop_execution.get()
         if step is not None and step.op is LoopOp.CORE:
             return self._core_step(step, positions)
@@ -136,26 +175,28 @@ class HuginnForCausalLM(nn.Module):
         injection = self._prelude(positions, inputs_embeds)
         if step is None:
             # vLLM profiling and warmup: one dense forward over every pass.
-            latent = self._initial_latent((), positions)
+            latent = self._initial_latent(positions, latent_seeds)
             for depth in range(self.config.mean_recurrence):
                 latent = self._core_pass(positions, latent, injection, depth)
             return self._coda(positions, latent)
-        latent = self._initial_latent(step.ordered_spans, positions)
+        if latent_seeds is None:
+            raise RuntimeError("Huginn PRELUDE needs latent_seeds from HuginnModelState")
+        prepared = self._live_prepared(step)
+        if prepared is not None:
+            prepared.unpack_state()
+        latent = self._initial_latent(positions, latent_seeds)
         self._save_states(step, latent, injection)
         return injection
 
-    def _initial_latent(self, spans: tuple[LoopSpan, ...], positions: torch.Tensor) -> torch.Tensor:
+    def _initial_latent(
+        self, positions: torch.Tensor, seeds: torch.Tensor | None
+    ) -> torch.Tensor:
         """Return the ``[rows, hidden]`` starting latent, never the injection.
 
-        Rows follow ``spans`` and ``positions`` are absolute, so a row does not
-        depend on the batch layout. A dense forward passes no spans and uses seed 0.
+        ``positions`` are absolute, so a row does not depend on the batch layout.
+        A dense forward without a request uses seed 0.
         """
-        if spans:
-            seeds = torch.repeat_interleave(
-                torch.tensor([span.latent_seed for span in spans], dtype=torch.int64, device="cpu"),
-                torch.tensor([span.token_count for span in spans], device="cpu"),
-            ).to(positions.device)
-        else:
+        if seeds is None:
             seeds = torch.zeros_like(positions, dtype=torch.int64)
         dtype = cast(torch.Tensor, self.model.embed_tokens.weight).dtype
         return initial_latent(seeds, positions, self.config.hidden_size, dtype=dtype)
@@ -184,35 +225,37 @@ class HuginnForCausalLM(nn.Module):
         depths = {span.depth for span in step.ordered_spans}
         if len(depths) != 1:
             raise RuntimeError(f"Huginn CORE batch mixes depths {sorted(depths)}")
-        latent, injection = self._pop_core_states(step)
+        prepared = self._live_prepared(step)
+        pending = prepared.packed_state if prepared is not None else None
+        if pending is not None:
+            assert isinstance(pending, _HuginnBatchState)
+            assert prepared is not None
+            prepared.packed_state = None
+            latent, injection = pending.latent, pending.injection
+        else:
+            latent, injection = self._pop_core_states(step)
         latent = self._core_pass(positions, latent, injection, depths.pop())
         self._save_states(step, latent, injection)
         return latent
 
+    @staticmethod
+    def _live_prepared(step: LoopExecution) -> PreparedBatch | None:
+        prepared = step.prepared_batch
+        return prepared if prepared is not None and prepared.keep_model_state else None
+
     def _save_states(
         self, step: LoopExecution, latent: torch.Tensor, injection: torch.Tensor
     ) -> None:
-        """Split a forward's ``[rows, hidden]`` tensors into per-span states.
-
-        With ``huginn_state_reuse`` the states are views that remember their batch;
-        otherwise each owns a copy. A finished span always owns its latent alone,
-        so that nothing keeps the batch or its injection alive until CODA.
-        """
+        """Keep the batch packed for the next pass, or cut it into per-span states."""
         spans = step.ordered_spans
-        finished = [step.op is LoopOp.CORE and span.last_core for span in spans]
-        batch = _Batch(latent, injection) if self.state_reuse and not any(finished) else None
-        offset = 0
-        for span, last in zip(spans, finished, strict=True):
-            end = offset + span.token_count
-            part = latent[offset:end]
-            kept = None if last else injection[offset:end]
-            if batch is None:
-                part = part.clone()
-                kept = None if kept is None else kept.clone()
-            step.states_by_request.setdefault(span.request_id, {})[span.token_start] = _HuginnState(
-                part, kept, batch, offset
+        finished = tuple(step.op is LoopOp.CORE and span.last_core for span in spans)
+        prepared = self._live_prepared(step)
+        if prepared is not None and not any(finished):
+            prepared.packed_state = _HuginnBatchState(
+                latent, injection, spans, step.states_by_request
             )
-            offset = end
+        else:
+            _store_states(step.states_by_request, spans, latent, injection, finished)
 
     @staticmethod
     def _pop_states(step: LoopExecution) -> list[_HuginnState]:
@@ -223,17 +266,6 @@ class HuginnForCausalLM(nn.Module):
 
     def _pop_core_states(self, step: LoopExecution) -> tuple[torch.Tensor, torch.Tensor]:
         states = self._pop_states(step)
-        batch = states[0].batch
-        if batch is not None:
-            # The same rows in the same order need no concatenation.
-            offset = 0
-            for state in states:
-                if state.batch is not batch or state.offset != offset:
-                    break
-                offset += state.latent.shape[0]
-            else:
-                if offset == batch.latent.shape[0]:
-                    return batch.latent, batch.injection
         latents = [state.latent for state in states]
         injections = [cast(torch.Tensor, state.injection) for state in states]
         if len(states) == 1:

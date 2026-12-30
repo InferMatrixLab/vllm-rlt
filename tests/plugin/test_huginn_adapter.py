@@ -61,18 +61,15 @@ def _attentions(model):
     return [module for module in model.modules() if isinstance(module, ReferenceAttention)]
 
 
-def test_layout_is_fixed_depth_with_a_seeded_latent():
+def test_layout_is_fixed_depth():
     config = _config(mean_recurrence=32)
 
     layout = LoopLayout.from_model_config(
         SimpleNamespace(architecture="RavenForCausalLM", hf_text_config=config)
     )
 
-    assert layout == LoopLayout(32, True, True, False, seeded_latent=True)
+    assert layout == LoopLayout(32, True, True, False)
     assert not layout.early_exit and not layout.self_speculation
-    from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
-
-    assert layout.runtime_check is validate_huginn_runtime
 
 
 @pytest.mark.parametrize("passes, count", [(1, 8), (4, 20), (32, 132)])
@@ -178,20 +175,6 @@ def test_loader_rejects_a_damaged_checkpoint(monkeypatch, checkpoint, damage, me
 
     with pytest.raises(ValueError, match=message):
         model.load_weights(damage(list(checkpoint.items())))
-
-
-def test_constructor_rejects_long_context_and_non_boolean_switch(monkeypatch):
-    with pytest.raises(ValueError, match="max_model_len <= 4096"):
-        _build(monkeypatch, _config(), max_model_len=4097)
-    with pytest.raises(ValueError, match="huginn_fused_norm must be a boolean"):
-        _build(monkeypatch, _config(), options={"huginn_fused_norm": "false"})
-
-
-@pytest.mark.parametrize("fused", [False, True])
-def test_fused_norm_switch_reaches_every_block(monkeypatch, fused):
-    model = _build(monkeypatch, _config(), options={"huginn_fused_norm": fused})
-
-    assert [layer.fused_norm for layer in model.model.layers] == [fused] * 8
 
 
 def test_published_config_builds_without_remote_code(tmp_path):

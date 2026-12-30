@@ -80,7 +80,7 @@ def _capture(modules, run):
     return outputs, result
 
 
-def compare_block(monkeypatch, dtype, fused_norm):
+def compare_block(monkeypatch, dtype):
     """Run both blocks on identical tensors and return stage and final outputs."""
     from vllm_rlt.models.huginn.layers import HuginnBlock
 
@@ -94,7 +94,7 @@ def compare_block(monkeypatch, dtype, fused_norm):
         lambda: raven(hidden[None], table)[0],
     )
     with cpu_vllm(monkeypatch, dtype=dtype):
-        block = HuginnBlock(CONFIG, None, 1, "model.layers.0", fused_norm)
+        block = HuginnBlock(CONFIG, None, 1, "model.layers.0")
         _load(block, raven)
         prepare_for_forward(block)
         modules = (block.norm_1, block.self_attn, block.norm_2, block.mlp, block.norm_4)
@@ -118,11 +118,8 @@ def compare_block(monkeypatch, dtype, fused_norm):
     return actual, reference, output, expected, oracle
 
 
-@pytest.mark.parametrize("fused_norm", [False, True])
-def test_block_matches_raven_and_the_dense_oracle_in_fp32(monkeypatch, fused_norm):
-    actual, reference, output, expected, oracle = compare_block(
-        monkeypatch, torch.float32, fused_norm
-    )
+def test_block_matches_raven_and_the_dense_oracle_in_fp32(monkeypatch):
+    actual, reference, output, expected, oracle = compare_block(monkeypatch, torch.float32)
 
     assert set(actual) == set(reference) == set(STAGES)
     for name in STAGES:

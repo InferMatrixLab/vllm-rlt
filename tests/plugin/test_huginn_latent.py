@@ -6,8 +6,7 @@ import statistics
 import pytest
 import torch
 
-from vllm_rlt.core.latent_seed import latent_seed
-from vllm_rlt.models.huginn.latent import initial_latent
+from vllm_rlt.models.huginn.latent import initial_latent, latent_seed
 
 WIDTH = 5280
 TRUNCATED_STD = 0.986578  # of a standard normal truncated to +-3
@@ -128,11 +127,3 @@ def test_latent_seed_comes_from_the_client_seed_or_the_request_id():
     assert latent_seed("7", None) != latent_seed("7", 7)  # separate domains
     for seed in (latent_seed("a", None), latent_seed("a", 0), latent_seed("a", 1 << 70)):
         assert -(1 << 63) <= seed < 1 << 63
-
-
-def test_request_carries_the_seed():
-    pytest.importorskip("vllm")
-    from tests.plugin._huginn_helpers import huginn_request
-
-    assert huginn_request("a", seed=7).latent_seed == latent_seed("a", 7)
-    assert huginn_request("a").latent_seed == latent_seed("a", None)

@@ -7,8 +7,6 @@ from typing import Any
 from vllm.exceptions import VLLMValidationError
 from vllm.v1.request import Request
 
-from vllm_rlt.core.latent_seed import latent_seed
-
 
 @dataclass(frozen=True, slots=True)
 class LoopRequestParams:
@@ -85,8 +83,4 @@ class LoopRequest(Request):
         # The request owns its committed history across scheduler preemption.
         self.committed_depths: list[int] | None = (
             [] if self.loop_params.return_exit_depths else None
-        )
-        # Read only by models with a seeded starting latent.
-        self.latent_seed = latent_seed(
-            self.request_id, sampling.seed if sampling is not None else None
         )

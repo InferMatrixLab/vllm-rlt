@@ -61,7 +61,6 @@ def register() -> None:
     from transformers import AutoConfig
     from vllm.model_executor.models import ModelRegistry
     from vllm.model_executor.models.config import register_model_config
-    from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.dp_patch import patch_dp_engine_core
@@ -81,8 +80,7 @@ def register() -> None:
     patch_output_processor()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
-    # huginn_raven is unknown to transformers; this avoids running the Hub's Python files.
-    _CONFIG_REGISTRY["huginn_raven"] = HuginnRavenConfig
+    AutoConfig.register("huginn_raven", HuginnRavenConfig, exist_ok=True)
     for architecture, (model_import_path, _) in LOOP_MODELS.items():
         ModelRegistry.register_model(architecture, model_import_path)
     register_model_config("RavenForCausalLM", HuginnConfigHook)

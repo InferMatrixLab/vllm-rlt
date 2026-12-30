@@ -24,9 +24,8 @@ from tests.plugin._scheduler_helpers import complete, request
 from tests.reference.huginn_depths import dense_huginn_depths
 from tests.reference.raven_literal import precompute_freqs_cis
 from tests.test_huginn_depths import TINY, VOCAB, _randomized_literal
-from vllm_rlt.core.latent_seed import latent_seed
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
-from vllm_rlt.models.huginn.latent import initial_latent
+from vllm_rlt.models.huginn.latent import initial_latent, latent_seed
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 ATOL = 1e-5  # FP32 tolerance against the dense oracle
@@ -39,8 +38,27 @@ def weights():
     return dict(_randomized_literal().state_dict())
 
 
+class _Prepared:
+    """A PreparedBatch as the runner keeps it: unpacked when the rows change."""
+
+    keep_model_state = True
+    packed_state = None
+    rows = None
+
+    def unpack_state(self):
+        if self.packed_state is not None:
+            self.packed_state.unpack()
+            self.packed_state = None
+
+    def bind(self, spans):
+        rows = [(s.request_id, s.token_start) for s in spans]
+        if rows != self.rows:
+            self.unpack_state()
+            self.rows = rows
+
+
 @contextmanager
-def _huginn(monkeypatch, weights, passes=4, *, seeded=False, **options):
+def _huginn(monkeypatch, weights, passes=4, *, seeded=False, packed=False):
     """A tiny adapter with the oracle's weights and test-supplied starting latents.
 
     ``model.latents[request][position]`` is the latent; ``None`` keys the dense path.
@@ -63,7 +81,6 @@ def _huginn(monkeypatch, weights, passes=4, *, seeded=False, **options):
     with cpu_vllm(
         monkeypatch,
         model_config=model_config,
-        additional_config=options,
         attention=HistoryAttention,
     ) as vllm_config:
         from vllm_rlt.models.huginn.model import HuginnForCausalLM
@@ -73,10 +90,14 @@ def _huginn(monkeypatch, weights, passes=4, *, seeded=False, **options):
         model.load_weights([*weights.items(), ("freqs_cis", freqs_cis)])
         prepare_for_forward(model)
         model.latents = {}
+        model.seed_of = {}
+        model.prepared = _Prepared() if packed else None
 
-        def supplied_latent(spans, positions):
-            if not spans:
+        def supplied_latent(positions, seeds):
+            step = loop_execution.get()
+            if step is None:
                 return model.latents[None][positions]
+            spans = step.ordered_spans
             rows, offset = [], 0
             for span in spans:
                 end = offset + span.token_count
@@ -107,15 +128,21 @@ def _run(model, op, spans, states, tokens):
     step = LoopExecution(op, tuple(spans), states, {})
     step.ordered_spans = tuple(spans)
     positions = torch.cat([torch.arange(s.token_start, s.token_end) for s in spans])
-    input_ids = None
+    if model.prepared is not None:
+        model.prepared.bind(spans)
+        step.prepared_batch = model.prepared
+    input_ids = seeds = None
     if op is LoopOp.PRELUDE:
         input_ids = torch.tensor(
             [token for s in spans for token in tokens[s.request_id][s.token_start : s.token_end]]
         )
+        seeds = torch.cat(
+            [torch.full((s.token_count,), model.seed_of.get(s.request_id, 0)) for s in spans]
+        )
     HistoryAttention.rows = [(s.request_id, s.token_start, s.token_count) for s in spans]
     context = loop_execution.set(step)
     try:
-        return model(input_ids, positions)
+        return model(input_ids, positions, latent_seeds=seeds)
     finally:
         loop_execution.reset(context)
 
@@ -184,13 +211,13 @@ def _close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=0, atol=ATOL)
 
 
-@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("passes", [1, 4, 32])
 @torch.inference_mode()
-def test_loop_matches_dense_oracle(monkeypatch, weights, passes, reuse):
+def test_loop_matches_dense_oracle(monkeypatch, weights, passes, packed):
     tokens = {"a": [3, 14, 15, 9, 2]}
     depths = _depths(passes)
-    with _huginn(monkeypatch, weights, passes, huginn_state_reuse=reuse) as model:
+    with _huginn(monkeypatch, weights, passes, packed=packed) as model:
         model.latents["a"] = _latent_bank(7)
         latents, coda = _run_batch(model, {}, tokens, [("a", 0, 5)])
         logits = model.compute_logits(coda["a"])
@@ -203,16 +230,16 @@ def test_loop_matches_dense_oracle(monkeypatch, weights, passes, reuse):
     assert (expected[passes][0] - _latent_bank(7)[:5]).abs().max() > 100 * ATOL
 
 
-@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("passes", [1, 4, 32])
 @torch.inference_mode()
-def test_chunked_prefill_then_decode_matches_dense(monkeypatch, weights, passes, reuse):
+def test_chunked_prefill_then_decode_matches_dense(monkeypatch, weights, passes, packed):
     tokens = {"a": [3, 14, 15, 9, 2, 6, 5]}
     depths = _depths(passes)
     states = {}
     states_at = {depth: [] for depth in depths}
     logits = []
-    with _huginn(monkeypatch, weights, passes, huginn_state_reuse=reuse) as model:
+    with _huginn(monkeypatch, weights, passes, packed=packed) as model:
         model.latents["a"] = _latent_bank(7)
         for chunk in (("a", 0, 3), ("a", 3, 2), ("a", 5, 1), ("a", 6, 1)):
             latents, coda = _run_batch(model, states, tokens, [chunk])
@@ -246,8 +273,9 @@ def _seeded(seed, positions):
 @torch.inference_mode()
 def test_prelude_saves_the_latent_of_each_span_seed_and_position(monkeypatch, weights):
     states = {}
-    spans = [LoopSpan("a", 0, 2, 0, latent_seed=5), LoopSpan("b", 0, 3, 0, latent_seed=-7)]
+    spans = [LoopSpan("a", 0, 2, 0), LoopSpan("b", 0, 3, 0)]
     with _huginn(monkeypatch, weights, seeded=True) as model:
+        model.seed_of = {"a": 5, "b": -7}
         _run(model, LoopOp.PRELUDE, spans, states, {"a": [1, 2], "b": [1, 2, 3]})
 
     assert torch.equal(states["a"][0].latent, _seeded(5, [0, 1]))
@@ -280,15 +308,15 @@ def _rotate(step):
     return order[step % 3 :] + order[: step % 3]
 
 
-@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize(
     "orders",
     [lambda step: (2, 0, 1), _rotate, lambda step: (2, 1, 0) if step % 2 else (0, 1, 2)],
     ids=["fixed", "rotating", "alternating"],
 )
 @torch.inference_mode()
-def test_reordered_batch_equals_requests_run_alone(monkeypatch, weights, reuse, orders):
-    with _huginn(monkeypatch, weights, huginn_state_reuse=reuse) as model:
+def test_reordered_batch_equals_requests_run_alone(monkeypatch, weights, packed, orders):
+    with _huginn(monkeypatch, weights, packed=packed) as model:
         tokens = _batch_inputs(model)
         together = _run_batch(model, {}, tokens, CHUNKS, orders)
         alone = [_run_batch(model, {}, tokens, [chunk]) for chunk in CHUNKS]
@@ -300,12 +328,10 @@ def test_reordered_batch_equals_requests_run_alone(monkeypatch, weights, reuse, 
         _close(together[1][name], coda[name])
 
 
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("reuse", [False, True])
 @torch.inference_mode()
-def test_injection_is_unchanged_and_no_state_remains(monkeypatch, weights, reuse, fused):
+def test_injection_is_unchanged_and_no_state_remains(monkeypatch, weights):
     states = {}
-    with _huginn(monkeypatch, weights, huginn_state_reuse=reuse, huginn_fused_norm=fused) as model:
+    with _huginn(monkeypatch, weights) as model:
         tokens = _batch_inputs(model)
         seen = []
         core_pass = model._core_pass
@@ -330,7 +356,7 @@ def test_injection_is_unchanged_and_no_state_remains(monkeypatch, weights, reuse
             assert torch.equal(injection, prelude)
         for name, _, _ in CHUNKS:
             state = states[name][0]
-            assert state.injection is None and state.batch is None
+            assert state.injection is None
             assert state.latent._base is None  # owns its rows, not a view of the batch
 
         _run(model, LoopOp.CODA, spans, states, tokens)
@@ -338,11 +364,10 @@ def test_injection_is_unchanged_and_no_state_remains(monkeypatch, weights, reuse
     assert states == {"a": {}, "b": {}, "c": {}}
 
 
-@pytest.mark.parametrize("reuse", [False, True])
 @torch.inference_mode()
-def test_mixed_depth_group_raises_and_keeps_state(monkeypatch, weights, reuse):
+def test_mixed_depth_group_raises_and_keeps_state(monkeypatch, weights):
     states = {}
-    with _huginn(monkeypatch, weights, huginn_state_reuse=reuse) as model:
+    with _huginn(monkeypatch, weights) as model:
         tokens = _batch_inputs(model)
         _run(model, LoopOp.PRELUDE, [_span(model, c) for c in CHUNKS[:2]], states, tokens)
         mixed = [_span(model, CHUNKS[0], 0), _span(model, CHUNKS[1], 1)]
@@ -353,7 +378,7 @@ def test_mixed_depth_group_raises_and_keeps_state(monkeypatch, weights, reuse):
 
 
 @torch.inference_mode()
-def test_state_reuse_is_bitwise_identical_and_skips_copies(monkeypatch, weights):
+def test_packed_state_is_bitwise_identical_and_skips_copies(monkeypatch, weights):
     """One request leaves and one joins, and the row order changes once."""
 
     def schedule(model, tokens):
@@ -392,25 +417,20 @@ def test_state_reuse_is_bitwise_identical_and_skips_copies(monkeypatch, weights)
         return outputs, inputs, results
 
     runs = []
-    for reuse in (False, True):
-        with _huginn(monkeypatch, weights, huginn_state_reuse=reuse) as model:
+    for packed in (False, True):
+        with _huginn(monkeypatch, weights, packed=packed) as model:
             runs.append(schedule(model, _batch_inputs(model)))
 
-    (copied, copied_inputs, copied_results), (reused, inputs, results) = runs
-    assert len(copied) == len(reused) == 18
-    for index, (left, right) in enumerate(zip(copied, reused, strict=True)):
+    (plain, _, _), (kept, inputs, results) = runs
+    assert len(plain) == len(kept) == 18
+    for index, (left, right) in enumerate(zip(plain, kept, strict=True)):
         assert torch.equal(left, right), index
 
     # An unchanged group receives the previous forward's tensors themselves.
     for later, earlier in ((1, 0), (4, 3), (5, 4)):
         assert inputs[later][0] is results[earlier]
         assert inputs[later][1] is inputs[earlier][1]
-    for later, earlier in ((2, 1), (6, 2)):  # reordered, then the same order again
-        assert (inputs[later][0] is results[earlier]) == (later == 6)
-    # With the switch off every pass gets fresh tensors.
-    for later, (latent, injection) in enumerate(copied_inputs[1:], start=1):
-        assert all(latent is not result for result in copied_results)
-        assert injection is not copied_inputs[later - 1][1]
+    assert inputs[2][0] is not results[1]  # reordered rows are cut apart and rejoined
 
 
 def _engine(monkeypatch, scheduler, model, *, greedy=False):
@@ -460,6 +480,7 @@ def _engine(monkeypatch, scheduler, model, *, greedy=False):
 
     def add_seeded(name, prompt, seed, max_tokens):
         requests[name] = huginn_request(name, prompt=prompt, seed=seed, max_tokens=max_tokens)
+        model.seed_of[name] = latent_seed(name, seed)
         scheduler.add_request(requests[name])
 
     def acknowledge(current):
@@ -522,10 +543,9 @@ def _drain(engine, scheduler):
     pytest.fail("the scheduler did not drain")
 
 
-@pytest.mark.parametrize("reuse", [False, True])
 @torch.inference_mode()
-def test_runner_finish_leaves_no_state(monkeypatch, weights, huginn_scheduler, reuse):
-    with _huginn(monkeypatch, weights, huginn_state_reuse=reuse) as model:
+def test_runner_finish_leaves_no_state(monkeypatch, weights, huginn_scheduler):
+    with _huginn(monkeypatch, weights) as model:
         engine = _engine(monkeypatch, huginn_scheduler, model)
         engine.add("a", [1, 2, 3], 1)
         engine.step()
@@ -540,12 +560,11 @@ def test_runner_finish_leaves_no_state(monkeypatch, weights, huginn_scheduler, r
         assert any(len(spans) > 1 for spans in cores)
 
 
-@pytest.mark.parametrize("reuse", [False, True])
 @torch.inference_mode()
 def test_runner_abort_with_spans_in_flight_and_reused_id(
     monkeypatch, weights, huginn_scheduler, reuse
 ):
-    with _huginn(monkeypatch, weights, huginn_state_reuse=reuse) as model:
+    with _huginn(monkeypatch, weights) as model:
         engine = _engine(monkeypatch, huginn_scheduler, model)
         from vllm.v1.request import RequestStatus
 
@@ -584,10 +603,9 @@ def test_runner_abort_with_spans_in_flight_and_reused_id(
         _assert_request_matches_oracle(engine, model, weights, "a", 4)
 
 
-@pytest.mark.parametrize("reuse", [False, True])
 @torch.inference_mode()
-def test_runner_preemption_drops_state_before_replay(monkeypatch, weights, huginn_scheduler, reuse):
-    with _huginn(monkeypatch, weights, huginn_state_reuse=reuse) as model:
+def test_runner_preemption_drops_state_before_replay(monkeypatch, weights, huginn_scheduler):
+    with _huginn(monkeypatch, weights) as model:
         engine = _engine(monkeypatch, huginn_scheduler, model)
         engine.add("a", [1, 2, 3], 1, max_tokens=4)
         # Stop while the first decode token, position 3, is between CORE passes.
@@ -626,9 +644,9 @@ def _record(monkeypatch, model):
     latents, states = defaultdict(list), defaultdict(list)
     initial, core_pass = model._initial_latent, model._core_pass
 
-    def initial_latent_of(spans, positions):
-        out = initial(spans, positions)
-        for key, row in zip(_keys(spans), out, strict=True):
+    def initial_latent_of(positions, seeds):
+        out = initial(positions, seeds)
+        for key, row in zip(_keys(loop_execution.get().ordered_spans), out, strict=True):
             latents[key].append(row.clone())
         return out
 
@@ -643,13 +661,13 @@ def _record(monkeypatch, model):
     return latents, states
 
 
-def _serve(monkeypatch, weights, scheduler, *, reset_after=None, seeds=SEEDS, **options):
+def _serve(monkeypatch, weights, scheduler, *, reset_after=None, seeds=SEEDS):
     """Serve two requests greedily to completion with the model's own latents.
 
     ``reset_after`` calls ``reset_prefix_cache`` once, when every request has that
     many output tokens.
     """
-    with _huginn(monkeypatch, weights, seeded=True, **options) as model:
+    with _huginn(monkeypatch, weights, seeded=True) as model:
         latents, states = _record(monkeypatch, model)
         engine = _engine(monkeypatch, scheduler, model, greedy=True)
         for name, prompt in PROMPTS.items():
@@ -681,28 +699,26 @@ def _serve(monkeypatch, weights, scheduler, *, reset_after=None, seeds=SEEDS, **
         tokens={name: list(r.output_token_ids) for name, r in engine.requests.items()},
         all_tokens={name: list(r.all_token_ids) for name, r in engine.requests.items()},
         preemptions={name: r.num_preemptions for name, r in engine.requests.items()},
-        latent_seeds={name: r.latent_seed for name, r in engine.requests.items()},
+        latent_seeds=dict(model.seed_of),
         latents=latents,
         states=states,
         logits=logits,
     )
 
 
-@pytest.mark.parametrize("reuse", [False, True])
 @pytest.mark.parametrize("interrupt", ["kv_pressure", "reset_prefix_cache"])
 @torch.inference_mode()
 def test_replay_gives_the_same_latents_states_and_tokens(
-    monkeypatch, weights, scheduler_config_factory, interrupt, reuse
+    monkeypatch, weights, scheduler_config_factory, interrupt
 ):
     def scheduler(blocks):
         return make_huginn_scheduler(scheduler_config_factory, depth=4, num_kv_blocks=blocks)
 
-    options = {"huginn_state_reuse": reuse}
-    base = _serve(monkeypatch, weights, scheduler(64), **options)
+    base = _serve(monkeypatch, weights, scheduler(64))
     if interrupt == "kv_pressure":
-        replayed = _serve(monkeypatch, weights, scheduler(5), **options)
+        replayed = _serve(monkeypatch, weights, scheduler(5))
     else:
-        replayed = _serve(monkeypatch, weights, scheduler(64), reset_after=3, **options)
+        replayed = _serve(monkeypatch, weights, scheduler(64), reset_after=3)
 
     assert base.preemptions == {"a": 0, "b": 0}
     assert sum(replayed.preemptions.values()) >= 1
@@ -724,7 +740,7 @@ def test_replay_gives_the_same_latents_states_and_tokens(
         for row in rows:
             worst = max(worst, (row - base.states[key][0]).abs().max().item())
     print(
-        f"REPLAY {interrupt} reuse={reuse} preemptions={replayed.preemptions} "
+        f"REPLAY {interrupt} preemptions={replayed.preemptions} "
         f"positions_recomputed={len(again)} states={len(replayed.states)} "
         f"state_maxdiff={worst:.3e} tokens={replayed.tokens}"
     )
@@ -767,15 +783,3 @@ def test_runner_drops_every_state_of_a_removed_request(field):
     runner._update_loop_requests(output)
 
     assert list(runner._loop_states) == ["b"]
-
-
-@pytest.mark.parametrize("value", ["true", 1, None])
-def test_state_reuse_switch_must_be_a_boolean(monkeypatch, weights, value):
-    message = pytest.raises(ValueError, match="huginn_state_reuse must be a boolean")
-    with message, _huginn(monkeypatch, weights, huginn_state_reuse=value):
-        pass
-
-
-def test_state_reuse_is_off_by_default(monkeypatch, weights):
-    with _huginn(monkeypatch, weights) as model:
-        assert model.state_reuse is False
