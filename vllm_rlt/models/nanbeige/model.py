@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch import nn
@@ -50,13 +50,14 @@ class _NanbeigeDecoderLayer(LlamaDecoderLayer):
     def __init__(self, vllm_config, prefix: str = "") -> None:
         super().__init__(vllm_config, prefix)
         config = vllm_config.model_config.hf_config
-        owner = self.self_attn.attn
+        attention = cast(Any, self.self_attn)
+        owner = cast(Attention, attention.attn)
         self.pass_caches = nn.ModuleList(
             [
                 Attention(
                     owner.num_heads,
                     owner.head_size,
-                    self.self_attn.scaling,
+                    attention.scaling,
                     num_kv_heads=owner.num_kv_heads,
                     cache_config=vllm_config.cache_config,
                     per_layer_sliding_window=owner.sliding_window,
@@ -68,7 +69,9 @@ class _NanbeigeDecoderLayer(LlamaDecoderLayer):
         )
 
     def _get_attention_for_depth(self, depth: int) -> Attention:
-        return self.pass_caches[depth - 1] if depth else self.self_attn.attn
+        if depth:
+            return cast(Attention, self.pass_caches[depth - 1])
+        return cast(Attention, self.self_attn.attn)
 
     def forward(
         self,
@@ -82,7 +85,7 @@ class _NanbeigeDecoderLayer(LlamaDecoderLayer):
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        attention = self.self_attn
+        attention = cast(Any, self.self_attn)
         qkv, _ = attention.qkv_proj(hidden_states)
         query, key, value = qkv.split(
             [attention.q_size, attention.kv_size, attention.kv_size], dim=-1
@@ -260,7 +263,7 @@ class LoopNanbeigeForCausalLM(LlamaForCausalLM):
         for layer in self.model.layers:
             hidden, residual = layer(positions, hidden, residual, depth)
         if self.skip_loop_final_norm:
-            return hidden + residual
+            return hidden + cast(torch.Tensor, residual)
         output, _ = self.model.norm(hidden, residual)
         return output
 
@@ -273,7 +276,7 @@ class LoopNanbeigeForCausalLM(LlamaForCausalLM):
                 for layer in self.model.layers:
                     hidden, residual = layer(positions, hidden, residual, depth)
                 if self.skip_loop_final_norm:
-                    return hidden + residual
+                    return hidden + cast(torch.Tensor, residual)
                 output, _ = self.model.norm(hidden, residual)
                 return output
 

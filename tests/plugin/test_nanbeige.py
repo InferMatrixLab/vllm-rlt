@@ -6,6 +6,7 @@ import subprocess
 import sys
 from dataclasses import replace
 from types import SimpleNamespace
+from typing import Any, cast
 from urllib.request import Request, urlopen
 
 import pytest
@@ -61,7 +62,7 @@ def test_nanbeige_model_state_uses_default_graph_capture():
     from vllm_rlt.worker.cuda_graph import LoopGraphCapture
 
     state = object.__new__(LoopNanbeigeModelState)
-    capture = state.create_loop_graph_capture(None, has_prefill_shapes=True)
+    capture = state.create_loop_graph_capture(cast(Any, None), has_prefill_shapes=True)
     assert type(capture) is LoopGraphCapture
     assert capture.supports_piecewise is True
     assert capture.full_packed_decode is None
@@ -111,11 +112,13 @@ def _execute_spans(adapter, spans, states, ids, positions):
 
 
 def test_core_passes_handoff_state_per_request_and_depth():
+    from vllm_rlt.models.nanbeige.model_state import _NanbeigeState
+
     def layer(positions, hidden, residual, depth):
         return hidden + 10 * (depth + 1), residual
 
     adapter = _make_adapter(layer)
-    states = {}
+    states: dict[str, dict[int, _NanbeigeState]] = {}
     a = LoopSpan("a", 4, 1, 0, prefill=True)
     b = LoopSpan("b", 2, 2, 0, prefill=True)
 
@@ -133,6 +136,8 @@ def test_core_passes_handoff_state_per_request_and_depth():
 
 
 def test_depth0_pads_rows_and_stores_only_live_state():
+    from vllm_rlt.models.nanbeige.model_state import _NanbeigeState
+
     seen_widths = []
 
     def layer(positions, hidden, residual, depth):
@@ -140,7 +145,7 @@ def test_depth0_pads_rows_and_stores_only_live_state():
         return hidden + 1, residual
 
     adapter = _make_adapter(layer)
-    states = {}
+    states: dict[str, dict[int, _NanbeigeState]] = {}
     span = LoopSpan("a", 0, 2, 0, prefill=True)
     out = _execute_spans(adapter, (span,), states, [1, 2, 0, 0], [0, 1, 0, 0])
     assert seen_widths == [4]
@@ -177,7 +182,7 @@ def test_graph_execution_uses_op_depth_variant_and_default_mode(monkeypatch):
     adapter = _make_adapter(layer)
     step = LoopExecution(LoopOp.CORE, (), {}, {})
     step.ordered_spans = (LoopSpan("a", 0, 1, 0, prefill=True),)
-    step.cudagraph_manager = FakeGraphs()
+    step.cudagraph_manager = cast(Any, FakeGraphs())
     token = loop_execution.set(step)
     try:
         out = adapter(torch.tensor([1]), torch.tensor([0]))
