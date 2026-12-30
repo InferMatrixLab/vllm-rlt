@@ -243,6 +243,7 @@ class ReadyQueueView:
         self.coda_by_key: dict[CodaKey, list[ReadyWork]] = {}
         self.coda_may_continue = False
         self._overdue: ReadyWork | None = None
+        self.aged_counts_by_op: dict[LoopOp, int] = {}
         self.aged_waiting_prefill: ReadyWork | None = None
         packed_summary = (
             PackedCoreSummary()
@@ -304,6 +305,7 @@ class ReadyQueueView:
                 fcfs_entries=fcfs_entries,
             ):
                 self._overdue = _older(self._overdue, item)
+                self.aged_counts_by_op[item.op] = self.aged_counts_by_op.get(item.op, 0) + 1
             cutoff = base_cutoff if item.prefill else block_cutoff
             if (
                 item.ready_since_dispatch <= cutoff
@@ -315,6 +317,13 @@ class ReadyQueueView:
 
         for queue in self.nonempty_core_queues:
             self.core_stats = self.core_stats.combined(queue.stats)
+
+    def aged_vote(self) -> tuple[LoopOp | None, int]:
+        """Return `(oldest_aged_op, count_in_that_op)` collected during queue construction."""
+        overdue = self._overdue
+        if overdue is None:
+            return None, 0
+        return overdue.op, self.aged_counts_by_op[overdue.op]
 
     def aging_candidates(self, *, promote_waiter: bool = False) -> tuple[ReadyWork, ...]:
         overdue = self._overdue

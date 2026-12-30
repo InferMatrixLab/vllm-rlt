@@ -2053,3 +2053,111 @@ def test_dp_core_proposal_and_execution_preserve_coda_merge(scheduler_factory) -
     out = sched.schedule()
     assert out.op is LoopOp.CORE
     assert [(sp.request_id, sp.depth) for sp in out.spans] == [("d1", 1), ("d2", 1)]
+
+
+def test_dp_schedule_reuses_local_plan_without_rescanning(
+    scheduler_factory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """DP vote must not rescan ready queues, fast-path, or builder when local stage wins."""
+    pytest.importorskip("vllm")
+    import vllm_rlt.core.ready_queue as rq_mod
+    import vllm_rlt.core.scheduler as sched_mod
+    from tests.plugin._scheduler_helpers import complete, request
+
+    text_cfg = SimpleNamespace(
+        model_type="glm_loop_text",
+        loop_prelude_layers=26,
+        loop_layers=28,
+        loop_cycles=2,
+        loop_coda_layers=24,
+        loop_swa_window=128,
+        index_topk=2048,
+    )
+    sched = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
+        text_config=text_cfg,
+        sliding_window=128,
+        block_size=4,
+        num_kv_blocks=64,
+        max_num_batched_tokens=32,
+        max_num_seqs=8,
+        max_model_len=128,
+    )
+    peer_vote: list[LoopOp | None] = [None]
+
+    def _vote(buf: torch.Tensor) -> None:
+        if peer_vote[0] is LoopOp.PRELUDE:
+            buf[3] += 100
+
+    sched._dp_coordinator = DPStageCoordinator(0, 2, all_reduce_fn=_vote)
+
+    counts = {"aging": 0, "rqv": 0, "builder": 0, "fast": 0}
+    orig_aging = rq_mod.is_aging_eligible
+    orig_rqv = sched_mod.ReadyQueueView
+    orig_builder = sched_mod.LoopBatchBuilder
+    orig_fast = sched_mod.select_fast_path_op
+
+    def _spy_aging(*args: Any, **kwargs: Any) -> bool:
+        counts["aging"] += 1
+        return orig_aging(*args, **kwargs)
+
+    def _spy_rqv(*args: Any, **kwargs: Any) -> Any:
+        counts["rqv"] += 1
+        return orig_rqv(*args, **kwargs)
+
+    def _spy_builder(*args: Any, **kwargs: Any) -> Any:
+        counts["builder"] += 1
+        return orig_builder(*args, **kwargs)
+
+    def _spy_fast(*args: Any, **kwargs: Any) -> Any:
+        counts["fast"] += 1
+        return orig_fast(*args, **kwargs)
+
+    monkeypatch.setattr(rq_mod, "is_aging_eligible", _spy_aging)
+    monkeypatch.setattr(sched_mod, "ReadyQueueView", _spy_rqv)
+    monkeypatch.setattr(sched_mod, "LoopBatchBuilder", _spy_builder)
+    monkeypatch.setattr(sched_mod, "select_fast_path_op", _spy_fast)
+
+    # 1. Fast-path case: 1 running CORE span alone -> 1 fast-path check, 0 ReadyQueueView/builder.
+    sched.add_request(request("r0", prompt=[1] * 4, max_tokens=2))
+    complete(sched, sched.schedule())  # PRELUDE -> r0 now at CORE[0]
+    counts = dict.fromkeys(counts, 0)
+    out_fast = sched.schedule()
+    assert out_fast.op is LoopOp.CORE and [sp.request_id for sp in out_fast.spans] == ["r0"]
+    assert counts == {"aging": 0, "rqv": 0, "builder": 0, "fast": 1}
+    complete(sched, out_fast)  # r0 now at CORE[1]
+
+    # 2. Builder case: 1 running CORE[1] span + 2 waiting prompts, CORE wins -> 1 pass total!
+    sched.add_request(request("w1", prompt=[2] * 4, max_tokens=2))
+    sched.add_request(request("w2", prompt=[3] * 4, max_tokens=2))
+    counts = dict.fromkeys(counts, 0)
+    out_builder = sched.schedule()
+    assert out_builder.op is LoopOp.CORE and [sp.request_id for sp in out_builder.spans] == ["r0"]
+    assert counts == {"aging": 3, "rqv": 1, "builder": 1, "fast": 1}
+    complete(sched, out_builder)  # r0 now at CODA
+
+    # 3. Peer override case: local prefers CODA, peer forces PRELUDE -> cleanly falls back.
+    peer_vote[0] = LoopOp.PRELUDE
+    out_override = sched.schedule()
+    assert out_override.op is LoopOp.PRELUDE
+    assert [sp.request_id for sp in out_override.spans] == ["w1", "w2"]
+    complete(sched, out_override)
+
+    # 4. Tight-KV fallback: PRELUDE wins locally, large prompt fails -> falls back to small waiter.
+    peer_vote[0] = None
+    tight = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
+        text_config=text_cfg,
+        sliding_window=128,
+        block_size=4,
+        num_kv_blocks=5,  # 4 free blocks (2/group): fits 4-token prompt, rejects 16-token chunk
+        max_num_batched_tokens=16,
+        max_num_seqs=4,
+        max_model_len=64,
+    )
+    tight._dp_coordinator = DPStageCoordinator(0, 2, all_reduce_fn=lambda _t: None)
+    tight.add_request(request("too-big", prompt=[1] * 24, max_tokens=2))
+    tight.add_request(request("small", prompt=[2] * 4, max_tokens=2))
+    out_retry = tight.schedule()
+    assert out_retry.op is LoopOp.PRELUDE
+    assert [sp.request_id for sp in out_retry.spans] == ["small"]
