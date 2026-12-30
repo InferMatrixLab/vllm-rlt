@@ -22,6 +22,7 @@ after checking output at the chosen loop depth.
 | Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager | Three by default, fixed configured depth |
 | GLM-5.4 | [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`4×H20-3e`), `TP4+EP4` stage CUDA Graphs (`vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
 | [SenseNova-Loop-9B](recipes/sensenova-loop-9b.md) | [sensenova/SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) | NVIDIA CUDA, single-GPU BF16 text, image and video | Two fixed Core visits |
+| Nanbeige4.2-3B | [Nanbeige/Nanbeige4.2-3B](https://huggingface.co/Nanbeige/Nanbeige4.2-3B) | NVIDIA CUDA, single-GPU BF16 text serving | Two passes, fixed configured depth |
 
 ## Adaptive Computation
 
@@ -291,6 +292,25 @@ vllm-rlt serve /path/to/GLM-5.4-Hopper-W4A8 \
   frozen `GSM8K-256` (`236/256 = 92.19%` strict, `0.00 pp` vs native), and
   forced mid-decode preemption.
   [Full GLM-5.4 CUDA recipe](recipes/glm54-cuda.md)
+
+## Nanbeige4.2-3B
+
+Nanbeige4.2-3B stores a Llama-layout dense Core of 22 layers and executes two
+fixed passes per token, with each pass reading its own per-pass KV cache. There
+is no Prelude, Coda, variable depth, or learned exit. Because the checkpoint
+keeps Llama naming, the adapter subclasses vLLM's Llama layers and inherits
+weight loading unchanged. Core 0 and Core 1 are scheduled separately through
+the shared async scheduler, and the adapter uses `CachedAttnMetadataMixin` and
+the default `LoopGraphCapture` for FULL decode and PIECEWISE prefill loop
+CUDA Graphs. For a first run, use eager serving and validate greedy token IDs
+against the checkpoint's plain full-pass reference.
+
+```bash
+vllm-rlt serve ./Nanbeige4.2-3B --served-model-name nanbeige \
+  --trust-remote-code --dtype bfloat16 --max-model-len 4096 --enforce-eager
+```
+
+[Nanbeige4.2-3B recipe](recipes/nanbeige-4.2-3b.md)
 
 ## Choosing a Runtime Configuration
 
