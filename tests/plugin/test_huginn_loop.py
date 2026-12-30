@@ -751,6 +751,8 @@ class _ReplayPool:
         self.pool = torch.empty(width, WIDTH)
 
     def mode_for(self, step):
+        from vllm.config.compilation import CUDAGraphMode
+
         return CUDAGraphMode.FULL
 
     def run(self, variant, step, function, *inputs, mode, positions_index, **stacks):
