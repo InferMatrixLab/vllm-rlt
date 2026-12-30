@@ -132,6 +132,8 @@ def huginn_scheduler_config(
     config.model_config.runner_type = "generate"
     config.cache_config.cache_dtype = "auto"
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.scheduler_config.scheduler_cls = "vllm_rlt.core.scheduler.LoopScheduler"
+    config.parallel_config.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"
     return config, kv_cache_config
 
 

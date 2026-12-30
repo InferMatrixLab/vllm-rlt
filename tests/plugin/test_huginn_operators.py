@@ -151,7 +151,7 @@ def test_each_pass_has_its_own_weight_free_attention(monkeypatch):
     with cpu_vllm(monkeypatch):
         from vllm_rlt.models.huginn.layers import HuginnBlock
 
-        block = HuginnBlock(CONFIG, None, 4, "model.layers.2", False)
+        block = HuginnBlock(CONFIG, None, 4, "model.layers.2")
 
     attention = block.self_attn
     names = [attention.attn.layer_name, *(cache.layer_name for cache in attention.pass_caches)]

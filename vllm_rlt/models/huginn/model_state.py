@@ -17,10 +17,10 @@ from vllm_rlt.worker.loop_execution import (
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import NewRequestData
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
     from vllm.v1.worker.gpu.states import RequestState
-    from vllm.v1.core.sched.output import NewRequestData
 
 
 class SlotSeeds:

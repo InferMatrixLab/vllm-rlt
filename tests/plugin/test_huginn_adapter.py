@@ -224,6 +224,7 @@ register()
 # Huginn refuses vLLM's default prefix caching, scheduler and worker.
 supported = dict(
     enable_prefix_caching=False,
+    enforce_eager=True,
     scheduler_cls="vllm_rlt.core.scheduler.LoopScheduler",
     worker_cls="vllm_rlt.worker.gpu_worker.LoopWorker",
 )

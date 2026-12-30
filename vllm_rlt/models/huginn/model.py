@@ -188,9 +188,7 @@ class HuginnForCausalLM(nn.Module):
         self._save_states(step, latent, injection)
         return injection
 
-    def _initial_latent(
-        self, positions: torch.Tensor, seeds: torch.Tensor | None
-    ) -> torch.Tensor:
+    def _initial_latent(self, positions: torch.Tensor, seeds: torch.Tensor | None) -> torch.Tensor:
         """Return the ``[rows, hidden]`` starting latent, never the injection.
 
         ``positions`` are absolute, so a row does not depend on the batch layout.
