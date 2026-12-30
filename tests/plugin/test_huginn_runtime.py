@@ -44,8 +44,6 @@ def _dtype(name):
 
 PARALLEL_SIZES = (
     "tensor_parallel_size",
-    "pipeline_parallel_size",
-    "data_parallel_size",
     "prefill_context_parallel_size",
     "decode_context_parallel_size",
 )
@@ -92,6 +90,30 @@ def test_the_check_refuses_an_unsupported_option(scheduler_config_factory, case)
 
     with pytest.raises(ValueError, match=f"^Huginn: .*{re.escape(message)}"):
         validate_huginn_runtime(config)
+
+
+@pytest.mark.parametrize("name", ["pipeline_parallel_size", "data_parallel_size"])
+def test_rlt_itself_refuses_pipeline_and_data_parallelism(scheduler_config_factory, name):
+    from vllm_rlt.core.loop_types import LoopLayout
+    from vllm_rlt.parallel import validate_parallel_config
+
+    config, _ = huginn_scheduler_config(scheduler_config_factory)
+    # The fields RLT's own check reads, at their single-GPU values.
+    for field, value in (
+        ("enable_fault_tolerance", False),
+        ("enable_elastic_ep", False),
+        ("enable_dbo", False),
+        ("ubatch_size", 0),
+        ("data_parallel_external_lb", False),
+        ("data_parallel_hybrid_lb", False),
+    ):
+        setattr(config.parallel_config, field, value)
+    setattr(config.parallel_config, name, 2)
+
+    with pytest.raises(ValueError, match=name):
+        validate_parallel_config(
+            config.parallel_config, LoopLayout.from_model_config(config.model_config)
+        )
 
 
 def test_the_check_names_every_problem_at_once(scheduler_config_factory):
@@ -275,8 +297,6 @@ CASES = [
     ({"dtype": "float16"}, "use --dtype bfloat16"),
     ({"kv_cache_dtype": "fp8"}, "--kv-cache-dtype must be auto"),
     ({"tensor_parallel_size": 2}, "--tensor-parallel-size must be 1"),
-    ({"pipeline_parallel_size": 2}, "--pipeline-parallel-size must be 1"),
-    ({"data_parallel_size": 2}, "--data-parallel-size must be 1"),
     ({"enable_lora": True}, "lora_config is unsupported"),
     (
         {"speculative_config": {"method": "ngram", "num_speculative_tokens": 2}},

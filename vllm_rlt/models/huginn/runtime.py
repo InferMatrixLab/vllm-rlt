@@ -7,18 +7,13 @@ it requires RLT's. What RLT itself refuses is not repeated here.
 
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
+from vllm_rlt.config import ASYNC_LOOP_SCHEDULER, GPU_LOOP_WORKER
 from vllm_rlt.models.huginn.limits import MAX_POSITIONS
 
 _DEPTH = 32
-_SCHEDULERS = (
-    "vllm_rlt.core.scheduler.LoopScheduler",
-    "vllm_rlt.core.async_scheduler.LoopAsyncScheduler",
-)
-_WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
+_SCHEDULERS = ("vllm_rlt.core.scheduler.LoopScheduler", ASYNC_LOOP_SCHEDULER)
 _PARALLEL_SIZES = {
     "tensor_parallel_size": "--tensor-parallel-size",
-    "pipeline_parallel_size": "--pipeline-parallel-size",
-    "data_parallel_size": "--data-parallel-size",
     "prefill_context_parallel_size": "--prefill-context-parallel-size",
     "decode_context_parallel_size": "--decode-context-parallel-size",
 }
@@ -54,8 +49,8 @@ def validate_huginn_runtime(vllm_config) -> None:
         problems.append("pass --no-enable-prefix-caching")
     if _class_path(scheduler.scheduler_cls) not in _SCHEDULERS:
         problems.append(f"pass --scheduler-cls {_SCHEDULERS[0]}, or use vllm-rlt serve")
-    if _class_path(parallel.worker_cls) != _WORKER:
-        problems.append(f"pass --worker-cls {_WORKER}, or use vllm-rlt serve")
+    if _class_path(parallel.worker_cls) != GPU_LOOP_WORKER:
+        problems.append(f"pass --worker-cls {GPU_LOOP_WORKER}, or use vllm-rlt serve")
 
     for name, flag in _PARALLEL_SIZES.items():
         if getattr(parallel, name, 1) != 1:
