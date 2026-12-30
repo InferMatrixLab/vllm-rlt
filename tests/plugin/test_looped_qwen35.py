@@ -1143,41 +1143,6 @@ def test_eager_coda_skips_loopcd_below_min_passes_while_full_graph_keeps_mask(mo
     assert len(calls) == 1 and calls[0] is not None and not calls[0].any()
 
 
-@torch.inference_mode()
-def test_split_prefill_coda_slices_and_retains_remainder():
-    model = _build_synthetic_loop_qwen(hidden=16, num_passes=3)
-    ids = torch.tensor([2, 4, 6, 8], dtype=torch.long)
-    pos = torch.tensor([0, 1, 2, 3], dtype=torch.long)
-    expected = model.model.forward(ids, pos)
-
-    states: dict[str, dict[int, object]] = {}
-    drafts: dict[str, dict[int, object]] = {}
-
-    def _run(op: LoopOp, spans: tuple[LoopSpan, ...], cur_ids: torch.Tensor, cur_pos: torch.Tensor):
-        step = LoopExecution(op, spans, states, drafts)
-        step.ordered_spans = spans
-        tok = loop_execution.set(step)
-        try:
-            return model(cur_ids, cur_pos)
-        finally:
-            loop_execution.reset(tok)
-
-    _run(LoopOp.PRELUDE, (LoopSpan("p", 0, 4, 0, prefill=True),), ids, pos)
-    for d in range(3):
-        _run(LoopOp.CORE, (LoopSpan("p", 0, 4, d, prefill=True, last_core=d == 2),), ids, pos)
-
-    out1 = _run(
-        LoopOp.CODA,
-        (LoopSpan("p", 0, 3, 2, prefill=True, coda_remainder=1),),
-        ids[:3],
-        pos[:3],
-    )
-    assert 3 in states["p"]
-    out2 = _run(LoopOp.CODA, (LoopSpan("p", 3, 1, 2, prefill=True),), ids[3:], pos[3:])
-    assert states == {}
-    torch.testing.assert_close(torch.cat([out1, out2], dim=0), expected, atol=1e-6, rtol=1e-6)
-
-
 def test_prepare_cached_attn_metadata_reuses_and_invalidates():
     from vllm.config.compilation import CUDAGraphMode
 
@@ -1322,25 +1287,23 @@ def test_runtime_guards_reject_unsupported_configs(monkeypatch):
         )
 
 
-def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
+def test_unified_coda_works_without_prefill_pipeline(
     scheduler_config_factory,
     scheduler_factory,
 ):
     from tests.plugin._scheduler_helpers import complete, request
     from vllm_rlt.core.scheduler import LoopScheduler
 
-    # 1. Inkling with shared_kv=True (_mixed_prefill_core=False) obeys unified_coda.
-    inkling_on = scheduler_factory(shared_kv=True, runtime_overrides={"unified_coda": True})
-    assert not inkling_on._mixed_prefill_core
-    assert inkling_on._unified_coda
-    inkling_off = scheduler_factory(shared_kv=True, runtime_overrides={"unified_coda": False})
-    assert not inkling_off._unified_coda
+    # 1. Inkling with shared_kv=True disables prefill pipeline while keeping CODA layout.
+    inkling = scheduler_factory(shared_kv=True)
+    assert not inkling._mixed_prefill_core
+    assert inkling.layout.has_coda
 
-    # 2. Models without CODA (Ouro) keep _unified_coda disabled.
+    # 2. Models without CODA (Ouro) do not advertise CODA.
     ouro = scheduler_factory(ouro=True)
-    assert not ouro._unified_coda
+    assert not ouro.layout.has_coda
 
-    # 3. Looped Qwen obeys the same LoopRuntimeConfig.unified_coda switch without prefill pipeline.
+    # 3. Looped Qwen coalesces mixed-depth CODA without prefill pipeline.
     text_cfg = SimpleNamespace(
         model_type="qwen3_5_text",
         num_hidden_layers=64,
@@ -1360,19 +1323,7 @@ def test_unified_coda_decoupled_from_prefill_pipeline_single_switch(
     )
     scheduler = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
     assert not scheduler._mixed_prefill_core
-    assert scheduler._unified_coda
-
-    from unittest.mock import patch
-
-    from vllm_rlt.config import LoopRuntimeConfig
-
-    with patch.object(
-        LoopRuntimeConfig,
-        "from_additional_config",
-        return_value=LoopRuntimeConfig(unified_coda=False),
-    ):
-        qwen_off = LoopScheduler(config, kv_config, None, 4, None)  # type: ignore[arg-type]
-    assert not qwen_off._unified_coda
+    assert scheduler.layout.has_coda
 
     for name, loops in (("r1", 1), ("r2", 2), ("r3", 3)):
         scheduler.add_request(request(name, prompt=[1, 2, 3, 4], loops=loops, max_tokens=3))

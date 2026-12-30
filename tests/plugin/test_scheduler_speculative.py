@@ -36,45 +36,6 @@ def test_shallow_draft_is_tentative_until_target_coda(scheduler_factory, candida
     assert list(requested.output_token_ids) == [42, 42]
 
 
-@pytest.mark.parametrize("candidate", [42, 99], ids=["retain", "rollback"])
-def test_pipeline_runs_next_token_before_validation(scheduler_factory, candidate):
-    from vllm_rlt.core.output import LoopModelRunnerOutput
-
-    scheduler = scheduler_factory(async_scheduling=True, speculate=True, pipeline=True)
-    req = request("a")
-    scheduler.add_request(req)
-    for _ in range(7):
-        complete(scheduler, scheduler.schedule())
-    draft = scheduler.schedule()
-    assert draft.op is LoopOp.CODA and draft.spans[0].draft_coda
-    scheduler.update_from_output(
-        draft,
-        LoopModelRunnerOutput(req_ids=["a"], sampled_token_ids=[[]], draft_tokens={"a": candidate}),
-    )
-    next_prelude = scheduler.schedule()
-    assert next_prelude.op is LoopOp.PRELUDE
-    assert next_prelude.spans[0].input_token == candidate
-    complete(scheduler, next_prelude)
-    core = scheduler.schedule()
-    assert core.op is LoopOp.CORE
-    assert [(span.token_start, span.depth) for span in core.spans] == [(3, 1), (4, 0)]
-    complete(scheduler, core)
-    while (target := scheduler.schedule()).op is LoopOp.CORE:
-        complete(scheduler, target)
-    assert target.op is LoopOp.CODA
-    assert [span.token_start for span in target.spans] == [3]
-    output = complete(scheduler, target)[0].outputs[0]
-    assert output.new_token_ids == [42]
-    assert req.num_computed_tokens == 4
-    following = scheduler.schedule()
-    if candidate == 42:
-        assert not following.discarded_states
-        assert following.op in (LoopOp.CORE, LoopOp.CODA)
-    else:
-        assert following.discarded_states == {"a": (4,)}
-        assert following.op is LoopOp.PRELUDE and following.spans[0].input_token is None
-
-
 def test_ouro_block_waits_for_recompute_tail_before_drafting(scheduler_factory):
     from vllm.v1.request import RequestStatus
 
@@ -135,7 +96,7 @@ def test_block_speculation_commits_only_verified_positions(
         (span,) = shallow.spans
         assert shallow.op is LoopOp.CORE and span.depth == 0
         assert span.token_start == start + offset
-        assert span.block_start == start and span.input_token is None
+        assert span.block_start == start
         assert span.propose_draft == (offset < 2)
         receive_or_queue(shallow)
         if not ouro and offset < 2:
@@ -164,7 +125,6 @@ def test_block_speculation_commits_only_verified_positions(
     assert decoder.num_computed_tokens == start + len(target_tokens)
     following = scheduler.schedule()
     assert following.spans[0].token_start == decoder.num_computed_tokens
-    assert following.spans[0].input_token is None
 
 
 def test_block_speculation_falls_back_when_kv_cannot_reserve_whole_block(

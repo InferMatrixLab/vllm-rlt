@@ -483,10 +483,11 @@ def test_ouro_async_optimistic_adaptive_advance_supersede_and_lookahead(batch_sc
     s._packed_cross_depth_decode = True
     total_blocks = s._kv_cache_manager.block_pool.num_gpu_blocks - 1
 
-    # 1. Pure 1-token adaptive decode advances optimistically (d=0 -> d=1); d=0 exit supersedes
-    #    d=1 and defers KV/state release until d=1 drains.
+    # 1. Pure 1-token adaptive decode advances optimistically (d=0 -> d=1); both passes
+    #    require GPU masking, and d=0 exit supersedes d=1 and defers release until d=1 drains.
     seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=2, threshold=0.5)
     out0, out1 = s.schedule(), s.schedule()
+    assert out0.requires_async_masking is True and out1.requires_async_masking is True
     assert [(sp.request_id, sp.depth) for sp in out1.spans] == [("a0", 1)]
     res0 = s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[99]]))
     assert res0[0].outputs[0].new_token_ids == [99] and "a0" in s._request_states
@@ -495,10 +496,12 @@ def test_ouro_async_optimistic_adaptive_advance_supersede_and_lookahead(batch_sc
     assert "a0" not in s._request_states
     assert s._kv_cache_manager.block_pool.get_num_free_blocks() == total_blocks
 
-    # 2. Early exit at d=2 with d=3 (last_core=True) in flight blocks lookahead while unconfirmed,
-    #    resolves output placeholders (1 -> 0), and supersedes d=3.
+    # 2. Early exit at d=2 with unconfirmed last_core d=3 in flight keeps masking required on d=3,
+    #    blocks lookahead while unconfirmed, resolves placeholders (1 -> 0), and supersedes d=3.
     seed(s, "b0", CORE, 1, depth=2, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
     b_d2, b_d3 = s.schedule(), s.schedule()
+    assert b_d2.requires_async_masking is True and b_d3.requires_async_masking is True
+    assert b_d3.spans[0].last_core is True
     assert s._request_states["b0"].request.num_output_placeholders == 1
     assert s._get_pending_span_for_lookahead(s._request_states["b0"]) is None
     s.update_from_output(b_d2, ModelRunnerOutput(req_ids=["b0"], sampled_token_ids=[[77]]))
@@ -543,10 +546,155 @@ def test_ouro_optimistic_adaptive_decode_isolated_from_prefill(batch_scheduler_f
     s_age._packed_cross_depth_decode = True
     seed(s_age, "a_aged", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
     s_age.schedule()
-    s_age._num_dispatches = s_age.options.scheduler_aging_steps + 20
+    s_age._num_dispatches = s_age._base_aging_steps + 20
     next(iter(s_age._request_states["a_aged"].spans.values())).ready_since_dispatch = 1
     seed(s_age, "pf_d1", CORE, 2, depth=1, prompt=[1, 2, 3, 4], max_tokens=5, threshold=0.5)
     seed(s_age, "d_other", CORE, 1, depth=2, decode=True, max_tokens=5, threshold=0.5)
     out_age = s_age.schedule()
     assert s_age.last_selected_op is ScheduleOp.AGING_SUBMIT
     assert all(not sp.prefill for sp in out_age.spans) and "a_aged" in out_age.num_scheduled_tokens
+
+
+def _make_ouro_block_scheduler(scheduler_config_factory, *, trace_steps: bool = False, **kwargs):
+    from types import SimpleNamespace
+
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
+
+    cfg, kv = scheduler_config_factory(
+        async_scheduling=True,
+        ouro=True,
+        speculate=True,
+        additional_config={"rlt_speculative_tokens": 2, "rlt_trace_steps": trace_steps},
+        **kwargs,
+    )
+    cfg.parallel_config.world_size = 1
+    cfg.attention_config = SimpleNamespace(
+        backend=AttentionBackendEnum.TRITON_ATTN, backend_per_kind={}
+    )
+    return LoopAsyncScheduler(cfg, kv, None, 4, 4)
+
+
+def test_ouro_mixed_adaptive_and_block_decode_waits_for_exit(scheduler_config_factory):
+    from tests.plugin._scheduler_helpers import complete, request
+
+    s = _make_ouro_block_scheduler(scheduler_config_factory)
+    s.add_request(request("A", threshold=0.0, max_tokens=8))
+    s.add_request(request("B", loops=4, max_tokens=8))
+    for _ in range(4):
+        complete(s, s.schedule())
+
+    first = s.schedule()
+    assert any(x.request_id == "A" and x.check_exit for x in first.spans)
+    assert any(x.request_id == "B" and x.propose_draft for x in first.spans)
+    assert not first.requires_async_masking
+    # Before the mixed batch's receipt arrives, A must wait rather than advance to CORE[1].
+    assert all(x.request_id != "A" for x in s.schedule().spans)
+
+
+def test_ouro_optimistic_masking_tracing_confirmed_and_kv_block_fallback(
+    scheduler_config_factory, monkeypatch
+):
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core import scheduler as scheduler_mod
+
+    # 1. Confirmed final pass (no unconfirmed predecessor) does not require async masking.
+    s_conf = _make_ouro_block_scheduler(scheduler_config_factory)
+    s_conf.add_request(request("C", threshold=0.5, max_tokens=8))
+    for _ in range(7):
+        complete(s_conf, s_conf.schedule())
+    c_last = s_conf.schedule()
+    assert c_last.spans[0].depth == 3 and c_last.spans[0].last_core
+    assert c_last.requires_async_masking is False
+
+    # 2. Tracing disables optimistic advancement and leaves requires_async_masking False.
+    s_trace = _make_ouro_block_scheduler(scheduler_config_factory, trace_steps=True)
+    s_trace.add_request(request("T", threshold=0.5, max_tokens=8))
+    for _ in range(4):
+        complete(s_trace, s_trace.schedule())
+    t0 = s_trace.schedule()
+    assert not t0.requires_async_masking
+    assert not s_trace.schedule().spans
+
+    # 3. When KV pressure drops B's speculative block to a 1-token ordinary decode, B stays
+    #    in the batch and A keeps optimistic advancement + masking.
+    s_kv = _make_ouro_block_scheduler(scheduler_config_factory)
+    s_kv.add_request(request("A", threshold=0.5, max_tokens=8))
+    s_kv.add_request(request("B", loops=4, max_tokens=8))
+    for _ in range(4):
+        complete(s_kv, s_kv.schedule())
+    real_reserve_slots = scheduler_mod.reserve_slots
+
+    def drop_block_reserve(kv, req, tokens, *args, **kwargs):
+        if req.request_id == "B" and tokens > 1:
+            return None
+        return real_reserve_slots(kv, req, tokens, *args, **kwargs)
+
+    monkeypatch.setattr(scheduler_mod, "reserve_slots", drop_block_reserve)
+    kv_d0 = s_kv.schedule()
+    assert kv_d0.num_scheduled_tokens == {"A": 1, "B": 1}
+    assert all(sp.block_start is None and not sp.propose_draft for sp in kv_d0.spans)
+    assert kv_d0.requires_async_masking is True
+    kv_d1 = s_kv.schedule()
+    assert any(sp.request_id == "A" and sp.depth == 1 for sp in kv_d1.spans)
+    assert kv_d1.requires_async_masking is True
+
+
+@pytest.mark.parametrize("with_waiter", [False, True], ids=["no_waiter", "with_waiter"])
+def test_ouro_optimistic_adaptive_isolated_from_multi_token_decode(
+    batch_scheduler_factory, with_waiter
+):
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import RequestStatus
+
+    from tests.plugin._scheduler_helpers import request
+    from vllm_rlt.core.scheduling_policy import ScheduleOp
+
+    def seed_recompute_decode(name: str, depth: int) -> None:
+        req = request(name, prompt=[1, 2], max_tokens=5, loops=4)
+        req.append_output_token_ids([11, 12])
+        req.num_computed_tokens = req.num_prompt_tokens
+        req.status = RequestStatus.RUNNING
+        s.add_request(req)
+        state = s._request_states[name]
+        work = s._reserve_span(state, 2, [], allow_preemption=False)
+        assert work is not None and not work.prefill and work.token_count == 2
+        work.next_op = CORE
+        work.next_depth = depth
+        work.completed_depth = depth - 1
+
+    s = batch_scheduler_factory(
+        ouro=True, slots=8, tokens=16, async_scheduling=True, policy="priority"
+    )
+    s._packed_cross_depth_decode = True
+    # Seed an unconfirmed optimistic adaptive decode at d=1 (d=0 in flight).
+    seed(s, "a0", CORE, 1, depth=0, decode=True, prompt=[1, 2], max_tokens=5, threshold=0.5)
+    out0 = s.schedule()
+    assert out0.requires_async_masking is True
+    # Seed a preempted-recompute multi-token decode (prefill=False, token_count=2) at d=1.
+    seed_recompute_decode("b_multi", depth=1)
+    if with_waiter:
+        s.add_request(request("waiter", prompt=[1, 2, 3], max_tokens=5, priority=10))
+
+    out1 = s.schedule()
+    # Unconfirmed a0 must not share a batch with multi-token decode b_multi.
+    assert set(out1.num_scheduled_tokens) == {"b_multi"}
+    assert out1.requires_async_masking is False
+
+    # Aging an unconfirmed optimistic decode strips the multi-token decode and keeps masking.
+    s._num_dispatches = s._base_aging_steps + 20
+    next(iter(s._request_states["a0"].spans.values())).ready_since_dispatch = 1
+    seed_recompute_decode("b_multi2", depth=1)
+    out_age = s.schedule()
+    assert s.last_selected_op is ScheduleOp.AGING_SUBMIT
+    assert out_age.num_scheduled_tokens == {"a0": 1}
+    assert out_age.requires_async_masking is True
+
+    # Once a0's predecessor confirms, confirmed adaptive decode can batch with multi-token decode.
+    s.finish_requests(["b_multi2", *(("waiter",) if with_waiter else ())], aborted())
+    s.update_from_output(out0, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
+    s.update_from_output(out_age, ModelRunnerOutput(req_ids=["a0"], sampled_token_ids=[[]]))
+    out_confirmed = s.schedule()
+    assert set(out_confirmed.num_scheduled_tokens) == {"a0", "b_multi"}
+    assert out_confirmed.requires_async_masking is False

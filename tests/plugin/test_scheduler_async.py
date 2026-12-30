@@ -85,7 +85,7 @@ def test_async_decode_uses_coda_device_token_before_cpu_output(
         return
 
     assert prelude.op is LoopOp.PRELUDE
-    assert prelude.spans[0].token_start == 4 and prelude.spans[0].input_token is None
+    assert prelude.spans[0].token_start == 4
     assert prelude.scheduled_cached_reqs.num_computed_tokens == [4]
     assert prelude.scheduled_cached_reqs.new_block_ids[0][0]
     assert prelude.scheduled_cached_reqs.new_token_ids == []
@@ -355,7 +355,6 @@ def test_async_prefill_stages_next_chunk_without_committing_pending_kv(
     assert final.op is LoopOp.CODA and final.spans[0].sample
     decode = scheduler.schedule()
     assert decode.op is LoopOp.PRELUDE and not decode.spans[0].prefill
-    assert decode.spans[0].input_token is None
     assert decode.scheduled_cached_reqs.num_computed_tokens == [24]
     assert requested.num_computed_tokens == 16 and requested.num_output_tokens == 0
     assert complete(scheduler, final)[0].outputs[0].new_token_ids == [42]
@@ -448,7 +447,6 @@ def test_ouro_async_pipelines_after_terminal_core(scheduler_factory, outcome, lo
             False,
             loops == 1,
         )
-        assert entry.input_token is None
         assert successor.scheduled_cached_reqs.num_computed_tokens == [4]
         assert successor.scheduled_cached_reqs.new_block_ids[0][0]
         assert requested.num_computed_tokens == 0

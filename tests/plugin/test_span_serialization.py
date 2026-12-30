@@ -14,11 +14,9 @@ def test_loop_plan_roundtrips_all_span_fields():
     plan = LoopSchedulerOutput.for_step(
         LoopOp.CORE,
         [
-            LoopSpan(
-                "a", 9, 3, 1, prefill=True, coda_remainder=2, explicit_position=True, chunk_id=3
-            ),
+            LoopSpan("a", 9, 3, 1, prefill=True, explicit_position=True, chunk_id=3),
             LoopSpan("b", 17, 1, 2, last_core=True, sample=True, min_loops=2, exit_threshold=0.7),
-            LoopSpan("c", 13, 1, 0, input_token=42, propose_draft=True),
+            LoopSpan("c", 13, 1, 0, propose_draft=True),
             LoopSpan("d", 4, 1, 0, draft_coda=True, block_start=3),
         ],
     )

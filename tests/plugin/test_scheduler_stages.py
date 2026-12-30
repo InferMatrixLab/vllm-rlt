@@ -295,9 +295,7 @@ def test_stage_selection_respects_coda_age_priority_and_batch_capacity(
         work.next_op = LoopOp.CODA if name in waiting else LoopOp.CORE
         work.next_depth = work.depth_limit - 1
         if name in waiting and case == "aged":
-            work.ready_since_dispatch = (
-                scheduler._num_dispatches - scheduler.options.scheduler_aging_steps
-            )
+            work.ready_since_dispatch = scheduler._num_dispatches - scheduler._base_aging_steps
     if case == "token_limit":
         scheduler.max_num_scheduled_tokens = 3
     if case == "sequence_limit":
@@ -400,81 +398,6 @@ def test_pure_decode_core_packs_ready_rows_from_multiple_depths(scheduler_factor
     plan = scheduler.schedule()
     assert plan.op is LoopOp.CORE
     assert {(span.request_id, span.depth) for span in plan.spans} == {("a", 0), ("b", 1), ("c", 2)}
-
-
-@pytest.mark.parametrize("async_scheduling", (False, True))
-@pytest.mark.parametrize("cancel_in_flight", (False, True))
-def test_prefill_coda_can_fill_seven_rows_and_preserve_the_final_token(
-    scheduler_factory,
-    async_scheduling,
-    cancel_in_flight,
-):
-    from vllm.utils.hashing import sha256
-    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
-    from vllm.v1.request import RequestStatus
-
-    init_none_hash(sha256)
-    hasher = get_request_block_hasher(4, sha256)
-    scheduler = scheduler_factory(
-        async_scheduling,
-        prefix=True,
-        prefill_lookahead=True,
-        split_prefill_coda=True,
-        max_num_batched_tokens=8,
-    )
-    decoder = request("decode", max_tokens=2)
-    prompt = request("prompt", prompt=list(range(8)), block_hasher=hasher)
-    probe = request("probe", prompt=list(range(9)), block_hasher=hasher)
-    scheduler.add_request(decoder)
-    for _ in range(5):
-        complete(scheduler, scheduler.schedule())
-    scheduler.add_request(prompt)
-    for req in (decoder, prompt):
-        work = scheduler._reserve_span(scheduler._request_states[req.request_id], 8, [])
-        work.next_op = LoopOp.CODA
-        work.next_depth = work.completed_depth = work.depth_limit - 1
-    blocks = scheduler._kv_cache_manager.get_block_ids("prompt")
-
-    prefix = scheduler.schedule()
-    assert prefix.op is LoopOp.CODA
-    assert prefix.total_num_scheduled_tokens == 8
-    assert [
-        (row.request_id, row.token_start, row.token_count, row.sample, row.coda_remainder)
-        for row in prefix.spans
-    ] == [("decode", 3, 1, True, 0), ("prompt", 0, 7, False, 1)]
-    assert not scheduler.schedule().spans
-    assert scheduler._request_states["prompt"].spans[7].ready_since_dispatch is None
-    _, hit_before_ack, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
-    assert hit_before_ack == 0
-    if cancel_in_flight:
-        scheduler.finish_requests("prompt", RequestStatus.FINISHED_ABORTED)
-        assert scheduler.has_request("prompt")
-        complete(scheduler, prefix)
-        assert not scheduler.has_request("prompt")
-        assert "prompt" in scheduler.schedule().finished_req_ids
-        _, hit_after_abort, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
-        assert hit_after_abort == 0
-        return
-
-    complete(scheduler, prefix)
-    assert prompt.num_computed_tokens == 7
-    assert prompt.num_output_tokens == 0
-    assert scheduler._kv_cache_manager.get_block_ids("prompt") == blocks
-    _, hit_after_prefix, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
-    assert hit_after_prefix == 4
-
-    suffix = scheduler.schedule()
-    assert suffix.op is LoopOp.CODA
-    assert [(row.token_start, row.token_count, row.sample) for row in suffix.spans] == [
-        (7, 1, True),
-    ]
-    assert suffix.scheduled_cached_reqs.num_computed_tokens == [7]
-    assert suffix.scheduled_cached_reqs.new_block_ids == [None]
-    complete(scheduler, suffix)
-    assert prompt.num_computed_tokens == 8
-    assert prompt.num_output_tokens == 1
-    _, hit_after_suffix, _ = scheduler._kv_cache_manager.get_computed_blocks(probe)
-    assert hit_after_suffix == 8
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True], ids=["sync", "async"])

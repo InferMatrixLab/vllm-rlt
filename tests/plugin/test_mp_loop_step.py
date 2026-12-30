@@ -112,7 +112,7 @@ def test_empty_steps_use_native_rpc(field, value):
 
 @pytest.mark.parametrize(
     "field,value",
-    [("propose_draft", True), ("draft_coda", True), ("block_start", 0), ("input_token", 0)],
+    [("propose_draft", True), ("draft_coda", True), ("block_start", 0)],
 )
 def test_drafts_in_any_row_use_native_rpc(field, value):
     mp = executor()

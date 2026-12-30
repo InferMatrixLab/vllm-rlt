@@ -4,7 +4,6 @@ from dataclasses import replace
 from importlib.util import find_spec
 from math import gcd, lcm
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 import torch
@@ -175,7 +174,6 @@ def scheduler_config_factory():
 
 @pytest.fixture
 def scheduler_factory(scheduler_config_factory):
-    from vllm_rlt.config import LoopRuntimeConfig
     from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
     from vllm_rlt.core.scheduler import LoopScheduler
 
@@ -188,14 +186,12 @@ def scheduler_factory(scheduler_config_factory):
         text_config=None,
         architecture=None,
         speculate=False,
-        pipeline=False,
         prefill_lookahead=False,
         shared_kv=False,
         long_prefill_token_threshold=0,
         long_prefill_token_threshold_adaptive=False,
         prefill_window=None,
         policy="fcfs",
-        split_prefill_coda=False,
         decode_graph_sizes=(),
         max_num_seqs=4,
         max_num_batched_tokens=16,
@@ -203,7 +199,8 @@ def scheduler_factory(scheduler_config_factory):
         num_kv_blocks=64,
         reserve_full_input=True,
         additional_config=None,
-        runtime_overrides=None,
+        aging_steps=None,
+        schedule_ops=None,
         sliding_window=None,
         block_size=4,
         sliding_window_block_size=None,
@@ -246,25 +243,24 @@ def scheduler_factory(scheduler_config_factory):
         )
         scheduler_block_size = lcm(*block_sizes) if sensenova_config is not None else block_size
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
-        overrides = {
-            "prefill_window": prefill_window,
-            "decode_pipeline": pipeline,
-            "async_prefill_lookahead": prefill_lookahead,
-            "split_prefill_coda": split_prefill_coda,
-            **(runtime_overrides or {}),
-        }
-        options = replace(
-            LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
+        scheduler = scheduler_cls(
+            config,
+            kv_cache_config,
+            None,
+            scheduler_block_size,
+            gcd(*block_sizes),
+            collect_stats=collect_stats,
         )
-        with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
-            return scheduler_cls(
-                config,
-                kv_cache_config,
-                None,
-                scheduler_block_size,
-                gcd(*block_sizes),
-                collect_stats=collect_stats,
-            )
+        scheduler.async_prefill_lookahead = prefill_lookahead
+        if prefill_window is not None:
+            scheduler.prefill_window = prefill_window
+        if aging_steps is not None:
+            scheduler._base_aging_steps = aging_steps
+            if not scheduler.block_speculation:
+                scheduler._decode_aging_steps = aging_steps
+        if schedule_ops is not None:
+            scheduler._schedule_ops = tuple(schedule_ops)
+        return scheduler
 
     return make
 

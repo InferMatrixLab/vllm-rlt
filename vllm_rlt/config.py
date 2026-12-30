@@ -12,40 +12,23 @@ from vllm_rlt.core.loop_types import LoopLayout
 ASYNC_LOOP_SCHEDULER = "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
 GPU_LOOP_WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
 
-POLICY_ORDERS = ("policy_a", "policy_b", "policy_c", "policy_d")
-
 
 @dataclass(frozen=True, slots=True)
 class LoopRuntimeConfig:
-    """RLT runtime settings shared by the scheduler and worker."""
+    """Public RLT runtime settings shared by the scheduler and worker."""
 
     trace_steps: bool = False
     self_speculation: bool = False
     speculative_tokens: int = 1
     piggyback_draft_coda: bool = False
 
-    # Internal execution choices. The public parser accepts only the settings above.
-    # Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
-    piggyback_max_active_seqs: int = 8
-    # Kept below self-speculation scheduler_aging_steps=4 so solo verify coalesces safely.
-    piggyback_verify_coalesce_steps: int = 3
-    prefill_window: int | None = None
-    decode_pipeline: bool = False
-    async_prefill_lookahead: bool = True
-    unified_coda: bool = True
-    cross_depth_decode: bool = True
-    split_prefill_coda: bool = False
-    scheduler_policy_order: str = "policy_a"
-    scheduler_enable_merge: bool = True
-    scheduler_enable_coda_for_prelude_merge: bool = True
-    scheduler_enable_full_core: bool = True
-    scheduler_enable_cross_depth: bool = True
-    scheduler_enable_decode_reservation: bool = True
-    scheduler_aging_steps: int = 16
-
     @property
     def block_speculation(self) -> bool:
         return self.self_speculation and (self.speculative_tokens > 1 or self.piggyback_draft_coda)
+
+    @property
+    def async_prefill_lookahead(self) -> bool:
+        return not self.self_speculation or self.speculative_tokens > 1
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
@@ -84,8 +67,6 @@ class LoopRuntimeConfig:
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
             piggyback_draft_coda=piggyback_draft_coda,
-            async_prefill_lookahead=not self_speculation or speculative_tokens > 1,
-            scheduler_aging_steps=4 if self_speculation else 16,
         )
 
 
@@ -93,34 +74,46 @@ def block_speculation_plugins() -> tuple[str, ...]:
     return tuple(plugin.name for plugin in entry_points(group="vllm.logits_processors"))
 
 
-def supports_block_speculation(config, options: LoopRuntimeConfig) -> bool:
-    if not options.self_speculation or options.decode_pipeline:
-        return False
+def block_speculation_error(config) -> str | None:
+    """Return a startup error message when the deployment cannot run block speculation."""
     model = config.model_config
     parallel = config.parallel_config
-    return (
-        parallel.tensor_parallel_size == 1
-        and getattr(parallel, "pipeline_parallel_size", 1) == 1
-        and getattr(parallel, "data_parallel_size", 1) == 1
-        and getattr(parallel, "prefill_context_parallel_size", 1) == 1
-        and getattr(parallel, "decode_context_parallel_size", 1) == 1
-        and config.kv_transfer_config is None
-        and config.lora_config is None
-        and config.speculative_config is None
-        and not getattr(model, "logits_processors", None)
-        and not getattr(model.hf_text_config, "loop_share_cache", False)
-        and not block_speculation_plugins()
-    )
+    if (
+        parallel.tensor_parallel_size != 1
+        or getattr(parallel, "pipeline_parallel_size", 1) != 1
+        or getattr(parallel, "data_parallel_size", 1) != 1
+        or getattr(parallel, "prefill_context_parallel_size", 1) != 1
+        or getattr(parallel, "decode_context_parallel_size", 1) != 1
+        or config.kv_transfer_config is not None
+        or config.lora_config is not None
+        or config.speculative_config is not None
+        or getattr(model, "logits_processors", None)
+        or getattr(model.hf_text_config, "loop_share_cache", False)
+    ):
+        return "rlt block speculation requires single-GPU execution with per-pass KV"
+    if plugins := block_speculation_plugins():
+        names = ", ".join(plugins)
+        return f"rlt block speculation does not support custom logits processor plugins: {names}"
+    return None
 
 
-def supports_prefill_wavefront(config, options: LoopRuntimeConfig, layout: LoopLayout) -> bool:
+def supports_block_speculation(config, options: LoopRuntimeConfig) -> bool:
+    return options.self_speculation and block_speculation_error(config) is None
+
+
+def supports_prefill_wavefront(
+    config, options: LoopRuntimeConfig, layout: LoopLayout | None = None
+) -> bool:
     model = config.model_config
+    if layout is None:
+        from vllm_rlt.core.loop_types import LoopLayout
+
+        layout = LoopLayout.from_model_config(model)
     text = model.hf_text_config
     parallel = config.parallel_config
     return (
         layout.supports_prefill_wavefront
         and not getattr(text, "loop_share_cache", False)
-        and not options.decode_pipeline
         and (not options.self_speculation or options.block_speculation)
         and config.kv_transfer_config is None
         and config.lora_config is None

@@ -27,7 +27,6 @@ def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
         tensor_parallel_size=1, world_size=1, data_parallel_size=1
     )
     runner.model_state = object.__new__(_OuroModelState)
-    runner._decode_pipeline = False
     runner._early_uva_release = False
     runner.pcp_manager = runner.ubatch_runner = runner.speculator = runner.fast_prefill = None
     runner.dcp_size = 1

@@ -134,7 +134,7 @@ def _graph_runner(mgr, output, *, coordinated=True):
     runner.kv_connector = TransferOnlyKVConnector(Mock())
     runner._loop_input_builder.tp_graph_padding = coordinated
     runner.model = NS(rlt_loop_ops=True)
-    runner._decode_pipeline = runner._prefill_pipeline = runner._trace_steps = False
+    runner._prefill_pipeline = runner._trace_steps = False
     runner._pending_loop_output = runner.pcp_manager = runner.fast_prefill = None
     runner.speculator = runner.ubatch_runner = None
     runner._loop_states, runner._draft_states = {}, {}
@@ -289,7 +289,6 @@ def test_native_mrv2_admits_extension_on_existing_kv(graph_config, computed, pcp
         use_pp=False,
         pcp_manager=object() if pcp else None,
         fast_prefill=None,
-        _decode_pipeline=False,
         model=NS(),
         dcp_size=1,
         ubatch_runner=None,

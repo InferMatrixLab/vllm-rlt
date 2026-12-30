@@ -835,7 +835,6 @@ def control_runner(monkeypatch):
 
     runner = object.__new__(LoopModelRunner)
     runner._uva_capacity = 1
-    runner._cross_depth_decode = False
     runner._loop_cudagraph_manager = None
     runner.vllm_config = Mock()
     runner.vllm_config.scheduler_config.get_scheduler_cls.return_value = InklingNixlScheduler
@@ -865,7 +864,6 @@ def test_empty_control_step_runs_connector_once_without_forward(control_runner):
         ("finished_req_ids", {"a"}),
         ("scheduled_new_reqs", [object()]),
         ("preempted_req_ids", {"a"}),
-        ("discarded_states", {"a": (1,)}),
         ("new_block_ids_to_zero", [1]),
         ("kv_cache_block_copies", [object()]),
         ("scheduled_spec_decode_tokens", {"a": [2]}),

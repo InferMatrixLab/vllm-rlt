@@ -29,7 +29,6 @@ def invalidates_prepared_batch(output: LoopSchedulerOutput) -> bool:
         output.finished_req_ids
         or output.preempted_req_ids
         or output.scheduled_new_reqs
-        or output.discarded_states
         or output.new_block_ids_to_zero
         or output.kv_cache_block_copies
         or any(blocks is not None for blocks in output.scheduled_cached_reqs.new_block_ids)
@@ -74,7 +73,7 @@ class CoreReplayController:
     @classmethod
     def for_runner(cls, runner: LoopModelRunner) -> Self | None:
         # The caller uses LoopInputBuilder.supports_layout(runner, ()) to check
-        # decode pipelining, PCP/DCP, speculation and microbatching.
+        # PCP/DCP, speculation and microbatching.
         graphs = runner._loop_cudagraph_manager
         if (
             graphs is None

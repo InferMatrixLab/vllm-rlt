@@ -1034,7 +1034,7 @@ class LoopCudaGraphManager:
         )
         verify_sizes: dict[int, list[int]] = {}
         verify_tokens: list[int] = []
-        if options.self_speculation and not options.decode_pipeline and full_decode:
+        if options.self_speculation and full_decode:
             verify_limit = min(prefill_limit, decode_cudagraph_capture_max_tokens(compilation))
             widths = {
                 width: decode_limit

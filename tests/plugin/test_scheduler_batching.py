@@ -5,15 +5,16 @@ import pytest
 from tests.plugin._scheduler_helpers import (
     CODA,
     CORE,
+    POLICY_ORDERS,
     PRE,
     aborted,
     complete,
     dispatch,
+    make_policy_order,
     request,
     seed,
     view,
 )
-from vllm_rlt.config import POLICY_ORDERS
 from vllm_rlt.core.ready_queue import QueueStats
 from vllm_rlt.core.scheduling_policy import ScheduleOp as Op
 
@@ -49,8 +50,9 @@ def test_same_depth_full_skips_impossible_shared_prefill_pack(batch_scheduler_fa
     scheduler.add_request(request("Q", prompt=list(range(8)), max_tokens=1))
 
     ready = scheduler._collect_ready_work(False, 24)
-    queue = ReadyQueueView(scheduler, ready)
-    builder = LoopBatchBuilder(scheduler, queue, 24)
+    ctx = scheduler._dispatch_context(24, ready)
+    queue = ReadyQueueView(ctx, ready)
+    builder = LoopBatchBuilder(ctx, queue)
 
     assert queue.core_stats.num_ready_tokens == 34
     assert queue.packed_core_summary is not None
@@ -73,8 +75,10 @@ def test_shared_prefill_capacity_allows_a_true_full_token_batch(batch_scheduler_
         seed(scheduler, f"decode-{index}", CORE, decode=True, loops=2 + index % 3)
     scheduler.add_request(request("prefill", prompt=list(range(24)), max_tokens=1))
 
-    queue = ReadyQueueView(scheduler, scheduler._collect_ready_work(False, 24))
-    builder = LoopBatchBuilder(scheduler, queue, 24)
+    ready = scheduler._collect_ready_work(False, 24)
+    ctx = scheduler._dispatch_context(24, ready)
+    queue = ReadyQueueView(ctx, ready)
+    builder = LoopBatchBuilder(ctx, queue)
     packs = list(builder._core_packs(cross=False, full_only=True))
 
     assert len(packs) == 1
@@ -94,8 +98,10 @@ def test_same_depth_full_can_be_satisfied_by_request_slots(batch_scheduler_facto
     for index in range(4):
         seed(scheduler, f"decode-{index}", CORE, decode=True, loops=2 + index % 2)
 
-    queue = ReadyQueueView(scheduler, scheduler._collect_ready_work(False, 0))
-    builder = LoopBatchBuilder(scheduler, queue, 0)
+    ready = scheduler._collect_ready_work(False, 0)
+    ctx = scheduler._dispatch_context(0, ready)
+    queue = ReadyQueueView(ctx, ready)
+    builder = LoopBatchBuilder(ctx, queue)
     packs = list(builder._core_packs(cross=False, full_only=True))
 
     assert len(packs) == 1
@@ -143,10 +149,7 @@ def test_c12_basic_fallback_order_and_slot_full(batch_scheduler_factory):
     s = batch_scheduler_factory(
         tokens=64,
         slots=4,
-        runtime_overrides={
-            "scheduler_enable_full_core": False,
-            "scheduler_enable_merge": False,
-        },
+        schedule_ops=make_policy_order("policy_a", enable_full_core=False, enable_merge=False),
     )
     seed(s, "core", CORE, decode=True)
     seed(s, "entry", PRE)
@@ -169,7 +172,7 @@ def test_c12_basic_fallback_order_and_slot_full(batch_scheduler_factory):
 def test_best_effort_core_wave_size_depth_and_request_priority(
     batch_scheduler_factory, shallow, deep, priority, expected_depth
 ):
-    s = batch_scheduler_factory(policy="priority", runtime_overrides={"cross_depth_decode": False})
+    s = batch_scheduler_factory(policy="priority", shared_kv=True)
     for i in range(shallow):
         state = seed(s, f"shallow-{i}", CORE, decode=True, priority=priority)
         next(iter(state.spans.values())).ready_since_dispatch = 0
@@ -202,18 +205,12 @@ def test_coda_submit_compares_compatible_cohorts_by_priority_then_slots(
 
 
 @pytest.mark.parametrize(
-    "runtime_overrides, shared_kv",
-    [
-        ({"cross_depth_decode": False}, False),
-        ({"scheduler_enable_cross_depth": False}, False),
-        ({"scheduler_enable_full_core": False}, False),
-        ({}, True),
-    ],
+    "kwargs",
+    [{"shared_kv": True}, {"ouro": True}],
+    ids=["shared-kv", "ouro-no-packed"],
 )
-def test_c13_no_unsupported_or_disabled_cross_depth(
-    batch_scheduler_factory, runtime_overrides, shared_kv
-):
-    s = batch_scheduler_factory(tokens=2, runtime_overrides=runtime_overrides, shared_kv=shared_kv)
+def test_c13_no_unsupported_or_disabled_cross_depth(batch_scheduler_factory, kwargs):
+    s = batch_scheduler_factory(tokens=2, **kwargs)
     seed(s, "a", CORE, decode=True)
     seed(s, "b", CORE, depth=1, decode=True)
     step = dispatch(s, Op.CORE_BEST_EFFORT)
@@ -285,7 +282,7 @@ def test_c18_async_cancellation_removes_ready_work_and_waits_to_free_kv(batch_sc
 
 @pytest.mark.parametrize("order", POLICY_ORDERS)
 def test_policy_cross_depth_full_vs_coda_continuation(batch_scheduler_factory, order):
-    s = batch_scheduler_factory(tokens=8, runtime_overrides={"scheduler_policy_order": order})
+    s = batch_scheduler_factory(tokens=8, schedule_ops=make_policy_order(order))
     seed(s, "d0", CORE, 4)
     seed(s, "d1", CORE, 4, depth=1)
     seed(s, "coda", CODA, decode=True, depth=2, max_tokens=5)
@@ -294,20 +291,6 @@ def test_policy_cross_depth_full_vs_coda_continuation(batch_scheduler_factory, o
         assert dispatch(s, Op.CODA_FOR_PRELUDE_MERGE).op is CODA
     else:
         assert dispatch(s, Op.CROSS_DEPTH_CORE_FULL).total_num_scheduled_tokens == 8
-
-
-def test_split_prefill_coda_respects_worker_depth(scheduler_factory):
-    s = scheduler_factory(
-        policy="priority",
-        max_num_batched_tokens=8,
-        split_prefill_coda=True,
-        runtime_overrides={"unified_coda": False},
-    )
-    seed(s, "decode", CODA, decode=True, depth=0, loops=1, priority=-1)
-    prompt = seed(s, "prompt", CODA, 8, depth=2)
-    step = s.schedule()
-    assert step.op is CODA and step.num_scheduled_tokens == {"decode": 1}
-    assert prompt.spans[0].token_count == 8
 
 
 def test_same_owner_dependency_and_contiguous_preludes(batch_scheduler_factory):
@@ -407,27 +390,19 @@ def test_cached_prelude_publishes_only_real_block_deltas(
         (CODA, 4, 4, Op.CODA_SUBMIT),
     ],
 )
-def test_uniform_batch_bypasses_builder_in_request_order(
-    batch_scheduler_factory, monkeypatch, stage, tokens, slots, op
-):
-    from vllm_rlt.core import scheduler as scheduler_module
-
+def test_uniform_batch_preserves_request_order(batch_scheduler_factory, stage, tokens, slots, op):
     s = batch_scheduler_factory(tokens=tokens, slots=slots, policy="priority")
     for name, priority in (("last", 1), ("first", 0)):
         state = seed(s, name, CODA if stage is PRE else stage, decode=True, priority=priority)
         state.request.arrival_time = 0
     if stage is PRE:
         complete(s, dispatch(s, Op.CODA_SUBMIT))
-
-    def unexpected_builder(*args):
-        pytest.fail("eligible uniform work should bypass batch construction")
-
-    monkeypatch.setattr(scheduler_module, "LoopBatchBuilder", unexpected_builder)
     assert [span.request_id for span in dispatch(s, op).spans] == ["first", "last"]
 
 
 def test_core_block_groups_do_not_falsely_fill_same_depth_core(batch_scheduler_factory):
     from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
     from vllm_rlt.core.state import _SpeculativeBlock
 
     sb = batch_scheduler_factory(
@@ -436,7 +411,10 @@ def test_core_block_groups_do_not_falsely_fill_same_depth_core(batch_scheduler_f
     seed(sb, "ordinary", CORE, 4, depth=1)
     b_work = next(iter(seed(sb, "block", CORE, 4, depth=1).spans.values()))
     b_work.speculative_block = _SpeculativeBlock(token_start=b_work.token_start, token_count=4)
-    builder = LoopBatchBuilder(sb, view(sb), sb._prefill_capacity())
+    cap_b = sb._prefill_capacity()
+    ready_b = sb._collect_ready_work(False, cap_b)
+    ctx = sb._dispatch_context(cap_b, ready_b)
+    builder = LoopBatchBuilder(ctx, ReadyQueueView(ctx, ready_b))
     assert list(builder.candidates(Op.SAME_DEPTH_CORE_FULL)) == []
 
 
@@ -447,6 +425,7 @@ def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 
     from vllm_rlt.core.batch_builder import LoopBatchBuilder
+    from vllm_rlt.core.ready_queue import ReadyQueueView
 
     init_none_hash(sha256)
     hasher = get_request_block_hasher(4, sha256)
@@ -481,7 +460,10 @@ def test_post_reservation_revalidation_still_rolls_back_shortened_prefix_hit(
     seed(s_same, "a0", CORE, 4, depth=0)
     seed(s_same, "a1", CORE, 4, depth=0)
     seed(s_same, "b1", CORE, 1, depth=1, decode=True)
-    b_same = LoopBatchBuilder(s_same, view(s_same), s_same._prefill_capacity())
+    cap_same = s_same._prefill_capacity()
+    ready_same = s_same._collect_ready_work(False, cap_same)
+    ctx_same = s_same._dispatch_context(cap_same, ready_same)
+    b_same = LoopBatchBuilder(ctx_same, ReadyQueueView(ctx_same, ready_same))
     cands = list(b_same.candidates(Op.CROSS_DEPTH_CORE_FULL))
     assert cands and all(len({i.depth for i in c.batch_work}) > 1 for c in cands)
 

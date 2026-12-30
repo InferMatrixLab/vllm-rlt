@@ -2,8 +2,14 @@
 
 from enum import StrEnum
 
-from vllm_rlt.config import LoopRuntimeConfig
 from vllm_rlt.core.loop_types import LoopLayout
+
+DEFAULT_AGING_STEPS = 16
+SPECULATIVE_AGING_STEPS = 4
+# Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
+PIGGYBACK_MAX_ACTIVE_SEQS = 8
+# Kept below SPECULATIVE_AGING_STEPS so solo verify coalesces safely.
+PIGGYBACK_VERIFY_COALESCE_STEPS = 3
 
 
 class ScheduleOp(StrEnum):
@@ -39,40 +45,18 @@ def estimate_dispatches_saved(
     )
 
 
-def policy_order(
-    config: LoopRuntimeConfig, layout: LoopLayout | None = None
-) -> tuple[ScheduleOp, ...]:
+def policy_order(layout: LoopLayout | None = None) -> tuple[ScheduleOp, ...]:
     op = ScheduleOp
     has_prelude = True if layout is None else layout.has_prelude
     has_coda = True if layout is None else layout.has_coda
-    same = (op.SAME_DEPTH_CORE_FULL,) if config.scheduler_enable_full_core else ()
-    cross = (op.CROSS_DEPTH_CORE_FULL,) if same and config.scheduler_enable_cross_depth else ()
-    refill: tuple[ScheduleOp, ...] = ()
-    if config.scheduler_enable_merge:
-        refill = (
-            *((op.CORE_FOR_CODA_MERGE,) if has_coda else ()),
-            *((op.PRELUDE_FOR_CORE_REFILL,) if has_prelude else ()),
-        )
-    continuation = (
-        (op.CODA_FOR_PRELUDE_MERGE,)
-        if (refill and has_prelude and has_coda and config.scheduler_enable_coda_for_prelude_merge)
-        else ()
-    )
-    merge = refill + continuation
-    match config.scheduler_policy_order:
-        case "policy_a":
-            middle = same + cross + merge
-        case "policy_b":
-            middle = same + merge + cross
-        case "policy_c":
-            middle = merge + same + cross
-        case "policy_d":
-            middle = same + refill + cross + continuation
-        case _:
-            raise ValueError(f"Unknown scheduler policy order {config.scheduler_policy_order!r}")
-    fallback = (
+    return (
+        op.AGING_SUBMIT,
+        op.SAME_DEPTH_CORE_FULL,
+        op.CROSS_DEPTH_CORE_FULL,
+        *((op.CORE_FOR_CODA_MERGE,) if has_coda else ()),
+        *((op.PRELUDE_FOR_CORE_REFILL,) if has_prelude else ()),
+        *((op.CODA_FOR_PRELUDE_MERGE,) if (has_prelude and has_coda) else ()),
         *((op.CODA_SUBMIT,) if has_coda else ()),
         op.CORE_BEST_EFFORT,
         *((op.PRELUDE_SUBMIT,) if has_prelude else ()),
     )
-    return (op.AGING_SUBMIT, *middle, *fallback)

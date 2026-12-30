@@ -84,9 +84,8 @@ class LoopNixlScheduler(LoopScheduler):
             vllm_config.lora_config is not None
             or vllm_config.speculative_config is not None
             or self.self_speculation
-            or self.decode_pipeline
         ):
-            raise ValueError("NIXL PD does not support LoRA, speculation or decode pipelining")
+            raise ValueError("NIXL PD does not support LoRA or speculation")
         if (
             parallel.world_size != self.tp_size
             or parallel.data_parallel_size != 1

@@ -176,7 +176,6 @@ def test_arloop_packed_rejects_invalid_rows_before_consuming_state(monkeypatch):
         replace(other, depth=3),
         replace(other, block_start=2),
         replace(other, exit_threshold=0.8),
-        replace(other, input_token=4),
     ):
         step = LoopExecution(LoopOp.CORE, (first, bad), states, {})
         step.ordered_spans = step.spans
