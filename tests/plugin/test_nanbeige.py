@@ -19,8 +19,7 @@ _PROMPT = [166100, 15369, 152443, 30325, 3289, 37802, 152389]
 _MAX_TOKENS = 48
 
 
-def test_loop_layout_nanbeige(monkeypatch):
-    monkeypatch.setenv("VLLM_RLT_NANBEIGE_CODA", "1")
+def test_loop_layout_nanbeige():
     config = SimpleNamespace(
         architecture="NanbeigeForCausalLM",
         hf_text_config=SimpleNamespace(num_loops=2),
