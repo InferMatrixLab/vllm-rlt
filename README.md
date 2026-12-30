@@ -88,7 +88,7 @@ adapters execute the planned spans.
 | GLM-5.4 | [CUDA 4×H20-3e](docs/recipes/glm54-cuda.md) | Fixed two-cycle sparse-MLA MoE (`26` Prelude + `28×2` Core + `24` Coda) with `TP4+EP4` & `DP4+EP4` stage CUDA Graphs. |
 | SenseNova-Loop-9B | [CUDA](docs/recipes/sensenova-loop-9b.md) | BF16 text, image and video with two fixed Core visits and continuous depth batching. |
 | Nanbeige4.2-3B | [CUDA](docs/model-recipes.md#nanbeige42-3b) | Two fixed passes with per-pass KV on a Llama layout. |
-| Huginn-0125 | [CUDA](docs/model-recipes.md#huginn-0125) | Fixed 32 recurrence passes with one KV history per pass; eager loop execution. |
+| Huginn-0125 | [CUDA](docs/model-recipes.md#huginn-0125) | Up to 32 recurrence passes, chosen per request, with one KV history per pass; async scheduling and FULL decode CUDA Graphs. |
 
 <p align="center">
   <picture>
