@@ -5,7 +5,7 @@ these tests say nothing about paged KV or FlashAttention. Most tests supply thei
 starting latents; ``seeded=True`` keeps the model's generator.
 """
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -521,6 +521,7 @@ def _engine(monkeypatch, scheduler, model, *, greedy=False):
         plan=plan,
         execute=execute,
         step=step,
+        acknowledge=acknowledge,
         requests=requests,
         outputs=outputs,
         forwards=forwards,
@@ -672,6 +673,64 @@ def test_runner_decodes_each_request_at_its_own_depth(monkeypatch, weights, hugi
             _close(actual, logits)
             if depth != 4:  # the tolerance separates the two depths
                 assert (logits[prompt:] - expected[4][1][prompt:]).abs().max() > 100 * ATOL
+
+
+def _serve_ahead(engine, scheduler, *, abort=None, window=2):
+    """Plan up to ``window`` steps before the oldest one runs, as async scheduling does."""
+    from vllm.v1.request import RequestStatus
+
+    queue, overlapped, steps = deque(), 0, 0
+    while scheduler.get_num_unfinished_requests() or scheduler.has_finished_requests() or queue:
+        steps += 1
+        assert steps < 1000, "the scheduler did not drain"
+        if len(queue) < window:
+            queue.append(engine.plan())
+            overlapped += len(queue) > 1 and bool(queue[0].spans) and bool(queue[-1].spans)
+            if len(queue) < window:
+                continue
+        current = queue.popleft()
+        engine.execute(current)
+        engine.acknowledge(current)
+        if abort is not None and steps >= 6:
+            scheduler.finish_requests(abort, RequestStatus.FINISHED_ABORTED)
+            abort = None
+    return overlapped
+
+
+@pytest.mark.parametrize("abort, num_kv_blocks", [(None, 64), ("b", 64), (None, 6)])
+@torch.inference_mode()
+def test_async_scheduling_with_lookahead_matches_dense(
+    monkeypatch, weights, scheduler_config_factory, abort, num_kv_blocks
+):
+    """Chunked prefill and decode planned ahead, with a cancel and with KV pressure."""
+    scheduler = make_huginn_scheduler(
+        scheduler_config_factory,
+        depth=4,
+        async_scheduling=True,
+        num_kv_blocks=num_kv_blocks,
+        long_prefill_token_threshold=3,
+        additional_config={"rlt_async_prefill_lookahead": True},
+    )
+    with _huginn(monkeypatch, weights, seeded=True) as model:
+        engine = _engine(monkeypatch, scheduler, model, greedy=True)
+        for name, prompt in PROMPTS.items():
+            engine.add_seeded(name, prompt, SEEDS[name], MAX_TOKENS)
+        overlapped = _serve_ahead(engine, scheduler, abort=abort)
+
+        assert overlapped
+        assert engine.runner._loop_states == {}
+        for name, request_ in engine.requests.items():
+            if name == abort:
+                continue
+            assert len(request_.output_token_ids) == MAX_TOKENS
+            tokens = request_.all_token_ids[:-1]
+            latents = _seeded(model.seed_of[name], range(len(tokens)))
+            actual = model.compute_logits(
+                torch.stack([engine.outputs[name, p] for p in range(len(tokens))])
+            )
+            _close(actual, _oracle(weights, tokens, latents, 4, (4,))[4][1])
+        if num_kv_blocks == 6:
+            assert any(r.num_preemptions for r in engine.requests.values())
 
 
 PROMPTS = {"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]}

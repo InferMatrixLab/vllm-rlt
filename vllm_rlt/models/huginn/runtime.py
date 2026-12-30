@@ -53,8 +53,6 @@ def validate_huginn_runtime(vllm_config) -> None:
         problems.append("--kv-cache-dtype must be auto or bfloat16")
     if cache.enable_prefix_caching:
         problems.append("pass --no-enable-prefix-caching")
-    if scheduler.async_scheduling:
-        problems.append("pass --no-async-scheduling")
     # The hook runs before enforce_eager turns the graph mode off, and an unset mode
     # later means graphs.
     graphs = getattr(vllm_config.compilation_config, "cudagraph_mode", None)

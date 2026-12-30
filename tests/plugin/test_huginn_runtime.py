@@ -80,7 +80,6 @@ REFUSED = {
         _set("cache_config", "enable_prefix_caching", True),
         "pass --no-enable-prefix-caching",
     ),
-    "async": (_set("scheduler_config", "async_scheduling", True), "pass --no-async-scheduling"),
     **{
         f"graphs {mode}": (_graphs(mode), "CUDA graphs are unsupported; pass --enforce-eager")
         for mode in ("PIECEWISE", "FULL", "FULL_DECODE_ONLY", "FULL_AND_PIECEWISE")
@@ -123,13 +122,16 @@ def test_the_check_accepts_a_graph_free_engine(scheduler_config_factory, eager, 
 
 
 def test_the_check_names_every_problem_at_once(scheduler_config_factory):
+    import torch
+
     from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
 
     config, _ = huginn_scheduler_config(
-        scheduler_config_factory, async_scheduling=True, prefix=True
+        scheduler_config_factory, prefix=True
     )
+    config.model_config.dtype = torch.float16
 
-    with pytest.raises(ValueError, match="no-enable-prefix-caching; pass --no-async-scheduling"):
+    with pytest.raises(ValueError, match="use --dtype bfloat16; pass --no-enable-prefix-caching"):
         validate_huginn_runtime(config)
 
 
@@ -280,11 +282,22 @@ config = EngineArgs(**ALLOWED).create_engine_config()
 LoopScheduler(config, kv, None, 16, 16)
 print("ALLOWED constructs")
 
+from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
+
+overlapped = EngineArgs(
+    **{
+        **ALLOWED,
+        "async_scheduling": True,
+        "scheduler_cls": "vllm_rlt.core.async_scheduler.LoopAsyncScheduler",
+    }
+).create_engine_config()
+LoopAsyncScheduler(overlapped, kv, None, 16, 16)
+print("ASYNC constructs")
+
 CASES = [
     ({"runner": "pooling"}, "--runner must be generate, got pooling"),
     ({"convert": "embed"}, "--runner must be generate, got pooling"),
     ({"enable_prefix_caching": True}, "pass --no-enable-prefix-caching"),
-    ({"async_scheduling": True}, "pass --no-async-scheduling"),
     ({"dtype": "float16"}, "use --dtype bfloat16"),
     ({"kv_cache_dtype": "fp8"}, "--kv-cache-dtype must be auto"),
     ({"tensor_parallel_size": 2}, "--tensor-parallel-size must be 1"),

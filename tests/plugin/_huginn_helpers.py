@@ -138,10 +138,12 @@ def huginn_scheduler_config(
 
 
 def make_huginn_scheduler(scheduler_config_factory, **kwargs):
+    from vllm_rlt.core.async_scheduler import LoopAsyncScheduler
     from vllm_rlt.core.scheduler import LoopScheduler
 
     config, kv_cache_config = huginn_scheduler_config(scheduler_config_factory, **kwargs)
-    return LoopScheduler(config, kv_cache_config, None, 4, 4)
+    scheduler_cls = LoopAsyncScheduler if kwargs.get("async_scheduling") else LoopScheduler
+    return scheduler_cls(config, kv_cache_config, None, 4, 4)
 
 
 def huginn_request(request_id, *, prompt=(1, 2, 3), seed=None, max_tokens=3, extra_args=None):
