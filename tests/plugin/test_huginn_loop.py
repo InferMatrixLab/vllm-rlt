@@ -701,7 +701,7 @@ def _serve_ahead(engine, scheduler, *, abort=None, window=2):
     return overlapped
 
 
-@pytest.mark.parametrize("abort, num_kv_blocks", [(None, 64), ("b", 64), (None, 6)])
+@pytest.mark.parametrize("abort, num_kv_blocks", [(None, 64), ("b", 64), (None, 5)])
 @torch.inference_mode()
 def test_async_scheduling_with_lookahead_matches_dense(
     monkeypatch, weights, scheduler_config_factory, abort, num_kv_blocks
@@ -732,7 +732,7 @@ def test_async_scheduling_with_lookahead_matches_dense(
                 torch.stack([engine.outputs[name, p] for p in range(len(tokens))])
             )
             _close(actual, _oracle(weights, tokens, latents, 4, (4,))[4][1])
-        if num_kv_blocks == 6:
+        if num_kv_blocks == 5:
             assert any(r.num_preemptions for r in engine.requests.values())
 
 
