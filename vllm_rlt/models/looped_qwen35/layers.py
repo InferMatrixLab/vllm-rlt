@@ -6,8 +6,184 @@ from collections.abc import Sequence
 
 import torch
 from torch import nn
+from vllm.triton_utils import HAS_TRITON, tl, triton
 
 _MAX_FUSED_ZERO_PAD_BYTES = 4 * 1024 * 1024
+_MAX_TRITON_HIDDEN = 8192
+
+
+def _triton_block_size(hidden: int) -> int:
+    return max(64, int(triton.next_power_of_2(hidden)))
+
+
+def _as_2d_row_contiguous(x: torch.Tensor) -> torch.Tensor:
+    if x.ndim == 2 and x.stride(-1) == 1:
+        return x
+    return x.contiguous().view(-1, x.shape[-1])
+
+
+if HAS_TRITON:
+
+    @triton.jit
+    def _rms_unit_norm_kernel(
+        x_ptr,
+        out_ptr,
+        stride_x,
+        stride_o,
+        hidden: tl.constexpr,
+        eps: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, block)
+        mask = cols < hidden
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        mean_sq = tl.sum(x * x, axis=0) / hidden
+        inv_rms = tl.rsqrt(mean_sq + eps)
+        tl.store(
+            out_ptr + row * stride_o + cols,
+            (x * inv_rms).to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _workspace_entry_prologue_kernel(
+        a_ptr,
+        s_ptr,
+        wa_ptr,
+        ws_ptr,
+        gs_ptr,
+        cat_ptr,
+        base_ptr,
+        stride_a,
+        stride_s,
+        stride_cat,
+        stride_base,
+        hidden: tl.constexpr,
+        eps_norm: tl.constexpr,
+        eps_match: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, block)
+        mask = cols < hidden
+        af = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
+        sf = tl.load(s_ptr + row * stride_s + cols, mask=mask, other=0.0).to(tl.float32)
+        wa = tl.load(wa_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+        ws = tl.load(ws_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+        gs = tl.load(gs_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+        a_ms = tl.sum(af * af, axis=0) / hidden
+        s_ms = tl.sum(sf * sf, axis=0) / hidden
+        na = af * tl.rsqrt(a_ms + eps_norm) * wa
+        ns = sf * tl.rsqrt(s_ms + eps_norm) * ws
+
+        ns_rms = tl.sqrt(tl.sum(ns * ns, axis=0) / hidden + eps_match)
+        a_rms = tl.sqrt(a_ms + eps_match)
+        s_hat = ns * (a_rms / ns_rms)
+
+        base = af + gs * (s_hat - af)
+        cat_row = cat_ptr + row * stride_cat
+        tl.store(cat_row + cols, ns.to(cat_ptr.dtype.element_ty), mask=mask)
+        tl.store(cat_row + hidden + cols, na.to(cat_ptr.dtype.element_ty), mask=mask)
+        tl.store(base_ptr + row * stride_base + cols, base, mask=mask)
+
+    @triton.jit
+    def _gated_residual_epilogue_kernel(
+        x_ptr,
+        res_ptr,
+        delta_ptr,
+        scale_x_ptr,
+        gate_ptr,
+        out_ptr,
+        stride_x,
+        stride_res,
+        stride_delta,
+        stride_o,
+        hidden: tl.constexpr,
+        has_res: tl.constexpr,
+        has_scale_x: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, block)
+        mask = cols < hidden
+        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        if has_res:
+            r = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)
+            x = x + r
+        if has_scale_x:
+            sx = tl.load(scale_x_ptr + cols, mask=mask, other=1.0).to(tl.float32)
+            x = x * sx
+        d = tl.load(delta_ptr + row * stride_delta + cols, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        out = x + d * g
+        tl.store(out_ptr + row * stride_o + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+    @triton.jit
+    def _loopcd_hidden_kernel(
+        m_ptr,
+        ref_ptr,
+        mask_ptr,
+        out_ptr,
+        stride_m,
+        stride_ref,
+        stride_o,
+        omega,
+        hidden: tl.constexpr,
+        eps: tl.constexpr,
+        has_mask: tl.constexpr,
+        block: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        cols = tl.arange(0, block)
+        mask = cols < hidden
+        mf = tl.load(m_ptr + row * stride_m + cols, mask=mask, other=0.0).to(tl.float32)
+        if has_mask:
+            active = tl.load(mask_ptr + row)
+            if active == 0:
+                tl.store(
+                    out_ptr + row * stride_o + cols,
+                    mf.to(out_ptr.dtype.element_ty),
+                    mask=mask,
+                )
+                return
+        rf = tl.load(ref_ptr + row * stride_ref + cols, mask=mask, other=0.0).to(tl.float32)
+        raw = mf + omega * (mf - rf)
+        ref_rms = tl.sqrt(tl.sum(mf * mf, axis=0) / hidden + eps)
+        raw_rms = tl.sqrt(tl.sum(raw * raw, axis=0) / hidden + eps)
+        out = raw * (ref_rms / raw_rms)
+        tl.store(out_ptr + row * stride_o + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def project_cross_pass_mids(
+    m_prev: torch.Tensor,
+    stacked_a_eff_t: torch.Tensor,
+    *,
+    eps: float = 1e-5,
+) -> torch.Tensor:
+    """Unit-RMS-normalize ``m_prev`` once and project all Core mixers in one GEMM."""
+    m_2d = _as_2d_row_contiguous(m_prev)
+    rows, hidden = m_2d.shape
+    if rows == 0:
+        return m_2d.new_empty((0, stacked_a_eff_t.shape[1]), dtype=stacked_a_eff_t.dtype)
+    if HAS_TRITON and m_2d.is_cuda and hidden <= _MAX_TRITON_HIDDEN:
+        m_unit = torch.empty((rows, hidden), dtype=stacked_a_eff_t.dtype, device=m_2d.device)
+        _rms_unit_norm_kernel[(rows,)](
+            m_2d,
+            m_unit,
+            m_2d.stride(0),
+            m_unit.stride(0),
+            hidden=hidden,
+            eps=eps,
+            block=_triton_block_size(hidden),
+        )
+    else:
+        mf = m_2d.float()
+        m_unit = (mf * torch.rsqrt(torch.mean(mf * mf, dim=-1, keepdim=True) + eps)).to(
+            stacked_a_eff_t.dtype
+        )
+    return torch.mm(m_unit, stacked_a_eff_t)
 
 
 def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
@@ -68,6 +244,8 @@ class PreFoldedWorkspaceEntry(nn.Module):
     entry_b_t: torch.Tensor
     gs_eff: torch.Tensor
     gm_eff: torch.Tensor
+    _entry_a_t_fused: torch.Tensor
+    _entry_b_t_fused: torch.Tensor
 
     def __init__(self, hidden: int, rank: int) -> None:
         super().__init__()
@@ -77,6 +255,9 @@ class PreFoldedWorkspaceEntry(nn.Module):
         self.register_buffer("entry_b_t", torch.zeros(rank, hidden, dtype=torch.float32))
         self.register_buffer("gs_eff", torch.zeros(hidden, dtype=torch.float32))
         self.register_buffer("gm_eff", torch.zeros(hidden, dtype=torch.float32))
+        self.register_buffer("_entry_a_t_fused", torch.empty(0), persistent=False)
+        self.register_buffer("_entry_b_t_fused", torch.empty(0), persistent=False)
+        self._has_fused_cache = False
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -86,6 +267,7 @@ class PreFoldedWorkspaceEntry(nn.Module):
         p_idx: int,
         rem_idx: int,
         dev: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
         max_slot: int | None = None,
     ) -> None:
         hidden = int(self.gs_eff.shape[0])
@@ -134,8 +316,62 @@ class PreFoldedWorkspaceEntry(nn.Module):
         self.entry_b_t.copy_(entry_b.float().t().contiguous().to(dev))
         self.gs_eff.copy_(torch.tanh(gs).to(dev))
         self.gm_eff.copy_(gm.to(dev))
+        self._entry_a_t_fused = self.entry_a_t.to(dtype).contiguous()
+        self._entry_b_t_fused = self.entry_b_t.to(dtype).contiguous()
+        self._has_fused_cache = True
 
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        if (
+            HAS_TRITON
+            and self._has_fused_cache
+            and anchor.is_cuda
+            and anchor.numel() > 0
+            and anchor.dtype == self._entry_a_t_fused.dtype
+            and anchor.shape[-1] <= _MAX_TRITON_HIDDEN
+        ):
+            a_2d = _as_2d_row_contiguous(anchor)
+            s_2d = _as_2d_row_contiguous(s_prev)
+            rows, hidden = a_2d.shape
+            block = _triton_block_size(hidden)
+            cat = torch.empty((rows, hidden * 2), dtype=anchor.dtype, device=anchor.device)
+            base = torch.empty((rows, hidden), dtype=torch.float32, device=anchor.device)
+            _workspace_entry_prologue_kernel[(rows,)](
+                a_2d,
+                s_2d,
+                self.norm_a.weight,
+                self.norm_s.weight,
+                self.gs_eff,
+                cat,
+                base,
+                a_2d.stride(0),
+                s_2d.stride(0),
+                cat.stride(0),
+                base.stride(0),
+                hidden=hidden,
+                eps_norm=self.norm_a.eps,
+                eps_match=1e-6,
+                block=block,
+            )
+            delta = torch.mm(torch.mm(cat, self._entry_a_t_fused), self._entry_b_t_fused)
+            out = torch.empty((rows, hidden), dtype=anchor.dtype, device=anchor.device)
+            _gated_residual_epilogue_kernel[(rows,)](
+                base,
+                base,
+                delta,
+                self.gm_eff,
+                self.gm_eff,
+                out,
+                base.stride(0),
+                base.stride(0),
+                delta.stride(0),
+                out.stride(0),
+                hidden=hidden,
+                has_res=False,
+                has_scale_x=False,
+                block=block,
+            )
+            return out.view(anchor.shape)
+
         af = anchor.float()
         ns = self.norm_s(s_prev.float())
         na = self.norm_a(af)
@@ -152,6 +388,9 @@ class PreFoldedCrossPassMixer(nn.Module):
     mix_b_t: torch.Tensor
     g_eff: torch.Tensor
     dk_eff: torch.Tensor
+    _mix_a_eff_t: torch.Tensor
+    _mix_b_t_fused: torch.Tensor
+    _scale_x: torch.Tensor
 
     def __init__(self, hidden: int, rank: int) -> None:
         super().__init__()
@@ -160,6 +399,10 @@ class PreFoldedCrossPassMixer(nn.Module):
         self.register_buffer("mix_b_t", torch.zeros(rank, hidden, dtype=torch.float32))
         self.register_buffer("g_eff", torch.zeros(hidden, dtype=torch.float32))
         self.register_buffer("dk_eff", torch.zeros(hidden, dtype=torch.float32))
+        self.register_buffer("_mix_a_eff_t", torch.empty(0), persistent=False)
+        self.register_buffer("_mix_b_t_fused", torch.empty(0), persistent=False)
+        self.register_buffer("_scale_x", torch.empty(0), persistent=False)
+        self._has_fused_cache = False
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -170,6 +413,7 @@ class PreFoldedCrossPassMixer(nn.Module):
         p_idx: int,
         rem_idx: int,
         dev: torch.device,
+        dtype: torch.dtype = torch.bfloat16,
         max_slot: int | None = None,
     ) -> None:
         hidden = int(self.g_eff.shape[0])
@@ -200,10 +444,57 @@ class PreFoldedCrossPassMixer(nn.Module):
         self.mix_b_t.copy_(mix_b.float().t().contiguous().to(dev))
         self.g_eff.copy_(g.to(dev))
         self.dk_eff.copy_(dk.to(dev))
+        self._mix_a_eff_t = (self.norm.weight.unsqueeze(1) * self.mix_a_t).to(dtype).contiguous()
+        self._mix_b_t_fused = self.mix_b_t.to(dtype).contiguous()
+        self._scale_x = (1.0 + self.dk_eff).contiguous()
+        self._has_fused_cache = True
 
-    def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        m_prev: torch.Tensor,
+        *,
+        residual: torch.Tensor | None = None,
+        precomputed_mid: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (
+            HAS_TRITON
+            and self._has_fused_cache
+            and x.is_cuda
+            and x.numel() > 0
+            and x.dtype == self._mix_b_t_fused.dtype
+            and x.shape[-1] <= _MAX_TRITON_HIDDEN
+        ):
+            x_2d = _as_2d_row_contiguous(x)
+            rows, hidden = x_2d.shape
+            if precomputed_mid is not None:
+                mid = precomputed_mid
+            else:
+                mid = project_cross_pass_mids(m_prev, self._mix_a_eff_t, eps=self.norm.eps)
+            delta = torch.mm(mid, self._mix_b_t_fused)
+            out = torch.empty((rows, hidden), dtype=x.dtype, device=x.device)
+            has_res = residual is not None
+            r_2d = _as_2d_row_contiguous(residual) if residual is not None else x_2d
+            _gated_residual_epilogue_kernel[(rows,)](
+                x_2d,
+                r_2d,
+                delta,
+                self._scale_x,
+                self.g_eff,
+                out,
+                x_2d.stride(0),
+                r_2d.stride(0),
+                delta.stride(0),
+                out.stride(0),
+                hidden=hidden,
+                has_res=has_res,
+                has_scale_x=True,
+                block=_triton_block_size(hidden),
+            )
+            return out.view(x.shape)
+
+        xf = x.float() if residual is None else (x.float() + residual.float())
         delta = (self.norm(m_prev.float()) @ self.mix_a_t) @ self.mix_b_t
-        xf = x.float()
         out = xf + self.dk_eff * xf + self.g_eff * delta
         return out.to(x.dtype)
 
@@ -435,6 +726,38 @@ def apply_loopcd_hidden(
     """Apply v3.1 LoopCD-Hidden extrapolation with RMS matching and optional per-token gating."""
     if omega == 0.0:
         return m_prev
+    if (
+        HAS_TRITON
+        and m_prev.is_cuda
+        and m_prev.numel() > 0
+        and m_prev.shape[-1] <= _MAX_TRITON_HIDDEN
+    ):
+        m_2d = _as_2d_row_contiguous(m_prev)
+        r_2d = _as_2d_row_contiguous(m_ref)
+        rows, hidden = m_2d.shape
+        flat_mask: torch.Tensor | None = None
+        if token_mask is not None:
+            cand = token_mask.to(device=m_prev.device, dtype=torch.uint8).reshape(-1)
+            if cand.numel() == rows:
+                flat_mask = cand.contiguous()
+        if token_mask is None or flat_mask is not None:
+            out = torch.empty((rows, hidden), dtype=m_prev.dtype, device=m_prev.device)
+            _loopcd_hidden_kernel[(rows,)](
+                m_2d,
+                r_2d,
+                flat_mask if flat_mask is not None else m_2d,
+                out,
+                m_2d.stride(0),
+                r_2d.stride(0),
+                out.stride(0),
+                float(omega),
+                hidden=hidden,
+                eps=eps,
+                has_mask=flat_mask is not None,
+                block=_triton_block_size(hidden),
+            )
+            return out.view(m_prev.shape)
+
     mf = m_prev.float()
     h_cd = rms_match_fp32(mf + float(omega) * (mf - m_ref.float()), mf, eps=eps)
     if token_mask is not None:
