@@ -4,40 +4,57 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp
+
+if TYPE_CHECKING:
+    from vllm.config import ParallelConfig
 
 _LOOP_OPS: tuple[LoopOp, LoopOp, LoopOp] = (LoopOp.PRELUDE, LoopOp.CORE, LoopOp.CODA)
 _OP_INDEX: dict[LoopOp, int] = {op: idx for idx, op in enumerate(_LOOP_OPS)}
 _UNNEGOTIATED = object()
 
 
-def validate_dp_parallel_config(parallel: Any) -> None:
-    """Reject DP-incompatible parallel modes before engine/worker startup."""
-    if parallel is None or getattr(parallel, "data_parallel_size", 1) <= 1:
+def validate_parallel_config(parallel: ParallelConfig, layout: LoopLayout) -> None:
+    """Reject unsupported parallelism combinations before engine/worker startup."""
+    if parallel.pipeline_parallel_size != 1:
+        raise ValueError(
+            "vLLM-RLT loop execution does not support "
+            f"pipeline_parallel_size={parallel.pipeline_parallel_size} (requires 1)"
+        )
+    if parallel.data_parallel_size <= 1:
         return
     unsupported: list[str] = []
-    if getattr(parallel, "enable_fault_tolerance", False):
+    if not layout.supports_dp_stage_lockstep:
+        unsupported.append("this model layout")
+    if parallel.tensor_parallel_size != 1:
+        unsupported.append(f"tensor_parallel_size={parallel.tensor_parallel_size} (requires 1)")
+    if parallel.enable_fault_tolerance:
         unsupported.append("enable_fault_tolerance")
-    if getattr(parallel, "enable_elastic_ep", False):
+    if parallel.enable_elastic_ep:
         unsupported.append("enable_elastic_ep")
-    if getattr(parallel, "enable_dbo", False):
+    if parallel.enable_dbo:
         unsupported.append("enable_dbo")
-    if (getattr(parallel, "ubatch_size", None) or 0) > 1:
+    if (parallel.ubatch_size or 0) > 1:
         unsupported.append("ubatch_size > 1")
-    if getattr(parallel, "data_parallel_external_lb", False):
+    if parallel.data_parallel_external_lb:
         unsupported.append("data_parallel_external_lb")
-    if getattr(parallel, "data_parallel_hybrid_lb", False):
+    if parallel.data_parallel_hybrid_lb:
         unsupported.append("data_parallel_hybrid_lb")
-    if getattr(parallel, "prefill_context_parallel_size", 1) != 1:
-        unsupported.append("prefill_context_parallel_size > 1")
-    if getattr(parallel, "decode_context_parallel_size", 1) != 1:
-        unsupported.append("decode_context_parallel_size > 1")
+    if parallel.prefill_context_parallel_size != 1:
+        unsupported.append(
+            f"prefill_context_parallel_size={parallel.prefill_context_parallel_size}"
+        )
+    if parallel.decode_context_parallel_size != 1:
+        unsupported.append(f"decode_context_parallel_size={parallel.decode_context_parallel_size}")
     if unsupported:
-        raise ValueError("vLLM-RLT DP stage lockstep does not support " + ", ".join(unsupported))
+        raise ValueError(
+            f"vLLM-RLT DP stage lockstep (data_parallel_size={parallel.data_parallel_size}) "
+            "does not support " + ", ".join(unsupported)
+        )
 
 
 @dataclass(frozen=True, slots=True)

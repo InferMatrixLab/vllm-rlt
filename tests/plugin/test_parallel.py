@@ -6,13 +6,13 @@ from typing import Any
 import pytest
 import torch
 
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp
 from vllm_rlt.parallel import (
     DPStageCoordinator,
     DummyLoopStep,
     choose_op,
     dummy_for_idle_rank,
-    validate_dp_parallel_config,
+    validate_parallel_config,
 )
 
 
@@ -460,6 +460,7 @@ def test_dp_proxy_dispatch_consistent_on_1tok_prefill_tail_with_asymmetric_bucke
 @pytest.mark.parametrize(
     "flag",
     [
+        "tensor_parallel_size",
         "enable_fault_tolerance",
         "enable_elastic_ep",
         "enable_dbo",
@@ -470,16 +471,122 @@ def test_dp_proxy_dispatch_consistent_on_1tok_prefill_tail_with_asymmetric_bucke
         "decode_context_parallel_size",
     ],
 )
-def test_validate_dp_parallel_config_rejects_unsupported_modes(flag: str):
-    kwargs: dict[str, object] = {"data_parallel_size": 4, "enable_expert_parallel": True}
-    validate_dp_parallel_config(SimpleNamespace(**kwargs))
+def test_validate_parallel_config_rules(flag: str):
+    pytest.importorskip("vllm")
+    from vllm.config import ParallelConfig
 
-    bad_val = 2 if flag.endswith("_size") else True
-    with pytest.raises(ValueError, match="DP stage lockstep does not support"):
-        validate_dp_parallel_config(SimpleNamespace(**kwargs, **{flag: bad_val}))
+    dp_layout = LoopLayout(2, True, True, False, supports_dp_stage_lockstep=True)
+    non_dp_layout = LoopLayout(2, True, True, False, supports_dp_stage_lockstep=False)
 
-    # DP=1 is unaffected.
-    validate_dp_parallel_config(SimpleNamespace(data_parallel_size=1, **{flag: bad_val}))
+    # PP>1 is rejected before the DP=1 return for both DP=1 (incl. TP-only) and DP>1.
+    for pp_cfg in (
+        ParallelConfig(pipeline_parallel_size=2),
+        ParallelConfig(pipeline_parallel_size=2, tensor_parallel_size=2),
+        ParallelConfig(pipeline_parallel_size=2, data_parallel_size=2),
+    ):
+        with pytest.raises(ValueError, match="pipeline_parallel_size=2"):
+            validate_parallel_config(pp_cfg, dp_layout)
+
+    # TP-only configurations (DP=1, PP=1) work regardless of DP stage lockstep support.
+    tp_only = ParallelConfig(tensor_parallel_size=4, data_parallel_size=1, pipeline_parallel_size=1)
+    validate_parallel_config(tp_only, non_dp_layout)
+    validate_parallel_config(tp_only, dp_layout)
+
+    # Valid DP>1 configuration on a DP-capable layout passes; non-DP layout fails with real reason.
+    valid_dp = ParallelConfig(data_parallel_size=4, enable_expert_parallel=True)
+    validate_parallel_config(valid_dp, dp_layout)
+    with pytest.raises(ValueError, match="data_parallel_size=4.*this model layout"):
+        validate_parallel_config(valid_dp, non_dp_layout)
+
+    # Every DP-incompatible flag (including TP>1) is rejected on DP>1 and ignored on DP=1.
+    bad_val: object = 2 if flag.endswith("_size") else True
+    bad_dp = ParallelConfig(data_parallel_size=4, enable_expert_parallel=True)
+    assert hasattr(bad_dp, flag)
+    setattr(bad_dp, flag, bad_val)
+    with pytest.raises(ValueError, match=f"data_parallel_size=4.*{flag}"):
+        validate_parallel_config(bad_dp, dp_layout)
+
+    dp1_cfg = ParallelConfig(data_parallel_size=1)
+    setattr(dp1_cfg, flag, bad_val)
+    validate_parallel_config(dp1_cfg, non_dp_layout)
+
+
+def test_scheduler_and_worker_reuse_validate_parallel_config(scheduler_config_factory):
+    pytest.importorskip("vllm")
+    from vllm.config import ParallelConfig
+    from vllm.config.compilation import CUDAGraphMode
+
+    from vllm_rlt.core.loop_types import register_loop_layout
+    from vllm_rlt.core.scheduler import LoopScheduler
+    from vllm_rlt.worker.model_runner import LoopModelRunner, create_loop_model_runner
+
+    register_loop_layout(
+        "FakeDPLoopForCausalLM",
+        lambda _cfg: LoopLayout(2, True, True, False, supports_dp_stage_lockstep=True),
+    )
+
+    # Scheduler rejects PP>1 even with DP=1, non-DP layout with DP>1, and DP>1+TP>1.
+    cfg, kv_cfg = scheduler_config_factory(ouro=True)
+    cfg.parallel_config = ParallelConfig(pipeline_parallel_size=2)
+    with pytest.raises(ValueError, match="pipeline_parallel_size=2"):
+        LoopScheduler(cfg, kv_cfg, None, 4, None)  # type: ignore[arg-type]
+
+    cfg.parallel_config = ParallelConfig(data_parallel_size=2)
+    with pytest.raises(ValueError, match="data_parallel_size=2.*this model layout"):
+        LoopScheduler(cfg, kv_cfg, None, 4, None)  # type: ignore[arg-type]
+
+    cfg.model_config.architecture = "FakeDPLoopForCausalLM"
+    cfg.parallel_config = ParallelConfig(data_parallel_size=2, tensor_parallel_size=2)
+    with pytest.raises(ValueError, match="tensor_parallel_size=2"):
+        LoopScheduler(cfg, kv_cfg, None, 4, None)  # type: ignore[arg-type]
+
+    # Worker propagates layout errors, reuses validate_parallel_config, and keeps allow_dp check.
+    def _worker(arch: str, parallel: ParallelConfig) -> Any:
+        vllm_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                architecture=arch,
+                hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
+            ),
+            compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.NONE),
+            parallel_config=parallel,
+        )
+        return SimpleNamespace(
+            vllm_config=vllm_cfg,
+            compilation_config=vllm_cfg.compilation_config,
+            parallel_config=parallel,
+            device=None,
+        )
+
+    with pytest.raises(ValueError, match="Unsupported RLT model architecture"):
+        create_loop_model_runner(
+            _worker("UnknownArchForCausalLM", ParallelConfig(data_parallel_size=2)),
+            LoopModelRunner,
+            allow_dp=True,
+        )
+
+    with pytest.raises(ValueError, match="pipeline_parallel_size=2"):
+        create_loop_model_runner(
+            _worker("FakeDPLoopForCausalLM", ParallelConfig(pipeline_parallel_size=2)),
+            LoopModelRunner,
+            allow_dp=True,
+        )
+
+    with pytest.raises(ValueError, match="LoopModelRunner does not support data_parallel_size=4"):
+        create_loop_model_runner(
+            _worker("FakeDPLoopForCausalLM", ParallelConfig(data_parallel_size=4)),
+            LoopModelRunner,
+            allow_dp=False,
+        )
+
+    def _fake_runner(worker_config: Any, _device: Any, _mode: Any) -> Any:
+        return worker_config
+
+    res = create_loop_model_runner(
+        _worker("FakeDPLoopForCausalLM", ParallelConfig(data_parallel_size=4)),
+        _fake_runner,  # type: ignore[arg-type]
+        allow_dp=True,
+    )
+    assert res.parallel_config.data_parallel_size == 4
 
 
 def test_dp_scheduler_finished_drain_skips_collective_and_pause_clears_pending_dummy(

@@ -265,6 +265,10 @@ def test_worker_preserves_engine_graph_mode_for_scheduler(monkeypatch):
 
     selected_mode = CUDAGraphMode.FULL_AND_PIECEWISE
     config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="OuroForCausalLM",
+            hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
+        ),
         compilation_config=SimpleNamespace(cudagraph_mode=selected_mode),
         parallel_config=SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=1),
         cache_config=object(),

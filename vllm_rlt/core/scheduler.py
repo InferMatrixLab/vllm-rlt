@@ -61,7 +61,7 @@ from vllm_rlt.core.state import (
     _SpeculativeBlock,
     _Submission,
 )
-from vllm_rlt.parallel import DPStageCoordinator, validate_dp_parallel_config
+from vllm_rlt.parallel import DPStageCoordinator, validate_parallel_config
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -305,16 +305,12 @@ class LoopScheduler(SchedulerInterface):
         self._rejected_outputs_by_client: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         self._include_finished_set = include_finished_set
         self._pause_state = PauseState.UNPAUSED
-        parallel = getattr(vllm_config, "parallel_config", None)
-        dp_size = getattr(parallel, "data_parallel_size", 1)
-        if dp_size > 1:
-            tp_size = getattr(parallel, "tensor_parallel_size", 1)
-            pp_size = getattr(parallel, "pipeline_parallel_size", 1)
-            if not self.layout.supports_dp_stage_lockstep or tp_size != 1 or pp_size != 1:
-                raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
-            validate_dp_parallel_config(parallel)
-            dp_rank = getattr(parallel, "data_parallel_rank", 0)
-            self._dp_coordinator: DPStageCoordinator | None = DPStageCoordinator(dp_rank, dp_size)
+        parallel = vllm_config.parallel_config
+        validate_parallel_config(parallel, self.layout)
+        if parallel.data_parallel_size > 1:
+            self._dp_coordinator: DPStageCoordinator | None = DPStageCoordinator(
+                parallel.data_parallel_rank, parallel.data_parallel_size
+            )
         else:
             self._dp_coordinator = None
 

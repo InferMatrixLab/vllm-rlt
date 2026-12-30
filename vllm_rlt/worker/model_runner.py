@@ -44,7 +44,7 @@ from vllm_rlt.config import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
-from vllm_rlt.parallel import validate_dp_parallel_config
+from vllm_rlt.parallel import validate_parallel_config
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
@@ -121,30 +121,18 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
         _runner_uva_capacity.reset(token)
 
 
-def _supports_dp_loop_runner(worker: Any) -> bool:
-    vllm_config = getattr(worker, "vllm_config", None)
-    model_config = getattr(vllm_config, "model_config", None)
-    if model_config is None:
-        return False
-    try:
-        layout = LoopLayout.from_model_config(model_config)
-    except Exception:
-        return False
-    return layout.supports_dp_stage_lockstep
-
-
 def create_loop_model_runner(
     worker: Any, runner_cls: type[LoopModelRunner], *, allow_dp: bool = False
 ) -> LoopModelRunner:
     """Create a loop model runner with native worker-level graphs disabled."""
     parallel = worker.parallel_config
-    if parallel.pipeline_parallel_size > 1:
-        raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
-    if parallel.data_parallel_size > 1:
-        tp_size = getattr(parallel, "tensor_parallel_size", 1)
-        if not allow_dp or tp_size != 1 or not _supports_dp_loop_runner(worker):
-            raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
-        validate_dp_parallel_config(parallel)
+    layout = LoopLayout.from_model_config(worker.vllm_config.model_config)
+    validate_parallel_config(parallel, layout)
+    if parallel.data_parallel_size > 1 and not allow_dp:
+        raise ValueError(
+            f"{runner_cls.__name__} does not support "
+            f"data_parallel_size={parallel.data_parallel_size} (requires 1)"
+        )
 
     # UniProc shares the engine config with its worker. Keep the selected
     # loop graph mode available to the scheduler when disabling native graphs.
