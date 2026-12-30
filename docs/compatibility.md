@@ -93,7 +93,8 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   with independent per-pass KV caches and no Prelude or Coda, so request-level
   depth overrides and RLT self-speculation do not apply. It uses the shared
   async scheduler and default `LoopGraphCapture` for FULL decode and PIECEWISE
-  prefill capture. [Nanbeige recipe](recipes/nanbeige-4.2-3b.md)
+  prefill capture. The latest paired RTX 5090 run recorded 61/70 RFC #236
+  checks with the scoped adapter. [Nanbeige recipe](recipes/nanbeige-4.2-3b.md)
 
 The complete request validation rules are in [Serving](serving.md).
 [Runtime configuration](../vllm_rlt/config.py) ·

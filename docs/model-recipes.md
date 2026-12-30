@@ -302,8 +302,9 @@ keeps Llama naming, the adapter subclasses vLLM's Llama layers and inherits
 weight loading unchanged. Core 0 and Core 1 are scheduled separately through
 the shared async scheduler, and the adapter uses `CachedAttnMetadataMixin` and
 the default `LoopGraphCapture` for FULL decode and PIECEWISE prefill loop
-CUDA Graphs. For a first run, use eager serving and validate greedy token IDs
-against the checkpoint's plain full-pass reference.
+CUDA Graphs. The latest paired RTX 5090 run recorded 61/70 RFC #236 checks;
+see the recipe for per-case results. For a first run, use eager serving and
+validate greedy token IDs against the checkpoint's plain full-pass reference.
 
 ```bash
 vllm-rlt serve ./Nanbeige4.2-3B --served-model-name nanbeige \
