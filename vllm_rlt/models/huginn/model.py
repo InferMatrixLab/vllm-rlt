@@ -179,7 +179,7 @@ class HuginnForCausalLM(nn.Module):
         if step is not None and step.op is LoopOp.CODA:
             latent = _pad_rows(self._pop_coda_latents(step), positions.shape[0])
             return self._replayable(
-                step, ("coda",), lambda h, pos: self._coda(pos, h[0]), latent[None], positions
+                step, ("coda",), lambda h, pos: self._coda(pos, h), (latent,), positions
             )
 
         if inputs_embeds is None:
@@ -200,8 +200,8 @@ class HuginnForCausalLM(nn.Module):
         injection = self._replayable(
             step,
             ("prelude",),
-            lambda h, pos: self._prelude(pos, h[0]),
-            inputs_embeds[None],
+            lambda h, pos: self._prelude(pos, h),
+            (inputs_embeds,),
             positions,
         )
         # Outside the graph, so that a replay always sees this batch's seeds.
@@ -259,8 +259,8 @@ class HuginnForCausalLM(nn.Module):
         latent = self._replayable(
             step,
             ("core", depth),
-            lambda h, pos: self._core_pass(pos, h[0], h[1], depth),
-            torch.stack((latent, injection)),
+            lambda h, inj, pos: self._core_pass(pos, h, inj, depth),
+            (latent, injection),
             positions,
         )
         self._save_states(step, latent, injection)
@@ -270,11 +270,11 @@ class HuginnForCausalLM(nn.Module):
     def _replayable(
         step: LoopExecution,
         variant: tuple,
-        function: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
-        stack: torch.Tensor,
+        function: Callable[..., torch.Tensor],
+        hidden: tuple[torch.Tensor, ...],
         positions: torch.Tensor,
     ) -> torch.Tensor:
-        """Run ``function(stack, positions)``; ``stack`` is ``[blocks, rows, hidden]``.
+        """Run ``function(*hidden, positions)``; ``hidden`` tensors are ``[rows, width]``.
 
         A FULL decode CUDA Graph replays it when this batch width was captured.
         """
@@ -282,17 +282,18 @@ class HuginnForCausalLM(nn.Module):
         if (
             graphs is None
             or graphs.mode_for(step) is not CUDAGraphMode.FULL
-            or not (graphs.warming_up or stack.shape[1] in graphs.full_decode_sizes)
+            or not (graphs.warming_up or hidden[0].shape[0] in graphs.full_decode_sizes)
         ):
-            return function(stack, positions)
+            return function(*hidden, positions)
+        # One stack, so that every graph shares the same input buffer.
         output, _ = graphs.run(
             variant,
             step,
-            function,
-            stack,
+            lambda stack, pos: function(*stack.unbind(0), pos),
+            torch.stack(hidden),
             positions,
             mode=CUDAGraphMode.FULL,
-            stack_input_blocks=stack.shape[0],
+            stack_input_blocks=len(hidden),
             stack_output_blocks=0,
             positions_index=1,
         )
