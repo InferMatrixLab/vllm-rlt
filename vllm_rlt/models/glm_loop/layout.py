@@ -5,7 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm_rlt.core.loop_types import LoopLayout
-from vllm_rlt.models.glm_loop.config import resolve_rlt_glm_loop_layout
+from vllm_rlt.models.glm_loop.config import (
+    is_glm_loop_multimodal_model_config,
+    resolve_rlt_glm_loop_layout,
+)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -13,11 +16,13 @@ if TYPE_CHECKING:
 
 def glm_loop_layout(model_config: ModelConfig) -> LoopLayout:
     glm_layout = resolve_rlt_glm_loop_layout(model_config.hf_text_config)
+    supports_multimodal = is_glm_loop_multimodal_model_config(model_config)
     return LoopLayout(
         num_loops=glm_layout.cycles,
         has_prelude=glm_layout.prelude_layers > 0,
         has_coda=glm_layout.coda_layers > 0,
         variable_depth=False,
         prefer_running_core=True,
-        supports_dp_stage_lockstep=True,
+        supports_multimodal=supports_multimodal,
+        supports_dp_stage_lockstep=not supports_multimodal,
     )
