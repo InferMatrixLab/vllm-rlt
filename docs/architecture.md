@@ -24,6 +24,14 @@ using the vLLM serve parser and frontend.
 [Package metadata](../pyproject.toml) · [Plugin entry point](../vllm_rlt/plugin.py) ·
 [Request compatibility hook](../vllm_rlt/compat/request_patch.py)
 
+For [offline depth traces](serving.md#offline-exit-depths-for-training),
+the [output hook](../vllm_rlt/compat/output_patch.py) binds the Python
+client's decoder when the plugin loads. The decoder accepts both native
+rows and rows with a final depth trace. Only traced final outputs get a
+`LoopCompletionOutput`. The frontend attaches the trace to its child
+before vLLM groups completions by index. KV connector metadata stays
+on the request.
+
 ## Runtime Architecture
 
 [![Runtime architecture with EngineCore, loop scheduling, GPU execution, and KV ownership.](./assets/rlt-runtime-architecture.svg)](./assets/rlt-runtime-architecture.svg)

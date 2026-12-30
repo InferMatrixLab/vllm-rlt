@@ -32,9 +32,10 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
 
                 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
                 from vllm.exceptions import VLLMValidationError
-                from vllm.v1.engine import EngineCoreRequest, core
+                from vllm.v1.engine import EngineCoreRequest, core, core_client
                 from vllm.v1 import request as request_module
 
+                from vllm_rlt.core.output import LoopEngineCoreOutputs
                 from vllm_rlt.core.request import LoopRequest
                 from vllm_rlt.plugin import register
 
@@ -45,6 +46,7 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
                 register()
                 register()
                 assert core.Request is LoopRequest
+                assert core_client.EngineCoreOutputs is LoopEngineCoreOutputs
                 assert request_module.Request is aliases.UpstreamRequest is LoopRequest
 
                 engine = object.__new__(core.EngineCore)
@@ -85,6 +87,7 @@ def test_registration_updates_already_imported_request_and_preserves_wire_parame
 @pytest.mark.parametrize(
     "args,expected_error",
     [
+        ({"rlt_return_exit_depths": 1}, "rlt_return_exit_depths"),
         ({"rlt_target_loops": 0}, "rlt_target_loops"),
         ({"rlt_target_loops": True}, "rlt_target_loops"),
         ({"rlt_exit_threshold": float("nan")}, "rlt_exit_threshold"),

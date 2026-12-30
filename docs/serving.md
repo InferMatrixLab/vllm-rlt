@@ -87,6 +87,34 @@ Ouro can instead use `"vllm_xargs": {"rlt_exit_threshold": 0.5,
 Check output quality and observed depth before selecting it for an application.
 [Request option validation](../vllm_rlt/core/request.py) · [Accuracy](accuracy.md)
 
+### Offline exit depths for training
+
+With vLLM 0.35.0rc0, an offline Ouro client can request the actual loop
+count for each sampled token. Each completion has its own trace even when
+several answers to the same prompt finish out of order.
+
+```python
+params = SamplingParams(
+    n=2, temperature=1.0, max_tokens=8, logprobs=0, detokenize=False,
+    extra_args={"rlt_exit_threshold": 0.5, "rlt_return_exit_depths": True},
+)
+result = llm.generate([{"prompt_token_ids": prompt_ids}], params)[0]
+for completion in result.outputs:
+    depths = completion.exit_depths
+    assert len(depths) == len(completion.token_ids) == len(completion.logprobs)
+    print(completion.index, depths)
+```
+
+The flag must be a boolean and defaults to false. The first entry is the
+full prefill depth. Later entries count completed core passes for the
+corresponding sampled tokens, including an accepted stop token. Only
+committed tokens are recorded. Intermediate outputs omit the trace.
+
+Use the final output of `LLM.generate` with token-based stopping. With the
+flag off, completions keep their native vLLM type. The plugin leaves
+`kv_transfer_params` to KV connectors. String stops, streaming and OpenAI
+response fields are outside this offline interface.
+
 ## CUDA Graph Startup
 
 An explicit compilation configuration can enable loop capture for Inkling.

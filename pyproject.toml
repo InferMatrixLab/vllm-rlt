@@ -50,6 +50,7 @@ files = [
     "vllm_rlt/plugin.py",
     "vllm_rlt/compat/ascend_patch.py",
     "vllm_rlt/compat/dp_patch.py",
+    "vllm_rlt/compat/output_patch.py",
     "vllm_rlt/core",
     "vllm_rlt/entrypoints/auto_executor.py",
     "vllm_rlt/parallel.py",

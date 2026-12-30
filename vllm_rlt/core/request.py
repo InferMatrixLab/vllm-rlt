@@ -14,6 +14,7 @@ class LoopRequestParams:
     exit_threshold: float | None = None
     min_loops: int | None = None
     max_loops: int | None = None
+    return_exit_depths: bool = False
 
     @classmethod
     def from_extra_args(cls, extra_args: Mapping[str, object] | None) -> "LoopRequestParams":
@@ -49,7 +50,16 @@ class LoopRequestParams:
                 value=target,
             )
 
-        return cls(target, float(threshold) if threshold is not None else None, minimum, maximum)
+        trace = extra_args.get("rlt_return_exit_depths", False)
+        if not isinstance(trace, bool):
+            raise VLLMValidationError(
+                "rlt_return_exit_depths must be boolean",
+                parameter="rlt_return_exit_depths",
+                value=trace,
+            )
+        return cls(
+            target, float(threshold) if threshold is not None else None, minimum, maximum, trace
+        )
 
 
 def _read_loop_count(extra_args: Mapping[str, object], key: str) -> int | None:
@@ -69,4 +79,8 @@ class LoopRequest(Request):
         sampling = self.sampling_params
         self.loop_params = LoopRequestParams.from_extra_args(
             sampling.extra_args if sampling is not None else None
+        )
+        # The request owns its committed history across scheduler preemption.
+        self.committed_depths: list[int] | None = (
+            [] if self.loop_params.return_exit_depths else None
         )

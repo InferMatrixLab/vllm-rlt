@@ -29,6 +29,7 @@ def test_checkpoint_registration_and_layer_visits(
     monkeypatch.setattr(ModelRegistry, "models", ModelRegistry.models.copy())
     monkeypatch.setattr(CONFIG_MAPPING, "_extra_content", CONFIG_MAPPING._extra_content.copy())
     monkeypatch.setattr("vllm_rlt.compat.request_patch.replace_request_class", lambda: None)
+    monkeypatch.setattr("vllm_rlt.compat.output_patch.patch_output_processor", lambda: None)
     monkeypatch.setitem(MODELS_CONFIG_MAP, "SenseNovaLoopForConditionalGeneration", None)
     monkeypatch.setitem(MODELS_CONFIG_MAP, "SenseNovaLoopVLForConditionalGeneration", None)
     register()
