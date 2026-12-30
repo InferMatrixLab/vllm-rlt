@@ -21,7 +21,7 @@ from tests.plugin._huginn_helpers import (
 )
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin._scheduler_helpers import complete, request
-from tests.reference.huginn_depths import dense_huginn_depths
+from tests.reference.huginn_depths import _block, _linear, _norm, dense_huginn_depths
 from tests.reference.raven_literal import precompute_freqs_cis
 from tests.test_huginn_depths import TINY, VOCAB, _randomized_literal
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
@@ -201,6 +201,16 @@ def _oracle(weights, tokens, latents, passes, depths):
         mean_recurrence=passes,
         depths=depths,
     )
+
+
+def _dense_coda(weights, states):
+    """Logits from the last recurrent state of every position of one sequence."""
+    positions = torch.arange(states.shape[0])
+    settings = dict(n_heads=TINY["n_heads"], head_dim=96, norm_eps=1e-6, rope_base=50_000.0)
+    hidden = _norm(states, weights, "transformer.ln_f", 1e-6)
+    for index in range(TINY["n_layers_in_coda"]):
+        hidden = _block(hidden, positions, weights, f"transformer.coda.{index}", **settings)
+    return _linear(_norm(hidden, weights, "transformer.ln_f", 1e-6), weights, "lm_head")
 
 
 def _depths(passes):
@@ -651,14 +661,17 @@ def test_runner_decodes_each_request_at_its_own_depth(monkeypatch, weights, hugi
             depth = target or 4
             expected = _oracle(weights, tokens, _latent_bank(seed + 1, 32), 4, (depth, 4))
             prompt = len(prompts[name])
+            assert count > prompt
+            # Each pass has a history of its own, so a state after `depth` passes is
+            # the dense one. The Coda has one history: its prompt rows stay full depth.
+            states = torch.cat((expected[4][0][:prompt], expected[depth][0][prompt:]))
+            logits = _dense_coda(weights, states)
             actual = model.compute_logits(
                 torch.stack([engine.outputs[name, p] for p in range(count)])
             )
-            assert count > prompt
-            _close(actual[:prompt], expected[4][1][:prompt])
-            _close(actual[prompt:], expected[depth][1][prompt:])
+            _close(actual, logits)
             if depth != 4:  # the tolerance separates the two depths
-                assert (expected[depth][1] - expected[4][1]).abs().max() > 100 * ATOL
+                assert (logits[prompt:] - expected[4][1][prompt:]).abs().max() > 100 * ATOL
 
 
 PROMPTS = {"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]}
