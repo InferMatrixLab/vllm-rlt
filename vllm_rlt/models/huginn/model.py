@@ -1,0 +1,341 @@
+"""Huginn-0125 (``RavenForCausalLM``): 2 Prelude, 4 recurrent Core and 2 Coda blocks.
+
+Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent:
+
+* PRELUDE saves ``(latent, injection)``, two separate ``[rows, hidden]`` tensors.
+* CORE pass ``k`` runs ``adapter(cat([latent, injection]))`` and the Core blocks
+  against the KV history of pass ``k``, and saves the new latent.
+* CODA applies ``ln_f``, the Coda blocks and ``ln_f`` again to the last latent.
+
+The starting latent is a function of the request's seed and the token's absolute
+position (``latent``), so chunking, batching and replay do not change it.
+"""
+
+import math
+from dataclasses import dataclass
+from typing import cast
+
+import torch
+from torch import nn
+from vllm.config import VllmConfig
+from vllm.model_executor.layers.layernorm import RMSNorm
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    ParallelLMHead,
+    VocabParallelEmbedding,
+)
+from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.model_executor.models.utils import maybe_prefix
+from vllm.platforms import current_platform
+
+from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.models.huginn.latent import initial_latent
+from vllm_rlt.models.huginn.layers import HuginnBlock
+from vllm_rlt.models.huginn.limits import MAX_POSITIONS
+from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
+
+
+@dataclass(slots=True)
+class _Batch:
+    """The tensors of one forward, shared by the states cut from it."""
+
+    latent: torch.Tensor
+    injection: torch.Tensor
+
+
+@dataclass(slots=True)
+class _HuginnState:
+    """One span's recurrent state. ``injection`` is dropped after the last pass."""
+
+    latent: torch.Tensor
+    injection: torch.Tensor | None
+    batch: _Batch | None = None
+    offset: int = 0  # first row of this span in ``batch``
+
+
+class _HuginnBackbone(nn.Module):
+    def __init__(self, config, cache_config, prefix: str, fused_norm: bool) -> None:
+        super().__init__()
+        self.embed_tokens = VocabParallelEmbedding(
+            config.vocab_size, config.hidden_size, prefix=maybe_prefix(prefix, "embed_tokens")
+        )
+        first_core = config.n_layers_in_prelude
+        first_coda = first_core + config.n_layers_in_recurrent_block
+        # One index per physical block, so each attention name holds a unique layer index.
+        self.layers = nn.ModuleList(
+            HuginnBlock(
+                config,
+                cache_config,
+                config.mean_recurrence if first_core <= index < first_coda else 1,
+                maybe_prefix(prefix, f"layers.{index}"),
+                fused_norm,
+            )
+            for index in range(config.num_hidden_layers)
+        )
+        self.adapter = ReplicatedLinear(
+            2 * config.hidden_size,
+            config.hidden_size,
+            bias=False,
+            return_bias=False,
+            prefix=maybe_prefix(prefix, "adapter"),
+        )
+        self.norm = RMSNorm(config.hidden_size, eps=config.norm_eps)  # Raven ln_f, used twice
+
+
+class HuginnForCausalLM(nn.Module):
+    rlt_loop_ops = True
+    rlt_core_samples = False
+
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        config.check_supported()
+        if vllm_config.model_config.max_model_len > MAX_POSITIONS:
+            raise ValueError(f"Huginn supports max_model_len <= {MAX_POSITIONS}")
+        fused_norm = self._switch(vllm_config, "huginn_fused_norm")
+        self.state_reuse = self._switch(vllm_config, "huginn_state_reuse")
+        self.config = config
+        self.model = _HuginnBackbone(
+            config, vllm_config.cache_config, maybe_prefix(prefix, "model"), fused_norm
+        )
+        lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            bias=False,
+            prefix=maybe_prefix(prefix, "lm_head"),
+        )
+        self.lm_head = lm_head.tie_weights(self.model.embed_tokens)
+        self.logits_processor = LogitsProcessor(config.vocab_size)
+        if current_platform.is_cuda():
+            # Head size 96 was only confirmed for FlashAttention.
+            backend = self._blocks()[0].self_attn.attn.get_attn_backend().get_name()
+            if backend != "FLASH_ATTN":
+                raise ValueError(f"Huginn requires --attention-backend FLASH_ATTN, got {backend}")
+
+    @staticmethod
+    def _switch(vllm_config: VllmConfig, name: str) -> bool:
+        options = vllm_config.additional_config
+        value = options.get(name, False) if isinstance(options, dict) else False
+        if type(value) is not bool:
+            raise ValueError(f"{name} must be a boolean")
+        return value
+
+    def _blocks(self) -> list[HuginnBlock]:
+        return cast(list[HuginnBlock], list(self.model.layers))
+
+    def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
+        step = loop_execution.get()
+        if step is not None and step.op is LoopOp.CORE:
+            return self._core_step(step, positions)
+        if step is not None and step.op is LoopOp.CODA:
+            return self._coda(positions, self._pop_coda_latents(step))
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_input_ids(input_ids)
+        injection = self._prelude(positions, inputs_embeds)
+        if step is None:
+            # vLLM profiling and warmup: one dense forward over every pass.
+            latent = self._initial_latent((), positions)
+            for depth in range(self.config.mean_recurrence):
+                latent = self._core_pass(positions, latent, injection, depth)
+            return self._coda(positions, latent)
+        latent = self._initial_latent(step.ordered_spans, positions)
+        self._save_states(step, latent, injection)
+        return injection
+
+    def _initial_latent(self, spans: tuple[LoopSpan, ...], positions: torch.Tensor) -> torch.Tensor:
+        """Return the ``[rows, hidden]`` starting latent, never the injection.
+
+        Rows follow ``spans`` and ``positions`` are absolute, so a row does not
+        depend on the batch layout. A dense forward passes no spans and uses seed 0.
+        """
+        if spans:
+            seeds = torch.repeat_interleave(
+                torch.tensor([span.latent_seed for span in spans], dtype=torch.int64, device="cpu"),
+                torch.tensor([span.token_count for span in spans], device="cpu"),
+            ).to(positions.device)
+        else:
+            seeds = torch.zeros_like(positions, dtype=torch.int64)
+        dtype = cast(torch.Tensor, self.model.embed_tokens.weight).dtype
+        return initial_latent(seeds, positions, self.config.hidden_size, dtype=dtype)
+
+    def _prelude(self, positions, hidden_states):
+        for block in self._blocks()[: self.config.n_layers_in_prelude]:
+            hidden_states = block(positions, hidden_states)
+        return hidden_states
+
+    def _core_pass(self, positions, latent, injection, depth: int):
+        # Raven's order: the recurrent state first, then the injection.
+        hidden_states = self.model.adapter(torch.cat((latent, injection), dim=-1))
+        first = self.config.n_layers_in_prelude
+        for block in self._blocks()[first : first + self.config.n_layers_in_recurrent_block]:
+            hidden_states = block(positions, hidden_states, depth)
+        return hidden_states
+
+    def _coda(self, positions, latent):
+        hidden_states = self.model.norm(latent)
+        for block in self._blocks()[-self.config.n_layers_in_coda :]:
+            hidden_states = block(positions, hidden_states)
+        return self.model.norm(hidden_states)
+
+    def _core_step(self, step: LoopExecution, positions: torch.Tensor) -> torch.Tensor:
+        # Each pass has its own KV history, so one forward can serve only one depth.
+        depths = {span.depth for span in step.ordered_spans}
+        if len(depths) != 1:
+            raise RuntimeError(f"Huginn CORE batch mixes depths {sorted(depths)}")
+        latent, injection = self._pop_core_states(step)
+        latent = self._core_pass(positions, latent, injection, depths.pop())
+        self._save_states(step, latent, injection)
+        return latent
+
+    def _save_states(
+        self, step: LoopExecution, latent: torch.Tensor, injection: torch.Tensor
+    ) -> None:
+        """Split a forward's ``[rows, hidden]`` tensors into per-span states.
+
+        With ``huginn_state_reuse`` the states are views that remember their batch;
+        otherwise each owns a copy. A finished span always owns its latent alone,
+        so that nothing keeps the batch or its injection alive until CODA.
+        """
+        spans = step.ordered_spans
+        finished = [step.op is LoopOp.CORE and span.last_core for span in spans]
+        batch = _Batch(latent, injection) if self.state_reuse and not any(finished) else None
+        offset = 0
+        for span, last in zip(spans, finished, strict=True):
+            end = offset + span.token_count
+            part = latent[offset:end]
+            kept = None if last else injection[offset:end]
+            if batch is None:
+                part = part.clone()
+                kept = None if kept is None else kept.clone()
+            step.states_by_request.setdefault(span.request_id, {})[span.token_start] = _HuginnState(
+                part, kept, batch, offset
+            )
+            offset = end
+
+    @staticmethod
+    def _pop_states(step: LoopExecution) -> list[_HuginnState]:
+        return [
+            cast(_HuginnState, step.states_by_request[span.request_id].pop(span.token_start))
+            for span in step.ordered_spans
+        ]
+
+    def _pop_core_states(self, step: LoopExecution) -> tuple[torch.Tensor, torch.Tensor]:
+        states = self._pop_states(step)
+        batch = states[0].batch
+        if batch is not None:
+            # The same rows in the same order need no concatenation.
+            offset = 0
+            for state in states:
+                if state.batch is not batch or state.offset != offset:
+                    break
+                offset += state.latent.shape[0]
+            else:
+                if offset == batch.latent.shape[0]:
+                    return batch.latent, batch.injection
+        latents = [state.latent for state in states]
+        injections = [cast(torch.Tensor, state.injection) for state in states]
+        if len(states) == 1:
+            return latents[0], injections[0]
+        return torch.cat(latents), torch.cat(injections)
+
+    def _pop_coda_latents(self, step: LoopExecution) -> torch.Tensor:
+        latents = [state.latent for state in self._pop_states(step)]
+        return latents[0] if len(latents) == 1 else torch.cat(latents)
+
+    def embed_input_ids(self, input_ids):
+        return self.model.embed_tokens(input_ids) * math.sqrt(self.config.hidden_size)
+
+    def compute_logits(self, hidden_states):
+        return self.logits_processor(self.lm_head, hidden_states)
+
+    def _checkpoint_name_map(self) -> dict[str, str]:
+        """Map checkpoint tensors to parameters, without the two checked separately."""
+        config = self.config
+        names = {
+            "transformer.wte.weight": "model.embed_tokens.weight",
+            "transformer.adapter.weight": "model.adapter.weight",
+            "transformer.ln_f.weight": "model.norm.weight",
+        }
+        block_names = {
+            **{f"norm_{i}.weight": f"norm_{i}.weight" for i in range(1, 5)},
+            "attn.Wqkv.weight": "self_attn.qkv.weight",
+            "attn.qk_bias": "self_attn.qk_bias",
+            "attn.proj.weight": "self_attn.proj.weight",
+            "mlp.fc.weight": "mlp.fc.weight",
+            "mlp.proj.weight": "mlp.proj.weight",
+        }
+        index = 0
+        for group, count in (
+            ("prelude", config.n_layers_in_prelude),
+            ("core_block", config.n_layers_in_recurrent_block),
+            ("coda", config.n_layers_in_coda),
+        ):
+            for local in range(count):
+                for source, target in block_names.items():
+                    names[f"transformer.{group}.{local}.{source}"] = (
+                        f"model.layers.{index}.{target}"
+                    )
+                index += 1
+        return names
+
+    def load_weights(self, weights):
+        """Load a Raven checkpoint; every tensor must appear exactly once."""
+        names = self._checkpoint_name_map()
+        expected = {*names, "freqs_cis", "lm_head.weight"}
+        parameters = dict(self.named_parameters())
+        seen: set[str] = set()
+        loaded: set[str] = set()
+        head = None
+        for name, tensor in weights:
+            if name not in expected or name in seen:
+                raise ValueError(f"unexpected or duplicate Huginn weight {name}")
+            seen.add(name)
+            if name == "freqs_cis":
+                self._load_rope_table(tensor)
+                continue
+            if name == "lm_head.weight":
+                head = tensor.to(self.model.embed_tokens.weight.dtype, copy=True)
+                continue
+            target = names[name]
+            parameter = parameters[target]
+            shape = tuple(parameter.shape)
+            if target.endswith("qk_bias"):
+                shape = (shape[0], 1, *shape[1:])  # stored as [2, 1, heads, head_dim]
+            if tuple(tensor.shape) != shape:
+                raise ValueError(f"{name}: expected {shape}, got {tuple(tensor.shape)}")
+            tensor = tensor.reshape(parameter.shape)
+            getattr(parameter, "weight_loader", default_weight_loader)(parameter, tensor)
+            loaded.add(target)
+        if missing := expected - seen:
+            raise ValueError(f"missing Huginn weights: {sorted(missing)}")
+        embedding = cast(torch.Tensor, self.model.embed_tokens.weight)
+        if head is None or not torch.equal(head.to(embedding.device), embedding):
+            raise ValueError("lm_head.weight differs from the tied embedding")
+        return loaded
+
+    def _load_rope_table(self, table: torch.Tensor) -> None:
+        """Check the checkpoint's ``freqs_cis`` and use it as the RoPE table.
+
+        vLLM builds its table on the load device, which need not match Raven's CPU
+        values bit for bit, so the check compares with a CPU reference instead.
+        """
+        head_dim = self.config.head_dim
+        if tuple(table.shape) != (1, MAX_POSITIONS, 1, head_dim // 2, 2):
+            raise ValueError(f"unexpected freqs_cis shape {tuple(table.shape)}")
+        exponent = torch.arange(0, head_dim, 2, dtype=torch.float32, device="cpu") / head_dim
+        inverse = 1.0 / (float(self.config.rope_base) ** exponent)
+        positions = torch.arange(MAX_POSITIONS, dtype=torch.float32, device="cpu")
+        angles = torch.outer(positions, inverse)
+        reference = torch.cat((angles.cos(), angles.sin()), dim=-1)  # vLLM layout [4096, 96]
+        stored = table.to("cpu", torch.float32)[0, :, 0]  # [4096, 48, (cos, sin)]
+        stored = torch.cat((stored[..., 0], stored[..., 1]), dim=-1)
+        error = (stored - reference).abs().max().item()
+        if not error <= 1e-6:  # also rejects NaN
+            raise ValueError(f"checkpoint freqs_cis differs from the CPU reference by {error}")
+        for block in self._blocks():
+            cache = block.self_attn.rotary_emb.cos_sin_cache
+            if cache.dtype != torch.float32:
+                raise ValueError(f"the RoPE table must be FP32, got {cache.dtype}")
+            cache.copy_(stored)

@@ -1,7 +1,7 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from operator import attrgetter
 from typing import Any
@@ -26,6 +26,11 @@ class LoopLayout:
     supports_multimodal: bool = False
     supports_prefill_wavefront: bool = False
     supports_dp_stage_lockstep: bool = False
+    # Each request's recurrent state starts from seeded noise.
+    seeded_latent: bool = False
+    # Refuses engine settings the model does not support. The scheduler calls it with
+    # the resolved ``VllmConfig``. It is not part of the loop shape, so not compared.
+    runtime_check: Callable[[Any], None] | None = field(default=None, compare=False)
 
     @property
     def first_op(self) -> LoopOp:
@@ -75,6 +80,7 @@ class LoopSpan:
     chunk_id: int = 0
     explicit_position: bool = False
     block_start: int | None = None
+    latent_seed: int = 0  # the request's seed, for a layout with a seeded latent
 
     def __post_init__(self) -> None:
         if self.token_start < 0 or self.token_count < 1 or self.depth < 0:

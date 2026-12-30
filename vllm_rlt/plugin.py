@@ -6,6 +6,7 @@ from vllm_rlt.core.loop_types import LoopLayoutBuilder, register_loop_layout
 from vllm_rlt.models.arloop.layout import arloop_layout
 from vllm_rlt.models.dory.layout import dory_layout
 from vllm_rlt.models.glm_loop.layout import glm_loop_layout
+from vllm_rlt.models.huginn.layout import huginn_layout
 from vllm_rlt.models.inkling2.layout import inkling2_layout
 from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
 from vllm_rlt.models.looped_qwen4.layout import looped_qwen4_layout
@@ -46,6 +47,7 @@ LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
         "vllm_rlt.models.sensenova.multimodal:SenseNovaLoopVLForConditionalGeneration",
         sensenova_layout,
     ),
+    "RavenForCausalLM": ("vllm_rlt.models.huginn.model:HuginnForCausalLM", huginn_layout),
 }
 
 
@@ -58,12 +60,16 @@ def register_loop_layouts() -> None:
 def register() -> None:
     from transformers import AutoConfig
     from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import register_model_config
+    from vllm.transformers_utils.config import _CONFIG_REGISTRY
 
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
     from vllm_rlt.compat.dp_patch import patch_dp_engine_core
     from vllm_rlt.compat.output_patch import patch_output_processor
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
+    from vllm_rlt.models.huginn.config import HuginnRavenConfig
+    from vllm_rlt.models.huginn.runtime import HuginnConfigHook
     from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
     from vllm_rlt.models.ouro.config import OuroConfig
     from vllm_rlt.models.sensenova import register_sensenova
@@ -75,7 +81,10 @@ def register() -> None:
     patch_output_processor()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)
     AutoConfig.register("ouro", OuroConfig, exist_ok=True)
+    # huginn_raven is unknown to transformers; this avoids running the Hub's Python files.
+    _CONFIG_REGISTRY["huginn_raven"] = HuginnRavenConfig
     for architecture, (model_import_path, _) in LOOP_MODELS.items():
         ModelRegistry.register_model(architecture, model_import_path)
+    register_model_config("RavenForCausalLM", HuginnConfigHook)
     register_looped_qwen4()
     register_sensenova()

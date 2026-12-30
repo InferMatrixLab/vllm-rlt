@@ -36,6 +36,10 @@ architecture selected by vLLM (`model_config.architecture`). Missing or
 unregistered architectures raise `ValueError`. Models using existing loop
 capabilities need no changes to the shared layout, scheduler or worker.
 
+A layout can also set `seeded_latent`, if the starting state depends on the
+request seed, and `runtime_check`, to refuse unqualified engine settings at
+scheduler startup.
+
 Reuse vLLM model loading, layers, and operators where they preserve the checkpoint
 semantics. Add only the model-specific hooks the runner requires.
 
