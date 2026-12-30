@@ -55,9 +55,9 @@ class CoreReplayFrame:
 class DPFullStepState:
     """Prepared attention and extra inputs bridged to `LoopDPCudaGraphProxy.run_fullgraph`."""
 
-    input_batch: InputBatch | None = None
-    attn_metadata: dict[str, Any] | None = None
-    slot_mappings: torch.Tensor | None = None
+    input_batch: InputBatch
+    attn_metadata: dict[str, Any]
+    slot_mappings: torch.Tensor
     extra_inputs: dict[str, Any] | None = None
 
 
@@ -86,17 +86,11 @@ def finalize_loop_model_inputs(
     step: LoopExecution | None,
     model_inputs: _ModelInputsT,
 ) -> _ModelInputsT:
-    """Record DP FULL extra inputs and release early UVA staging if armed."""
+    """Attach DP FULL extra inputs if state exists and release early UVA staging."""
     if step is None:
         return model_inputs
-    if step.dp_full_capture:
-        from vllm.config.compilation import CUDAGraphMode
-
-        if step.cudagraph_mode_override is CUDAGraphMode.FULL:
-            state = step.dp_full_state
-            if state is None:
-                state = step.dp_full_state = DPFullStepState()
-            state.extra_inputs = model_inputs
+    if step.dp_full_state is not None:
+        step.dp_full_state.extra_inputs = model_inputs
     if step.release_uva_inputs is not None:
         step.release_uva_inputs()
         step.release_uva_inputs = None
@@ -117,12 +111,7 @@ def prepare_cached_attn_metadata(
 ) -> dict[str, Any]:
     """Reuse prepared attention metadata when MRv2's inputs and mode match."""
     if step is not None and step.is_dp_dummy:
-        from vllm.config.compilation import CUDAGraphMode
-
-        step.cudagraph_mode_override = cudagraph_mode
-        step.is_uniform_decode = cudagraph_mode is CUDAGraphMode.FULL
-        if cudagraph_mode is not CUDAGraphMode.NONE:
-            step.num_tokens_after_padding = input_batch.num_tokens_after_padding
+        step.apply_dp_graph_mode(cudagraph_mode, input_batch.num_tokens_after_padding)
     prepared = step.prepared_batch if step is not None else None
     if step is not None and step.cudagraph_mode_override is not None:
         # MRv2 passes its original descriptor's mode. FULL metadata must
@@ -154,16 +143,8 @@ def prepare_cached_attn_metadata(
     if step is not None and step.dp_full_capture and (not for_capture or step.is_dp_dummy):
         from vllm.config.compilation import CUDAGraphMode
 
-        if (
-            step.cudagraph_mode_override is CUDAGraphMode.FULL
-            or cudagraph_mode is CUDAGraphMode.FULL
-        ):
-            state = step.dp_full_state
-            if state is None:
-                state = step.dp_full_state = DPFullStepState()
-            state.input_batch = input_batch
-            state.attn_metadata = metadata
-            state.slot_mappings = slot_mappings
+        if cudagraph_mode is CUDAGraphMode.FULL:
+            step.dp_full_state = DPFullStepState(input_batch, metadata, slot_mappings)
     return metadata
 
 
@@ -205,6 +186,14 @@ class LoopExecution:
     is_dp_dummy: bool = field(init=False, default=False)
     dp_full_capture: bool = field(init=False, default=False)
     dp_full_state: DPFullStepState | None = field(init=False, default=None)
+
+    def apply_dp_graph_mode(self, mode: CUDAGraphMode, padded_tokens: int) -> None:
+        """Apply the DP-synchronized graph mode and padded width to this loop step."""
+        from vllm.config.compilation import CUDAGraphMode
+
+        self.cudagraph_mode_override = mode
+        self.is_uniform_decode = mode is CUDAGraphMode.FULL
+        self.num_tokens_after_padding = None if mode is CUDAGraphMode.NONE else padded_tokens
 
 
 loop_execution: ContextVar[LoopExecution | None] = ContextVar("loop_execution", default=None)

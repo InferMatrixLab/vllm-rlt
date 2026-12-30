@@ -299,13 +299,7 @@ class LoopDPCudaGraphProxy:
     def run_fullgraph(self, desc: BatchExecutionDescriptor) -> Any:
         step = loop_execution.get()
         state = step.dp_full_state if step is not None else None
-        if (
-            step is None
-            or state is None
-            or state.input_batch is None
-            or state.attn_metadata is None
-            or state.slot_mappings is None
-        ):
+        if step is None or state is None:
             raise RuntimeError("DP FULL loop graph replay missing prepared attention state")
         runner = self._runner
         step.dp_full_state = None

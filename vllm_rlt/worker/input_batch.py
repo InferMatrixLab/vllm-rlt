@@ -834,19 +834,13 @@ class LoopInputBuilder:
     ) -> BatchExecutionDescriptor:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
-        dp_size = max(
-            getattr(getattr(runner, "parallel_config", None), "data_parallel_size", 1),
-            getattr(runner, "dp_size", 1),
-        )
+        dp_size = runner.dp_size
         tp = runner.parallel_config.tensor_parallel_size > 1
         shared = transfer or tp
         if dp_size > 1 and not shared:
             # Native dispatch has already synchronized DP counts and mode across ranks.
             if self.dp_graph_padding:
-                step.cudagraph_mode_override = batch_desc.cg_mode
-                step.is_uniform_decode = batch_desc.cg_mode is CUDAGraphMode.FULL
-                if batch_desc.cg_mode is not CUDAGraphMode.NONE:
-                    step.num_tokens_after_padding = batch_desc.num_tokens
+                step.apply_dp_graph_mode(batch_desc.cg_mode, batch_desc.num_tokens)
             return batch_desc
 
         def fallback_shared(cause: str, message: str, *args: object) -> BatchExecutionDescriptor:

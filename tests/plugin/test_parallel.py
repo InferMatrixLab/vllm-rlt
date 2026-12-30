@@ -421,6 +421,21 @@ def test_dp_graph_padding_inherits_synced_descriptor_when_rows_none(
     assert step.is_uniform_decode is True
     assert step.num_tokens_after_padding == 8
 
+    # Synced NONE keeps num_tokens_after_padding unset while still preserving the descriptor.
+    step_none = LoopExecution(LoopOp.PRELUDE, (span,), {}, {}, None)
+    none_desc = BatchExecutionDescriptor(cg_mode=CUDAGraphMode.NONE, num_tokens=5, num_reqs=1)
+    out_none, rows_none, ordered_none = builder._prepare_input_layout(
+        runner,  # type: ignore[arg-type]
+        step_none,
+        SimpleNamespace(num_tokens=5, has_prefill=True),  # type: ignore[arg-type]
+        none_desc,
+        0,
+    )
+    assert out_none == none_desc and rows_none is None and ordered_none is None
+    assert step_none.cudagraph_mode_override is CUDAGraphMode.NONE
+    assert step_none.is_uniform_decode is False
+    assert step_none.num_tokens_after_padding is None
+
 
 def test_dp_proxy_dispatch_consistent_on_1tok_prefill_tail_with_asymmetric_buckets(
     monkeypatch: pytest.MonkeyPatch,
@@ -1530,9 +1545,12 @@ def test_dp_full_step_state_bridges_cached_attn_and_dummy_to_run_fullgraph(
     assert dummy_step.dp_full_state.attn_metadata is fresh_meta
 
     # 3. Non-dummy graph capture (`for_capture=True`, `is_dp_dummy=False`) must NOT
-    #    record DPFullStepState.
+    #    record DPFullStepState; finalize_loop_model_inputs still releases UVA independently
+    #    without lazily creating state, and run_fullgraph fails clearly when state is missing.
     cap_step = LoopExecution(LoopOp.CORE, (), {}, {}, None)
     cap_step.dp_full_capture = True
+    cap_released: list[int] = []
+    cap_step.release_uva_inputs = lambda: cap_released.append(1)
     prepare_cached_attn_metadata(
         cap_step,
         input_batch,  # type: ignore[arg-type]
@@ -1545,6 +1563,34 @@ def test_dp_full_step_state_bridges_cached_attn_and_dummy_to_run_fullgraph(
         build=_build,
     )
     assert cap_step.dp_full_state is None
+    finalize_loop_model_inputs(cap_step, {"aux": torch.tensor([9])})
+    assert cap_released == [1] and cap_step.dp_full_state is None
+    tok = loop_execution.set(cap_step)
+    try:
+        with pytest.raises(RuntimeError, match="missing prepared attention state"):
+            proxy.run_fullgraph(desc)
+    finally:
+        loop_execution.reset(tok)
+
+    # 4. Runtime DP dummy with NONE leaves num_tokens_after_padding and dp_full_state unset.
+    dummy_none = LoopExecution(LoopOp.CORE, (), {}, {}, None)
+    dummy_none.is_dp_dummy = True
+    dummy_none.dp_full_capture = True
+    prepare_cached_attn_metadata(
+        dummy_none,
+        input_batch,  # type: ignore[arg-type]
+        CUDAGraphMode.NONE,
+        block_tables,
+        slot_mappings,
+        for_capture=True,
+        ubatch_idx=0,
+        model_specific_attn_metadata=None,
+        build=_build,
+    )
+    assert dummy_none.cudagraph_mode_override is CUDAGraphMode.NONE
+    assert dummy_none.is_uniform_decode is False
+    assert dummy_none.num_tokens_after_padding is None
+    assert dummy_none.dp_full_state is None
 
 
 @pytest.mark.parametrize("async_scheduling", (False, True))
