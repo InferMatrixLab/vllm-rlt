@@ -179,7 +179,7 @@ class HuginnForCausalLM(nn.Module):
         if step is not None and step.op is LoopOp.CODA:
             latent = _pad_rows(self._pop_coda_latents(step), positions.shape[0])
             return self._replayable(
-                step, ("coda",), lambda h, pos: self._coda(pos, h), latent, positions
+                step, ("coda",), lambda h, pos: self._coda(pos, h[0]), latent[None], positions
             )
 
         if inputs_embeds is None:
@@ -198,7 +198,11 @@ class HuginnForCausalLM(nn.Module):
         if prepared is not None:
             prepared.unpack_state()
         injection = self._replayable(
-            step, ("prelude",), lambda h, pos: self._prelude(pos, h), inputs_embeds, positions
+            step,
+            ("prelude",),
+            lambda h, pos: self._prelude(pos, h[0]),
+            inputs_embeds[None],
+            positions,
         )
         # Outside the graph, so that a replay always sees this batch's seeds.
         latent = self._initial_latent(positions, latent_seeds)
@@ -255,9 +259,8 @@ class HuginnForCausalLM(nn.Module):
         latent = self._replayable(
             step,
             ("core", depth),
-            lambda h, inj, pos: self._core_pass(pos, h, inj, depth),
-            latent,
-            injection,
+            lambda h, pos: self._core_pass(pos, h[0], h[1], depth),
+            torch.stack((latent, injection)),
             positions,
         )
         self._save_states(step, latent, injection)
@@ -267,11 +270,11 @@ class HuginnForCausalLM(nn.Module):
     def _replayable(
         step: LoopExecution,
         variant: tuple,
-        function: Callable[..., torch.Tensor],
-        hidden: torch.Tensor,
-        *inputs: torch.Tensor,
+        function: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+        stack: torch.Tensor,
+        positions: torch.Tensor,
     ) -> torch.Tensor:
-        """Run ``function(hidden, *inputs)``, whose last input is the positions.
+        """Run ``function(stack, positions)``; ``stack`` is ``[blocks, rows, hidden]``.
 
         A FULL decode CUDA Graph replays it when this batch width was captured.
         """
@@ -279,19 +282,19 @@ class HuginnForCausalLM(nn.Module):
         if (
             graphs is None
             or graphs.mode_for(step) is not CUDAGraphMode.FULL
-            or not (graphs.warming_up or hidden.shape[0] in graphs.full_decode_sizes)
+            or not (graphs.warming_up or stack.shape[1] in graphs.full_decode_sizes)
         ):
-            return function(hidden, *inputs)
+            return function(stack, positions)
         output, _ = graphs.run(
             variant,
             step,
-            lambda stack, *rest: function(stack[0], *rest),
-            hidden.unsqueeze(0),
-            *inputs,
+            function,
+            stack,
+            positions,
             mode=CUDAGraphMode.FULL,
-            stack_input_blocks=1,
+            stack_input_blocks=stack.shape[0],
             stack_output_blocks=0,
-            positions_index=len(inputs),
+            positions_index=1,
         )
         # The graph owns its output, and the next replay overwrites it.
         return output.clone()
