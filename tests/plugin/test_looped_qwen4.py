@@ -1123,6 +1123,8 @@ def test_qwen4_rejects_self_speculation(additional_config):
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_size=1,
             prefill_context_parallel_size=1,
             decode_context_parallel_size=1,
             use_ubatching=False,

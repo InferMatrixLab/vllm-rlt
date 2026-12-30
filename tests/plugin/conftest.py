@@ -1,5 +1,6 @@
 """Fixtures shared by plugin tests."""
 
+from contextlib import ExitStack
 from dataclasses import replace
 from importlib.util import find_spec
 from math import gcd, lcm
@@ -93,6 +94,8 @@ def scheduler_config_factory():
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
                 use_ubatching=False,
@@ -256,7 +259,24 @@ def scheduler_factory(scheduler_config_factory):
         options = replace(
             LoopRuntimeConfig.from_additional_config(config.additional_config), **overrides
         )
-        with patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options):
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch.object(LoopRuntimeConfig, "from_additional_config", return_value=options)
+            )
+            if find_spec("vllm.models.glm_loop") is None:
+                import vllm_rlt.models.glm_loop.layout as glm_layout
+
+                stack.enter_context(
+                    patch.object(
+                        glm_layout,
+                        "resolve_rlt_glm_loop_layout",
+                        side_effect=lambda cfg: SimpleNamespace(
+                            cycles=int(getattr(cfg, "loop_cycles", 2)),
+                            prelude_layers=int(getattr(cfg, "loop_prelude_layers", 26)),
+                            coda_layers=int(getattr(cfg, "loop_coda_layers", 24)),
+                        ),
+                    )
+                )
             return scheduler_cls(
                 config,
                 kv_cache_config,

@@ -55,6 +55,7 @@ def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_rlt.compat.ascend_patch import patch_ascend_additional_config
+    from vllm_rlt.compat.dp_patch import patch_dp_engine_core
     from vllm_rlt.compat.output_patch import patch_output_processor
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
@@ -64,6 +65,7 @@ def register() -> None:
 
     register_loop_layouts()
     patch_ascend_additional_config()
+    patch_dp_engine_core()
     replace_request_class()
     patch_output_processor()
     AutoConfig.register("arloop", ARLoopConfig, exist_ok=True)

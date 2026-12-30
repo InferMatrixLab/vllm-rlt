@@ -44,11 +44,17 @@ from vllm_rlt.config import (
 )
 from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
 from vllm_rlt.core.output import LoopModelRunnerOutput, LoopSchedulerOutput
+from vllm_rlt.parallel import validate_parallel_config
 from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
 from vllm_rlt.worker.input_batch import LoopInputBuilder
 from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
 from vllm_rlt.worker.loop_execution import LoopExecution, LoopStateStore, loop_execution
-from vllm_rlt.worker.parallel_graph import check_graph_fallback, coordinate_tp_graphs
+from vllm_rlt.worker.parallel_graph import (
+    LoopDPCudaGraphProxy,
+    check_graph_fallback,
+    coordinate_dp_graphs,
+    coordinate_tp_graphs,
+)
 from vllm_rlt.worker.speculative import (
     mask_draft_samples,
     profile_block_verification,
@@ -115,11 +121,18 @@ def _loop_uva_defaults(capacity: int) -> Iterator[None]:
         _runner_uva_capacity.reset(token)
 
 
-def create_loop_model_runner(worker: Any, runner_cls: type[LoopModelRunner]) -> LoopModelRunner:
+def create_loop_model_runner(
+    worker: Any, runner_cls: type[LoopModelRunner], *, allow_dp: bool = False
+) -> LoopModelRunner:
     """Create a loop model runner with native worker-level graphs disabled."""
     parallel = worker.parallel_config
-    if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
-        raise ValueError("rlt loop execution currently requires DP=1 and PP=1")
+    layout = LoopLayout.from_model_config(worker.vllm_config.model_config)
+    validate_parallel_config(parallel, layout)
+    if parallel.data_parallel_size > 1 and not allow_dp:
+        raise ValueError(
+            f"{runner_cls.__name__} does not support "
+            f"data_parallel_size={parallel.data_parallel_size} (requires 1)"
+        )
 
     # UniProc shares the engine config with its worker. Keep the selected
     # loop graph mode available to the scheduler when disabling native graphs.
@@ -338,9 +351,16 @@ class LoopModelRunner(GPUModelRunner):
                     # vLLM releases the temporary KV cache and graph pool next.
                     self._loop_cudagraph_manager.discard_profile_captures()
         if not profile_only:
-            self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
-                self, self._loop_cudagraph_manager, layout
-            )
+            if getattr(getattr(self, "parallel_config", None), "data_parallel_size", 1) > 1:
+                if coordinate_dp_graphs(self, self._loop_cudagraph_manager, layout):
+                    self._loop_input_builder.dp_graph_padding = True
+                    self.cudagraph_manager = LoopDPCudaGraphProxy(  # type: ignore[assignment]
+                        self, self._loop_cudagraph_manager
+                    )
+            else:
+                self._loop_input_builder.tp_graph_padding = coordinate_tp_graphs(
+                    self, self._loop_cudagraph_manager, layout
+                )
             self._loop_input_builder.configure_core_replay(self)
             lock_workspace()
         return memory
@@ -631,6 +651,12 @@ class LoopModelRunner(GPUModelRunner):
             merge_core_same_depth=merge_core_same_depth,
             mixed_block_coda=mixed_block_coda,
         )
+        dp_size = getattr(getattr(self, "parallel_config", None), "data_parallel_size", 1)
+        if dp_size > 1 and len(groups) != 1:
+            raise RuntimeError(
+                f"DP loop execution requires one physical forward per step, "
+                f"got {len(groups)} groups for op={op.value}"
+            )
         # Worker request/block deltas apply once even when several groups execute.
         exits: dict[str, int] = {}
         sampled: dict[str, list[int]] = {}
@@ -641,7 +667,7 @@ class LoopModelRunner(GPUModelRunner):
         force_eager = scheduler_output.force_eager or (
             graphs is not None
             and not single_group
-            and isinstance(self.kv_connector, TransferOnlyKVConnector)
+            and isinstance(getattr(self, "kv_connector", None), TransferOnlyKVConnector)
         )
         for index, (key, spans) in enumerate(groups.items()):
             group_output = (
@@ -656,6 +682,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._draft_states,
                 None if force_eager else graphs,
             )
+            step.dp_full_capture = dp_size > 1
             if force_eager:
                 step.cudagraph_mode_override = CUDAGraphMode.NONE
             step.explicit_positions = (
@@ -761,6 +788,26 @@ class LoopModelRunner(GPUModelRunner):
                 logprobs_by_request=logprobs,
             )
         return None
+
+    def execute_dp_dummy_batch(self, op: LoopOp, *, run_dummy: Callable[[], Any]) -> Any:
+        """Execute a stage-aligned dummy forward on an idle or stage-mismatched DP rank."""
+        self._loop_input_builder.clear_prepared_batch()
+        step = LoopExecution(
+            op,
+            (),
+            self._loop_states,
+            self._draft_states,
+            self._loop_cudagraph_manager,
+        )
+        step.is_dp_dummy = True
+        step.dp_full_capture = True
+        step.max_model_len = getattr(self, "max_model_len", None)
+        context = loop_execution.set(step)
+        try:
+            return run_dummy()
+        finally:
+            step.dp_full_state = None
+            loop_execution.reset(context)
 
     def _update_loop_requests(self, scheduler_output: LoopSchedulerOutput) -> None:
         self._loop_input_builder.invalidate_replay_frame_if_needed(scheduler_output)
@@ -884,13 +931,14 @@ class LoopModelRunner(GPUModelRunner):
         except BaseException as error:
             # Even a fail-stop launch may have overwritten the borrowed buffers.
             builder.discard_replay_frame()
-            if (
-                isinstance(error, Exception)
-                and self.vllm_config.parallel_config.tensor_parallel_size > 1
+            if isinstance(error, Exception) and (
+                self.vllm_config.parallel_config.tensor_parallel_size > 1
+                or getattr(self.vllm_config.parallel_config, "data_parallel_size", 1) > 1
             ):
                 check_graph_fallback(self.vllm_config, step, str(error))
             raise
         finally:
+            step.dp_full_state = None
             loop_execution.reset(context)
 
     @torch.inference_mode()

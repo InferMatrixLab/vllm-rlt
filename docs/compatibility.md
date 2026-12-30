@@ -12,7 +12,7 @@ vLLM-RLT supports. The evidence column lists the checks run for each setup.
 | PyTorch | Use the build compatible with the vLLM tag. Its CUDA requirements pin PyTorch 2.14.0, and CPU CI uses the 2.14.0 CPU wheel. [Pinned CUDA requirements](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/requirements/cuda.txt) |
 | CUDA | A CUDA-enabled vLLM build and a compatible driver are required for serving. Building from source also needs a CUDA toolkit and compiler. The single-GPU B300 checks used CUDA 13-compatible PyTorch. [Pinned vLLM build instructions](https://github.com/vllm-project/vllm/blob/v0.35.0rc0/docs/getting_started/installation/gpu.cuda.inc.md) |
 | Platform | The RLT runner targets the NVIDIA GPU worker and model adapters. CPU CI validates contracts and algorithms on pinned `vllm==0.35.0rc0`. The checkpoint recipes record Inkling on B300, Ouro on H20e, and Dory single-GPU eager parity; Looped Qwen3.8-27B has live A100 80GB `FULL_DECODE_ONLY` parity and mixed-depth smoke verification on pinned `vllm==0.35.0rc0` (`128/128` serial + `64/64` post-turnover exact match), and partial 3-wave serving qualification on vLLM dev (`0.35.0rc1.dev316`); ARLoop (0.6B / 1.2B) is validated on NVIDIA H100 80GB on pinned `vllm==0.35.0rc0`. |
-| Parallelism | The loop worker requires DP=1 and PP=1. TP is subject to the model backend and the feature restrictions below. Single-GPU is the documented recipe. |
+| Parallelism | The loop worker requires PP=1 globally and DP=1 for all models except GLM-5.4 CUDA (`DP > 1` stage lockstep with `TP=1`, internal LB; see feature gates below). TP is subject to the model backend and the feature restrictions below. |
 
 ## Model and Feature Matrix
 
@@ -46,8 +46,12 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   points) are excluded by the scheduler's checks.
 - Shared KV is a checkpoint layout choice. Packed mixed batches and block
   verification require per-pass KV.
-- The worker rejects DP or PP above one even when an upstream vLLM
-  configuration accepts the same flags.
+- The worker rejects PP above one globally and rejects DP above one for all
+  models except GLM-5.4 CUDA (`GlmLoopForCausalLM` /
+  `GlmLoopForConditionalGeneration`, which supports `DP > 1` stage lockstep
+  when `TP=1`, `PP=1`, internal LB, and no FT/Elastic EP/DBO/ubatching/PCP/DCP). Ascend
+  NPU and all other models require `DP=1` even when upstream vLLM accepts the
+  flags.
 - `DoryForCausalLM` (`Nemotron-Labs-Dory1.0-4B`) runs at fixed configured
   depth (`variable_depth=False`, `early_exit=False`), inherits native
   `DoryAttention` `per_loop` (default) or `last_loop` KV semantics, and is

@@ -195,13 +195,22 @@ def test_device_hooks_and_shared_worker_runner_creation(monkeypatch):
         ("npu_empty",),
     ]
 
+    from vllm.config import ParallelConfig
+
     worker = object.__new__(LoopNPUWorker)
-    worker.parallel_config = SimpleNamespace(data_parallel_size=2, pipeline_parallel_size=1)
-    with pytest.raises(ValueError, match="DP=1 and PP=1"):
+    worker.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            architecture="OuroForCausalLM",
+            hf_text_config=SimpleNamespace(model_type="ouro", total_ut_steps=4),
+        ),
+        is_mm_encoder_only=False,
+    )
+    worker.parallel_config = ParallelConfig(data_parallel_size=2, pipeline_parallel_size=1)
+    with pytest.raises(ValueError, match="data_parallel_size=2"):
         worker._make_model_runner()
 
-    worker.parallel_config = SimpleNamespace(data_parallel_size=1, pipeline_parallel_size=2)
-    with pytest.raises(ValueError, match="DP=1 and PP=1"):
+    worker.parallel_config = ParallelConfig(data_parallel_size=1, pipeline_parallel_size=2)
+    with pytest.raises(ValueError, match="pipeline_parallel_size=2"):
         worker._make_model_runner()
 
     mro = LoopNPUModelRunner.mro()
@@ -272,6 +281,8 @@ def test_loop_scheduler_accepts_log_stats_and_sliding_window_compat(scheduler_fa
             cache_config=SimpleNamespace(enable_prefix_caching=False),
             parallel_config=SimpleNamespace(
                 tensor_parallel_size=1,
+                pipeline_parallel_size=1,
+                data_parallel_size=1,
                 prefill_context_parallel_size=1,
                 decode_context_parallel_size=1,
                 use_ubatching=False,

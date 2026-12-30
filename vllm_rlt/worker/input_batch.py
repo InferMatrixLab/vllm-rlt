@@ -390,6 +390,7 @@ class LoopInputBuilder:
     def __init__(self, *, self_speculation: bool = False) -> None:
         self.self_speculation = self_speculation
         self.tp_graph_padding = False
+        self.dp_graph_padding = False
         self._tp_graph_fallback_causes: set[str] = set()
         self._core_replay: CoreReplayController | None = None
         self.prepared_batch: PreparedBatch | None = None
@@ -781,7 +782,9 @@ class LoopInputBuilder:
         if graph_step is not None:
             if shared:
                 self._check_graph_rows(runner, graph_step, state, rows, transfer=transfer)
-            elif rows is not None:
+            elif rows is not None or self.dp_graph_padding:
+                # Under DP graph padding, always inherit upstream's synced DP descriptor
+                # even if local row resolution fails so a rank never diverges locally.
                 desc = self._pad_graph_inputs(runner, graph_step, state, desc, rows)
         return desc, rows, ordered
 
@@ -831,8 +834,14 @@ class LoopInputBuilder:
     ) -> BatchExecutionDescriptor:
         graphs = runner._loop_cudagraph_manager
         assert graphs is not None
+        dp_size = runner.dp_size
         tp = runner.parallel_config.tensor_parallel_size > 1
         shared = transfer or tp
+        if dp_size > 1 and not shared:
+            # Native dispatch has already synchronized DP counts and mode across ranks.
+            if self.dp_graph_padding:
+                step.apply_dp_graph_mode(batch_desc.cg_mode, batch_desc.num_tokens)
+            return batch_desc
 
         def fallback_shared(cause: str, message: str, *args: object) -> BatchExecutionDescriptor:
             if shared:
@@ -845,7 +854,7 @@ class LoopInputBuilder:
                 step.cudagraph_manager = None
             return batch_desc
 
-        if runner.dp_size > 1:
+        if dp_size > 1:
             return fallback_shared(
                 "dp_gt_1",
                 "RLT TP graph dispatch falling back to eager before dispatch: "
@@ -1141,6 +1150,7 @@ class LoopInputBuilder:
         """Drop eligibility before warming a new or temporary capture pool."""
         self.clear_prepared_batch()
         self.tp_graph_padding = False
+        self.dp_graph_padding = False
         self._core_replay = None
 
     def discard_replay_frame(self) -> None:

@@ -25,6 +25,7 @@ class LoopLayout:
     full_input_admission: bool = False
     supports_multimodal: bool = False
     supports_prefill_wavefront: bool = False
+    supports_dp_stage_lockstep: bool = False
 
     @property
     def first_op(self) -> LoopOp:

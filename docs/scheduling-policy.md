@@ -579,7 +579,16 @@ is $A_0 + L_d(K-1) + (L-1)$. Here $L_d$ counts the draft stages
 (one Core plus Prelude and Coda where present) and $L$ is the configured
 Core depth. With $K=4$ and a three-pass Inkling layout, that gives 15
 dispatches for decode while prefill keeps the base of four. Aging
-still requires legal packing and resources.
+still requires legal packing and resources. For layouts with
+`prefer_running_core=True` under FCFS (Ouro and GLM-5.4), only already
+admitted `RUNNING` work enters aging so unadmitted `WAITING` prompts do
+not preempt in-flight chunked prefills or ready `CODA`; under `DP > 1`
+stage lockstep, `_dp_stage_proposal` mirrors that filter and excludes
+locally stalled ops (`DPStageCoordinator.stalled_ops`) from both aged and
+preferred votes. When a rank has only stalled work, it casts a zero vote
+(`None`); if all ranks cast zero votes (`chosen_op is None`), `schedule()`
+clears `stalled_ops` so the stalled op retries on the next step rather than
+livelocking on repeated local reservation failures.
 
 ### KV Reservation and Preemption
 
@@ -594,8 +603,10 @@ still legal.
 Preemption is a resource-pressure fallback for eligible running work.
 The scheduler considers a running victim only if it can replay the
 victim, its spans have no in-flight operations, and it is outside the
-selected batch. In particular, requests with committed output and
-custom loop parameters are ineligible for replay. [KV cache](kv-cache.md)
+selected batch. In particular, requests with committed output are ineligible
+for replay when custom loop parameters reduce decode depth below
+`layout.num_loops` or enable adaptive early exit (`exit_threshold < 1.0`).
+[KV cache](kv-cache.md)
 
 ### Asynchronous Progress
 
