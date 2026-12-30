@@ -709,7 +709,6 @@ def test_async_scheduling_with_lookahead_matches_dense(
         async_scheduling=True,
         num_kv_blocks=num_kv_blocks,
         long_prefill_token_threshold=3,
-        additional_config={"rlt_async_prefill_lookahead": True},
     )
     with _huginn(monkeypatch, weights, seeded=True) as model:
         engine = _engine(monkeypatch, scheduler, model, greedy=True)
