@@ -562,7 +562,7 @@ def test_runner_finish_leaves_no_state(monkeypatch, weights, huginn_scheduler):
 
 @torch.inference_mode()
 def test_runner_abort_with_spans_in_flight_and_reused_id(
-    monkeypatch, weights, huginn_scheduler, reuse
+    monkeypatch, weights, huginn_scheduler
 ):
     with _huginn(monkeypatch, weights) as model:
         engine = _engine(monkeypatch, huginn_scheduler, model)
