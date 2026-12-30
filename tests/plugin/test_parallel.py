@@ -220,7 +220,9 @@ def test_dp_glm54_scheduler_lockstep_cross_depth_idle_and_cancel(
     assert all(c.pending_dummy_op is None for c in coords)
 
 
-@pytest.mark.parametrize("case", ["agree", "local_veto", "peer_veto", "mode_mismatch", "all_veto"])
+@pytest.mark.parametrize(
+    "case", ["agree", "empty_intersection", "local_veto", "peer_veto", "mode_mismatch", "all_veto"]
+)
 def test_coordinate_dp_graphs_intersects_inventories(monkeypatch: pytest.MonkeyPatch, case: str):
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
@@ -237,7 +239,9 @@ def test_coordinate_dp_graphs_intersects_inventories(monkeypatch: pytest.MonkeyP
         if case in ("peer_veto", "all_veto")
         else (
             CUDAGraphMode.PIECEWISE if case == "mode_mismatch" else mode,
-            {(CUDAGraphMode.FULL, 2): {"sig"}, (CUDAGraphMode.PIECEWISE, 4): {"sig"}},
+            {}
+            if case == "empty_intersection"
+            else {(CUDAGraphMode.FULL, 2): {"sig"}, (CUDAGraphMode.PIECEWISE, 4): {"sig"}},
         )
     )
     graphs = SimpleNamespace(
@@ -316,6 +320,60 @@ def test_coordinate_dp_graphs_intersects_inventories(monkeypatch: pytest.MonkeyP
                 stack_output_blocks=1,
             )
             assert used_graph is False and out.shape == (1, 4, 2)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "ok",
+        "no_lockstep",
+        "tp2",
+        "pp2",
+        "kv_transfer",
+        "lora",
+        "speculative",
+        "self_speculation",
+        "fast_prefill",
+        "input_layout",
+        "padding",
+    ],
+)
+def test_dp_graph_eligibility_shares_common_rules(case: str) -> None:
+    pytest.importorskip("vllm")
+    from vllm_rlt.worker.parallel_graph import _supports_dp_graphs
+
+    parallel = SimpleNamespace(
+        data_parallel_size=4, tensor_parallel_size=1, pipeline_parallel_size=1
+    )
+    vllm_config = SimpleNamespace(
+        parallel_config=parallel,
+        kv_transfer_config=None,
+        lora_config=None,
+        speculative_config=None,
+        additional_config={},
+    )
+    runner = SimpleNamespace(
+        vllm_config=vllm_config,
+        fast_prefill=None,
+        model_state=SimpleNamespace(supports_graph_padding=lambda _r: case != "padding"),
+        _supports_input_layout=lambda _s: case != "input_layout",
+    )
+    layout = LoopLayout(2, True, True, False, supports_dp_stage_lockstep=(case != "no_lockstep"))
+    if case == "tp2":
+        parallel.tensor_parallel_size = 2
+    elif case == "pp2":
+        parallel.pipeline_parallel_size = 2
+    elif case == "kv_transfer":
+        vllm_config.kv_transfer_config = object()
+    elif case == "lora":
+        vllm_config.lora_config = object()
+    elif case == "speculative":
+        vllm_config.speculative_config = object()
+    elif case == "self_speculation":
+        vllm_config.additional_config = {"rlt_self_speculation": True}
+    elif case == "fast_prefill":
+        runner.fast_prefill = object()
+    assert _supports_dp_graphs(runner, layout) is (case == "ok")  # type: ignore[arg-type]
 
 
 def test_dp_graph_padding_inherits_synced_descriptor_when_rows_none(

@@ -35,25 +35,12 @@ def log_tp_graph_fallback_once(seen: set[str], cause: str, message: str, *args: 
     logger.info(message, *args)
 
 
-def _tp_graph_ineligibility_reason(runner: LoopModelRunner) -> str | None:
-    from vllm.v1.executor.abstract import Executor
-    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-
-    from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
-
+def _graph_ineligibility_reason(runner: LoopModelRunner) -> str | None:
+    """Return a shared reason why parallel loop graphs are unavailable, or None."""
     config = runner.vllm_config
-    parallel = config.parallel_config
     supports = getattr(runner.model_state, "supports_graph_padding", None)
-    # One row per request, one TP group, no connector in a model forward.
-    # A worker exit must be observed even when only rank zero returns the RPC.
     if supports is None:
         return "model state does not implement supports_graph_padding"
-    if parallel.world_size != parallel.tensor_parallel_size or parallel.data_parallel_size != 1:
-        return "unsupported parallel topology (requires world_size == tp and dp == 1)"
-    if config.kv_transfer_config is not None and not isinstance(
-        getattr(runner, "kv_connector", None), TransferOnlyKVConnector
-    ):
-        return "unsupported kv_transfer_config"
     if config.lora_config is not None:
         return "LoRA is enabled"
     if config.speculative_config is not None:
@@ -66,35 +53,54 @@ def _tp_graph_ineligibility_reason(runner: LoopModelRunner) -> str | None:
         return "fast_prefill is enabled"
     if not runner._supports_input_layout(()):
         return "unsupported input layout"
-    if not issubclass(Executor.get_class(config), MultiprocExecutor):
-        return "executor is not MultiprocExecutor"
     if not supports(runner):
         return "model state rejected graph padding"
     return None
+
+
+def _tp_graph_ineligibility_reason(runner: LoopModelRunner) -> str | None:
+    from vllm.v1.executor.abstract import Executor
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+    from vllm_rlt.worker.kv_transfer import TransferOnlyKVConnector
+
+    config = runner.vllm_config
+    parallel = config.parallel_config
+    # One row per request, one TP group, no connector in a model forward.
+    # A worker exit must be observed even when only rank zero returns the RPC.
+    if parallel.world_size != parallel.tensor_parallel_size or parallel.data_parallel_size != 1:
+        return "unsupported parallel topology (requires world_size == tp and dp == 1)"
+    if config.kv_transfer_config is not None and not isinstance(
+        getattr(runner, "kv_connector", None), TransferOnlyKVConnector
+    ):
+        return "unsupported kv_transfer_config"
+    if not issubclass(Executor.get_class(config), MultiprocExecutor):
+        return "executor is not MultiprocExecutor"
+    return _graph_ineligibility_reason(runner)
 
 
 def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
     return _tp_graph_ineligibility_reason(runner) is None
 
 
-def coordinate_tp_graphs(
-    runner: LoopModelRunner, graphs: LoopCudaGraphManager, layout: LoopLayout
-) -> bool:
-    """Exchange completed captures once. A local veto still participates."""
-    tp = runner.parallel_config.tensor_parallel_size
-    if tp == 1:
-        return False
-    builder = getattr(runner, "_loop_input_builder", None)
-    seen: set[str] = getattr(builder, "_tp_graph_fallback_causes", set())
-    reason = _tp_graph_ineligibility_reason(runner)
-    # Equal inventories alone do not imply equal dispatch. For example,
-    # PIECEWISE and FULL_AND_PIECEWISE route uniform decode differently.
-    local = (graphs.mode, graphs.capture_inventory(layout)) if reason is None else None
-    inventories: list[tuple[CUDAGraphMode, dict] | None] = [None] * tp
-    torch.distributed.all_gather_object(inventories, local, group=get_tp_group().cpu_group)
+def _supports_dp_graphs(runner: LoopModelRunner, layout: LoopLayout) -> bool:
+    config = runner.vllm_config
+    parallel = config.parallel_config
+    return (
+        layout.supports_dp_stage_lockstep
+        and parallel.data_parallel_size > 1
+        and parallel.tensor_parallel_size == 1
+        and parallel.pipeline_parallel_size == 1
+        and config.kv_transfer_config is None
+        and _graph_ineligibility_reason(runner) is None
+    )
 
-    # Retain only buckets with the same complete operation and layout signatures.
-    # An empty intersection must also suppress rank-local exact graph hits.
+
+def _intersect_inventories(
+    graphs: LoopCudaGraphManager,
+    local: tuple[CUDAGraphMode, dict] | None,
+    inventories: list[tuple[CUDAGraphMode, dict] | None],
+) -> None:
     common = {
         key
         for key, entries in (local[1] if local is not None else {}).items()
@@ -109,7 +115,41 @@ def coordinate_tp_graphs(
     graphs.piecewise_sizes = tuple(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
+
+
+def _coordinate_graphs(
+    graphs: LoopCudaGraphManager,
+    layout: LoopLayout,
+    group: Any,
+    eligible: bool,
+    *,
+    world_size: int | None = None,
+) -> list[tuple[CUDAGraphMode, dict] | None]:
+    """Gather graph inventories on `group.cpu_group` and intersect all size sets."""
+    size = group.world_size if world_size is None else world_size
+    # Equal inventories alone do not imply equal dispatch. For example,
+    # PIECEWISE and FULL_AND_PIECEWISE route uniform decode differently.
+    local = (graphs.mode, graphs.capture_inventory(layout)) if eligible else None
+    inventories: list[tuple[CUDAGraphMode, dict] | None] = [None] * size
+    torch.distributed.all_gather_object(inventories, local, group=group.cpu_group)
+    # Retain only buckets with the same complete operation and layout signatures.
+    # An empty intersection must also suppress rank-local exact graph hits.
+    _intersect_inventories(graphs, local, inventories)
     graphs.sizes = frozenset((*graphs.full_decode_sizes, *graphs.piecewise_sizes))
+    return inventories
+
+
+def coordinate_tp_graphs(
+    runner: LoopModelRunner, graphs: LoopCudaGraphManager, layout: LoopLayout
+) -> bool:
+    """Exchange completed captures once. A local veto still participates."""
+    tp = runner.parallel_config.tensor_parallel_size
+    if tp == 1:
+        return False
+    builder = getattr(runner, "_loop_input_builder", None)
+    seen: set[str] = getattr(builder, "_tp_graph_fallback_causes", set())
+    reason = _tp_graph_ineligibility_reason(runner)
+    inventories = _coordinate_graphs(graphs, layout, get_tp_group(), reason is None, world_size=tp)
     if not graphs.sizes:
         if all(inventory is None for inventory in inventories):
             cause, detail = f"startup:{reason}", str(reason)
@@ -140,49 +180,6 @@ def coordinate_tp_graphs(
     return bool(graphs.sizes)
 
 
-def _supports_dp_graphs(runner: LoopModelRunner, layout: LoopLayout) -> bool:
-    config = runner.vllm_config
-    parallel = config.parallel_config
-    supports = getattr(runner.model_state, "supports_graph_padding", None)
-    return (
-        supports is not None
-        and layout.supports_dp_stage_lockstep
-        and parallel.data_parallel_size > 1
-        and parallel.tensor_parallel_size == 1
-        and parallel.pipeline_parallel_size == 1
-        and config.kv_transfer_config is None
-        and config.lora_config is None
-        and config.speculative_config is None
-        and not LoopRuntimeConfig.from_additional_config(
-            cast(Mapping[str, object], config.additional_config)
-        ).self_speculation
-        and runner.fast_prefill is None
-        and runner._supports_input_layout(())
-        and supports(runner)
-    )
-
-
-def _intersect_inventories(
-    graphs: LoopCudaGraphManager,
-    local: tuple[CUDAGraphMode, dict] | None,
-    inventories: list[tuple[CUDAGraphMode, dict] | None],
-) -> None:
-    common = {
-        key
-        for key, entries in (local[1] if local is not None else {}).items()
-        if all(
-            other is not None and other[0] == graphs.mode and other[1].get(key) == entries
-            for other in inventories
-        )
-    }
-    graphs.full_decode_sizes = tuple(
-        n for n in graphs.full_decode_sizes if (CUDAGraphMode.FULL, n) in common
-    )
-    graphs.piecewise_sizes = tuple(
-        n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
-    )
-
-
 def coordinate_dp_graphs(
     runner: LoopModelRunner, graphs: LoopCudaGraphManager, layout: LoopLayout
 ) -> bool:
@@ -190,24 +187,14 @@ def coordinate_dp_graphs(
     dp = runner.parallel_config.data_parallel_size
     if dp <= 1:
         return False
-    local = (
-        (graphs.mode, graphs.capture_inventory(layout))
-        if _supports_dp_graphs(runner, layout)
-        else None
+    inventories = _coordinate_graphs(
+        graphs, layout, get_dp_group(), _supports_dp_graphs(runner, layout), world_size=dp
     )
-    inventories: list[tuple[CUDAGraphMode, dict] | None] = [None] * dp
-    torch.distributed.all_gather_object(inventories, local, group=get_dp_group().cpu_group)
     if all(inventory is None for inventory in inventories):
-        # Suppress any rank-local stage graph hits when DP graphs are unsupported.
-        graphs.full_decode_sizes = ()
-        graphs.piecewise_sizes = ()
-        graphs.sizes = frozenset()
         return False
 
     # Retain only buckets with identical operation/layout signatures across every DP rank.
-    # An empty intersection still installs the DP proxy so all ranks stay fail-closed eager.
-    _intersect_inventories(graphs, local, inventories)
-    graphs.sizes = frozenset((*graphs.full_decode_sizes, *graphs.piecewise_sizes))
+    # An empty intersection or partial veto still installs the DP proxy so all ranks stay eager.
     logger.info(
         "RLT shared DP graphs: FULL=%s PIECEWISE=%s",
         graphs.full_decode_sizes,
