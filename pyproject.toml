@@ -86,6 +86,7 @@ files = [
     "vllm_rlt/models/loop_kv_scales.py",
     "vllm_rlt/models/looped_qwen35",
     "vllm_rlt/models/looped_qwen4",
+    "vllm_rlt/models/nanbeige",
     "vllm_rlt/models/ouro/layout.py",
     "vllm_rlt/models/sensenova",
 ]

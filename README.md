@@ -87,6 +87,7 @@ adapters execute the planned spans.
 | Looped Qwen4-35B-A3B | [CUDA](docs/model-recipes.md#looped-qwen4-35b-a3b) | Fixed configured depth with per-pass Core layers and adapter weights. |
 | GLM-5.4 | [CUDA 4×H20-3e](docs/recipes/glm54-cuda.md) | Fixed two-cycle sparse-MLA MoE (`26` Prelude + `28×2` Core + `24` Coda) with `TP4+EP4` & `DP4+EP4` stage CUDA Graphs. |
 | SenseNova-Loop-9B | [CUDA](docs/recipes/sensenova-loop-9b.md) | BF16 text, image and video with two fixed Core visits and continuous depth batching. |
+| Nanbeige4.2-3B | [CUDA](docs/model-recipes.md#nanbeige42-3b) | Two fixed passes with per-pass KV on a Llama layout. |
 
 <p align="center">
   <picture>

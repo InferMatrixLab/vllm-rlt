@@ -11,6 +11,7 @@ from vllm_rlt.models.looped_qwen4 import LOOPED_QWEN4_MODELS
 from vllm_rlt.models.looped_qwen4.layout import looped_qwen4_layout
 from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
 from vllm_rlt.models.looped_qwen35.layout import looped_qwen35_layout
+from vllm_rlt.models.nanbeige.layout import nanbeige_layout
 from vllm_rlt.models.ouro.layout import ouro_layout
 from vllm_rlt.models.sensenova import SENSENOVA_ARCH, VL_ARCHITECTURE
 from vllm_rlt.models.sensenova.layout import sensenova_layout
@@ -28,6 +29,10 @@ LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
     ),
     **{arch: (path, looped_qwen4_layout) for arch, path in LOOPED_QWEN4_MODELS.items()},
     "ARLoopForCausalLM": ("vllm_rlt.models.arloop.model:LoopARLoopForCausalLM", arloop_layout),
+    "NanbeigeForCausalLM": (
+        "vllm_rlt.models.nanbeige.model:LoopNanbeigeForCausalLM",
+        nanbeige_layout,
+    ),
     "GlmLoopForCausalLM": ("vllm_rlt.models.glm_loop.model:LoopGlmForCausalLM", glm_loop_layout),
     "GlmLoopForConditionalGeneration": (
         "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
