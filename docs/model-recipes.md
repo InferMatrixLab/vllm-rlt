@@ -207,12 +207,16 @@ Current support scope (adapter and correctness scope; no performance recipe):
   token position. Without a `seed` it comes from the request ID, so identical
   requests can differ, even with greedy sampling. Pass `seed` for repeatable
   output.
-- **Evidence:** A tiny random model on L4 and the real checkpoint on L4 against
-  the pinned Raven module, and throughput on L40S. One real-checkpoint BF16
-  parity check, on a 32-token random prompt, exceeds its 5e-2 gate. No
-  task-accuracy evaluation was run. The real-checkpoint parity run was made on
-  commit `ace8a1f`. The tiny-model and throughput runs were made on `8e07853`,
-  before the adapter moved to `main`.
+- **Evidence:** On L4, eager, CUDA Graph and graph-plus-async runs, with a
+  cancel and a forced preemption, chose the same token as a dense reference
+  forward in FP32 wherever its top two logits differed by more than 0.5: the
+  real checkpoint at depths 32, 8 and 4 (commit `c314296`), and a tiny random
+  model at depths 32, 4 and 1 (commit `c178d7e`). Earlier runs compared the real
+  checkpoint with the pinned Raven module on L4 and measured throughput on L40S
+  (commits `ace8a1f` and `8e07853`, before graphs, async and per-request depth);
+  one BF16 parity check there, on a 32-token random prompt, exceeds its 5e-2
+  gate. No speed-up is claimed for graphs or async, and no task-accuracy
+  evaluation was run.
 
 [Compatibility](compatibility.md#feature-gates)
 
