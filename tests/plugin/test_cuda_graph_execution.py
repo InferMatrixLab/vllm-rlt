@@ -315,7 +315,8 @@ def test_warmup_shares_ordinary_graphs_and_covers_verification_depths(monkeypatc
     graphs.verify_sizes = {9: (1, 2), 5: (1, 2)}
     shapes = []
 
-    def warm_shape(runner, model_capture, layout, requests, tokens, prefill, loop_targets):
+    def warm_shape(runner, model_capture, layout, shape, prefill, loop_targets):
+        requests, tokens = shape.num_reqs, shape.num_tokens
         assert model_capture is capture
         assert layout.has_prelude and layout.has_coda
         shapes.append((requests, tokens, prefill, loop_targets))
@@ -418,7 +419,14 @@ def test_warm_shape_runs_verify_prelude_and_core0_eagerly(monkeypatch):
     )
     layout = LoopLayout(3, True, True, True)
     none, full = CUDAGraphMode.NONE, CUDAGraphMode.FULL
-    graphs._warm_shape(runner, LoopGraphCapture(), layout, 2, 10, False, (3, 2))
+    graphs._warm_shape(
+        runner,
+        LoopGraphCapture(),
+        layout,
+        cuda_graph.BatchExecutionDescriptor(full, 10, 2, 5, 5),
+        False,
+        (3, 2),
+    )
     assert seen == [
         (LoopOp.PRELUDE, 0, none),
         (LoopOp.CORE, 0, none),
@@ -431,7 +439,14 @@ def test_warm_shape_runs_verify_prelude_and_core0_eagerly(monkeypatch):
         (LoopOp.CODA, 0, full),
     ]
     seen.clear()
-    graphs._warm_shape(runner, LoopGraphCapture(), layout, 2, 2, False, (3,))
+    graphs._warm_shape(
+        runner,
+        LoopGraphCapture(),
+        layout,
+        cuda_graph.BatchExecutionDescriptor(full, 2, 2, 1, 1),
+        False,
+        (3,),
+    )
     assert [mode for _, _, mode in seen] == [full] * 5
 
 
@@ -520,8 +535,7 @@ def test_piecewise_capture_matches_native_dummy_rows(monkeypatch, has_outer_ops)
         runner,
         loop_graph.LoopGraphCapture(),
         LoopLayout(2, has_outer_ops, has_outer_ops, True),
-        2,
-        11,
+        loop_graph.BatchExecutionDescriptor(CUDAGraphMode.PIECEWISE, 11, 2),
         True,
         (2,),
     )
@@ -666,7 +680,11 @@ def test_compact_core_warmup_matches_committed_kv_storage(
             max_decode_cudagraph_capture_tokens=None,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=16, max_num_batched_tokens=16),
-        model_config=SimpleNamespace(max_model_len=16),
+        model_config=SimpleNamespace(
+            max_model_len=16, hf_text_config=SimpleNamespace(loop_share_cache=False)
+        ),
+        additional_config={},
+        speculative_config=None,
         kv_transfer_config=None,
         lora_config=None,
     )
@@ -675,6 +693,8 @@ def test_compact_core_warmup_matches_committed_kv_storage(
     layer = SimpleNamespace(attn_norm=SimpleNamespace(weight=torch.empty(4)))
     state.model = SimpleNamespace(model=SimpleNamespace(layers=[layer], loop_core=range(1)))
     runner = SimpleNamespace(
+        vllm_config=config,
+        attn_groups=[],
         device=torch.device("cpu"),
         _prefill_pipeline=True,
         _supports_input_layout=lambda spans: True,
@@ -1109,7 +1129,7 @@ def test_warmup_wraps_capture_in_distributed_graph_capture(monkeypatch):
     monkeypatch.setattr(
         graphs,
         "_warm_shape",
-        lambda *args: events.append(("warm", args[4], args[5])) or True,
+        lambda *args: events.append(("warm", args[3].num_tokens, args[4])) or True,
     )
     runner = SimpleNamespace(
         device=fake_device,
@@ -1422,3 +1442,60 @@ def test_coordinate_tp_graphs_all_ineligible_clears_sizes_and_logs_once(monkeypa
     assert graphs.sizes == frozenset()
     assert len(logged) == 1
     assert "model state rejected graph padding" in logged[0]
+
+
+@pytest.mark.parametrize("warmed_up", [True, False], ids=["complete", "partial"])
+def test_rebinding_kv_invalidates_captures_and_input_owners(monkeypatch, warmed_up):
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.loop_execution import PreparedBatch
+
+    r = _make_runner()
+    r._cross_depth_decode = False
+    r._uva_capacity = 1
+    r.kv_connector = NO_OP_KV_CONNECTOR
+    monkeypatch.setattr(GPUModelRunner, "initialize_kv_cache", lambda self: None)
+    monkeypatch.setattr(torch.cuda, "Stream", object)
+    cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            decode_cudagraph_capture_request_sizes=[1, 2],
+            prefill_cudagraph_capture_token_sizes=[64, 128],
+            max_cudagraph_capture_size=128,
+            max_decode_cudagraph_capture_tokens=128,
+        ),
+        scheduler_config=SimpleNamespace(max_num_seqs=8, max_num_batched_tokens=128),
+        model_config=SimpleNamespace(max_model_len=512),
+    )
+    graphs = r._loop_cudagraph_manager = LoopCudaGraphManager(cfg, CUDAGraphMode.FULL_AND_PIECEWISE)
+    graphs.warmed_up = warmed_up
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    shape = BatchExecutionDescriptor(CUDAGraphMode.FULL, 128, 2, max_query_len=128)
+    graphs.prefill_plans[shape] = object()
+    graphs.entries["stale"] = object()
+    if warmed_up:
+        graphs.full_prefill_shapes = (shape,)
+        graphs.full_decode_sizes = (1, 2)
+    else:
+        graphs._capture_inputs = object()
+        graphs._capture_metadata = object()
+        graphs._capture_stacks["stale"] = object()
+    inputs = r._loop_input_builder
+    inputs.single_logit_builder = object()
+    inputs.tp_graph_padding = True
+    inputs.dp_graph_padding = True
+    inputs._core_replay = object()
+    batch = inputs.prepared_batch = PreparedBatch((), None, None)
+    batch.replay_frame = object()
+    r.initialize_kv_cache()
+    assert inputs._core_replay is batch.replay_frame is None
+    assert inputs.prepared_batch is inputs.single_logit_builder is None
+    assert not inputs.tp_graph_padding and not graphs.warmed_up
+    assert graphs._capture_inputs is graphs._capture_metadata is None
+    assert not graphs._capture_stacks
+    assert not inputs.dp_graph_padding and not graphs.entries and not graphs.full_decode_sizes
+    assert not graphs.prefill_plans and not graphs.full_prefill_shapes
+    assert graphs.prefill_sizes == (64, 128)

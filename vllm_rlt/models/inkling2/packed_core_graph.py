@@ -29,8 +29,25 @@ class InklingGraphCapture(LoopGraphCapture):
         self.prefill_pipeline = prefill_pipeline
         self.packed_cache = packed_cache
 
+    supports_full_prefill = True
+
+    def prefill_shapes(self, sizes, max_requests):
+        from vllm_rlt.models.inkling2.capacity_prefill import prefill_shapes
+
+        return prefill_shapes(self.runner, sizes, max_requests)
+
+    @staticmethod
+    def supports_prefill_batch(spans):
+        # A single-token row may be classified as decode by the attention builder.
+        return all(s.token_start == 0 and s.token_count > 1 and not s.coda_remainder for s in spans)
+
+    def create_prefill_plan(self, shape, metadata):
+        from vllm_rlt.models.inkling2.capacity_prefill import InklingPrefillPlan
+
+        return InklingPrefillPlan(self.runner, shape, metadata)
+
     def persistent_metadata_storage(self) -> set[int]:
-        storage = set()
+        storage: set[int] = set()
         for groups in self.runner.attn_groups:
             for group in groups:
                 builder = group.get_metadata_builder()
@@ -113,7 +130,7 @@ class PackedCoreGraphBuffers:
             for index, group in enumerate(runner.kv_cache_config.kv_cache_groups)
             for name in group.layer_names
         }
-        by_route = {}
+        by_route: dict[tuple[tuple[int, ...], tuple[int, ...]], InklingSconvMetadata] = {}
         self.conv_metadata = {}
         self.conv_sources = []
         self.conv_owners = []

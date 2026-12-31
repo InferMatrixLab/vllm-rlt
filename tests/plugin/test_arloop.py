@@ -638,7 +638,7 @@ def test_arloop_supports_piecewise_false_resolves_effective_graph_mode(monkeypat
     monkeypatch.setattr(
         mgr_pw,
         "_warm_shape",
-        lambda _r, _c, _l, _req, tok, prefill, _t: warmed.append((tok, prefill)) or True,
+        lambda _r, _c, _l, shape, prefill, _t: warmed.append((shape.num_tokens, prefill)) or True,
     )
     mgr_pw.warmup(runner, layout)
     assert mgr_pw.mode is CUDAGraphMode.NONE
@@ -654,7 +654,7 @@ def test_arloop_supports_piecewise_false_resolves_effective_graph_mode(monkeypat
     monkeypatch.setattr(
         mgr_fp,
         "_warm_shape",
-        lambda _r, _c, _l, _req, tok, prefill, _t: warmed.append((tok, prefill)) or True,
+        lambda _r, _c, _l, shape, prefill, _t: warmed.append((shape.num_tokens, prefill)) or True,
     )
     mgr_fp.warmup(runner, layout)
     assert mgr_fp.mode is CUDAGraphMode.FULL_DECODE_ONLY

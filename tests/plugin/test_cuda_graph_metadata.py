@@ -1282,3 +1282,108 @@ def test_full_miss_keeps_existing_dispatch_outside_ordinary_tp(tp_decode_runner,
     assert actual is desc and step.num_tokens_after_padding is None
     expected = None if case == "tp1" else CUDAGraphMode.NONE
     assert step.cudagraph_mode_override is expected
+
+
+@pytest.mark.parametrize("count", [1, 2, 4])
+def test_capacity_plan_keeps_only_live_views_and_fixed_row_maps(count, monkeypatch):
+    pytest.importorskip("vllm")
+    from vllm.config import CUDAGraphMode
+    from vllm.models.inkling.nvidia.sconv_swa_attn import InklingSconvMetadata
+    from vllm.models.inkling2.nvidia.attention import Inkling2AttentionMetadata
+    from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+
+    from vllm_rlt.models.inkling2 import capacity_prefill
+    from vllm_rlt.models.inkling2.capacity_prefill import InklingPrefillPlan
+
+    calls = []
+    monkeypatch.setattr(capacity_prefill, "sconv_seq_metadata", lambda *args: calls.append(args))
+    tokens = 256
+    capacity = BatchExecutionDescriptor(CUDAGraphMode.FULL, tokens, count, max_query_len=tokens)
+    q = tokens // count
+    seq, query = torch.full((count,), q), torch.arange(0, tokens + 1, q)
+    tables = (
+        torch.zeros((count, 4), dtype=torch.int32),
+        torch.zeros((count, 4), dtype=torch.int32),
+    )
+    slots = torch.zeros((2, tokens), dtype=torch.int64)
+    scratch = torch.zeros(tokens, dtype=torch.int32)
+    conv = InklingSconvMetadata(tables[1], slots[1], scratch, scratch)
+    att = Inkling2AttentionMetadata(
+        num_actual_tokens=tokens,
+        max_query_len=tokens,
+        query_start_loc=query,
+        max_seq_len=q,
+        seq_lens=seq,
+        block_table=tables[0],
+        slot_mapping=slots[0],
+        query_lens_cpu=seq.numpy(),
+        seq_lens_cpu=seq.numpy(),
+    )
+    meta = {"att": att, "conv": conv, "other": conv}
+    groups = object()
+    config = SimpleNamespace(
+        kv_cache_groups=[SimpleNamespace(layer_names=n) for n in [["att"], ["conv", "other"]]]
+    )
+    runner = SimpleNamespace(
+        block_tables=SimpleNamespace(input_block_tables=tables, slot_mappings=slots),
+        attn_groups=groups,
+        kv_cache_config=config,
+        input_buffers=SimpleNamespace(query_start_loc=query, seq_lens=seq),
+    )
+    batch = SimpleNamespace(
+        num_reqs=count,
+        num_reqs_after_padding=count,
+        num_tokens=tokens,
+        num_tokens_after_padding=tokens,
+        max_query_len=tokens,
+        num_scheduled_tokens=[q] * count,
+        query_start_loc_np=query.tolist(),
+        seq_lens_cpu_upper_bound=seq.clone(),
+        is_prefilling_np=[True] * count,
+        query_start_loc=query,
+        seq_lens=seq,
+    )
+    plan = InklingPrefillPlan(runner, capacity, meta)
+    bind = plan.bind
+    tables[0][0, 0] = 5
+    slots.fill_(7)
+    scratch.fill_(3)
+    live = bind(batch, tables, slots, groups, config)
+    assert live["att"].max_query_len == tokens
+    assert live["att"] is att
+    assert len(calls) == 1 and calls[0][0] is plan.query and calls[0][-1] == tokens
+    assert calls[0][3] is live["conv"].seq_idx and calls[0][4] is live["conv"].query_start
+    assert live["att"].block_table[0, 0] == 5 and live["conv"].slot_mapping[0] == 7
+    assert conv.seq_idx is scratch and conv.query_start is scratch
+    assert live["conv"] is not conv
+    assert not live["conv"].seq_idx.any() and not live["conv"].query_start.any()
+    assert live["other"] is live["conv"]
+    for t, s in [(tables, slots.clone()), (tables[::-1], slots), (tables[:1], slots)]:
+        with pytest.raises(SystemExit):
+            bind(batch, t, s, groups, config)
+    for field, value in (
+        ("max_query_len", 7),
+        ("num_tokens", tokens + 1),
+        ("num_reqs", count + 1),
+        ("num_reqs_after_padding", count + 1),
+        ("num_tokens_after_padding", tokens + 1),
+        ("query_start_loc", query.clone()),
+        ("seq_lens", seq.clone()),
+    ):
+        with pytest.raises(SystemExit):
+            bind(SimpleNamespace(**{**vars(batch), field: value}), tables, slots, groups, config)
+    with pytest.raises(SystemExit):
+        bind(batch, tables, slots, groups, object())
+    with pytest.raises(ValueError, match="short-convolution"):
+        InklingPrefillPlan(runner, capacity, dict.fromkeys(meta, att))
+    with pytest.raises(ValueError, match="row map"):
+        InklingPrefillPlan(runner, capacity, {**meta, "conv": replace(conv, seq_idx=scratch[:-1])})
+    with pytest.raises(ValueError, match="mapping"):
+        InklingPrefillPlan(runner, capacity, {"att": conv, "conv": att, "other": conv})
+    with pytest.raises(SystemExit, match="Incompatible Inkling"):
+        InklingPrefillPlan(
+            runner, capacity, {**meta, "att": replace(att, max_query_len=tokens - 1)}
+        )
+    att.num_decode_reqs = 1
+    with pytest.raises(SystemExit):
+        InklingPrefillPlan(runner, capacity, meta)

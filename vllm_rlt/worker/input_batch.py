@@ -611,6 +611,8 @@ class LoopInputBuilder:
             if step is not None and step.num_tokens_after_padding is not None:
                 batch.input_ids[batch.num_tokens :].zero_()
                 batch.positions[batch.num_tokens :].zero_()
+        if step is not None and step.prefill_capacity is not None:
+            batch.max_query_len = step.prefill_capacity.max_query_len
         self.prepared_batch = (
             PreparedBatch(
                 row_keys,  # type: ignore[arg-type]
@@ -799,6 +801,10 @@ class LoopInputBuilder:
     ) -> None:
         if step.cudagraph_mode_override not in (CUDAGraphMode.FULL, CUDAGraphMode.PIECEWISE):
             return
+        if step.prefill_capacity is not None:
+            if not LoopInputBuilder._valid_prefill_rows(step, state, rows):
+                check_graph_fallback(runner.vllm_config, step, "incompatible local prefill rows")
+            return
         if step.is_uniform_decode:
             tokens = len(step.spans)
             compatible = state.decode_graph_eligible if transfer else not state.has_prefill
@@ -814,6 +820,18 @@ class LoopInputBuilder:
             or not compatible
         ):
             check_graph_fallback(runner.vllm_config, step, "incompatible local rows")
+
+    @staticmethod
+    def _valid_prefill_rows(
+        step: LoopExecution, state: BatchReqState, rows: tuple[InputRowKey, ...] | None
+    ) -> bool:
+        # _resolve_input_rows has already checked each request, start and length.
+        return (
+            rows is not None
+            and len(rows) == len(step.spans)
+            and state.num_tokens == sum(s.token_count for s in step.spans)
+            and bool(state.is_prefilling_np.all())
+        )
 
     def _supports_graph_dispatch(self, runner: LoopModelRunner) -> bool:
         # Native dispatch owns DP counts. TP ranks need a coordinated inventory
@@ -902,6 +920,21 @@ class LoopInputBuilder:
             uniform_decode = verify_requests is not None
         step.is_uniform_decode = uniform_decode
         mode = graphs.mode.decode_mode() if uniform_decode else graphs.mode.mixed_mode()
+        if not uniform_decode and not transfer and hasattr(graphs, "select_prefill"):
+            shape = graphs.select_prefill(step.spans, real_tokens)
+            if shape is not None:
+                # TP already checked the shared group. Validate local rows after
+                # dispatch there, but before committing to a graph on one GPU.
+                if not tp and (
+                    _direct_group_ineligibility_reason(step) is not None
+                    or not self._valid_prefill_rows(step, batch_req_state, rows)
+                ):
+                    return batch_desc
+                step.prefill_capacity = shape
+                step.cudagraph_mode_override = shape.cg_mode
+                if shape.num_tokens > real_tokens:
+                    step.num_tokens_after_padding = shape.num_tokens
+                return shape
         if verify_requests is not None:
             tokens = verify_requests * width
         elif mode is CUDAGraphMode.FULL and uniform_decode:
@@ -1145,6 +1178,10 @@ class LoopInputBuilder:
             else:
                 prepared.attn_inputs = _prepare_base_attn(runner, input_batch)
         return prepared.attn_inputs
+
+    def reset_kv_cache(self) -> None:
+        self.reset_graph_capture()
+        self.single_logit_builder = None
 
     def reset_graph_capture(self) -> None:
         """Drop eligibility before warming a new or temporary capture pool."""
