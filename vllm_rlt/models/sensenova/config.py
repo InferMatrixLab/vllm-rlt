@@ -114,7 +114,7 @@ class SenseNovaLoopRuntimeConfig(Qwen3_5ForConditionalGenerationConfig):
         if parallel.world_size_across_dp != 1:
             raise ValueError("SenseNova Loop requires a single GPU")
         unsupported = {
-            "quantization": model.quantization is not None,
+            "quantization": model.quantization not in (None, "auto_awq"),
             "speculative_config": vllm_config.speculative_config is not None,
             "lora_config": vllm_config.lora_config is not None,
             "kv_transfer_config": vllm_config.kv_transfer_config is not None,

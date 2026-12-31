@@ -13,7 +13,7 @@ from vllm_rlt.models.looped_qwen35.config import LOOPED_QWEN_ARCH
 from vllm_rlt.models.looped_qwen35.layout import looped_qwen35_layout
 from vllm_rlt.models.nanbeige.layout import nanbeige_layout
 from vllm_rlt.models.ouro.layout import ouro_layout
-from vllm_rlt.models.sensenova import SENSENOVA_ARCH, VL_ARCHITECTURE
+from vllm_rlt.models.sensenova import SENSENOVA_TEXT_ARCHITECTURES, VL_ARCHITECTURE
 from vllm_rlt.models.sensenova.layout import sensenova_layout
 
 LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
@@ -38,10 +38,13 @@ LOOP_MODELS: dict[str, tuple[str, LoopLayoutBuilder]] = {
         "vllm_rlt.models.glm_loop.model:LoopGlmForConditionalGeneration",
         glm_loop_layout,
     ),
-    SENSENOVA_ARCH: (
-        "vllm_rlt.models.sensenova.model:LoopSenseNovaForConditionalGeneration",
-        sensenova_layout,
-    ),
+    **{
+        arch: (
+            "vllm_rlt.models.sensenova.model:LoopSenseNovaForConditionalGeneration",
+            sensenova_layout,
+        )
+        for arch in SENSENOVA_TEXT_ARCHITECTURES
+    },
     VL_ARCHITECTURE: (
         "vllm_rlt.models.sensenova.multimodal:SenseNovaLoopVLForConditionalGeneration",
         sensenova_layout,

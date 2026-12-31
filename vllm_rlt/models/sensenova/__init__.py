@@ -1,6 +1,7 @@
 """SenseNova Loop text adapter."""
 
 SENSENOVA_ARCH = "SenseNovaLoopForConditionalGeneration"
+SENSENOVA_TEXT_ARCHITECTURES = (SENSENOVA_ARCH, "Qwen3_5LoopForConditionalGeneration")
 VL_ARCHITECTURE = "SenseNovaLoopVLForConditionalGeneration"
 
 
@@ -15,5 +16,5 @@ def register_sensenova() -> None:
     )
 
     AutoConfig.register(MODEL_TYPE, SenseNovaLoopConfig, exist_ok=True)
-    MODELS_CONFIG_MAP[SENSENOVA_ARCH] = SenseNovaLoopRuntimeConfig
-    MODELS_CONFIG_MAP[VL_ARCHITECTURE] = SenseNovaLoopRuntimeConfig
+    for architecture in (*SENSENOVA_TEXT_ARCHITECTURES, VL_ARCHITECTURE):
+        MODELS_CONFIG_MAP[architecture] = SenseNovaLoopRuntimeConfig
