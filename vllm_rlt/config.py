@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib.metadata import entry_points
+from typing import Literal, cast
 
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.kv_cache_interface import KVCacheSpecKind
@@ -24,6 +25,9 @@ class LoopRuntimeConfig:
     speculative_tokens: int = 1
     piggyback_draft_coda: bool = False
 
+    ouro_sparse_mode: Literal["off", "online"] = "off"
+    ouro_sparse_ratio: float = 0.1
+
     # Internal execution choices. The public parser accepts only the settings above.
     # Above 8 active sequences H20e decode bandwidth saturates; cap piggyback overhead.
     piggyback_max_active_seqs: int = 8
@@ -43,6 +47,13 @@ class LoopRuntimeConfig:
     scheduler_enable_decode_reservation: bool = True
     scheduler_aging_steps: int = 16
 
+    def __post_init__(self) -> None:
+        if self.ouro_sparse_mode not in ("off", "online"):
+            raise ValueError("rlt_ouro_sparse_mode must be off or online")
+        ratio = self.ouro_sparse_ratio
+        if type(ratio) not in (int, float) or not 0 < ratio <= 1:
+            raise ValueError("rlt_ouro_sparse_ratio must be a number in (0, 1]")
+
     @property
     def block_speculation(self) -> bool:
         return self.self_speculation and (self.speculative_tokens > 1 or self.piggyback_draft_coda)
@@ -51,10 +62,16 @@ class LoopRuntimeConfig:
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
         trace_steps = self_speculation = piggyback_draft_coda = False
         speculative_tokens = 1
+        sparse_mode: Literal["off", "online"] = "off"
+        sparse_ratio = 0.1
         for key, value in (config or {}).items():
             if not key.startswith("rlt_"):
                 continue
-            if key == "rlt_speculative_tokens":
+            if key == "rlt_ouro_sparse_mode":
+                sparse_mode = cast(Literal["off", "online"], value)
+            elif key == "rlt_ouro_sparse_ratio":
+                sparse_ratio = cast(float, value)
+            elif key == "rlt_speculative_tokens":
                 if type(value) is not int or value < 1:
                     raise ValueError(f"{key} must be a positive integer")
                 speculative_tokens = value
@@ -81,6 +98,8 @@ class LoopRuntimeConfig:
             raise ValueError("rlt_piggyback_draft_coda currently requires rlt_speculative_tokens=1")
         return cls(
             trace_steps=trace_steps,
+            ouro_sparse_mode=sparse_mode,
+            ouro_sparse_ratio=sparse_ratio,
             self_speculation=self_speculation,
             speculative_tokens=speculative_tokens,
             piggyback_draft_coda=piggyback_draft_coda,
