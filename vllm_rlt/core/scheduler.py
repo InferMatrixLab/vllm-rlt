@@ -579,7 +579,10 @@ class LoopScheduler(SchedulerInterface):
         allow_optimistic_adaptive = (
             self._optimistic_adaptive_enabled
             and selected_op is LoopOp.CORE
-            and not any(span.prefill for _, span in selected)
+            and not any(
+                span.prefill or span.block_start is not None or span.propose_draft
+                for _, span in selected
+            )
             and all(span.token_count == 1 for _, span in selected)
             and len({span.request_id for _, span in selected}) == len(selected)
         )
@@ -637,6 +640,10 @@ class LoopScheduler(SchedulerInterface):
                 span,
                 allow_optimistic_adaptive=allow_optimistic_adaptive,
             )
+            if span.check_exit and (
+                advanced_after_schedule or work.completed_depth < span.depth - 1
+            ):
+                output.requires_async_masking = True
             spans.append(span)
             submissions.append(_Submission(state, work, span, advanced_after_schedule))
         if submissions:
