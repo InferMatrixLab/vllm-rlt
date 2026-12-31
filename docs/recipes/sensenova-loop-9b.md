@@ -1,11 +1,11 @@
 # SenseNova-Loop-9B
 
-Use the local BF16 checkpoint on one GPU with vLLM and the
-RLT plugin installed. Each token traverses 4 Prelude layers, 24 shared Core
+Use a local BF16 or [official 4-bit AWQ checkpoint](https://huggingface.co/sensenova/SenseNova-Loop-9B-AWQ)
+on one GPU with vLLM and the RLT plugin installed. Each token traverses 4 Prelude layers, 24 shared Core
 layers twice, then 4 Coda layers. Sampling follows Coda. Each visit has its
 own attention KV and Gated DeltaNet state. Requests can specify a depth of
 two or omit the depth. The default adapter is text-only. Prefix caching,
-speculation, offload, LoRA and quantized weights are unsupported.
+speculation, offload and LoRA are unsupported.
 
 ## Run one service at a time
 
@@ -33,6 +33,14 @@ vllm-rlt serve "${common[@]}"
 # vllm serve "${common[@]}"
 ```
 
+For AWQ, set `MODEL=./SenseNova-Loop-9B-AWQ` before constructing `common`.
+vLLM detects the AWQ configuration from the checkpoint. The decoder reuses
+vLLM's AutoAWQ linear kernels for the fused projections and language-model
+head. The token embedding dequantizes the requested rows. Both Core visits
+share the repacked projection modules and use their own attention KV and GDN
+state. The vision tower, mHC routers and GDN A/B projections use their
+checkpoint precision.
+
 RLT schedules Prelude, Core 0, Core 1 and Coda as separate operations.
 At queue depth 3, the engine can queue fixed-depth Core work using the
 previous token on the device while its sample is still being read back.
@@ -47,7 +55,7 @@ Packed Core.
 Uniform decode can pad to the next captured graph size. Stable text decode
 batches can reuse their prepared inputs across Core passes.
 
-For exact greedy and sampled logprob comparisons, use vLLM 0.36.0 with
+For BF16 greedy and sampled logprob comparisons, use vLLM 0.36.0 with
 `VLLM_BATCH_INVARIANT=1 VLLM_USE_BREAKABLE_CUDAGRAPH=0` in both services.
 When a prompt is split, RLT aligns non-final GDN prefill chunks to 64 tokens
 and keeps at least two tokens in the final chunk. The mHC router uses the
@@ -57,6 +65,9 @@ the gates share a kernel. With `FULL_DECODE_ONLY`, prefill and mixed
 prefill/decode batches execute eagerly with live attention and GDN metadata.
 The GDN backend in vLLM 0.35.0rc0 requires the
 batch width and prefill boundaries to match for exact comparisons.
+For AWQ throughput, leave `VLLM_BATCH_INVARIANT` unset so AutoAWQ can choose
+Marlin on supported CUDA devices. Compare output agreement separately from
+latency and throughput.
 
 With the adaptive threshold enabled, a single unfinished request can use
 512 prompt tokens and batches of two or more use a limit of 256 tokens per
@@ -111,7 +122,7 @@ done
 
 Restart with the RLT service and run the same command with a different
 result filename. Compare median output throughput, TTFT P50/P95 and
-TPOT P50/P95 across at least three paired repetitions. Verify long-prompt
-outputs and sampled log probabilities with batch invariance enabled.
+TPOT P50/P95 across at least three paired repetitions. For BF16, verify
+long-prompt outputs and sampled log probabilities with batch invariance enabled.
 Include prompts that exercise different chunk boundaries and batch widths.
 Disable tracing for timing.
