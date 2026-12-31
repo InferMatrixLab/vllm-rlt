@@ -132,6 +132,8 @@ def _glm54_model_config(
     coda: int = 24,
     swa_window: int = 128,
     index_topk: int = 2048,
+    architecture: str = "GlmLoopForConditionalGeneration",
+    supports_multimodal_inputs: bool = False,
 ) -> SimpleNamespace:
     text = SimpleNamespace(
         model_type="glm_loop_text",
@@ -143,8 +145,9 @@ def _glm54_model_config(
         index_topk=index_topk,
     )
     return SimpleNamespace(
-        architecture="GlmLoopForConditionalGeneration",
+        architecture=architecture,
         hf_text_config=text,
+        supports_multimodal_inputs=supports_multimodal_inputs,
     )
 
 
@@ -2471,19 +2474,36 @@ def test_glm_loop_full_graph_metadata_fp8_mixed_and_separate_modes(
 
 @torch.inference_mode()
 def test_glm54_multimodal_config_gate_and_mrope_parity() -> None:
-    """Verify GLM-5.4 multimodal config gate and non-contiguous 3D MRoPE stage parity."""
-    from vllm_rlt.models.glm_loop.config import is_glm_loop_multimodal_model_config
+    """Verify GLM-5.4 multimodal layout gate and non-contiguous 3D MRoPE stage parity."""
+    pytest.importorskip("vllm.models.glm_loop")
 
-    # 1. Config gate: only GlmLoopForConditionalGeneration with supports_multimodal_inputs=True.
-    mm_cfg = _glm54_model_config()
-    mm_cfg.supports_multimodal_inputs = True
-    mm_cfg.hf_config = SimpleNamespace(architectures=["GlmLoopForConditionalGeneration"])
-    assert is_glm_loop_multimodal_model_config(mm_cfg)
-    mm_cfg.hf_config = SimpleNamespace(architectures=["GlmLoopForCausalLM"])
-    assert not is_glm_loop_multimodal_model_config(mm_cfg)
-    mm_cfg.hf_config = SimpleNamespace(architectures=["GlmLoopForConditionalGeneration"])
-    mm_cfg.supports_multimodal_inputs = False
-    assert not is_glm_loop_multimodal_model_config(mm_cfg)
+    # 1. Layout gate: only GlmLoopForConditionalGeneration with supports_multimodal_inputs=True.
+    mm_layout = LoopLayout.from_model_config(
+        _glm54_model_config(
+            architecture="GlmLoopForConditionalGeneration",
+            supports_multimodal_inputs=True,
+        )
+    )
+    assert mm_layout.supports_multimodal is True
+    assert mm_layout.supports_dp_stage_lockstep is False
+
+    causal_layout = LoopLayout.from_model_config(
+        _glm54_model_config(
+            architecture="GlmLoopForCausalLM",
+            supports_multimodal_inputs=True,
+        )
+    )
+    assert causal_layout.supports_multimodal is False
+    assert causal_layout.supports_dp_stage_lockstep is True
+
+    text_only_layout = LoopLayout.from_model_config(
+        _glm54_model_config(
+            architecture="GlmLoopForConditionalGeneration",
+            supports_multimodal_inputs=False,
+        )
+    )
+    assert text_only_layout.supports_multimodal is False
+    assert text_only_layout.supports_dp_stage_lockstep is True
 
     # 2. Non-contiguous (3, T) MRoPE parity + NaN-poisoned non-PRELUDE embeds.
     torch.manual_seed(7)
@@ -2544,9 +2564,7 @@ def test_glm54_multimodal_scheduler_and_model_state_guards(
     from vllm_rlt.models.glm_loop.model_state import LoopGlmModelState
     from vllm_rlt.worker.loop_execution import loop_execution
 
-    mm_cfg = _glm54_model_config()
-    mm_cfg.supports_multimodal_inputs = True
-    mm_cfg.hf_config = SimpleNamespace(architectures=["GlmLoopForConditionalGeneration"])
+    mm_cfg = _glm54_model_config(supports_multimodal_inputs=True)
     mm_layout = LoopLayout.from_model_config(mm_cfg)
     assert mm_layout.supports_multimodal is True
     assert mm_layout.supports_dp_stage_lockstep is False

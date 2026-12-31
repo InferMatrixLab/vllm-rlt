@@ -5,10 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from vllm_rlt.core.loop_types import LoopLayout
-from vllm_rlt.models.glm_loop.config import (
-    is_glm_loop_multimodal_model_config,
-    resolve_rlt_glm_loop_layout,
-)
+from vllm_rlt.models.glm_loop.config import resolve_rlt_glm_loop_layout
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -16,7 +13,10 @@ if TYPE_CHECKING:
 
 def glm_loop_layout(model_config: ModelConfig) -> LoopLayout:
     glm_layout = resolve_rlt_glm_loop_layout(model_config.hf_text_config)
-    supports_multimodal = is_glm_loop_multimodal_model_config(model_config)
+    supports_multimodal = (
+        model_config.architecture == "GlmLoopForConditionalGeneration"
+        and model_config.supports_multimodal_inputs
+    )
     return LoopLayout(
         num_loops=glm_layout.cycles,
         has_prelude=glm_layout.prelude_layers > 0,

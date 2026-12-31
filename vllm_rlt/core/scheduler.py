@@ -2231,11 +2231,7 @@ class LoopScheduler(SchedulerInterface):
         return sum(not state.request.is_finished() for state in self._request_states.values())
 
     def has_finished_requests(self) -> bool:
-        return bool(
-            self._req_ids_to_remove_from_worker
-            or self._rejected_outputs_by_client
-            or (self._encoder is not None and getattr(self._encoder.cache, "freed", ()))
-        )
+        return bool(self._req_ids_to_remove_from_worker or self._rejected_outputs_by_client)
 
     @property
     def pause_state(self) -> PauseState:
