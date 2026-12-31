@@ -1168,8 +1168,9 @@ def test_run_defers_graph_replay_until_after_warmup(monkeypatch, mode_name):
 
     wrapper = GuardedWrapper()
 
-    def warmup_runnable(*args):
-        assert case.ctx.cudagraph_runtime_mode is CUDAGraphMode.FULL
+    def warmup_fn(*args):
+        expected_mode = mode if mode is CUDAGraphMode.FULL else CUDAGraphMode.NONE
+        assert case.ctx.cudagraph_runtime_mode is expected_mode
         calls["eager"] += 1
         return "eager-run"
 
@@ -1194,13 +1195,12 @@ def test_run_defers_graph_replay_until_after_warmup(monkeypatch, mode_name):
             batch_descriptor=case.entry.batch_descriptor,
             matches_borrowed_inputs=lambda *a: True,
             stage_inputs=lambda *a: None,
-            runnable=warmup_runnable,
             forward=wrapper,
         ),
     )
 
     # First call during warmup: eager warmup + single capture, zero replay.
-    assert case.run(body=lambda *_: "captured") == "captured"
+    assert case.run(body=warmup_fn) == "captured"
     assert calls == {"eager": 1, "capture": 1, "replay": 0}
 
     # Cached hit while still inside warmup (before IPC registration): must run

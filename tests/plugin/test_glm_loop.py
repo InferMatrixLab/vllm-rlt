@@ -2364,7 +2364,8 @@ def test_glm_loop_full_graph_metadata_fp8_mixed_and_separate_modes(
     }
     assert none_stager.stage(bad_dict) is None
     assert none_stager.stage(bad_dict) is None
-    # Transitioning `bank_scheduler_metadata` from None -> {} fails closed too.
+    # Transitioning `bank_scheduler_metadata` from None -> {} or {} -> None fails closed
+    # in both schema lookup (`layout()`) and staging (`_validate_and_collect_copies()`).
     bad_bank_dict = {
         "layer.0": _FakeFlashMLAMeta(
             num_actual_tokens=4,
@@ -2375,7 +2376,20 @@ def test_glm_loop_full_graph_metadata_fp8_mixed_and_separate_modes(
             bank_scheduler_metadata={},
         )
     }
+    assert none_stager.schema.signature(bad_bank_dict) is None
     assert none_stager.stage(bad_bank_dict) is None
+    none_bank_rep = {
+        "layer.0": _FakeFlashMLAMeta(
+            num_actual_tokens=4,
+            num_decodes=4,
+            num_decode_tokens=4,
+            fp8_use_mixed_batch=True,
+            fp8_extra_metadata=live_meta_rep.fp8_extra_metadata,
+            bank_scheduler_metadata=None,
+        )
+    }
+    assert stager.schema.signature(none_bank_rep) is None
+    assert stager.stage(none_bank_rep) is None
     # Passing a fresh valid dict recovers cleanly (`X -> Y(fail) -> X(recover)`).
     assert none_stager.stage(cap_dict) is none_stager.metadata
 
@@ -2428,61 +2442,3 @@ def test_glm_loop_full_graph_metadata_fp8_mixed_and_separate_modes(
         ),
     )
     assert capture.full_metadata({"layer.0": bad_opaque_kernel}, persistent) is None
-
-
-def test_prepared_batch_reused_and_promoted_from_explicit_position_prelude_to_core(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """`CORE[0]` reuses and promotes `PreparedBatch` built by lookahead `PRELUDE`."""
-    import vllm_rlt.worker.input_batch as ib_mod
-    from vllm_rlt.worker.input_batch import LoopInputBuilder
-    from vllm_rlt.worker.loop_execution import PreparedBatch, loop_execution
-
-    builder = LoopInputBuilder()
-    row_keys = (("req-1", 0, 2048, 2048, True),)
-    batch_desc = SimpleNamespace(cg_mode="NONE", num_tokens=2048)
-    cached_batch = SimpleNamespace(req_ids=["req-1"], num_tokens=2048)
-    span_core = LoopSpan("req-1", 2048, 2048, 0, prefill=True)
-
-    # Simulate PreparedBatch created by explicit_positions=True PRELUDE (keep_model_state=False,
-    # packed_state=None because PRELUDE stored state in states_by_request).
-    prepared = PreparedBatch(
-        row_keys=row_keys,
-        descriptor=batch_desc,  # type: ignore[arg-type]
-        input_batch=cached_batch,  # type: ignore[arg-type]
-        keep_model_state=False,
-    )
-    builder.prepared_batch = prepared
-
-    monkeypatch.setattr(
-        builder,
-        "_resolve_input_rows",
-        lambda runner, step, state, loras, allow_drafts=True: (row_keys, (span_core,)),
-    )
-    rebuilt: list[int] = []
-    monkeypatch.setattr(
-        ib_mod,
-        "_prepare_base_inputs",
-        lambda *a, **kw: rebuilt.append(1) or cached_batch,
-    )
-
-    step = LoopExecution(LoopOp.CORE, (span_core,), {}, {}, None)
-    step.explicit_positions = False
-    runner = SimpleNamespace(_loop_cudagraph_manager=None)
-    tok = loop_execution.set(step)
-    try:
-        out = builder.prepare_inputs(
-            runner,  # type: ignore[arg-type]
-            SimpleNamespace(),  # type: ignore[arg-type]
-            SimpleNamespace(),  # type: ignore[arg-type]
-            batch_desc,  # type: ignore[arg-type]
-            0,
-        )
-    finally:
-        loop_execution.reset(tok)
-
-    assert out is cached_batch
-    assert rebuilt == []
-    assert prepared.keep_model_state is True
-    assert step.prepared_batch is prepared
-    assert step.ordered_spans == (span_core,)

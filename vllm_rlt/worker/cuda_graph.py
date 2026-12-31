@@ -340,7 +340,6 @@ def _walk_nested_dataclass(
     nested_unbound: list[tuple[str, ...]],
     scalar_paths: list[tuple[str, ...]],
     isolated_fields: list[tuple[tuple[str, ...], type, bool]],
-    absent_isolated: list[tuple[str, ...]],
     *,
     reject_containers: bool = False,
     structural_scalars: frozenset[str] = frozenset(),
@@ -359,10 +358,7 @@ def _walk_nested_dataclass(
             else:
                 nested_unbound.append(sub_path)
         elif name in isolated_attrs:
-            if val is None:
-                absent_isolated.append(sub_path)
-            else:
-                isolated_fields.append((sub_path, type(val), isinstance(val, dict)))
+            isolated_fields.append((sub_path, type(val), isinstance(val, dict)))
         elif _is_dataclass_instance(val):
             if _walk_nested_dataclass(
                 val,
@@ -372,7 +368,6 @@ def _walk_nested_dataclass(
                 nested_unbound,
                 scalar_paths,
                 isolated_fields,
-                absent_isolated,
                 reject_containers=reject_containers,
                 structural_scalars=structural_scalars,
                 isolated_attrs=isolated_attrs,
@@ -402,7 +397,6 @@ class _ValueSchema:
     absent_sub_attrs: tuple[str, ...]
     scalar_paths: tuple[tuple[str, ...], ...] = ()
     isolated_fields: tuple[tuple[tuple[str, ...], type, bool], ...] = ()
-    absent_isolated: tuple[tuple[str, ...], ...] = ()
     reject_containers: bool = False
     has_container_cuda: bool = False
 
@@ -432,12 +426,7 @@ class _ValueSchema:
             return None
         if any(getattr(value, a, None) is not None for a in self.absent_sub_attrs):
             return None
-        if (
-            not self.has_nested
-            and not self.scalar_paths
-            and not self.isolated_fields
-            and not self.absent_isolated
-        ):
+        if not self.has_nested and not self.scalar_paths and not self.isolated_fields:
             return self.value_type, tuple(top_entries)
         opaque_entries = []
         for attr, sub_type, has_bt, bt_cuda_only in self.opaque_subs:
@@ -461,8 +450,6 @@ class _ValueSchema:
             )
             for p in self.nested_unbound
         ):
-            return None
-        if any(_resolve_path(value, p) is not None for p in self.absent_isolated):
             return None
         for path, expected_type, require_empty in self.isolated_fields:
             live = _resolve_path(value, path)
@@ -488,8 +475,8 @@ class _ValueSchema:
             tuple(opaque_entries),
             tuple(scalar_entries),
         )
-        if self.isolated_fields or self.absent_isolated:
-            return (*base, self.isolated_fields, self.absent_isolated)
+        if self.isolated_fields:
+            return (*base, self.isolated_fields)
         return base
 
 
@@ -512,7 +499,6 @@ def _discover_value_schema(
     absent_sub_attrs: list[str] = []
     scalar_paths: list[tuple[str, ...]] = []
     isolated_fields: list[tuple[tuple[str, ...], type, bool]] = []
-    absent_isolated: list[tuple[str, ...]] = []
     has_container_cuda = False
 
     field_names = (
@@ -529,10 +515,7 @@ def _discover_value_schema(
         if isinstance(attr_val, torch.Tensor):
             flat_unbound.append(name)
         elif name in isolated_attrs:
-            if attr_val is None:
-                absent_isolated.append((name,))
-            else:
-                isolated_fields.append(((name,), type(attr_val), isinstance(attr_val, dict)))
+            isolated_fields.append(((name,), type(attr_val), isinstance(attr_val, dict)))
         elif attr_val is None:
             (absent_sub_attrs if name in ("decode", "prefill") else flat_unbound).append(name)
         elif _is_dataclass_instance(attr_val):
@@ -544,7 +527,6 @@ def _discover_value_schema(
                 nested_unbound,
                 scalar_paths,
                 isolated_fields,
-                absent_isolated,
                 reject_containers=reject_containers,
                 structural_scalars=structural_scalars,
                 isolated_attrs=isolated_attrs,
@@ -577,7 +559,6 @@ def _discover_value_schema(
         absent_sub_attrs=tuple(absent_sub_attrs),
         scalar_paths=tuple(scalar_paths),
         isolated_fields=tuple(isolated_fields),
-        absent_isolated=tuple(absent_isolated),
         reject_containers=reject_containers,
         has_container_cuda=has_container_cuda,
     )
@@ -665,8 +646,8 @@ def _same_tensor_spec(live: Any, target: torch.Tensor) -> bool:
 
 def _apply_nested_replacements(
     node: Any,
-    top_updates: dict[str, Any],
-    nested_replacements: dict[tuple[str, ...], Any],
+    top_updates: Mapping[str, Any],
+    nested_replacements: Mapping[tuple[str, ...], Any],
 ) -> Any:
     updates: dict[str, Any] = dict(top_updates)
     child_groups: dict[str, dict[tuple[str, ...], Any]] = {}
@@ -730,21 +711,9 @@ class _FullGraphMetadata:
 
             scalars = tuple((path, _resolve_path(value, path)) for path in vschema.scalar_paths)
 
-            flat_repls: dict[str, Any] = dict(flat_copied)
-            nested_repls: dict[tuple[str, ...], Any] = dict(nested_copied)
-            if isolated_by_layer and layer in isolated_by_layer:
-                for path, fresh in isolated_by_layer[layer].items():
-                    if len(path) == 1:
-                        flat_repls[path[0]] = fresh
-                    else:
-                        nested_repls[path] = fresh
-
-            if nested_repls:
-                staged_val = _apply_nested_replacements(value, flat_repls, nested_repls)
-            elif flat_repls:
-                staged_val = replace(value, **flat_repls)
-            else:
-                staged_val = value
+            isolated = isolated_by_layer.get(layer) if isolated_by_layer else None
+            replacements = nested_copied | isolated if isolated else nested_copied
+            staged_val = _apply_nested_replacements(value, flat_copied, replacements)
 
             staged_by_layer[layer] = self.metadata[layer] = staged_val
             self.bindings.append(
@@ -825,6 +794,8 @@ class _FullGraphMetadata:
                 assert isolated_factories is not None
                 layer_iso: dict[tuple[str, ...], Any] = {}
                 for path, expected_type, require_empty in vschema.isolated_fields:
+                    if expected_type is type(None):
+                        continue
                     live = _resolve_path(value, path)
                     if require_empty and live:
                         return None
@@ -832,7 +803,8 @@ class _FullGraphMetadata:
                     if fresh is None or fresh is live or type(fresh) is not expected_type:
                         return None
                     layer_iso[path] = fresh
-                isolated_by_layer[layer] = layer_iso
+                if layer_iso:
+                    isolated_by_layer[layer] = layer_iso
         return cls(
             metadata,
             persistent_storage,
@@ -917,10 +889,6 @@ class _FullGraphMetadata:
                     if not _same_tensor_spec(live, target):
                         return None
                     nested_copies.append((target, live))
-            if vschema.absent_isolated and any(
-                _resolve_path(value, p) is not None for p in vschema.absent_isolated
-            ):
-                return None
             for path, expected_type, require_empty in vschema.isolated_fields:
                 live = _resolve_path(value, path)
                 if type(live) is not expected_type or (require_empty and live):
@@ -990,7 +958,6 @@ class _GraphEntry:
         self.padding = padding if self.borrowed_padding else None
         self.positions_view = _view_signature(positions) if self.borrowed_positions else None
         self.padding_view = _view_signature(self.padding)
-        self.runnable = function
         if mode is CUDAGraphMode.FULL:
             self.forward = CUDAGraphWrapper(
                 function, config, mode, CUDAGraphOptions(gc_disable=True)
@@ -1657,16 +1624,11 @@ class LoopCudaGraphManager:
         context.batch_descriptor = entry.batch_descriptor
         try:
             if is_new:
-                if mode is CUDAGraphMode.FULL:
-                    # Warm up under FULL runtime mode without entering graph capture so
-                    # FULL-only branches (e.g. GLM-5.4 FP8 `_query_buffer`, lazy
-                    # `FlashMLASchedMeta` & `bank_scheduler_metadata`) initialize before
-                    # `torch.cuda.graph` recording begins.
-                    context.cudagraph_runtime_mode = mode
-                    entry.runnable(*entry.inputs)
-                else:
-                    context.cudagraph_runtime_mode = CUDAGraphMode.NONE
-                    entry.forward(*entry.inputs)
+                # Exercise FULL-only paths before capture, without dispatching to the wrapper.
+                context.cudagraph_runtime_mode = (
+                    mode if mode is CUDAGraphMode.FULL else CUDAGraphMode.NONE
+                )
+                function(*entry.inputs)
                 entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 output = entry.forward(*entry.inputs)
