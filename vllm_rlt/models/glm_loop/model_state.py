@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp
 from vllm_rlt.models.glm_loop.graph import GlmLoopGraphCapture
 from vllm_rlt.worker.cuda_graph import LoopGraphCapture
 from vllm_rlt.worker.loop_execution import (
@@ -61,6 +61,23 @@ class LoopGlmModelState(EarlyUvaReleaseMixin, CachedAttnMetadataMixin, DefaultMo
     ) -> LoopGraphCapture:
         del runner, has_prefill_shapes
         return GlmLoopGraphCapture(disabled=self.supports_mm_inputs)
+
+    def validate_kv_transfer(self, runner: LoopModelRunner) -> None:
+        from vllm_rlt.models.glm_loop.pd import validate_glm_loop_pages
+
+        model = self.vllm_config.model_config
+        if runner._loop_cudagraph_manager is not None and not self.supports_graph_padding(runner):
+            raise ValueError(
+                "GLM-5.4 transfer graphs require compatible FlashMLA Sparse and Indexer backends"
+            )
+        validate_glm_loop_pages(
+            self.model,
+            LoopLayout.from_model_config(model),
+            runner.kv_cache_config,
+            runner.kv_caches_by_layer,
+            runner.device,
+            runner.kernel_block_sizes,
+        )
 
     def prepare_inputs_embeds(
         self,

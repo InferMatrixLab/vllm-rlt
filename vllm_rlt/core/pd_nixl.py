@@ -407,7 +407,8 @@ class LoopNixlScheduler(LoopScheduler):
         # Transfer-only dispatches also enter GPUWorker.annotate_profile().
         if _IterationDetails is not None and output.iteration_details is None:
             output.iteration_details = _IterationDetails()
-        output.has_pending_kv_transfers = self._pending_transfers()
+        if hasattr(output, "has_pending_kv_transfers"):
+            output.has_pending_kv_transfers = self._pending_transfers()
         meta = self.connector.build_connector_meta(output)
         if self._unpublished:
             if not isinstance(meta, NixlConnectorMetadata):

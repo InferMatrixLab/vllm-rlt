@@ -246,6 +246,7 @@ Paired on the same 4 GPU UUIDs (`wall 1,834.0 ms` RLT vs `1,834.9 ms` Native; GP
 - **Supported**:
   - Text-only serving (`--limit-mm-per-prompt '{"image":0,"video":0}'`) on NVIDIA CUDA (`8×H20-3e` FP8 `DP8+EP8` with `--kv-cache-dtype fp8_ds_mla`, `TP8+EP8` with BF16 or `fp8_ds_mla` KV; `4×H20-3e` W4A8 `TP4+EP4` / `DP4+EP4` with default `auto` KV), eager or `FULL_AND_PIECEWISE` stage CUDA Graphs, `--async-scheduling`, and `--no-enable-prefix-caching`.
   - Fixed depth (`loop_cycles=2`); preemption and mid-flight cancellation recovery.
+  - Synchronous native NIXL `1P+1D` prefill/decode disaggregation with `--language-model-only` and `--no-async-scheduling` ([GLM-5.4 PD](../glm54-pd.md)).
 - **Explicitly rejected or unsupported**:
   - `pipeline_parallel_size > 1` and hybrid `TP > 1` with `DP > 1` (rejected at startup by `LoopScheduler.__init__` / `create_loop_model_runner`), and upstream `specialized_decode` fused decode boundaries (rejected on RLT startup via `validate_rlt_runtime()` / `LoopGlmModel.forward()` without affecting non-RLT `vllm serve`).
   - Under `DP > 1`: `enable_fault_tolerance`, `enable_elastic_ep`, `enable_dbo`, `ubatch_size > 1`, `data_parallel_external_lb`, `data_parallel_hybrid_lb`, `prefill_context_parallel_size > 1`, and `decode_context_parallel_size > 1` (`validate_dp_parallel_config` rejects at startup).
