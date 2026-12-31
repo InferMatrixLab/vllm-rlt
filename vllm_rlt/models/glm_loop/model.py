@@ -31,12 +31,10 @@ from vllm_rlt.models.glm_loop.layers import (
     run_stage_slots,
 )
 from vllm_rlt.models.glm_loop.model_state import LoopGlmModelState
-from vllm_rlt.models.glm_loop.state import (
-    GlmLoopBatchState,
-    fill_empty_topk,
-    pop_and_pack_stage_states,
-    store_stage_states,
-)
+
+# Preserve the CUDA adapter's binding for idle DP ranks that clear anchor rows.
+from vllm_rlt.models.glm_loop.state import fill_empty_topk as fill_empty_topk
+from vllm_rlt.models.glm_loop.state import prepared_for_stage, restore_stage, save_stage
 from vllm_rlt.worker.loop_execution import LoopExecution, PreparedBatch, loop_execution
 
 
@@ -148,27 +146,16 @@ class LoopGlmModel(GlmLoopModel):
     ) -> None:
         anchor_buffers = self._anchor_topk_buffers
         assert anchor_buffers is not None
-        if prepared is not None:
-            prepared.packed_state = GlmLoopBatchState(
-                stack=stack,
-                beta=beta,
-                spans=step.ordered_spans,
-                states_by_request=step.states_by_request,
-                anchor_buffers=anchor_buffers,
-                anchor_ids=anchor_ids,
-                source_stage=source_stage,
-                from_graph=from_graph,
-            )
-        else:
-            store_stage_states(
-                step.states_by_request,
-                step.ordered_spans,
-                stack[0],
-                beta,
-                anchor_buffers,
-                anchor_ids,
-                clone=from_graph or bool(anchor_ids),
-            )
+        save_stage(
+            step,
+            prepared,
+            stack,
+            beta,
+            anchor_buffers,
+            anchor_ids,
+            source_stage=source_stage,
+            from_graph=from_graph,
+        )
 
     def _restore_stage_state(
         self,
@@ -181,40 +168,16 @@ class LoopGlmModel(GlmLoopModel):
         expect_beta: bool,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Return `(stack, beta)` with `stack` shaped `(1, total_rows, hidden)`."""
-        live_rows = sum(span.token_count for span in step.ordered_spans)
-        pending = prepared.packed_state if prepared is not None else None
-        anchor_buffers = self._anchor_topk_buffers
-        assert anchor_buffers is not None
-        if pending is not None:
-            if not isinstance(pending, GlmLoopBatchState):
-                raise TypeError(f"Expected GlmLoopBatchState, got {type(pending).__name__}")
-            assert prepared is not None
-            if (
-                pending.matches_spans(step.ordered_spans)
-                and pending.source_stage == expected_source_stage
-                and pending.stack.shape[1] == total_rows
-                and (
-                    not expect_beta
-                    or (pending.beta is not None and pending.beta.shape[0] == total_rows)
-                )
-                and all(anchor in pending.anchor_ids for anchor in restore_anchor_ids)
-            ):
-                prepared.packed_state = None
-                if live_rows < total_rows:
-                    for anchor in restore_anchor_ids:
-                        fill_empty_topk(anchor_buffers[anchor], live_rows, total_rows)
-                return pending.stack, pending.beta
-            prepared.unpack_state()
-
-        hidden, beta = pop_and_pack_stage_states(
-            step.states_by_request,
-            step.ordered_spans,
+        assert self._anchor_topk_buffers is not None
+        return restore_stage(
+            step,
+            prepared,
             total_rows,
-            anchor_buffers,
+            self._anchor_topk_buffers,
             restore_anchor_ids,
+            expected_source_stage=expected_source_stage,
             expect_beta=expect_beta,
         )
-        return hidden.unsqueeze(0), beta
 
     def _run_stage_op(
         self,
@@ -323,8 +286,6 @@ class LoopGlmModel(GlmLoopModel):
         prepared: PreparedBatch | None,
     ) -> torch.Tensor:
         assert self._topk_plan is not None
-        if prepared is not None:
-            prepared.unpack_state()
         total_rows = int(positions.shape[-1])
         if inputs_embeds is not None:
             dtype = inputs_embeds.dtype
@@ -509,12 +470,7 @@ class LoopGlmModel(GlmLoopModel):
         if not getattr(self, "_next_norms_bound", False):
             self._bind_next_norms()
 
-        prepared = step.prepared_batch
-        if prepared is not None and not prepared.keep_model_state:
-            if prepared.packed_state is not None:
-                prepared.unpack_state()
-            prepared = None
-
+        prepared = prepared_for_stage(step)
         if step.op is LoopOp.PRELUDE:
             return self._forward_prelude(step, input_ids, positions, inputs_embeds, prepared)
         if step.op is LoopOp.CORE:

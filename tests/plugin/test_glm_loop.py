@@ -387,6 +387,45 @@ def test_state_store_permutation_padding_and_unpack_isolation() -> None:
     assert torch.equal(anchor_bufs[26][2:4], torch.tensor([[0, -1, -1, -1]] * 2, dtype=torch.int32))
 
 
+@pytest.mark.parametrize("fault", ["missing", "shape", "capacity", "dtype", "device"])
+def test_late_topk_error_preserves_buffers_and_retry(fault: str) -> None:
+    spans = (LoopSpan("a", 0, 1, 1), LoopSpan("b", 0, 1, 1))
+    anchors = resolve_boundary_topk_anchors(
+        _make_layout(), _glm54_expanded_pattern()
+    ).cycle0_anchors
+    buffers = {k: torch.arange(8, dtype=torch.int32).view(4, 2) + k for k in anchors}
+    store: LoopStateStore = {}
+    store_stage_states(store, spans, torch.zeros(2, 4), None, buffers, anchors, clone=True)
+    for buf in buffers.values():
+        buf.fill_(999999)
+
+    last = anchors[-1]
+    state = store["a"][0]
+    assert isinstance(state, GlmLoopSpanState) and state.topk is not None
+    original, target = state.topk[last], buffers[last]
+    if fault == "missing":
+        del state.topk[last]
+    elif fault == "shape":
+        state.topk[last] = original[:, :1]
+    elif fault == "capacity":
+        buffers[last] = target[:2]
+    elif fault == "dtype":
+        state.topk[last] = original.float()
+    else:
+        state.topk[last] = original.to("meta")
+
+    with pytest.raises(KeyError if fault == "missing" else ValueError, match=f"anchor {last}"):
+        pop_and_pack_stage_states(store, spans[::-1], 4, buffers, anchors, expect_beta=False)
+    assert all(torch.all(buf == 999999) for buf in buffers.values())
+    assert store["a"][0] is state and "b" in store
+
+    state.topk[last], buffers[last] = original, target
+    pop_and_pack_stage_states(store, spans[::-1], 4, buffers, anchors, expect_beta=False)
+    assert not store
+    for k, buf in buffers.items():
+        assert buf.tolist() == [[k + 2, k + 3], [k, k + 1], [0, -1], [0, -1]]
+
+
 class _MockGlmSlotLayer(nn.Module):
     """Minimal slot layer mirroring upstream residual + Top-K anchor/later-cycle semantics."""
 
@@ -1064,6 +1103,7 @@ def test_glm_loop_prepared_batch_mismatch_unpacks_safely() -> None:
                 hidden=torch.ones((2, 8)),
                 beta=torch.full((2, 1), 0.5),
                 topk={1: torch.full((2, 4), 7, dtype=torch.int32)},
+                source_stage=(LoopOp.CORE.value, 0),
             )
         }
     }
@@ -1102,7 +1142,7 @@ def test_glm_loop_prepared_batch_mismatch_unpacks_safely() -> None:
         expect_beta=True,
     )
     assert prepared.packed_state is None
-    assert "req-a" in states  # Unpacked rather than lost!
+    assert states["req-a"][0].source_stage == (LoopOp.CORE.value, 0)
     assert torch.equal(h, torch.ones((1, 2, 8)))
     assert b is not None and torch.equal(b, torch.full((2, 1), 0.5))
     assert torch.equal(buf[:2], torch.full((2, 4), 7, dtype=torch.int32))

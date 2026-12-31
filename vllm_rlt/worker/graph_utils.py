@@ -10,6 +10,21 @@ from vllm.config.compilation import (
     decode_cudagraph_capture_shapes,
 )
 
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp
+
+
+def graph_stages(
+    layout: LoopLayout, num_loops: int | None = None
+) -> tuple[tuple[LoopOp, int], ...]:
+    """Ordered graph keys at the requested capture depth."""
+    depth = layout.num_loops if num_loops is None else num_loops
+    stages = [(LoopOp.CORE, i) for i in range(depth)]
+    if layout.has_prelude:
+        stages.insert(0, (LoopOp.PRELUDE, 0))
+    if layout.has_coda:
+        stages.append((LoopOp.CODA, 0))
+    return tuple(stages)
+
 
 def get_full_decode_sizes(config: VllmConfig) -> tuple[int, ...]:
     """Return sorted FULL decode capture batch sizes in requests."""

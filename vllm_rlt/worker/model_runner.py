@@ -882,7 +882,7 @@ class LoopModelRunner(GPUModelRunner):
         counts: dict[str, int] = defaultdict(int)
         for span in spans:
             counts[span.request_id] += span.token_count
-        return replace(
+        group = replace(
             scheduler_output,
             spans=tuple(spans),
             num_scheduled_tokens=dict(counts),
@@ -900,10 +900,14 @@ class LoopModelRunner(GPUModelRunner):
             preempted_req_ids=scheduler_output.preempted_req_ids if first else None,
             free_encoder_mm_hashes=scheduler_output.free_encoder_mm_hashes if first else [],
             encoder_input_updates=scheduler_output.encoder_input_updates if first else {},
-            encoder_cache_events=scheduler_output.encoder_cache_events if first else None,
             new_block_ids_to_zero=(scheduler_output.new_block_ids_to_zero if first else None),
             kv_cache_block_copies=(scheduler_output.kv_cache_block_copies if first else None),
         )
+        # replace() preserves the original events for the first group. Earlier
+        # Ascend builds of vLLM do not declare this scheduler output field.
+        if not first and hasattr(group, "encoder_cache_events"):
+            group.encoder_cache_events = None
+        return group
 
     def _execute_loop_group(
         self,
