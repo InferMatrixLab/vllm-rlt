@@ -10,6 +10,7 @@ from torch import nn
 from torch.nn import functional as F
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.linear import LinearBase
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -26,6 +27,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, m
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.sensenova import mhc_kernels
+from vllm_rlt.models.sensenova.awq import awq_embedding_method
 from vllm_rlt.models.sensenova.layout import supports_sensenova_cross_depth
 from vllm_rlt.models.sensenova.model_state import SenseNovaModelState
 from vllm_rlt.worker.loop_execution import LoopStateStore, loop_execution
@@ -171,7 +173,14 @@ class _SenseNovaDecoder(nn.Module):
     def __init__(self, vllm_config, prefix):
         super().__init__()
         config = vllm_config.model_config.hf_text_config
-        self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size)
+        quant_config = vllm_config.quant_config
+        self.embed_tokens = VocabParallelEmbedding(
+            config.vocab_size,
+            config.hidden_size,
+            quant_method=awq_embedding_method(
+                quant_config, tie_word_embeddings=config.tie_word_embeddings
+            ),
+        )
         self.first_visits: dict[int, int] = {}
         self.layers = nn.ModuleList()
         for index, physical in enumerate(config.sensenova_layer_visits):
@@ -180,11 +189,19 @@ class _SenseNovaDecoder(nn.Module):
             )
             first = self.first_visits.setdefault(physical, index)
             if first != index:
-                # Keep unique attention modules and cache names for each execution slot.
-                # Alias the parameters before loading to store only one copy of the weights.
-                for name, parameter in self.layers[first].named_parameters():
+                source = self.layers[first]
+                if quant_config is not None:
+                    # AWQ repacking replaces weights and creates kernel state on the
+                    # linear module itself. Share each projection while keeping the
+                    # surrounding attention and GDN modules per visit.
+                    for name, module in source.named_modules():
+                        if isinstance(module, LinearBase):
+                            layer.set_submodule(name, module)
+                for name, parameter in source.named_parameters():
                     parent, _, leaf = name.rpartition(".")
-                    setattr(layer.get_submodule(parent), leaf, parameter)
+                    target = layer.get_submodule(parent)
+                    if target is not source.get_submodule(parent):
+                        setattr(target, leaf, parameter)
             self.layers.append(layer)
         self.norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -234,6 +251,7 @@ class _SenseNovaBatchState:
 
 class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, SupportsMRoPE):
     rlt_loop_ops = True
+    packed_modules_mapping = Qwen3_5ForCausalLMBase.packed_modules_mapping
     # vLLM's Qwen3.5 contracts for recurrent state and text M-RoPE positions.
     get_mamba_state_dtype_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_dtype_from_config
     get_mamba_state_shape_from_config = Qwen3_5ForCausalLMBase.get_mamba_state_shape_from_config
@@ -265,7 +283,12 @@ class LoopSenseNovaForConditionalGeneration(nn.Module, HasInnerState, IsHybrid, 
             )
             for start in range(self.core_start, self.coda_start, self.core_size)
         ]
-        self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size)
+        self.lm_head = ParallelLMHead(
+            config.vocab_size,
+            config.hidden_size,
+            quant_config=vllm_config.quant_config,
+            prefix=maybe_prefix(prefix, "lm_head"),
+        )
         if config.tie_word_embeddings:
             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)

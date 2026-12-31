@@ -14,8 +14,11 @@ from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
 
 @pytest.mark.parametrize("trust_remote_code", [False, True])
+@pytest.mark.parametrize(
+    "architecture", ["SenseNovaLoopForConditionalGeneration", "Qwen3_5LoopForConditionalGeneration"]
+)
 def test_checkpoint_registration_and_layer_visits(
-    sensenova_checkpoint, tmp_path, monkeypatch, trust_remote_code
+    sensenova_checkpoint, tmp_path, monkeypatch, trust_remote_code, architecture
 ):
     pytest.importorskip("vllm")
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
@@ -31,8 +34,10 @@ def test_checkpoint_registration_and_layer_visits(
     monkeypatch.setattr("vllm_rlt.compat.request_patch.replace_request_class", lambda: None)
     monkeypatch.setattr("vllm_rlt.compat.output_patch.patch_output_processor", lambda: None)
     monkeypatch.setitem(MODELS_CONFIG_MAP, "SenseNovaLoopForConditionalGeneration", None)
+    monkeypatch.setitem(MODELS_CONFIG_MAP, "Qwen3_5LoopForConditionalGeneration", None)
     monkeypatch.setitem(MODELS_CONFIG_MAP, "SenseNovaLoopVLForConditionalGeneration", None)
     register()
+    sensenova_checkpoint["architectures"] = [architecture]
     (tmp_path / "config.json").write_text(json.dumps(sensenova_checkpoint))
     config = get_config(tmp_path, trust_remote_code=trust_remote_code)
     text = config.get_text_config()
@@ -56,6 +61,29 @@ def test_checkpoint_registration_and_layer_visits(
     assert info.is_text_generation_model and info.is_hybrid and not info.supports_multimodal
     vision = ModelRegistry._try_inspect_model_cls("SenseNovaLoopVLForConditionalGeneration")
     assert vision.is_hybrid and vision.supports_multimodal and vision.is_text_generation_model
+
+
+def test_awq_embedding_dequantizes_selected_rows():
+    pytest.importorskip("vllm")
+    from vllm_rlt.models.sensenova.awq import SenseNovaAWQEmbedding
+
+    layer = nn.Module()
+    layer.embedding_dim = 32
+    layer.params_dtype = torch.bfloat16
+    method = SenseNovaAWQEmbedding(group_size=4)
+    method.create_weights(layer, 32, [3], 32, 3, layer.params_dtype)
+
+    codes = (torch.arange(96).reshape(3, 32) + torch.arange(3)[:, None]) % 16
+    zeros = (torch.arange(24).reshape(3, 8) + 3) % 16
+    scales = torch.arange(1, 25).reshape(3, 8) / 32
+    shifts = torch.arange(0, 32, 4)
+    layer.qweight.copy_((codes.reshape(3, 4, 8) << shifts).sum(-1).to(torch.int32))
+    layer.qzeros.copy_((zeros << shifts).sum(-1, keepdim=True).to(torch.int32))
+    layer.scales.copy_(scales)
+    ids = torch.tensor([[2, 0], [1, 2]])
+
+    dense = (codes - zeros.repeat_interleave(4, dim=-1)) * scales.repeat_interleave(4, dim=-1)
+    torch.testing.assert_close(method.embedding(layer, ids), dense[ids].bfloat16(), atol=0, rtol=0)
 
 
 @pytest.mark.parametrize(
@@ -458,17 +486,22 @@ def test_chunked_prefill_and_decode_keep_one_recurrent_state_per_request(
     assert not recurrent.req_to_blocks
 
 
+@pytest.mark.parametrize("quantized", [False, True])
 def test_split_forward_reorders_request_state_and_loads_shared_weights(
-    sensenova_checkpoint, monkeypatch
+    sensenova_checkpoint, monkeypatch, quantized
 ):
     pytest.importorskip("vllm")
     from vllm_rlt.models.sensenova import model as sensenova
     from vllm_rlt.models.sensenova.config import SenseNovaLoopConfig
 
+    class Projection(nn.Linear):
+        pass
+
     class DecoderLayer(nn.Module):
         def __init__(self, vllm_config, layer_type, prefix, physical_index):
             super().__init__()
             self.register_parameter("weight", nn.Parameter(torch.zeros(())))
+            self.proj = Projection(1, 1, bias=False)
             self.cache_name = prefix
             self.visit = int(prefix.rsplit(".", 1)[1])
             self.mhc_active = False
@@ -485,20 +518,28 @@ def test_split_forward_reorders_request_state_and_loads_shared_weights(
             return hidden + residual, residual
 
     monkeypatch.setattr(sensenova, "_SenseNovaDecoderLayer", DecoderLayer)
-    monkeypatch.setattr(sensenova, "VocabParallelEmbedding", nn.Embedding)
-    monkeypatch.setattr(sensenova, "ParallelLMHead", nn.Embedding)
+    monkeypatch.setattr(sensenova, "LinearBase", Projection)
+    monkeypatch.setattr(sensenova, "VocabParallelEmbedding", lambda v, h, **_: nn.Embedding(v, h))
+    monkeypatch.setattr(sensenova, "ParallelLMHead", lambda v, h, **_: nn.Embedding(v, h))
     monkeypatch.setattr(sensenova, "Qwen3_5RMSNorm", Norm)
     monkeypatch.setattr(sensenova, "LogitsProcessor", lambda _: nn.Identity())
     sensenova_checkpoint["text_config"].update(hidden_size=2, vocab_size=16)
     config = SenseNovaLoopConfig.from_dict(sensenova_checkpoint)
     model = sensenova.LoopSenseNovaForConditionalGeneration(
         vllm_config=SimpleNamespace(
-            model_config=SimpleNamespace(hf_config=config, hf_text_config=config.get_text_config())
+            model_config=SimpleNamespace(hf_config=config, hf_text_config=config.get_text_config()),
+            quant_config=object() if quantized else None,
         )
     )
     layers = model.model.layers
     assert layers[4].weight is layers[28].weight
     assert layers[4].cache_name != layers[28].cache_name
+    assert layers[4].proj.weight is layers[28].proj.weight
+    assert (layers[4].proj is layers[28].proj) == quantized
+    if quantized:
+        # Marlin replaces the loaded weight with its runtime-packed parameter.
+        layers[4].proj.weight = nn.Parameter(torch.ones(1, 1))
+        assert layers[4].proj.weight is layers[28].proj.weight
     loaded = model.load_weights(
         iter((f"model.language_model.layers.{i}.weight", torch.tensor(float(i))) for i in range(32))
     )
