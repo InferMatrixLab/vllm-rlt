@@ -74,6 +74,9 @@ if TYPE_CHECKING:
 
 logger = init_logger("vllm.rlt.loop_scheduler")
 _IterationDetails = getattr(_sched_output, "IterationDetails", None)
+_NEW_REQUEST_DATA_HAS_USES_MROPE = (
+    "uses_mrope" in inspect.signature(NewRequestData.from_request).parameters
+)
 _is_mamba_group = getattr(_kv_cache_utils, "is_mamba_group", None)
 _SCHEDULER_STATS_PARAMS = inspect.signature(SchedulerStats.__init__).parameters
 _ENGINE_CORE_OUTPUT_PARAMS = inspect.signature(EngineCoreOutput.__init__).parameters
@@ -160,6 +163,7 @@ class LoopScheduler(SchedulerInterface):
         model_config = vllm_config.model_config
         assert model_config is not None
         self.layout = LoopLayout.from_model_config(model_config)
+        self.model_uses_mrope = bool(getattr(model_config, "uses_mrope", False))
         self._encoder = None
         if self.layout.supports_multimodal and model_config.supports_multimodal_inputs:
             if config.disable_chunked_mm_input or vllm_config.ec_transfer_config is not None:
@@ -605,11 +609,15 @@ class LoopScheduler(SchedulerInterface):
                             num_local_cached_tokens=hit,
                             num_external_cached_tokens=external,
                         )
+                    new_req_kwargs: dict[str, Any] = {}
+                    if _NEW_REQUEST_DATA_HAS_USES_MROPE:
+                        new_req_kwargs["uses_mrope"] = self.model_uses_mrope
                     output.scheduled_new_reqs.append(
                         NewRequestData.from_request(
                             request,
                             self._kv_cache_manager.get_block_ids(request_id),
                             list(request.all_token_ids),
+                            **new_req_kwargs,
                         )
                     )
                 else:
@@ -2301,6 +2309,8 @@ class LoopScheduler(SchedulerInterface):
     def shutdown(self) -> None:
         for state in self._request_states.values():
             self._kv_cache_manager.free(state.request)
+        if self._encoder is not None:
+            self._encoder.cache.reset()
         for blocks in self._cow_retained_by_output_id.values():
             self._kv_cache_manager.block_pool.free_blocks(blocks)
         self._cow_retained_by_output_id.clear()

@@ -132,6 +132,8 @@ def _glm54_model_config(
     coda: int = 24,
     swa_window: int = 128,
     index_topk: int = 2048,
+    architecture: str = "GlmLoopForConditionalGeneration",
+    supports_multimodal_inputs: bool = False,
 ) -> SimpleNamespace:
     text = SimpleNamespace(
         model_type="glm_loop_text",
@@ -143,8 +145,9 @@ def _glm54_model_config(
         index_topk=index_topk,
     )
     return SimpleNamespace(
-        architecture="GlmLoopForConditionalGeneration",
+        architecture=architecture,
         hf_text_config=text,
+        supports_multimodal_inputs=supports_multimodal_inputs,
     )
 
 
@@ -426,10 +429,21 @@ class _MockGlmSlotLayer(nn.Module):
             x = self.norm(residual)
 
         n = int(positions.shape[-1])
-        pos_f = positions.to(x.dtype).unsqueeze(-1) * 0.01
+        if positions.ndim == 2:
+            weights = torch.tensor([1.0, 0.37, 0.13], dtype=x.dtype, device=x.device).unsqueeze(-1)
+            pos_scalar = (positions.to(x.dtype) * weights).sum(dim=0)
+            pos_int = (
+                positions[0].to(torch.int32)
+                + positions[1].to(torch.int32) * 5
+                + positions[2].to(torch.int32) * 11
+            )
+        else:
+            pos_scalar = positions.to(x.dtype)
+            pos_int = positions.to(torch.int32)
+        pos_f = pos_scalar.unsqueeze(-1) * 0.01
         if self.is_anchor:
             # Deterministic logical Top-K derived from position + hidden activation.
-            base = (positions.to(torch.int32).unsqueeze(-1) * 3 + self.slot) % 17
+            base = (pos_int.unsqueeze(-1) * 3 + self.slot) % 17
             offsets = torch.arange(self.topk_buf.shape[1], dtype=torch.int32)
             self.topk_buf[:n].copy_(base + offsets)
             out = self.proj(x) + pos_f
@@ -531,13 +545,23 @@ class _MockGlmBackbone(nn.Module):
     def _beta(gate: nn.Linear, x: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(gate(torch.nn.functional.rms_norm(x, (x.size(-1),))))
 
-    def forward_native(self, input_ids: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    def forward_native(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        *,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Exact monolithic upstream GlmLoopModel.forward reference."""
         cfg = self.layout
         boundaries = set(cfg.cycle_starts)
         boundaries.add(cfg.first_coda_slot)
 
-        h = self.embed(input_ids)
+        if inputs_embeds is not None:
+            h = inputs_embeds.clone()
+        else:
+            assert input_ids is not None
+            h = self.embed(input_ids)
         residual: torch.Tensor | None = None
         cycle_input: torch.Tensor | None = None
         beta: torch.Tensor | None = None
@@ -570,6 +594,7 @@ class _MockGlmBackbone(nn.Module):
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
         *,
+        inputs_embeds: torch.Tensor | None = None,
         use_prepared: bool = False,
     ) -> torch.Tensor:
         """Run one stage using the exact production GLM-5.4 state + layer helpers."""
@@ -581,8 +606,11 @@ class _MockGlmBackbone(nn.Module):
         if step.op is LoopOp.PRELUDE:
             if prepared is not None:
                 prepared.unpack_state()
-            assert input_ids is not None
-            h = self.embed(input_ids)
+            if inputs_embeds is not None:
+                h = inputs_embeds.clone()
+            else:
+                assert input_ids is not None
+                h = self.embed(input_ids)
             start, end = slot_range_for_op(cfg, LoopOp.PRELUDE)
             h, res, mlp_red = run_stage_slots(self.layers, start, end, positions, h)
             x0 = materialize_residual_stream(h, res, mlp_red)
@@ -2442,3 +2470,165 @@ def test_glm_loop_full_graph_metadata_fp8_mixed_and_separate_modes(
         ),
     )
     assert capture.full_metadata({"layer.0": bad_opaque_kernel}, persistent) is None
+
+
+@torch.inference_mode()
+def test_glm54_multimodal_config_gate_and_mrope_parity() -> None:
+    """Verify GLM-5.4 multimodal layout gate and non-contiguous 3D MRoPE stage parity."""
+    pytest.importorskip("vllm.models.glm_loop")
+
+    # 1. Layout gate: only GlmLoopForConditionalGeneration with supports_multimodal_inputs=True.
+    mm_layout = LoopLayout.from_model_config(
+        _glm54_model_config(
+            architecture="GlmLoopForConditionalGeneration",
+            supports_multimodal_inputs=True,
+        )
+    )
+    assert mm_layout.supports_multimodal is True
+    assert mm_layout.supports_dp_stage_lockstep is False
+
+    causal_layout = LoopLayout.from_model_config(
+        _glm54_model_config(
+            architecture="GlmLoopForCausalLM",
+            supports_multimodal_inputs=True,
+        )
+    )
+    assert causal_layout.supports_multimodal is False
+    assert causal_layout.supports_dp_stage_lockstep is True
+
+    text_only_layout = LoopLayout.from_model_config(
+        _glm54_model_config(
+            architecture="GlmLoopForConditionalGeneration",
+            supports_multimodal_inputs=False,
+        )
+    )
+    assert text_only_layout.supports_multimodal is False
+    assert text_only_layout.supports_dp_stage_lockstep is True
+
+    # 2. Non-contiguous (3, T) MRoPE parity + NaN-poisoned non-PRELUDE embeds.
+    torch.manual_seed(7)
+    model = _MockGlmBackbone(hidden_size=16, cycles=2, mlp_reduced=True)
+    embeds_a, embeds_b = torch.randn(3, 16), torch.randn(2, 16)
+    pos_a_3d = torch.tensor([[0, 1, 1], [0, 1, 2], [0, 2, 1]], dtype=torch.long)
+    pos_b_3d = torch.tensor([[10, 11], [10, 11], [10, 11]], dtype=torch.long)
+    ref_a = model.forward_native(None, pos_a_3d, inputs_embeds=embeds_a)
+    ref_b = model.forward_native(None, pos_b_3d, inputs_embeds=embeds_b)
+
+    def _nc3d(p: torch.Tensor) -> torch.Tensor:
+        buf = torch.full((3, p.shape[1] + 4), -999, dtype=torch.long)
+        buf[:, : p.shape[1]] = p
+        return buf[:, : p.shape[1]]
+
+    store: LoopStateStore = {}
+    sa, sb = LoopSpan("req-mm", 0, 3, 0, prefill=True), LoopSpan("req-txt", 10, 2, 0, prefill=False)
+    step_pre = LoopExecution(LoopOp.PRELUDE, (sa, sb), store, {})
+    step_pre.ordered_spans = (sa, sb)
+    model.run_stage(
+        step_pre,
+        None,
+        _nc3d(torch.cat([pos_a_3d, pos_b_3d], dim=1)),
+        inputs_embeds=torch.cat([embeds_a, embeds_b], dim=0),
+    )
+    poison = torch.full((8, 16), float("nan"))
+    for depth in range(2):
+        sa_c = LoopSpan("req-mm", 0, 3, depth, prefill=True, last_core=(depth == 1))
+        sb_c = LoopSpan("req-txt", 10, 2, depth, prefill=False, last_core=(depth == 1))
+        order = (sb_c, sa_c) if depth == 1 else (sa_c, sb_c)
+        live = torch.cat([pos_b_3d, pos_a_3d] if depth == 1 else [pos_a_3d, pos_b_3d], dim=1)
+        padded = _nc3d(torch.cat([live, torch.zeros((3, 3), dtype=torch.long)], dim=1))
+        step_core = LoopExecution(LoopOp.CORE, order, store, {})
+        step_core.ordered_spans = order
+        model.run_stage(step_core, None, padded, inputs_embeds=poison)
+    sa_d = LoopSpan("req-mm", 0, 3, 0, prefill=True, sample=True)
+    sb_d = LoopSpan("req-txt", 10, 2, 0, prefill=False, sample=True)
+    step_coda = LoopExecution(LoopOp.CODA, (sb_d, sa_d), store, {})
+    step_coda.ordered_spans = (sb_d, sa_d)
+    out_ba = model.run_stage(
+        step_coda, None, _nc3d(torch.cat([pos_b_3d, pos_a_3d], dim=1)), inputs_embeds=poison[:5]
+    )
+    assert store == {}
+    torch.testing.assert_close(out_ba[:2], ref_b, atol=1e-6, rtol=0)
+    torch.testing.assert_close(out_ba[2:5], ref_a, atol=1e-6, rtol=0)
+
+
+def test_glm54_multimodal_scheduler_and_model_state_guards(
+    monkeypatch: pytest.MonkeyPatch, scheduler_factory: Any
+) -> None:
+    """Verify GLM-5.4 LoopLayout, LoopEncoder chunked prefill, and LoopGlmModelState guards."""
+    pytest.importorskip("vllm.models.glm_loop")
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.v1.worker.gpu.model_states.default import DefaultModelState
+
+    from tests.plugin._scheduler_helpers import complete, request
+    from vllm_rlt.core.encoder import LoopEncoder
+    from vllm_rlt.models.glm_loop.model_state import LoopGlmModelState
+    from vllm_rlt.worker.loop_execution import loop_execution
+
+    mm_cfg = _glm54_model_config(supports_multimodal_inputs=True)
+    mm_layout = LoopLayout.from_model_config(mm_cfg)
+    assert mm_layout.supports_multimodal is True
+    assert mm_layout.supports_dp_stage_lockstep is False
+
+    # Scheduler + LoopEncoder chunked image prefill, uses_mrope, and shutdown cleanup.
+    text_cfg = mm_cfg.hf_text_config
+    sched = scheduler_factory(
+        architecture="GlmLoopForConditionalGeneration",
+        text_config=text_cfg,
+        sliding_window=128,
+        block_size=4,
+        num_kv_blocks=64,
+        max_num_batched_tokens=6,
+        max_num_seqs=4,
+        max_model_len=64,
+    )
+    sched.model_uses_mrope = True
+    sched._encoder = LoopEncoder(cache_size=16, compute_budget=16)
+    req = request("mm-req", prompt=[1] * 10, max_tokens=1)
+    req.mm_features = [
+        MultiModalFeatureSpec(
+            data=None,
+            modality="image",
+            identifier="img-0",
+            mm_position=PlaceholderRange(offset=2, length=6),
+        )
+    ]
+    sched.add_request(req)
+    out0 = sched.schedule()
+    assert out0.op is LoopOp.PRELUDE and out0.scheduled_encoder_inputs == {"mm-req": [0]}
+    assert out0.scheduled_new_reqs and out0.scheduled_new_reqs[0].req_id == "mm-req"
+    complete(sched, out0)
+    for _ in range(12):
+        if not sched.get_num_unfinished_requests():
+            break
+        out = sched.schedule()
+        if out.op is not LoopOp.PRELUDE:
+            assert not out.scheduled_encoder_inputs
+        complete(sched, out)
+    assert not sched.get_num_unfinished_requests()
+    sched.shutdown()
+
+    # LoopGlmModelState rejects scheduled_encoder_inputs on non-PRELUDE stages.
+    state = object.__new__(LoopGlmModelState)
+    state.supports_mm_inputs = True
+    calls: list[dict[str, list[int]]] = []
+    monkeypatch.setattr(
+        DefaultModelState,
+        "prepare_inputs_embeds",
+        lambda _s, enc, _b, _r: (calls.append(dict(enc)), torch.ones((4, 8)))[1],
+    )
+    monkeypatch.setattr(state, "dummy_inputs_embeds", lambda n: torch.zeros((n, 8)))
+    batch = SimpleNamespace(num_tokens_after_padding=4)
+    tok = loop_execution.set(LoopExecution(LoopOp.PRELUDE, (), {}, {}))
+    try:
+        out = state.prepare_inputs_embeds({}, batch, None)  # type: ignore[arg-type]
+        assert out.shape == (4, 8) and calls == [{}]
+    finally:
+        loop_execution.reset(tok)
+    tok = loop_execution.set(LoopExecution(LoopOp.CORE, (), {}, {}))
+    try:
+        out = state.prepare_inputs_embeds({}, batch, None)  # type: ignore[arg-type]
+        assert out.shape == (4, 8)
+        with pytest.raises(RuntimeError, match="core stage must not receive"):
+            state.prepare_inputs_embeds({"mm-req": [0]}, batch, None)  # type: ignore[arg-type]
+    finally:
+        loop_execution.reset(tok)

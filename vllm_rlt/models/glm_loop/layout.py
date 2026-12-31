@@ -13,11 +13,16 @@ if TYPE_CHECKING:
 
 def glm_loop_layout(model_config: ModelConfig) -> LoopLayout:
     glm_layout = resolve_rlt_glm_loop_layout(model_config.hf_text_config)
+    supports_multimodal = (
+        model_config.architecture == "GlmLoopForConditionalGeneration"
+        and model_config.supports_multimodal_inputs
+    )
     return LoopLayout(
         num_loops=glm_layout.cycles,
         has_prelude=glm_layout.prelude_layers > 0,
         has_coda=glm_layout.coda_layers > 0,
         variable_depth=False,
         prefer_running_core=True,
-        supports_dp_stage_lockstep=True,
+        supports_multimodal=supports_multimodal,
+        supports_dp_stage_lockstep=not supports_multimodal,
     )

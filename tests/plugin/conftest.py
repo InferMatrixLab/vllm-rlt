@@ -90,6 +90,7 @@ def scheduler_config_factory():
                 hf_text_config=text,
                 max_model_len=max_model_len,
                 return_sampling_mask=False,
+                supports_multimodal_inputs=False,
             ),
             cache_config=SimpleNamespace(enable_prefix_caching=prefix),
             parallel_config=SimpleNamespace(
