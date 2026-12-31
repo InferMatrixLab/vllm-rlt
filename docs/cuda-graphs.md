@@ -21,7 +21,7 @@ support.
 | Eager / NONE | Execute the operation directly. Serves as the reference when checking graph behavior. |
 | FULL | Captures supported uniform decode shapes. Block verification has a separate fixed query-width path when eligible. |
 | PIECEWISE | Captures supported pieces, including compatible prefill and Core compute. Attention that needs live metadata can run around the captured sections. |
-| FULL_AND_PIECEWISE | Prefers FULL for uniform decode and uses PIECEWISE for compatible prefill and mixed batches. Ordinary TP decode can also use PIECEWISE when no FULL bucket fits. |
+| FULL_AND_PIECEWISE | Uses FULL for uniform decode and eligible Inkling prefill groups. Other compatible prefill and mixed groups use PIECEWISE. Ordinary TP decode can also use PIECEWISE when no FULL bucket fits. |
 
 FULL capture requires compatible metadata and input storage. Prefill
 attention can depend on live sequence lengths. Direct entries are keyed by
@@ -74,6 +74,34 @@ different decode budgets. Each Core graph belongs to a specific pass.
 For overlapping prefill, the worker binds the scheduled start position
 before preparing the graph inputs. Each request needs a single contiguous
 query. Verification and packed Core retain their own dispatch rules.
+
+### FULL prefill on one GPU and under TP
+
+With `FULL_AND_PIECEWISE`, Inkling can capture an additional FULL graph
+per loop operation for eligible sizes in the resolved
+`prefill_cudagraph_capture_token_sizes` grid. This increases startup time
+and graph memory. Use a smaller grid to limit that cost. The startup log
+lists the captured `(tokens, requests)` pairs under `RLT FULL prefill`.
+
+For each token count the adapter chooses the largest divisor up to
+`max_num_seqs` that leaves at least two tokens per dummy query. The bucket
+size bounds the longest live query. Every attention layer must select the
+prefill kernel at that bound. This path requires BF16 Triton attention,
+independent per-pass KV, compatible Short Conv buffers and prefix caching
+off. DP, KV transfer and speculative decoding keep their existing paths.
+
+The worker chooses the smallest FULL bucket that fits both dimensions,
+up to twice the live token count. A smaller PIECEWISE bucket wins.
+For example, a capture with 128 tokens and two request slots can run
+`64 + 64`, `43 + 73` or a single 123-token prompt. The worker updates
+the convolution row maps and uses the live query offsets, lengths and
+KV views. A mixed group, a resumed chunk or a one-token row keeps the
+usual dispatch path.
+
+A single GPU checks its own rows before selecting FULL. TP ranks agree
+on capture shapes before recording graphs and keep only complete shared
+captures. Once TP has selected a width, an incompatible local row stops
+the worker. Replacing KV storage invalidates captures and prepared inputs.
 
 ### Tensor parallel execution
 

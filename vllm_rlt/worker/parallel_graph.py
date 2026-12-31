@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
     from vllm_rlt.core.loop_types import LoopLayout
-    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager
+    from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, LoopGraphCapture
     from vllm_rlt.worker.loop_execution import LoopExecution
     from vllm_rlt.worker.model_runner import LoopModelRunner
 
@@ -79,6 +79,52 @@ def _tp_graph_ineligibility_reason(runner: LoopModelRunner) -> str | None:
     return _graph_ineligibility_reason(runner)
 
 
+def plan_full_prefill(
+    runner: LoopModelRunner, capture: LoopGraphCapture, sizes: tuple[int, ...]
+) -> tuple[BatchExecutionDescriptor, ...]:
+    """Agree on the same collective sequence before the first capture."""
+    tp = runner.parallel_config.tensor_parallel_size
+    shapes: tuple[BatchExecutionDescriptor, ...] = ()
+    device = None
+    error = None
+    try:
+        reason = (
+            _tp_graph_ineligibility_reason(runner)
+            if tp > 1
+            else _graph_ineligibility_reason(runner)
+        )
+        config = runner.vllm_config
+        if (
+            reason is None
+            and capture.supports_piecewise
+            and sizes
+            and config.kv_transfer_config is None
+            and runner.dp_size == 1
+        ):
+            bounded = tuple(n for n in sizes if n <= runner.model_config.max_model_len)
+            shapes = capture.prefill_shapes(bounded, config.scheduler_config.max_num_seqs)
+            if shapes:
+                device = torch.cuda.get_device_capability(runner.device)
+    except Exception as exc:
+        if tp == 1:
+            raise
+        # Every rank must reach the vote, even when a local probe failed.
+        error = f"{type(exc).__name__}: {exc}"
+    if tp == 1:
+        return shapes
+    local = (sizes if capture.supports_piecewise else (), shapes, device, error)
+    votes: list[Any] = [None] * tp
+    torch.distributed.all_gather_object(votes, local, group=get_tp_group().cpu_group)
+    if any(vote is None or vote[3] is not None for vote in votes):
+        raise RuntimeError(f"FULL prefill validation failed: {votes}")
+    if any(vote[0] != local[0] for vote in votes):
+        raise RuntimeError("TP ranks disagree on the PIECEWISE capture grid")
+    if any(vote != local for vote in votes):
+        logger.warning("Skipping FULL prefill because ranks disagree on shapes or device")
+        return ()
+    return shapes
+
+
 def _supports_tp_graphs(runner: LoopModelRunner) -> bool:
     return _tp_graph_ineligibility_reason(runner) is None
 
@@ -115,6 +161,10 @@ def _intersect_inventories(
     graphs.piecewise_sizes = tuple(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
+    if graphs.full_prefill_shapes:
+        graphs.retain_prefill_shapes(
+            tuple(d for d in graphs.full_prefill_shapes if (CUDAGraphMode.FULL, d) in common)
+        )
 
 
 def _coordinate_graphs(
@@ -135,7 +185,13 @@ def _coordinate_graphs(
     # Retain only buckets with the same complete operation and layout signatures.
     # An empty intersection must also suppress rank-local exact graph hits.
     _intersect_inventories(graphs, local, inventories)
-    graphs.sizes = frozenset((*graphs.full_decode_sizes, *graphs.piecewise_sizes))
+    graphs.sizes = frozenset(
+        (
+            *graphs.full_decode_sizes,
+            *graphs.piecewise_sizes,
+            *(d.num_tokens for d in graphs.full_prefill_shapes),
+        )
+    )
     return inventories
 
 

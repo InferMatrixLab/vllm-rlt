@@ -248,6 +248,7 @@ def test_coordinate_dp_graphs_intersects_inventories(monkeypatch: pytest.MonkeyP
         mode=mode,
         warmed_up=True,
         full_decode_sizes=(2, 8),
+        full_prefill_shapes=(),
         piecewise_sizes=(4, 16),
         sizes=frozenset({2, 4, 8, 16}),
         capture_inventory=lambda _layout: inv_full,
