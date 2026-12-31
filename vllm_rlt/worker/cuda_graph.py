@@ -2,7 +2,7 @@
 
 from bisect import bisect_left
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from functools import cache, cached_property
@@ -339,9 +339,11 @@ def _walk_nested_dataclass(
     nested_tensors: list[tuple[str, ...]],
     nested_unbound: list[tuple[str, ...]],
     scalar_paths: list[tuple[str, ...]],
+    isolated_fields: list[tuple[tuple[str, ...], type, bool]],
     *,
     reject_containers: bool = False,
     structural_scalars: frozenset[str] = frozenset(),
+    isolated_attrs: frozenset[str] = frozenset(),
 ) -> bool:
     nested_types.append((path, type(sub)))
     has_container_cuda = False
@@ -350,8 +352,13 @@ def _walk_nested_dataclass(
         sub_path = (*path, name)
         if name in structural_scalars:
             scalar_paths.append(sub_path)
-        if isinstance(val, torch.Tensor) and val.is_cuda:
-            nested_tensors.append(sub_path)
+        if isinstance(val, torch.Tensor):
+            if val.is_cuda:
+                nested_tensors.append(sub_path)
+            else:
+                nested_unbound.append(sub_path)
+        elif name in isolated_attrs:
+            isolated_fields.append((sub_path, type(val), isinstance(val, dict)))
         elif _is_dataclass_instance(val):
             if _walk_nested_dataclass(
                 val,
@@ -360,8 +367,10 @@ def _walk_nested_dataclass(
                 nested_tensors,
                 nested_unbound,
                 scalar_paths,
+                isolated_fields,
                 reject_containers=reject_containers,
                 structural_scalars=structural_scalars,
+                isolated_attrs=isolated_attrs,
             ):
                 has_container_cuda = True
         else:
@@ -387,6 +396,7 @@ class _ValueSchema:
     opaque_subs: tuple[tuple[str, type, bool, bool], ...]
     absent_sub_attrs: tuple[str, ...]
     scalar_paths: tuple[tuple[str, ...], ...] = ()
+    isolated_fields: tuple[tuple[tuple[str, ...], type, bool], ...] = ()
     reject_containers: bool = False
     has_container_cuda: bool = False
 
@@ -416,7 +426,7 @@ class _ValueSchema:
             return None
         if any(getattr(value, a, None) is not None for a in self.absent_sub_attrs):
             return None
-        if not self.has_nested and not self.scalar_paths:
+        if not self.has_nested and not self.scalar_paths and not self.isolated_fields:
             return self.value_type, tuple(top_entries)
         opaque_entries = []
         for attr, sub_type, has_bt, bt_cuda_only in self.opaque_subs:
@@ -441,6 +451,10 @@ class _ValueSchema:
             for p in self.nested_unbound
         ):
             return None
+        for path, expected_type, require_empty in self.isolated_fields:
+            live = _resolve_path(value, path)
+            if type(live) is not expected_type or (require_empty and live):
+                return None
         nested_entries = []
         for path in self.nested_tensors:
             tensor = _resolve_path(value, path)
@@ -453,7 +467,7 @@ class _ValueSchema:
             if not _is_valid_structural_scalar(sval):
                 return None
             scalar_entries.append((path, sval))
-        return (
+        base = (
             self.value_type,
             tuple(top_entries),
             self.nested_types,
@@ -461,6 +475,9 @@ class _ValueSchema:
             tuple(opaque_entries),
             tuple(scalar_entries),
         )
+        if self.isolated_fields:
+            return (*base, self.isolated_fields)
+        return base
 
 
 def _discover_value_schema(
@@ -468,6 +485,7 @@ def _discover_value_schema(
     *,
     reject_containers: bool = False,
     structural_scalars: frozenset[str] = frozenset(),
+    isolated_attrs: frozenset[str] = frozenset(),
 ) -> _ValueSchema:
     top_pairs = tuple(_metadata_fields(value))
     flat_tensors = tuple(name for name, _ in top_pairs)
@@ -480,6 +498,7 @@ def _discover_value_schema(
     opaque_subs: list[tuple[str, type, bool, bool]] = []
     absent_sub_attrs: list[str] = []
     scalar_paths: list[tuple[str, ...]] = []
+    isolated_fields: list[tuple[tuple[str, ...], type, bool]] = []
     has_container_cuda = False
 
     field_names = (
@@ -493,10 +512,12 @@ def _discover_value_schema(
         if name in flat_set:
             continue
         attr_val = getattr(value, name)
-        if attr_val is None:
-            (absent_sub_attrs if name in ("decode", "prefill") else flat_unbound).append(name)
-        elif isinstance(attr_val, torch.Tensor):
+        if isinstance(attr_val, torch.Tensor):
             flat_unbound.append(name)
+        elif name in isolated_attrs:
+            isolated_fields.append(((name,), type(attr_val), isinstance(attr_val, dict)))
+        elif attr_val is None:
+            (absent_sub_attrs if name in ("decode", "prefill") else flat_unbound).append(name)
         elif _is_dataclass_instance(attr_val):
             if _walk_nested_dataclass(
                 attr_val,
@@ -505,8 +526,10 @@ def _discover_value_schema(
                 nested_tensors,
                 nested_unbound,
                 scalar_paths,
+                isolated_fields,
                 reject_containers=reject_containers,
                 structural_scalars=structural_scalars,
+                isolated_attrs=isolated_attrs,
             ):
                 has_container_cuda = True
         elif name in ("decode", "prefill") and not isinstance(
@@ -535,6 +558,7 @@ def _discover_value_schema(
         opaque_subs=tuple(opaque_subs),
         absent_sub_attrs=tuple(absent_sub_attrs),
         scalar_paths=tuple(scalar_paths),
+        isolated_fields=tuple(isolated_fields),
         reject_containers=reject_containers,
         has_container_cuda=has_container_cuda,
     )
@@ -580,6 +604,7 @@ def _discover_metadata_schema(
     *,
     reject_containers: bool = False,
     structural_scalars: frozenset[str] = frozenset(),
+    isolated_attrs: frozenset[str] = frozenset(),
 ) -> _MetadataSchema:
     by_source: dict[int, str] = {}
     unique_layers: list[tuple[str, _ValueSchema]] = []
@@ -595,6 +620,7 @@ def _discover_metadata_schema(
                         value,
                         reject_containers=reject_containers,
                         structural_scalars=structural_scalars,
+                        isolated_attrs=isolated_attrs,
                     ),
                 )
             )
@@ -620,11 +646,11 @@ def _same_tensor_spec(live: Any, target: torch.Tensor) -> bool:
 
 def _apply_nested_replacements(
     node: Any,
-    top_updates: dict[str, Any],
-    nested_replacements: dict[tuple[str, ...], torch.Tensor],
+    top_updates: Mapping[str, Any],
+    nested_replacements: Mapping[tuple[str, ...], Any],
 ) -> Any:
     updates: dict[str, Any] = dict(top_updates)
-    child_groups: dict[str, dict[tuple[str, ...], torch.Tensor]] = {}
+    child_groups: dict[str, dict[tuple[str, ...], Any]] = {}
     for path, buf in nested_replacements.items():
         if len(path) == 1:
             updates[path[0]] = buf
@@ -646,6 +672,7 @@ class _FullGraphMetadata:
         structural_scalars: frozenset[str] = frozenset(),
         node_validator: Callable[[Any], bool] | None = None,
         schema: _MetadataSchema | None = None,
+        isolated_by_layer: dict[str, dict[tuple[str, ...], Any]] | None = None,
     ) -> None:
         self.schema = (
             schema
@@ -684,12 +711,9 @@ class _FullGraphMetadata:
 
             scalars = tuple((path, _resolve_path(value, path)) for path in vschema.scalar_paths)
 
-            if nested_copied:
-                staged_val = _apply_nested_replacements(value, flat_copied, nested_copied)
-            elif flat_copied:
-                staged_val = replace(value, **flat_copied)
-            else:
-                staged_val = value
+            isolated = isolated_by_layer.get(layer) if isolated_by_layer else None
+            replacements = nested_copied | isolated if isolated else nested_copied
+            staged_val = _apply_nested_replacements(value, flat_copied, replacements)
 
             staged_by_layer[layer] = self.metadata[layer] = staged_val
             self.bindings.append(
@@ -717,14 +741,18 @@ class _FullGraphMetadata:
         structural_scalars: frozenset[str] = frozenset(),
         node_validator: Callable[[Any], bool] | None = None,
         reject_containers: bool = False,
+        isolated_factories: Mapping[str, Callable[[Any], Any | None]] | None = None,
     ) -> "_FullGraphMetadata | None":
         if not all(_is_dataclass_instance(v) for v in metadata.values()):
             return None
+        isolated_attrs = frozenset(isolated_factories) if isolated_factories else frozenset()
         schema = _discover_metadata_schema(
             metadata,
             reject_containers=reject_containers,
             structural_scalars=structural_scalars,
+            isolated_attrs=isolated_attrs,
         )
+        isolated_by_layer: dict[str, dict[tuple[str, ...], Any]] = {}
         for layer, vschema in schema.unique_layers:
             if reject_containers and vschema.has_container_cuda:
                 return None
@@ -762,12 +790,28 @@ class _FullGraphMetadata:
                 for p in vschema.scalar_paths
             ):
                 return None
+            if vschema.isolated_fields:
+                assert isolated_factories is not None
+                layer_iso: dict[tuple[str, ...], Any] = {}
+                for path, expected_type, require_empty in vschema.isolated_fields:
+                    if expected_type is type(None):
+                        continue
+                    live = _resolve_path(value, path)
+                    if require_empty and live:
+                        return None
+                    fresh = isolated_factories[path[-1]](live)
+                    if fresh is None or fresh is live or type(fresh) is not expected_type:
+                        return None
+                    layer_iso[path] = fresh
+                if layer_iso:
+                    isolated_by_layer[layer] = layer_iso
         return cls(
             metadata,
             persistent_storage,
             structural_scalars=structural_scalars,
             node_validator=node_validator,
             schema=schema,
+            isolated_by_layer=isolated_by_layer or None,
         )
 
     def _validate_and_collect_copies(
@@ -845,6 +889,10 @@ class _FullGraphMetadata:
                     if not _same_tensor_spec(live, target):
                         return None
                     nested_copies.append((target, live))
+            for path, expected_type, require_empty in vschema.isolated_fields:
+                live = _resolve_path(value, path)
+                if type(live) is not expected_type or (require_empty and live):
+                    return None
             if scalars:
                 for path, expected in scalars:
                     live_val = _resolve_path(value, path)
@@ -1576,8 +1624,11 @@ class LoopCudaGraphManager:
         context.batch_descriptor = entry.batch_descriptor
         try:
             if is_new:
-                context.cudagraph_runtime_mode = CUDAGraphMode.NONE
-                entry.forward(*entry.inputs)
+                # Exercise FULL-only paths before capture, without dispatching to the wrapper.
+                context.cudagraph_runtime_mode = (
+                    mode if mode is CUDAGraphMode.FULL else CUDAGraphMode.NONE
+                )
+                function(*entry.inputs)
                 entry.stage_inputs(inputs)
                 context.cudagraph_runtime_mode = mode
                 output = entry.forward(*entry.inputs)

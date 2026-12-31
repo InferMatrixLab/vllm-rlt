@@ -20,7 +20,7 @@ after checking output at the chosen loop depth.
 | [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device BF16 eager and ACLGraph decode with async scheduling | Three fixed passes with independent per-pass KV |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 | Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager | Three by default, fixed configured depth |
-| GLM-5.4 | [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`4×H20-3e`), `TP4+EP4` & `DP4+EP4` stage CUDA Graphs (`vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
+| GLM-5.4 | [zai-org/GLM-5.4-FP8](https://huggingface.co/zai-org/GLM-5.4-FP8) / [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`8×H20-3e` FP8 `DP8+EP8` `fp8_ds_mla` & `TP8+EP8` BF16/`fp8_ds_mla`; `4×H20-3e` W4A8 `TP4+EP4`/`DP4+EP4` auto KV; `vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
 | [SenseNova-Loop-9B](recipes/sensenova-loop-9b.md) | [sensenova/SenseNova-Loop-9B](https://huggingface.co/sensenova/SenseNova-Loop-9B) | NVIDIA CUDA, single-GPU BF16 text, image and video | Two fixed Core visits |
 | Nanbeige4.2-3B | [Nanbeige/Nanbeige4.2-3B](https://huggingface.co/Nanbeige/Nanbeige4.2-3B) | NVIDIA CUDA, single-GPU BF16 text serving | Two passes, fixed configured depth |
 
@@ -269,33 +269,45 @@ text-only eager serving on one GPU (TP=PP=DP=1). See
 ## GLM-5.4
 
 GLM-5.4 is a recurrent sparse-MLA MoE model (`26` Prelude + `28 × 2` Core +
-`24` Coda = `106` effective layers from `78` physical layers) qualified on
-`4 × NVIDIA H20-3e` using `canada-quant/GLM-5.4-Hopper-W4A8` and the
-`vllm/vllm-openai:glm54` (`0.1.dev26450+g3f71d086c`) container. RLT executes
-`PRELUDE -> CORE[0] -> CORE[1] -> CODA` with `408` per-op `FULL_AND_PIECEWISE`
-stage CUDA Graphs on `TP4+EP4` and 2-layer global stage lockstep on `DP4+EP4`.
+`24` Coda = `106` effective layers from `78` physical layers) qualified on both
+**`8 × NVIDIA H20-3e`** using official Block-128 FP8 (`zai-org/GLM-5.4-FP8`)
+and **`4 × NVIDIA H20-3e`** using Hopper W4A8
+(`canada-quant/GLM-5.4-Hopper-W4A8`) inside the `vllm/vllm-openai:glm54`
+container. RLT executes `PRELUDE -> CORE[0] -> CORE[1] -> CODA` with per-op
+`FULL_AND_PIECEWISE` stage CUDA Graphs on `TP4+EP4` / `TP8+EP8` and 2-layer
+global stage lockstep on `DP4+EP4` / `DP8+EP8`.
 
 ```bash
-# DP4+EP4 (high concurrency; leave --gpu-memory-utilization unset for extensible KV cache)
-vllm-rlt serve /path/to/GLM-5.4-Hopper-W4A8 \
+# Official FP8 DP8+EP8 + fp8_ds_mla (recommended for 8×H20-3e high-concurrency serving;
+# add --kv-cache-memory-bytes 8589934592 and the Dense-48 cudagraph_capture_sizes flag
+# in recipes/glm54-cuda.md to reproduce the matched-KV qualification matrix)
+VLLM_ENGINE_READY_TIMEOUT_S=2400 vllm-rlt serve /path/to/GLM-5.4-FP8 \
   --served-model-name glm54 \
-  --data-parallel-size 4 --enable-expert-parallel --api-server-count 1 \
-  --max-model-len 8192 --max-num-batched-tokens 2048 --no-enforce-eager \
-  --no-enable-prefix-caching --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --data-parallel-size 8 --enable-expert-parallel --api-server-count 1 \
+  --attention-backend FLASHMLA_SPARSE --kv-cache-dtype fp8_ds_mla \
+  --gpu-memory-utilization 0.92 --max-model-len 8192 --max-num-batched-tokens 2048 \
+  --no-enforce-eager --no-enable-prefix-caching \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
   --generation-config vllm --async-scheduling --seed 0
 ```
 
 - **Loop depth:** Fixed `loop_cycles=2` (`variable_depth=False`,
   `early_exit=False`).
-- **Parallelism:** Qualified on `4×H20-3e` for `TP4+EP4` and `DP4+EP4`
-  (internal LB only; `PP > 1`, hybrid `TP>1+DP>1`, FT, Elastic EP, DBO,
-  `ubatch_size > 1`, external/hybrid LB, and PCP/DCP are rejected at startup).
-- **Qualification:** Paired same-4-GPU H20-3e `W1–W7` + `C=64`/`C=128`
-  qualification (`DP4+EP4`: `+5.9%` on `W2_C64`, `+4.3%` on `W2_C128`,
-  `1.11×–1.46×` P95 TTFT gains across `W1/W2/W5/W6/W7/W2_C64/W7_C64/W2_C128`
-  and `1.47×` P50 TTFT on `W2_C128`; `W4` `0.922×` tok/s / `1.163×` TPOT50),
-  frozen `GSM8K-256` (`236/256 = 92.19%` strict on both `TP4+EP4` and
-  `DP4+EP4`), and forced mid-decode preemption.
+- **Parallelism:** Qualified on `8×H20-3e` FP8 (`DP8+EP8` with `fp8_ds_mla` KV;
+  `TP8+EP8` with BF16 or `fp8_ds_mla` KV) and `4×H20-3e` W4A8 (`TP4+EP4`,
+  `DP4+EP4` with default `auto` KV), internal LB only (`PP > 1`, hybrid
+  `TP>1+DP>1`, FT, Elastic EP, DBO, `ubatch_size > 1`, external/hybrid LB, and
+  PCP/DCP are rejected at startup).
+- **Qualification:** Matched-KV (`8.0 GiB/rank = 104,521` tokens/rank)
+  `8×H20-3e` official FP8 `DP8+EP8` Dense-48 `API=1` paired qualification across
+  all 7 full-scale `#236` workloads (`W1_N64`, `W2_REV +3.4%`, `W3_N64`,
+  `W4_REV +8.1%`, `W5_N64 +1.3%`, `W6_N256 0.973×` with `1.44×/1.63×` TTFT,
+  `W7_N256 +1.2%`, all 7 passing all 5 gates `>= 0.95`), concurrency sweeps
+  (`W3_C4 +11.6%`, `W2_C16 +9.8%`, `W3_C16 +7.5%`, `W2_C8..C256` up to
+  `1,278.1 tok/s`), frozen `GSM8K-256` (`237/256 = 92.58%` strict vs Native
+  `235/256 = 91.80%`), bit-exact `TP8` real-weight stage parity (`0.00e+00`),
+  paired `ops-only` + `full` Kineto attribution across all 8 ranks, plus
+  same-4-GPU W4A8 `TP4+EP4` / `DP4+EP4` qualification.
   [Full GLM-5.4 CUDA recipe](recipes/glm54-cuda.md)
 
 ## Nanbeige4.2-3B

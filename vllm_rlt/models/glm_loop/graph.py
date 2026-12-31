@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import is_dataclass
 from typing import Any
 
 from vllm_rlt.worker.cuda_graph import GraphMetadata, LoopGraphCapture, _FullGraphMetadata
@@ -24,12 +25,10 @@ _BUILDER_PERSISTENT_ATTRS: tuple[str, ...] = (
     "expanded_seq_lens_buffer",
 )
 
-# Metadata fields whose presence makes FULL decode graph staging unsafe or
-# requires dedicated non-BF16 staging not yet enabled.
+# Metadata fields whose presence makes FULL decode graph staging unsafe.
 _UNSUPPORTED_NON_NONE_ATTRS: tuple[str, ...] = (
     "prefill",
     "shardq",
-    "fp8_extra_metadata",
     "wrapper",
 )
 
@@ -52,18 +51,50 @@ _STRUCTURAL_SCALAR_ATTRS: frozenset[str] = frozenset(
         "topk_start",
         "fp8_use_mixed_batch",
         "write_max_decode_len",
+        "decode_query_len",
         "dcp_world_size",
         "cp_kv_cache_interleave_size",
     }
 )
 
 
+def _new_isolated_empty_dict(attr_val: Any) -> dict[Any, Any] | None:
+    """Create a fresh empty dict isolated from live metadata."""
+    if type(attr_val) is dict and not attr_val:
+        return {}
+    return None
+
+
+def _new_isolated_sched_meta(attr_val: Any) -> Any | None:
+    """Create a fresh lazy-init `FlashMLASchedMeta` isolated from live metadata."""
+    try:
+        from vllm.v1.attention.ops.flashmla import FlashMLASchedMeta, get_mla_metadata
+    except Exception:
+        return None
+    if type(attr_val) is not FlashMLASchedMeta:
+        return None
+    try:
+        sched_meta, _ = get_mla_metadata()
+    except Exception:
+        return None
+    if type(sched_meta) is not FlashMLASchedMeta or sched_meta is attr_val:
+        return None
+    return sched_meta
+
+
 def _is_supported_glm_metadata_node(node: Any) -> bool:
     for forbidden in _UNSUPPORTED_NON_NONE_ATTRS:
         if getattr(node, forbidden, None) is not None:
             return False
-    bank_sched = getattr(node, "bank_scheduler_metadata", None)
-    return not (isinstance(bank_sched, dict) and bank_sched)
+    for name in ("bank_scheduler_metadata", "chunk_scheduler_metadata"):
+        val = getattr(node, name, None)
+        if val is not None and type(val) is not dict:
+            return False
+    for name in ("fp8_extra_metadata", "decode", "kernel_metadata"):
+        val = getattr(node, name, None)
+        if val is not None and not (is_dataclass(val) and not isinstance(val, type)):
+            return False
+    return True
 
 
 class GlmLoopGraphCapture(LoopGraphCapture):
@@ -85,4 +116,9 @@ class GlmLoopGraphCapture(LoopGraphCapture):
             structural_scalars=_STRUCTURAL_SCALAR_ATTRS,
             node_validator=_is_supported_glm_metadata_node,
             reject_containers=True,
+            isolated_factories={
+                "scheduler_metadata": _new_isolated_sched_meta,
+                "bank_scheduler_metadata": _new_isolated_empty_dict,
+                "chunk_scheduler_metadata": _new_isolated_empty_dict,
+            },
         )
