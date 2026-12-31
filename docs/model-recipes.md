@@ -268,6 +268,9 @@ text-only eager serving on one GPU (TP=PP=DP=1). See
 
 ## GLM-5.4
 
+For text-only TP8 with EP8 on eight Ascend 910B3 devices, see the
+[Ascend W4A8 recipe](recipes/glm54-ascend.md). The following setup covers CUDA.
+
 GLM-5.4 is a recurrent sparse-MLA MoE model (`26` Prelude + `28 × 2` Core +
 `24` Coda = `106` effective layers from `78` physical layers) qualified on both
 **`8 × NVIDIA H20-3e`** using official Block-128 FP8 (`zai-org/GLM-5.4-FP8`)

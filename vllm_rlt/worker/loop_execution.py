@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.states import RequestState
     from vllm.v1.worker.utils import AttentionGroup
 
+    from vllm_rlt.config import AscendPrefillBucket
     from vllm_rlt.models.inkling2.compact_core import CompactCoreGroup
     from vllm_rlt.worker.cuda_graph import LoopCudaGraphManager, _PreparedGraphCache
 
@@ -158,6 +159,7 @@ class LoopExecution:
     prepared_batch: PreparedBatch | None = field(init=False, default=None)
     release_uva_inputs: Callable[[], None] | None = field(init=False, default=None)
     num_tokens_after_padding: int | None = field(init=False, default=None)
+    prefill_bucket: AscendPrefillBucket | None = field(init=False, default=None)
     cudagraph_mode_override: CUDAGraphMode | None = field(init=False, default=None)
     is_uniform_decode: bool | None = field(init=False, default=None)
     graph_stack: torch.Tensor | None = field(init=False, default=None)

@@ -1,19 +1,37 @@
-"""Ascend NPU FULL ACLGraph manager and model state for loop execution."""
+"""Ascend NPU stage ACLGraph manager and model state for loop execution."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.distributed import get_tp_group
+from vllm.distributed.parallel_state import graph_capture
 from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.v1.worker.gpu.cudagraph_utils import build_slot_mappings_by_layer
 
-from vllm_rlt.core.loop_types import LoopLayout
-from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size
+from vllm_rlt.config import AscendPrefillBucket
+from vllm_rlt.core.loop_types import LoopLayout, LoopOp, LoopSpan
+from vllm_rlt.worker.ascend_piecewise import (
+    BreakableRegion,
+    BreakableStage,
+    copy_static,
+    prefill_capacity,
+)
+from vllm_rlt.worker.ascend_prefill import (
+    PrefillBinding,
+    PrefillPlan,
+    capture_bindings,
+    capture_plan,
+    prepare_capture_layout,
+)
+from vllm_rlt.worker.graph_utils import get_full_decode_sizes, get_padded_size, graph_stages
 from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
 
 if TYPE_CHECKING:
@@ -61,7 +79,9 @@ class LoopAscendModelStateMixin:
         vllm_config: VllmConfig
         model_config: Any
 
-    def create_loop_graph_capture(self, runner: Any, *, has_prefill_shapes: bool) -> bool | None:
+    def create_loop_graph_capture(
+        self, runner: Any, *, has_prefill_shapes: bool
+    ) -> bool | AscendStagePlan | None:
         del has_prefill_shapes
         config = self.vllm_config
         if (
@@ -85,6 +105,9 @@ class LoopAscendModelStateMixin:
             return None
         return True
 
+    def _prefill_view(self, batch: AscendInputBatch, slots: torch.Tensor) -> AscendInputBatch:
+        return batch
+
     def prepare_attn(
         self,
         input_batch: AscendInputBatch,
@@ -98,8 +121,14 @@ class LoopAscendModelStateMixin:
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
         build_attn = super().prepare_attn  # type: ignore[misc]
+        step = loop_execution.get()
+        # Preserve the live MRv2 batch for caching, slot writes and sampling.
+        prefill = cudagraph_mode is not CUDAGraphMode.PIECEWISE and (
+            (for_capture and getattr(input_batch, "has_prefill", False))
+            or (step is not None and step.prefill_bucket is not None)
+        )
         attn_metadata = prepare_cached_attn_metadata(
-            loop_execution.get(),
+            step,
             cast("InputBatch", input_batch),
             cudagraph_mode,
             block_tables,
@@ -110,7 +139,7 @@ class LoopAscendModelStateMixin:
             build=lambda mode: cast(
                 dict[str, Any],
                 build_attn(
-                    input_batch,
+                    self._prefill_view(input_batch, slot_mappings) if prefill else input_batch,
                     mode,
                     block_tables,
                     slot_mappings,
@@ -130,6 +159,32 @@ class LoopOuroAscendModelState(LoopAscendModelStateMixin, AscendModelState):
     """Ouro uses the default Ascend loop metadata and capture checks."""
 
 
+@dataclass(frozen=True, slots=True)
+class AscendStagePlan:
+    """Model-owned tensor computation. Request state stays outside the graph."""
+
+    hidden_size: int
+    forward: Callable[[LoopOp, int, torch.Tensor, torch.Tensor], torch.Tensor]
+    signature: tuple[Any, ...]
+    piecewise: BreakableRegion | None = None
+
+
+def _agree_stage_capture(runner: Any, local: tuple[Any, ...] | None) -> None:
+    """Rendezvous once before HCCL. A failed rank votes None, then re-raises locally."""
+    tp = runner.parallel_config.tensor_parallel_size
+    if tp == 1:
+        return
+    plans: list[tuple[Any, ...] | None] = [None] * tp
+    torch.distributed.all_gather_object(plans, local, group=get_tp_group().cpu_group)
+    if local is None:
+        return
+    failed = [rank for rank, plan in enumerate(plans) if plan is None]
+    if failed:
+        raise RuntimeError(f"Ascend stage capture plans failed on TP ranks {failed}")
+    if any(plan != local for plan in plans):
+        raise RuntimeError("Inconsistent Ascend stage capture plans across TP ranks")
+
+
 @dataclass(slots=True)
 class _AscendGraphEntry:
     graph: UpdatableGraph
@@ -140,8 +195,19 @@ class _AscendGraphEntry:
     gate_out: torch.Tensor | None = None
 
 
+@dataclass(slots=True)
+class _StageEntry:
+    graph: UpdatableGraph
+    output: torch.Tensor
+    data: torch.Tensor
+    positions: torch.Tensor
+    replays: int = 0
+    live_rows: int = 0
+    bindings: tuple[PrefillBinding, ...] = ()
+
+
 class LoopAscendGraphManager:
-    """Capture and replay per-depth and KV backfill ACLGraphs for Ouro decode."""
+    """Own staged FULL and breakable ACLGraphs and Ouro's per-depth KV backfill."""
 
     def __init__(self, config: VllmConfig, mode: CUDAGraphMode, update_stream: Any) -> None:
         self.config = config
@@ -152,6 +218,13 @@ class LoopAscendGraphManager:
         )
         self.sizes: frozenset[int] = frozenset(self.decode_sizes)
         self.full_decode_sizes: tuple[int, ...] = ()
+        self.piecewise_sizes: tuple[int, ...] = ()
+        self.piecewise_graphs: dict[tuple[LoopOp, int, int], BreakableStage] = {}
+        self.stage_graphs: dict[tuple[LoopOp, int, int], _StageEntry] = {}
+        self.prefill_graphs: dict[tuple[LoopOp, int, AscendPrefillBucket], _StageEntry] = {}
+        self.prefill_plan = PrefillPlan(())
+        self.prefill_page_sizes: tuple[int, ...] = ()
+        self._stage_signature: tuple[Any, ...] = ()
         self.graphs: dict[tuple[int, int], _AscendGraphEntry] = {}
         self.backfill_graphs: dict[tuple[int, int], Any] = {}
         self.static_hidden: torch.Tensor | None = None
@@ -170,8 +243,23 @@ class LoopAscendGraphManager:
         return get_padded_size(self.full_decode_sizes, num_reqs)
 
     def padded_piecewise_size(self, tokens: int) -> int | None:
-        del tokens
-        return None
+        return get_padded_size(self.piecewise_sizes, tokens)
+
+    def select_piecewise_prefill(self, spans: tuple[LoopSpan, ...]) -> int | None:
+        return prefill_capacity(self.piecewise_sizes, spans)
+
+    @property
+    def prefill_buckets(self) -> tuple[AscendPrefillBucket, ...]:
+        return self.prefill_plan.buckets
+
+    @prefill_buckets.setter
+    def prefill_buckets(self, buckets: tuple[AscendPrefillBucket, ...]) -> None:
+        # TP coordination can narrow the local inventory after capture.
+        self.prefill_plan = PrefillPlan(buckets)
+
+    def select_prefill_bucket(self, spans: tuple[LoopSpan, ...]) -> AscendPrefillBucket | None:
+        bucket, _ = self.prefill_plan.resolve(spans, self.prefill_page_sizes)
+        return bucket
 
     def has_graph(self, depth: int, batch_size: int) -> bool:
         return (depth, batch_size) in self.graphs
@@ -182,10 +270,13 @@ class LoopAscendGraphManager:
         )
 
     def warmup(self, runner: Any, layout: LoopLayout, *, profile_only: bool = False) -> None:
-        capture_ok = bool(
-            runner.model_state.create_loop_graph_capture(runner, has_prefill_shapes=False)
-        )
-        if not capture_ok or not self.decode_sizes:
+        try:
+            capture = runner.model_state.create_loop_graph_capture(runner, has_prefill_shapes=False)
+        except Exception:
+            _agree_stage_capture(runner, None)
+            raise
+        if not capture or not self.decode_sizes:
+            _agree_stage_capture(runner, ())
             self.warmed_up = not profile_only
             return
 
@@ -193,6 +284,10 @@ class LoopAscendGraphManager:
             sizes_to_capture = [self.decode_sizes[-1], self.decode_sizes[0]]
         else:
             sizes_to_capture = list(self.decode_sizes)
+
+        if isinstance(capture, AscendStagePlan):
+            self._warm_stages(runner, layout, capture, sizes_to_capture, profile_only)
+            return
 
         self._num_loops = layout.num_loops
         self._profile_only = profile_only
@@ -220,6 +315,242 @@ class LoopAscendGraphManager:
                 len(self.backfill_graphs),
                 list(self.full_decode_sizes),
             )
+
+    def capture_inventory(self, layout: LoopLayout) -> dict:
+        """Publish a bucket only when all of its collective participants are captured."""
+        stages = graph_stages(layout)
+        inventory: dict = {
+            (CUDAGraphMode.FULL, size): (stages, self._stage_signature)
+            for size in self.full_decode_sizes
+            if all((op, depth, size) in self.stage_graphs for op, depth in stages)
+        }
+        for bucket in self.prefill_buckets:
+            if all((op, depth, bucket) in self.prefill_graphs for op, depth in stages):
+                inventory["prefill", bucket] = stages, self._stage_signature
+        for size in self.piecewise_sizes:
+            if all((op, depth, size) in self.piecewise_graphs for op, depth in stages):
+                entries = (self.piecewise_graphs[op, depth, size] for op, depth in stages)
+                inventory[CUDAGraphMode.PIECEWISE, size] = (
+                    stages,
+                    self._stage_signature,
+                    tuple((e.breaks, e.segments) for e in entries),
+                )
+        return inventory
+
+    def _warm_stages(
+        self,
+        runner: Any,
+        layout: LoopLayout,
+        plan: AscendStagePlan,
+        sizes: list[int],
+        profile_only: bool,
+    ) -> None:
+        # Reserve the initial buffers before agreeing on a plan so that a
+        # local allocation failure can't strand peers in the first collective.
+        try:
+            stages = graph_stages(layout)
+            prefill, pages, piecewise = capture_plan(self.config, runner)
+            if piecewise and plan.piecewise is None:
+                raise ValueError("This model has no breakable Ascend stage plan")
+            shapes: list[tuple[int, AscendPrefillBucket | None, bool]] = [
+                (n, None, False) for n in sizes
+            ]
+            shapes.extend((b.tokens, b, False) for b in prefill)
+            # Only the width survives capture. Attention is rebuilt on live requests.
+            shapes.extend((n, AscendPrefillBucket(n), True) for n in piecewise)
+            shapes.sort(key=lambda shape: shape[0], reverse=True)
+            dtype = runner.model_config.dtype
+            signature = (plan.hidden_size, dtype, runner.uses_inputs_embeds, plan.signature, pages)
+            pool = _torch_npu().graph_pool_handle()
+            hidden = torch.zeros(
+                (shapes[0][0], plan.hidden_size), device=runner.device, dtype=dtype
+            )
+        except Exception:
+            _agree_stage_capture(runner, None)
+            raise
+        _agree_stage_capture(runner, (self.mode, profile_only, tuple(shapes), stages, signature))
+        self.graph_pool = pool
+        self._stage_signature = signature
+        self.warming_up = True
+        try:
+            # Match MRv2's collective capture context. Warmup and capture must
+            # use the same stream, largest bucket first for graph pool reuse.
+            with communicator_switch(), graph_capture(runner.device):
+                for size, shape, breakable in shapes:
+                    self._capture_stages(runner, plan, stages, shape, hidden[:size], breakable)
+        except Exception as exc:
+            self._reset_stage_captures()
+            parallel = runner.parallel_config
+            if parallel.tensor_parallel_size > 1 and parallel.distributed_executor_backend == "mp":
+                # Peers may already be inside HCCL. An RPC reply can sit behind
+                # a blocked rank. Notify the worker monitor without a new barrier.
+                logger.exception("Ascend TP stage capture failed after collective admission")
+                raise SystemExit(f"Ascend TP stage capture failed: {exc}") from exc
+            raise
+        finally:
+            self.warming_up = False
+        if not profile_only:
+            self.full_decode_sizes = tuple(sorted(sizes))
+            self.piecewise_sizes = piecewise
+            self.sizes = frozenset((*self.full_decode_sizes, *piecewise))
+            self.prefill_buckets = prefill
+            self.prefill_page_sizes = pages
+            self.warmed_up = True
+            logger.info(
+                "RLT Ascend stage captures: decode=%d, FULL prefill=%d, PIECEWISE=%d, "
+                "decode sizes=%s, prefill layouts=%s, piecewise sizes=%s",
+                len(self.stage_graphs),
+                len(self.prefill_graphs),
+                len(self.piecewise_graphs),
+                self.full_decode_sizes,
+                self.prefill_buckets,
+                self.piecewise_sizes,
+            )
+
+    def _capture_stages(
+        self,
+        runner: Any,
+        plan: AscendStagePlan,
+        stages: tuple[tuple[LoopOp, int], ...],
+        bucket: AscendPrefillBucket | None,
+        hidden: torch.Tensor,
+        breakable: bool = False,
+    ) -> None:
+        size = hidden.shape[0]
+        mode = CUDAGraphMode.PIECEWISE if breakable else CUDAGraphMode.FULL
+        batch, by_layer, prepare = self._prepare_capture_batch(
+            runner, size, bucket=bucket, mode=mode
+        )
+        # Borrow MRv2's persistent IDs, MRoPE axes and padded SFA cache tables.
+        dummy = runner.model_state.prepare_dummy_inputs(batch.num_reqs, size)
+        positions = dummy.get("positions", batch.positions)
+        if bucket is not None:
+            positions.copy_(batch.positions)
+        else:
+            positions.zero_()
+        batch.is_padding.fill_(bucket is None)
+        for op, depth in stages:
+            use_ids = op is LoopOp.PRELUDE and not runner.uses_inputs_embeds
+            data = batch.input_ids if use_ids else hidden
+            data.zero_()
+            forward = partial(plan.forward, op, depth, positions, data)
+            if breakable:
+                assert plan.piecewise is not None
+                self._warm_graph(forward, size, prepare(), by_layer, batch.is_padding)
+                with (
+                    set_current_vllm_config(self.config),
+                    set_forward_context(
+                        prepare(),
+                        self.config,
+                        num_tokens=size,
+                        cudagraph_runtime_mode=mode,
+                        slot_mapping=by_layer,
+                        is_padding=batch.is_padding,
+                    ),
+                ):
+                    self.piecewise_graphs[op, depth, size] = BreakableStage.capture(
+                        self.config, plan.piecewise, op, depth, positions, data, self.graph_pool
+                    )
+                continue
+            graph, output = self._capture_graph(
+                forward,
+                size,
+                prepare(),
+                by_layer,
+                refresh=prepare,
+                is_padding=batch.is_padding,
+                collective_stream=_torch_npu().current_stream(),
+            )
+            entry = _StageEntry(graph, output, data, positions)
+            if bucket is None:
+                self.stage_graphs[op, depth, size] = entry
+            else:
+                entry.bindings = capture_bindings(runner.model_state.attn_metadata, bucket)
+                self.prefill_graphs[op, depth, bucket] = entry
+
+    @staticmethod
+    def _stage_stats(
+        op: LoopOp, depth: int, size: int, entry: _StageEntry | BreakableStage
+    ) -> dict[str, str | int]:
+        return {
+            "op": op.value,
+            "depth": depth,
+            "size": size,
+            "replays": entry.replays,
+            "live_rows": entry.live_rows,
+            "padding_rows": size * entry.replays - entry.live_rows,
+        }
+
+    def piecewise_replay_stats(self) -> list[dict[str, str | int]]:
+        """Snapshot logical stage replays independently of the graph segment count."""
+        return [
+            dict(
+                self._stage_stats(op, depth, size, entry),
+                breaks=entry.breaks,
+                segments=entry.segments,
+            )
+            for (op, depth, size), entry in self.piecewise_graphs.items()
+        ]
+
+    def stage_replay_stats(self, *, prefill: bool = False) -> list[dict[str, str | int]]:
+        """Snapshot per-rank stage counts since capture, without querying the device.
+
+        Each stage counts its own rows. Use one stage when calculating decode
+        bucket utilization across tokens, not the sum over all loop stages.
+        """
+
+        if prefill:
+            return [
+                dict(
+                    self._stage_stats(op, depth, b.tokens, entry),
+                    requests=b.requests,
+                    decodes=b.decodes,
+                    max_query_len=b.max_query_len,
+                    fixed_offsets=b.fixed_offsets,
+                )
+                for (op, depth, b), entry in self.prefill_graphs.items()
+            ]
+        return [
+            self._stage_stats(op, depth, size, entry)
+            for (op, depth, size), entry in self.stage_graphs.items()
+        ]
+
+    def replay_piecewise(
+        self, op: LoopOp, depth: int, positions: torch.Tensor, data: torch.Tensor, live_rows: int
+    ) -> torch.Tensor:
+        size = positions.shape[-1]
+        if size not in self.piecewise_sizes or not 0 < live_rows <= size:
+            raise RuntimeError(f"Uncoordinated Ascend PIECEWISE stage bucket {size}")
+        return self.piecewise_graphs[op, depth, size].replay(positions, data, live_rows)
+
+    def replay_stage(
+        self,
+        op: LoopOp,
+        depth: int,
+        positions: torch.Tensor,
+        data: torch.Tensor,
+        attn_metadata: dict[str, Any],
+        *,
+        live_rows: int,
+        bucket: AscendPrefillBucket | None = None,
+    ) -> torch.Tensor:
+        size = positions.shape[-1]
+        if bucket is None:
+            if size not in self.full_decode_sizes:
+                raise RuntimeError(f"Uncoordinated Ascend stage bucket {size}")
+            entry = self.stage_graphs[op, depth, size]
+        else:
+            if bucket.tokens != size or bucket not in self.prefill_plan.enabled:
+                raise RuntimeError(f"Uncoordinated Ascend prefill bucket {bucket}")
+            entry = self.prefill_graphs[op, depth, bucket]
+            for binding in entry.bindings:
+                binding.check(attn_metadata, size)
+        copy_static(entry.data, data)
+        copy_static(entry.positions, positions)
+        self._replay_updatable(entry, attn_metadata)
+        entry.replays += 1
+        entry.live_rows += live_rows
+        return entry.output
 
     def _allocate_static_buffers(
         self, runner: Any, model: Any, layout: LoopLayout, max_batch_size: int
@@ -254,33 +585,46 @@ class LoopAscendGraphManager:
     def _prepare_capture_inputs(
         self, runner: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
     ) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any], dict[str, torch.Tensor]]:
-        input_batch = AscendInputBatch.make_dummy(
-            num_reqs=batch_size,
-            num_tokens=batch_size,
-            input_buffers=runner.input_buffers,
-            max_query_len=1,
+        batch, by_layer, prepare = self._prepare_capture_batch(
+            runner, batch_size, backfill_capacity=max_batch_size if self.static_k is not None else 0
         )
-        block_tables, slot_mappings = runner.prepare_dummy_attn(input_batch)
-        slot_mappings_by_layer = build_slot_mappings_by_layer(slot_mappings, runner.kv_cache_config)
-        attn_metadata = runner.model_state.prepare_attn(
-            input_batch,
-            CUDAGraphMode.FULL,
-            block_tables,
-            slot_mappings,
+        return batch.input_ids, batch.positions, prepare(), by_layer
+
+    def _prepare_capture_batch(
+        self,
+        runner: Any,
+        size: int,
+        *,
+        bucket: AscendPrefillBucket | None = None,
+        mode: CUDAGraphMode = CUDAGraphMode.FULL,
+        backfill_capacity: int = 0,
+    ) -> tuple[AscendInputBatch, dict[str, torch.Tensor], Callable[[], dict[str, Any]]]:
+        """Bind persistent MRv2 buffers once. The callback rebuilds mutable metadata."""
+        batch = AscendInputBatch.make_dummy(
+            num_reqs=bucket.requests if bucket is not None else size,
+            num_tokens=size,
+            input_buffers=runner.input_buffers,
+            max_query_len=bucket.max_query_len if bucket is not None else 1,
+        )
+        if bucket is not None:
+            prepare_capture_layout(batch, bucket)
+        tables, slots = runner.prepare_dummy_attn(batch)
+        by_layer = build_slot_mappings_by_layer(slots, runner.kv_cache_config)
+        prepare = partial(
+            runner.model_state.prepare_attn,
+            batch,
+            mode,
+            tables,
+            slots,
             runner.attn_groups,
             runner.kv_cache_config,
             for_capture=True,
         )
-        if self.static_backfill_slots is None and self.static_k is not None:
+        if backfill_capacity and self.static_backfill_slots is None:
             self.static_backfill_slots = torch.full(
-                (max_batch_size,), -1, dtype=slot_mappings.dtype, device=runner.device
+                (backfill_capacity,), -1, dtype=slots.dtype, device=runner.device
             )
-        return (
-            input_batch.input_ids,
-            input_batch.positions,
-            attn_metadata,
-            slot_mappings_by_layer,
-        )
+        return batch, by_layer, prepare
 
     def _capture_batch_size(
         self, runner: Any, model: Any, layout: LoopLayout, batch_size: int, max_batch_size: int
@@ -322,13 +666,14 @@ class LoopAscendGraphManager:
             )
         self._capture_backfill_graphs(model, layout, batch_size)
 
-    def _capture_graph(
+    def _warm_graph(
         self,
         forward: Callable[[], torch.Tensor],
         batch_size: int,
         attn_metadata: dict[str, Any],
         slot_mappings_by_layer: dict[str, torch.Tensor],
-    ) -> tuple[Any, torch.Tensor]:
+        is_padding: torch.Tensor | None,
+    ) -> None:
         with (
             set_current_vllm_config(self.config),
             set_forward_context(
@@ -337,24 +682,43 @@ class LoopAscendGraphManager:
                 num_tokens=batch_size,
                 cudagraph_runtime_mode=CUDAGraphMode.NONE,
                 slot_mapping=slot_mappings_by_layer,
+                is_padding=is_padding,
             ),
         ):
             _EXTRA_CTX.capturing = False
             forward()
         _torch_npu().synchronize()
 
+    def _capture_graph(
+        self,
+        forward: Callable[[], torch.Tensor],
+        batch_size: int,
+        attn_metadata: dict[str, Any],
+        slot_mappings_by_layer: dict[str, torch.Tensor],
+        *,
+        refresh: Callable[[], dict[str, Any]] | None = None,
+        is_padding: torch.Tensor | None = None,
+        collective_stream: Any = None,
+    ) -> tuple[Any, torch.Tensor]:
+        self._warm_graph(forward, batch_size, attn_metadata, slot_mappings_by_layer, is_padding)
+        # SFA translations created by warmup must not be captured as constants.
+        if refresh is not None:
+            attn_metadata = refresh()
         graph = UpdatableGraph()
+        # _warm_stages owns the communicator for its entire collective stream.
+        # Per-depth captures switch only around the graph recording itself.
         with (
             set_current_vllm_config(self.config),
-            communicator_switch(),
+            communicator_switch() if collective_stream is None else nullcontext(),
             set_forward_context(
                 attn_metadata,
                 self.config,
                 num_tokens=batch_size,
                 cudagraph_runtime_mode=CUDAGraphMode.FULL,
                 slot_mapping=slot_mappings_by_layer,
+                is_padding=is_padding,
             ),
-            _torch_npu().graph(graph, pool=self.graph_pool),
+            _torch_npu().graph(graph, pool=self.graph_pool, stream=collective_stream),
         ):
             _EXTRA_CTX.capturing = True
             try:
@@ -467,6 +831,18 @@ class LoopAscendGraphManager:
                 exc,
             )
 
+    def _reset_stage_captures(self) -> None:
+        self.stage_graphs.clear()
+        self.prefill_graphs.clear()
+        self.piecewise_graphs.clear()
+        self.piecewise_sizes = ()
+        self.sizes = frozenset(self.decode_sizes)
+        self.prefill_buckets = self.prefill_page_sizes = ()
+        self._stage_signature = ()
+        self.full_decode_sizes = ()
+        self.warmed_up = False
+        self.graph_pool = None
+
     def discard_profile_captures(self) -> None:
         self.graphs.clear()
         self.backfill_graphs.clear()
@@ -475,14 +851,14 @@ class LoopAscendGraphManager:
         self.static_v = None
         self.static_gate = None
         self.static_backfill_slots = None
-        self.graph_pool = None
+        self._reset_stage_captures()
         npu = getattr(torch, "npu", None)
         if npu is not None and npu.is_available():
             npu.empty_cache()
 
     def _replay_updatable(
         self,
-        entry: _AscendGraphEntry,
+        entry: _AscendGraphEntry | _StageEntry,
         attn_metadata: dict[str, Any],
     ) -> None:
         resolved_tasks = entry.graph.resolve_tasks(ContextSource(attn_metadata))

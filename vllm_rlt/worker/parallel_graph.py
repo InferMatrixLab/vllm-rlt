@@ -115,6 +115,11 @@ def _intersect_inventories(
     graphs.piecewise_sizes = tuple(
         n for n in graphs.piecewise_sizes if (CUDAGraphMode.PIECEWISE, n) in common
     )
+    # FULL prefill layouts can share a token count with a decode graph.
+    if hasattr(graphs, "prefill_buckets"):
+        graphs.prefill_buckets = tuple(
+            bucket for bucket in graphs.prefill_buckets if ("prefill", bucket) in common
+        )
 
 
 def _coordinate_graphs(
@@ -150,7 +155,9 @@ def coordinate_tp_graphs(
     seen: set[str] = getattr(builder, "_tp_graph_fallback_causes", set())
     reason = _tp_graph_ineligibility_reason(runner)
     inventories = _coordinate_graphs(graphs, layout, get_tp_group(), reason is None, world_size=tp)
-    if not graphs.sizes:
+    prefill = getattr(graphs, "prefill_buckets", ())
+    enabled = bool(graphs.sizes or prefill)
+    if not enabled:
         if all(inventory is None for inventory in inventories):
             cause, detail = f"startup:{reason}", str(reason)
         elif reason is not None:
@@ -173,11 +180,12 @@ def coordinate_tp_graphs(
         seen.add("startup_disabled")
     else:
         logger.info(
-            "RLT shared TP graphs: FULL=%s PIECEWISE=%s",
+            "RLT shared TP graphs: FULL=%s PIECEWISE=%s PREFILL=%s",
             graphs.full_decode_sizes,
             graphs.piecewise_sizes,
+            prefill,
         )
-    return bool(graphs.sizes)
+    return enabled
 
 
 def coordinate_dp_graphs(
