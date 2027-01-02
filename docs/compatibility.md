@@ -67,8 +67,8 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   option, unless the server uses RLT's scheduler and worker with
   `--no-enable-prefix-caching`, `--max-model-len` at most 4096, BF16 weights
   (FP32 also passes this check, for CPU tests only), no quantization, and
-  TP=PP=DP=1 with no LoRA, speculative decoding or KV transfer. On CUDA it
-  requires the FlashAttention backend.
+  TP=PP=DP=1 with no LoRA, speculative decoding or KV transfer. The attention
+  backend is vLLM's choice; the full checkpoint was run only with FlashAttention.
 - Cross-depth CODA batching is decoupled from the Inkling prefill pipeline and
   is controlled by `LoopRuntimeConfig.unified_coda` (default `True`) for any
   model with a CODA stage (`layout.has_coda`), including Inkling (even when

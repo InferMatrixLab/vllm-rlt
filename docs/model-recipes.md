@@ -188,7 +188,7 @@ refused at startup with a message naming each one.
 
 Current support scope (adapter and correctness scope; no performance recipe):
 
-- **Depth:** `rlt_target_loops` (1 to 32) sets how many passes a request runs
+- **Depth:** `rlt_target_loops` (1 to `mean_recurrence`, 32 for this checkpoint) sets how many passes a request runs
   while decoding. Prefill always runs 32, so the Coda history holds prompt rows
   from depth 32 and generated rows from the requested depth. Output quality at
   reduced depth has not been evaluated.
@@ -197,8 +197,9 @@ Current support scope (adapter and correctness scope; no performance recipe):
   requests are running and KV memory runs out, scheduling stops until one is
   aborted. Size the KV pool for them, or use full depth.
 - **Context length:** `--max-model-len` at most 4096, the checkpoint's RoPE table.
-- **Execution:** BF16, single GPU, FlashAttention only (head size 96 was checked
-  only there), no prefix caching. Async scheduling is supported. CUDA Graphs
+- **Execution:** BF16, single GPU, no prefix caching. The full checkpoint (head
+  size 96) was run only with FlashAttention; `TRITON_ATTN` was run only on a
+  tiny random model. Async scheduling is supported. CUDA Graphs
   cover FULL decode only; prefill runs eagerly, and `--enforce-eager` turns
   graphs off. Requests at different passes are served in separate Core calls.
 - **Not supported:** PIECEWISE graphs, quantization, tensor, pipeline or data
@@ -216,7 +217,10 @@ Current support scope (adapter and correctness scope; no performance recipe):
   (commits `ace8a1f` and `8e07853`, before graphs, async and per-request depth);
   one BF16 parity check there, on a 32-token random prompt, exceeds its 5e-2
   gate. No speed-up is claimed for graphs or async, and no task-accuracy
-  evaluation was run.
+  evaluation was run. At commit `34a4586` the real checkpoint on L4 was compared
+  with commit `a9fb2a4`: where token sequences first differed, the top two log
+  probabilities were within 0.063, as between eager and graph runs of the older
+  code, and decode steps were 1.1% to 1.8% faster (random-token prompts).
 
 [Compatibility](compatibility.md#feature-gates)
 
