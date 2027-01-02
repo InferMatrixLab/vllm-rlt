@@ -81,6 +81,11 @@ _ENGINE_CORE_OUTPUT_HAS_PREFILL_STATS = "prefill_stats" in _ENGINE_CORE_OUTPUT_P
     p.kind == inspect.Parameter.VAR_KEYWORD for p in _ENGINE_CORE_OUTPUT_PARAMS.values()
 )
 _PACKED_ENGINE_LOGPROBS = "packed_logprobs" in EngineCoreOutputs.__struct_fields__
+# At high concurrency, hold the last few variable-length waiting prefills
+# for the next dispatch so the tail arrival group stays small instead of
+# forming one wide p95 prefill pack.
+_TAIL_HOLD_PREFILLS = 3
+_TAIL_HOLD_MIN_ACTIVE = 16
 
 
 def _pack_logprobs(rows: dict[int, LogprobsLists], output_count: int) -> LogprobsLists:
@@ -1113,6 +1118,16 @@ class LoopScheduler(SchedulerInterface):
                 if entry.prefill:
                     entry.state.ready_since_dispatch = None
             entries = [entry for entry in entries if not entry.prefill]
+        if entries and len(self._request_states) >= _TAIL_HOLD_MIN_ACTIVE:
+            prefill_entries = [
+                entry for entry in entries if entry.prefill and entry.progress is None
+            ]
+            if (
+                len(prefill_entries) > _TAIL_HOLD_PREFILLS
+                and len({entry.state.request.num_prompt_tokens for entry in prefill_entries}) > 1
+            ):
+                held = {id(entry) for entry in prefill_entries[-_TAIL_HOLD_PREFILLS:]}
+                entries = [entry for entry in entries if id(entry) not in held]
         ready.extend(entries)
         return ready
 
