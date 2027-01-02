@@ -237,6 +237,29 @@ def _close(actual, expected):
     torch.testing.assert_close(actual, expected, rtol=0, atol=ATOL)
 
 
+# The first logits of the last row, printed once by an independent dense forward written
+# after Raven, on the same weights, tokens and starting latents. The other tests here
+# compare the adapter with its own layers, so only this one notices a wrong equation.
+RAVEN_LOGITS = {
+    1: [-0.575648, 0.563122, 0.118337, 1.371032, 0.970412, -0.615256, -0.585199, -0.64124],
+    4: [0.271614, 0.234007, -0.446719, 1.142566, 0.572897, -1.517652, -0.74188, -0.389601],
+}
+
+
+@pytest.mark.parametrize("passes", sorted(RAVEN_LOGITS))
+@torch.inference_mode()
+def test_logits_match_raven(monkeypatch, weights, passes):
+    tokens = {"a": [3, 14, 15, 9, 2]}
+    with _huginn(monkeypatch, weights, passes) as model:
+        model.latents["a"] = _latent_bank(7)
+        _, coda = _run_batch(model, {}, tokens, [("a", 0, 5)])
+        logits = model.compute_logits(coda["a"])
+
+    torch.testing.assert_close(
+        logits[-1, :8], torch.tensor(RAVEN_LOGITS[passes]), rtol=0, atol=10 * ATOL
+    )
+
+
 @pytest.mark.parametrize("packed", [False, True])
 @pytest.mark.parametrize("passes", [1, 4, 32])
 @torch.inference_mode()
@@ -970,11 +993,6 @@ def test_replay_gives_the_same_latents_states_and_tokens(
     for key, rows in replayed.states.items():
         for row in rows:
             worst = max(worst, (row - base.states[key][0]).abs().max().item())
-    print(
-        f"REPLAY {interrupt} preemptions={replayed.preemptions} "
-        f"positions_recomputed={len(again)} states={len(replayed.states)} "
-        f"state_maxdiff={worst:.3e} tokens={replayed.tokens}"
-    )
     assert worst <= ATOL
 
 

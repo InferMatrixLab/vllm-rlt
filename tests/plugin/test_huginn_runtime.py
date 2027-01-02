@@ -201,6 +201,22 @@ def test_each_request_decodes_at_its_own_depth_after_a_full_depth_prefill(
     assert seen["full", 3] == seen["full", 4] == full
 
 
+@pytest.mark.parametrize("chosen, expected", [(None, "NONE"), ("VLLM_COMPILE", "VLLM_COMPILE")])
+def test_config_hook_leaves_torch_compile_off_unless_asked(
+    scheduler_config_factory, chosen, expected
+):
+    from vllm.config import CompilationMode
+
+    from vllm_rlt.models.huginn.config import HuginnConfigHook
+
+    config, _ = huginn_scheduler_config(scheduler_config_factory)
+    config.compilation_config.mode = chosen and CompilationMode[chosen]
+
+    HuginnConfigHook.verify_and_update_config(config)
+
+    assert config.compilation_config.mode is CompilationMode[expected]
+
+
 SCHEDULER = "vllm_rlt.core.scheduler.LoopScheduler"
 ASYNC_SCHEDULER = "vllm_rlt.core.async_scheduler.LoopAsyncScheduler"
 WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
@@ -286,7 +302,8 @@ overlapped = EngineArgs(
 LoopAsyncScheduler(overlapped, kv, None, 16, 16)
 print("ASYNC constructs")
 
-EngineArgs(**{**ALLOWED, "enforce_eager": False}).create_engine_config()
+graphs = EngineArgs(**{**ALLOWED, "enforce_eager": False}).create_engine_config()
+assert graphs.compilation_config.mode.name == "NONE", graphs.compilation_config.mode
 print("GRAPHS accepted")
 
 CASES = [

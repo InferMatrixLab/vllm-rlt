@@ -169,8 +169,8 @@ recipe yet):
 ## Huginn-0125
 
 Huginn-0125 (`RavenForCausalLM`) runs two Prelude blocks, four Core blocks
-repeated for 32 passes, and two Coda blocks. The plugin serves the default
-Raven behaviour of 32 passes by default. Each Core pass
+repeated for 32 passes, and two Coda blocks. The plugin runs 32 passes by
+default, as Raven does. Each Core pass
 keeps its own KV history (132 attention histories with shared weights, about
 2.79 MB of BF16 KV per token). A request can lower its decode depth; there is
 no learned early exit.

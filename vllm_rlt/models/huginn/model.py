@@ -257,7 +257,6 @@ class HuginnForCausalLM(nn.Module):
             stack[0].copy_(self._core_pass(positions, stack[0], stack[1], depth))
             return stack[0]
 
-        step.graph_stack = None
         self._replayable(step, ("core", depth), core, stack, positions, output_blocks=1)
         # A replay that keeps state leaves the result in the graph's own buffer.
         if step.graph_stack is not None:

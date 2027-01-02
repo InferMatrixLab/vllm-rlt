@@ -96,12 +96,6 @@ def test_latent_has_the_truncated_normal_distribution():
     cdf = (0.5 * torch.erfc(-ordered / math.sqrt(2.0)) - lower) / (1.0 - 2.0 * lower)
     steps = torch.arange(count + 1, dtype=torch.float64) / count
     distance = max((steps[1:] - cdf).max().item(), (cdf - steps[:-1]).max().item())
-    print(
-        f"DISTRIBUTION draws={count} mean={values.mean().item():.3e} "
-        f"std={values.std().item():.6f} expected_std={scale * TRUNCATED_STD:.6f} "
-        f"max_abs={values.abs().max().item():.6f} bound={3 * scale:.6f} "
-        f"ks={distance:.3e} ks_limit={1.95 / math.sqrt(count):.3e}"
-    )
     assert distance < 1.95 / math.sqrt(count)
 
 

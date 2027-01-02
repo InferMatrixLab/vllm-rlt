@@ -5,6 +5,7 @@ The Hub repository's Python files are never executed.
 
 from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
+from vllm.config import CompilationMode
 from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
 from vllm_rlt.config import ASYNC_LOOP_SCHEDULER, GPU_LOOP_WORKER
@@ -82,7 +83,8 @@ class HuginnConfigHook(VerifyAndUpdateConfig):
     """Refuse engine options Huginn has not been qualified for, before weights load.
 
     vLLM calls this for ``RavenForCausalLM`` under any scheduler or worker, so it
-    requires RLT's. What RLT itself refuses is not repeated here.
+    requires RLT's. What RLT itself refuses is not repeated here. It also turns
+    torch.compile off unless the user chose a compilation mode.
     """
 
     @staticmethod
@@ -106,7 +108,10 @@ class HuginnConfigHook(VerifyAndUpdateConfig):
         if cache.enable_prefix_caching:
             problems.append("pass --no-enable-prefix-caching")
         if _class_path(scheduler.scheduler_cls) not in _SCHEDULERS:
-            problems.append(f"pass --scheduler-cls {_SCHEDULERS[0]}, or use vllm-rlt serve")
+            problems.append(
+                f"pass --scheduler-cls {_SCHEDULERS[0]} with --no-async-scheduling, "
+                f"or {ASYNC_LOOP_SCHEDULER} with async scheduling, or use vllm-rlt serve"
+            )
         if _class_path(parallel.worker_cls) != GPU_LOOP_WORKER:
             problems.append(f"pass --worker-cls {GPU_LOOP_WORKER}, or use vllm-rlt serve")
 
@@ -120,3 +125,8 @@ class HuginnConfigHook(VerifyAndUpdateConfig):
                 problems.append(f"{name} is unsupported")
         if problems:
             raise ValueError("Huginn: " + "; ".join(problems))
+
+        # The layers are not compiled, so nothing would fuse the "native" norm
+        # kernels vLLM picks for compiled modes. Mode NONE selects vllm_c.
+        if vllm_config.compilation_config.mode is None:
+            vllm_config.compilation_config.mode = CompilationMode.NONE

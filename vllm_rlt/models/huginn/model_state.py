@@ -28,7 +28,7 @@ if TYPE_CHECKING:
 
 
 class _HuginnGraphCapture(LoopGraphCapture):
-    """FULL decode graphs only: Huginn's layers have no breakable PIECEWISE form."""
+    """FULL decode graphs only: PIECEWISE is not implemented or tested here."""
 
     supports_piecewise = False
 

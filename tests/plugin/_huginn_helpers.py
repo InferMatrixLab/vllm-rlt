@@ -108,7 +108,6 @@ def cpu_vllm(
     *,
     dtype=torch.float32,
     model_config=None,
-    additional_config=None,
     attention=ReferenceAttention,
 ):
     """Build and run vLLM layers on CPU, with attention replaced by a dense reference."""
@@ -127,8 +126,6 @@ def cpu_vllm(
     )
     if model_config is not None:
         vllm_config.model_config = model_config
-    if additional_config is not None:
-        vllm_config.additional_config = additional_config
     # get_rope shares one module per argument set across the process, and a BF16
     # forward on CPU rewrites its FP32 table. Keep that from leaking between tests.
     rotary_embedding._ROPE_DICT.clear()
@@ -168,6 +165,7 @@ def huginn_scheduler_config(
     config.model_config.runner_type = "generate"
     config.cache_config.cache_dtype = "auto"
     config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    config.compilation_config.mode = None  # unset, as on a real launch
     config.scheduler_config.scheduler_cls = "vllm_rlt.core.scheduler.LoopScheduler"
     config.parallel_config.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"
     return config, kv_cache_config

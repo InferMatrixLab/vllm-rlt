@@ -27,11 +27,11 @@ def _config(**overrides):
     return HuginnRavenConfig(**(values | overrides))
 
 
-def _build(monkeypatch, config, *, max_model_len=4096, options=None):
+def _build(monkeypatch, config):
     model_config = SimpleNamespace(
-        hf_config=config, max_model_len=max_model_len, head_dtype=None, dtype=torch.float32
+        hf_config=config, max_model_len=4096, head_dtype=None, dtype=torch.float32
     )
-    with cpu_vllm(monkeypatch, model_config=model_config, additional_config=options) as vllm_config:
+    with cpu_vllm(monkeypatch, model_config=model_config) as vllm_config:
         from vllm_rlt.models.huginn.model import HuginnForCausalLM
 
         return HuginnForCausalLM(vllm_config=vllm_config)
