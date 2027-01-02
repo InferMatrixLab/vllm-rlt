@@ -67,9 +67,9 @@ class HuginnAttention(nn.Module):
 
     def forward(self, positions, hidden_states, depth: int = 0):
         """Attend ``[N, hidden]`` rows against the KV history of pass ``depth``."""
-        query, key, value = self.qkv(hidden_states).split(self.width, dim=-1)
-        query = query + self.qk_bias[0].reshape(-1).to(query.dtype)
-        key = key + self.qk_bias[1].reshape(-1).to(key.dtype)
+        qk, value = self.qkv(hidden_states).split((2 * self.width, self.width), dim=-1)
+        qk.add_(self.qk_bias.reshape(-1).to(qk.dtype))  # Q and K are adjacent columns
+        query, key = qk.chunk(2, dim=-1)
         query, key = self.rotary_emb(positions, query, key)
         attention = self.pass_caches[depth - 1] if depth else self.attn
         return self.proj(attention(query, key, value))
@@ -113,7 +113,9 @@ class HuginnBlock(nn.Module):
         self.mlp = HuginnMLP(config, maybe_prefix(prefix, "mlp"))
 
     def forward(self, positions, hidden_states, depth: int = 0):
+        """The fused add and norm may overwrite ``hidden_states``."""
         attended = self.self_attn(positions, self.norm_1(hidden_states), depth)
-        hidden_states = self.norm_2(attended + hidden_states)
+        hidden_states, _ = self.norm_2(attended, hidden_states)
         update = self.mlp(self.norm_3(hidden_states))
-        return self.norm_4(update + hidden_states)
+        hidden_states, _ = self.norm_4(update, hidden_states)
+        return hidden_states

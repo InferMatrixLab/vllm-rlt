@@ -101,13 +101,19 @@ def test_checkpoint_loads_every_tensor_once(monkeypatch, checkpoint):
     loaded = model.load_weights(checkpoint.items())
 
     parameters = dict(model.named_parameters())
-    # 3 global parameters and 9 per block; freqs_cis and lm_head are not parameters.
+    # 4 global parameters (the adapter is split) and 9 per block; freqs_cis and lm_head
+    # are not parameters.
     assert len(checkpoint) == 77
-    assert len(parameters) == 75
+    assert len(parameters) == 76
     assert loaded == set(parameters)
     assert set(checkpoint) == {*model._checkpoint_names(), "lm_head.weight"}
     mapper = model._weights_mapper()
-    for source in set(checkpoint) - {"freqs_cis", "lm_head.weight"}:
+    adapter = torch.cat(
+        (model.model.adapter_latent.weight, model.model.adapter_injection.weight), dim=1
+    )
+    assert torch.equal(adapter, checkpoint["transformer.adapter.weight"])
+    separate = {"freqs_cis", "lm_head.weight", "transformer.adapter.weight"}
+    for source in set(checkpoint) - separate:
         expected = checkpoint[source]
         if source.endswith("qk_bias"):
             expected = expected.squeeze(1)

@@ -3,8 +3,9 @@
 Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent.
 While a batch stays the same they are one ``[2, rows, hidden]`` stack:
 
-* PRELUDE makes the stack ``(latent, injection)``.
-* CORE pass ``k`` runs ``adapter(cat([latent, injection]))`` and the Core blocks
+* PRELUDE makes the stack ``(latent, injection)``. Raven's adapter reads
+  ``cat([latent, injection])``; its injection half is applied here, once.
+* CORE pass ``k`` runs ``adapter_latent(latent) + injection`` and the Core blocks
   against the KV history of pass ``k``, and writes the new latent into ``stack[0]``.
 * CODA applies ``ln_f``, the Coda blocks and ``ln_f`` again to the last latent.
 
@@ -115,12 +116,16 @@ class _HuginnBackbone(nn.Module):
             )
             for index in range(config.num_hidden_layers)
         )
-        self.adapter = ReplicatedLinear(
-            2 * config.hidden_size,
-            config.hidden_size,
-            bias=False,
-            return_bias=False,
-            prefix=maybe_prefix(prefix, "adapter"),
+        # Raven's adapter, split along its input into the [latent, injection] halves.
+        self.adapter_latent, self.adapter_injection = (
+            ReplicatedLinear(
+                config.hidden_size,
+                config.hidden_size,
+                bias=False,
+                return_bias=False,
+                prefix=maybe_prefix(prefix, name),
+            )
+            for name in ("adapter_latent", "adapter_injection")
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.norm_eps)  # Raven ln_f, used twice
 
@@ -217,13 +222,13 @@ class HuginnForCausalLM(nn.Module):
         return initial_latent(seeds, positions, self.config.hidden_size, dtype=dtype)
 
     def _prelude(self, positions, hidden_states):
+        """Return the projected injection that every CORE pass adds."""
         for block in self._blocks()[: self.config.n_layers_in_prelude]:
             hidden_states = block(positions, hidden_states)
-        return hidden_states
+        return self.model.adapter_injection(hidden_states)
 
     def _core_pass(self, positions, latent, injection, depth: int):
-        # Raven's order: the recurrent state first, then the injection.
-        hidden_states = self.model.adapter(torch.cat((latent, injection), dim=-1))
+        hidden_states = self.model.adapter_latent(latent).add_(injection)
         first = self.config.n_layers_in_prelude
         for block in self._blocks()[first : first + self.config.n_layers_in_recurrent_block]:
             hidden_states = block(positions, hidden_states, depth)
@@ -364,7 +369,8 @@ class HuginnForCausalLM(nn.Module):
         config = self.config
         prefixes = {
             "transformer.wte.": "model.embed_tokens.",
-            "transformer.adapter.": "model.adapter.",
+            "transformer.adapter_latent.": "model.adapter_latent.",
+            "transformer.adapter_injection.": "model.adapter_injection.",
             "transformer.ln_f.": "model.norm.",
         }
         index = 0
@@ -422,6 +428,13 @@ class HuginnForCausalLM(nn.Module):
                 seen.add(name)
                 if name == "freqs_cis":
                     self._load_rope_table(tensor)
+                    continue
+                if name == "transformer.adapter.weight":
+                    width = self.config.hidden_size
+                    if tuple(tensor.shape) != (width, 2 * width):
+                        raise ValueError(f"{name}: expected {(width, 2 * width)}")
+                    yield "transformer.adapter_latent.weight", tensor[:, :width]
+                    yield "transformer.adapter_injection.weight", tensor[:, width:]
                     continue
                 if name.endswith(".attn.qk_bias"):
                     heads, head_dim = self.config.num_attention_heads, self.config.head_dim
