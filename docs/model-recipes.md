@@ -202,6 +202,9 @@ Current support scope (adapter and correctness scope; no performance recipe):
   tiny random model. Async scheduling is supported. CUDA Graphs
   cover FULL decode only; prefill runs eagerly, and `--enforce-eager` turns
   graphs off. Requests at different passes are served in separate Core calls.
+- **Compile mode:** Huginn's layers are not compiled, so the plugin defaults
+  vLLM's compile mode to `NONE`, which selects the fused norm kernels. A mode
+  set by the user is kept.
 - **Not supported:** PIECEWISE graphs, quantization, tensor, pipeline or data
   parallelism, LoRA, speculative decoding, KV transfer, self-speculation.
 - **Seeding:** The starting latent is a function of the request `seed` and the
