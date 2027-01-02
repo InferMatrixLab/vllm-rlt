@@ -170,6 +170,7 @@ class LoopScheduler(SchedulerInterface):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_active_seqs = getattr(config, "max_num_active_seqs", None) or self.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self._block_size = max(int(block_size), 1)
         self.max_num_scheduled_tokens = min(
             getattr(config, "max_num_scheduled_tokens", None) or self.max_num_batched_tokens,
             self.max_num_batched_tokens,
@@ -1128,6 +1129,50 @@ class LoopScheduler(SchedulerInterface):
             self.prefill_window // self.layout.num_loops,
         )
 
+    def _entry_decode_lookahead_tokens(self, request: LoopRequest, covered_end: int) -> int:
+        """Reserve a bounded decode window alongside a prefill admission."""
+        # Keep small/tiny-budget schedulers on exact allocate-as-you-go behavior;
+        # the extra reservation targets serving-scale token budgets.
+        if self.max_num_scheduled_tokens <= 4 * self._block_size:
+            return 0
+        max_tokens = getattr(request, "max_tokens", 0) or 0
+        end = min(request.num_prompt_tokens + max_tokens, self.max_model_len)
+        remaining = max(0, end - covered_end)
+        if remaining <= self._block_size:
+            return 0
+        return min(remaining, 2 * self._block_size)
+
+    def _has_scheduled_other_work(self, state: _RequestState) -> bool:
+        """Whether another unfinished request is already scheduled/running."""
+        return any(
+            other is not state
+            and not other.request.is_finished()
+            and (
+                bool(other.spans)
+                or bool(other.num_in_flight_spans)
+                or other.request.status == RequestStatus.RUNNING
+            )
+            for other in self._request_states.values()
+        )
+
+    def _entry_kv_admission_blocked(self, request: LoopRequest) -> bool:
+        """Hold cold prefill admission when the entry cannot fit with headroom."""
+        try:
+            free = self._kv_cache_manager.block_pool.get_num_free_blocks()
+            try:
+                _, hit_count, _ = self._kv_cache_manager.get_computed_blocks(request)
+            except Exception:
+                hit_count = 0
+            uncached = max(0, request.num_prompt_tokens - hit_count)
+            tail = self._entry_decode_lookahead_tokens(request, request.num_prompt_tokens)
+            if tail <= 0:
+                return False
+            need = (uncached + tail + self._block_size - 1) // self._block_size
+            watermark = 8
+            return free < need + watermark
+        except Exception:
+            return False
+
     def _get_ready_entry_work(
         self, state: _RequestState, prefill_capacity: int
     ) -> ReadyWork | None:
@@ -1139,6 +1184,14 @@ class LoopScheduler(SchedulerInterface):
         # Readiness has already qualified a decode with a live span as a one-token lookahead.
         if not prefill and last is not None:
             available = 1
+        if (
+            prefill
+            and last is None
+            and start == 0
+            and self._has_scheduled_other_work(state)
+            and self._entry_kv_admission_blocked(request)
+        ):
+            return None
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
             num_tokens = min(num_tokens, self.prefill_chunk_size, prefill_capacity)
@@ -1743,6 +1796,11 @@ class LoopScheduler(SchedulerInterface):
         block, count = work.speculative_block, work.token_count
         reserve = start + (block.token_count if block is not None else count)
         reserve -= request.num_computed_tokens + hit_count
+        lookahead = 0
+        if work.prefill:
+            covered_end = request.num_computed_tokens + hit_count + reserve
+            if covered_end >= request.num_prompt_tokens:
+                lookahead = self._entry_decode_lookahead_tokens(request, covered_end)
         if (
             not hit_count
             and hit_blocks is kv.empty_kv_cache_blocks
@@ -1762,6 +1820,7 @@ class LoopScheduler(SchedulerInterface):
                 reserve,
                 hit_blocks,
                 hit_count,
+                num_lookahead_tokens=lookahead,
                 full_sequence_must_fit=full_fit,
                 reserved_blocks=reserved_blocks,
             )
@@ -1769,7 +1828,9 @@ class LoopScheduler(SchedulerInterface):
             # Speculative positions are optional. Keep decode moving under KV pressure.
             reserve -= block.token_count - count
             work.speculative_block = None
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv, request, reserve, hit_blocks, hit_count, num_lookahead_tokens=lookahead
+            )
         if (
             blocks is None
             and allow_preemption
@@ -1777,7 +1838,9 @@ class LoopScheduler(SchedulerInterface):
             and request.status == RequestStatus.RUNNING
             and self._try_preempt_for_kv(state, {span.request_id for _, span in selected})
         ):
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv, request, reserve, hit_blocks, hit_count, num_lookahead_tokens=lookahead
+            )
         if blocks is None:
             return None
 
