@@ -15,7 +15,11 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm_rlt.config import supports_packed_cross_depth_decode
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.ouro.packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
-from vllm_rlt.worker.loop_execution import loop_execution, pack_hidden_states, prepare_cached_attn_metadata
+from vllm_rlt.worker.loop_execution import (
+    loop_execution,
+    pack_hidden_states,
+    prepare_cached_attn_metadata,
+)
 
 
 def _backfill_kv(layer, key, value):

@@ -7,8 +7,8 @@ import torch
 
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin.test_ordinary_inputs import _ordinary_state
-from vllm_rlt.worker.loop_execution import pack_hidden_states
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.worker.loop_execution import pack_hidden_states
 
 
 def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
@@ -225,8 +225,6 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
 
 def test_pack_hidden_states_preserves_single_unpadded_and_pads_once():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
-
     single = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
     assert pack_hidden_states([single], 2) is single
 

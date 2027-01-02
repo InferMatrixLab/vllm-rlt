@@ -20,7 +20,6 @@ from typing import cast
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -204,9 +203,7 @@ class HuginnForCausalLM(nn.Module):
             latent = self._initial_latent(positions, seeds)
             return torch.stack((latent, self._prelude(positions, embeds[0])))
 
-        stack = self._replayable(
-            step, ("prelude",), prelude, inputs_embeds[None], seeds, positions
-        )
+        stack = self._replayable(step, ("prelude",), prelude, inputs_embeds[None], seeds, positions)
         self._save_states(step, stack)
         return stack[1]
 
@@ -346,9 +343,7 @@ class HuginnForCausalLM(nn.Module):
             for span in step.ordered_spans
         ]
 
-    def _pop_core_states(
-        self, step: LoopExecution, rows: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pop_core_states(self, step: LoopExecution, rows: int) -> tuple[torch.Tensor, torch.Tensor]:
         states = self._pop_states(step)
         return (
             pack_hidden_states([state.latent for state in states], rows),

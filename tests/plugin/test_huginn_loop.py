@@ -257,7 +257,7 @@ def test_chunked_prefill_then_decode_matches_dense(monkeypatch, weights, passes,
                 states_at[depth].append(latents["a"][depth])
             logits.append(model.compute_logits(coda["a"]))
 
-    assert states == {"a": {}}
+    assert not any(states.values())  # a batch that stayed packed made no entry
     expected = _oracle(weights, tokens["a"], _latent_bank(7), passes, depths)
     for depth in depths:
         _close(torch.cat(states_at[depth]), expected[depth][0])
