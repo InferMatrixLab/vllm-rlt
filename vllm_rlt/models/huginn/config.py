@@ -1,9 +1,21 @@
-"""Local config for ``huginn_raven``. The Hub repository's Python files are never executed."""
+"""Local config for ``huginn_raven``, and what vLLM's engine config must look like for it.
+
+The Hub repository's Python files are never executed.
+"""
 
 from huggingface_hub.dataclasses import strict
 from transformers.configuration_utils import PreTrainedConfig
+from vllm.model_executor.models.config import VerifyAndUpdateConfig
 
-from vllm_rlt.models.huginn.limits import MAX_POSITIONS
+from vllm_rlt.config import ASYNC_LOOP_SCHEDULER, GPU_LOOP_WORKER
+
+MAX_POSITIONS = 4096  # length of the checkpoint's RoPE table
+_SCHEDULERS = ("vllm_rlt.core.scheduler.LoopScheduler", ASYNC_LOOP_SCHEDULER)
+_PARALLEL_SIZES = {
+    "tensor_parallel_size": "--tensor-parallel-size",
+    "prefill_context_parallel_size": "--prefill-context-parallel-size",
+    "decode_context_parallel_size": "--decode-context-parallel-size",
+}
 
 
 @strict
@@ -45,7 +57,8 @@ class HuginnRavenConfig(PreTrainedConfig):
         """Reject a configuration the adapter does not implement."""
         checks = {
             "n_embd == n_heads * head_dim": self.n_embd == self.n_heads * self.head_dim,
-            "head_dim == 96": self.head_dim == 96,
+            "head_dim is positive and even": self.head_dim > 0 and self.head_dim % 2 == 0,
+            "mean_recurrence is positive": self.mean_recurrence > 0,
             "num_key_value_heads == n_heads": self.num_key_value_heads == self.n_heads,
             "qk_bias": self.qk_bias,
             "bias == false": not self.bias,
@@ -58,3 +71,52 @@ class HuginnRavenConfig(PreTrainedConfig):
         failed = [name for name, ok in checks.items() if not ok]
         if failed:
             raise ValueError(f"unsupported Huginn config: {', '.join(failed)}")
+
+
+def _class_path(value):
+    """``scheduler_cls`` may be the class itself instead of its dotted name."""
+    return f"{value.__module__}.{value.__qualname__}" if isinstance(value, type) else value
+
+
+class HuginnConfigHook(VerifyAndUpdateConfig):
+    """Refuse engine options Huginn has not been qualified for, before weights load.
+
+    vLLM calls this for ``RavenForCausalLM`` under any scheduler or worker, so it
+    requires RLT's. What RLT itself refuses is not repeated here.
+    """
+
+    @staticmethod
+    def verify_and_update_config(vllm_config) -> None:
+        model, parallel = vllm_config.model_config, vllm_config.parallel_config
+        cache, scheduler = vllm_config.cache_config, vllm_config.scheduler_config
+        problems = []
+
+        # --runner pooling, and --convert embed or classify, which resolve to it.
+        if model.runner_type != "generate":
+            problems.append(f"--runner must be generate, got {model.runner_type}")
+        if model.max_model_len > MAX_POSITIONS:
+            problems.append(f"set --max-model-len to at most {MAX_POSITIONS}")
+        if str(model.dtype) not in ("torch.bfloat16", "torch.float32"):
+            problems.append("use --dtype bfloat16")
+        if getattr(model, "quantization", None) is not None:
+            problems.append("quantization is unsupported")
+        if str(cache.cache_dtype) not in ("auto", "bfloat16"):
+            problems.append("--kv-cache-dtype must be auto or bfloat16")
+        # The starting latent depends on the request's seed, so its KV does too.
+        if cache.enable_prefix_caching:
+            problems.append("pass --no-enable-prefix-caching")
+        if _class_path(scheduler.scheduler_cls) not in _SCHEDULERS:
+            problems.append(f"pass --scheduler-cls {_SCHEDULERS[0]}, or use vllm-rlt serve")
+        if _class_path(parallel.worker_cls) != GPU_LOOP_WORKER:
+            problems.append(f"pass --worker-cls {GPU_LOOP_WORKER}, or use vllm-rlt serve")
+
+        for name, flag in _PARALLEL_SIZES.items():
+            if getattr(parallel, name, 1) != 1:
+                problems.append(f"{flag} must be 1")
+        if getattr(parallel, "use_ubatching", False):
+            problems.append("ubatching is unsupported")
+        for name in ("lora_config", "speculative_config", "kv_transfer_config"):
+            if getattr(vllm_config, name, None) is not None:
+                problems.append(f"{name} is unsupported")
+        if problems:
+            raise ValueError("Huginn: " + "; ".join(problems))

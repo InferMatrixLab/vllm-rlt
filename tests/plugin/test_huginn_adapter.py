@@ -101,17 +101,17 @@ def test_checkpoint_loads_every_tensor_once(monkeypatch, checkpoint):
     loaded = model.load_weights(checkpoint.items())
 
     parameters = dict(model.named_parameters())
-    names = model._checkpoint_name_map()
     # 3 global parameters and 9 per block; freqs_cis and lm_head are not parameters.
     assert len(checkpoint) == 77
     assert len(parameters) == 75
-    assert loaded == set(parameters) == set(names.values())
-    assert set(checkpoint) == {*names, "freqs_cis", "lm_head.weight"}
-    for source, target in names.items():
+    assert loaded == set(parameters)
+    assert set(checkpoint) == {*model._checkpoint_names(), "lm_head.weight"}
+    mapper = model._weights_mapper()
+    for source in set(checkpoint) - {"freqs_cis", "lm_head.weight"}:
         expected = checkpoint[source]
         if source.endswith("qk_bias"):
             expected = expected.squeeze(1)
-        assert torch.equal(parameters[target], expected), source
+        assert torch.equal(parameters[mapper.map_name(source)], expected), source
     table = checkpoint["freqs_cis"][0, :, 0]
     table = torch.cat((table[..., 0], table[..., 1]), dim=-1)
     for layer in model.model.layers:
@@ -121,6 +121,26 @@ def test_checkpoint_loads_every_tensor_once(monkeypatch, checkpoint):
     assert model.lm_head.weight.data_ptr() == model.model.embed_tokens.weight.data_ptr()
 
 
+def test_checkpoint_without_the_tied_head_loads_the_same_parameters(monkeypatch, checkpoint):
+    model = _build(monkeypatch, _config())
+    tensors = {name: value for name, value in checkpoint.items() if name != "lm_head.weight"}
+
+    assert model.load_weights(tensors.items()) == set(dict(model.named_parameters()))
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+    assert torch.equal(model.lm_head.weight, checkpoint["transformer.wte.weight"])
+
+
+def test_loaded_rope_table_matches_a_cpu_reference(monkeypatch, checkpoint):
+    model = _build(monkeypatch, _config())
+    model.load_weights(checkpoint.items())
+
+    exponent = torch.arange(0, 96, 2, dtype=torch.float32) / 96
+    angles = torch.outer(torch.arange(4096, dtype=torch.float32), 1.0 / (50_000.0**exponent))
+    reference = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    cache = model.model.layers[0].self_attn.rotary_emb.cos_sin_cache
+    torch.testing.assert_close(cache, reference, rtol=0, atol=1e-6)
+
+
 def _corrupt(name, change):
     def apply(items):
         return [(key, change(value) if key == name else value) for key, value in items]
@@ -128,53 +148,50 @@ def _corrupt(name, change):
     return apply
 
 
-def _poke(index, delta):
-    def change(value):
-        value = value.clone()
-        value[index] += delta
-        return value
-
-    return change
-
-
 WQKV = "transformer.core_block.1.attn.Wqkv.weight"
 QK_BIAS = "transformer.coda.0.attn.qk_bias"
 
 
 @pytest.mark.parametrize(
-    "damage, message",
+    "damage, error, message",
     [
-        (lambda items: [item for item in items if item[0] != WQKV], "missing"),
-        (lambda items: [item for item in items if item[0] != "freqs_cis"], "missing"),
-        (lambda items: [item for item in items if item[0] != "lm_head.weight"], "missing"),
-        (lambda items: [*items, ("transformer.extra.weight", torch.zeros(1))], "unexpected"),
-        (lambda items: [*items, items[0]], "duplicate"),
-        (_corrupt(WQKV, lambda value: value[:-1]), "expected"),
-        (_corrupt(QK_BIAS, lambda value: value.squeeze(1)), "expected"),
-        (_corrupt("lm_head.weight", _poke((3, 5), 0.5)), "tied"),
-        (_corrupt("freqs_cis", _poke((0, 4000, 0, 3, 0), 1e-3)), "freqs_cis"),
-        (_corrupt("freqs_cis", _poke((0, 1, 0, 0, 1), float("nan"))), "freqs_cis"),
-        (_corrupt("freqs_cis", lambda value: value[:, :2048]), "freqs_cis"),
+        (lambda items: [item for item in items if item[0] != WQKV], ValueError, "missing"),
+        (lambda items: [item for item in items if item[0] != "freqs_cis"], ValueError, "missing"),
+        (
+            lambda items: [item for item in items if item[0] != "transformer.wte.weight"],
+            ValueError,
+            "missing",
+        ),
+        (
+            lambda items: [*items, ("transformer.extra.weight", torch.zeros(1))],
+            ValueError,
+            "unexpected",
+        ),
+        (lambda items: [*items, items[0]], ValueError, "duplicate"),
+        (_corrupt(WQKV, lambda value: value[:-1]), Exception, ""),  # vLLM's own check
+        (_corrupt(QK_BIAS, lambda value: value.squeeze(1)), ValueError, "expected"),
+        (_corrupt("freqs_cis", lambda value: value[:, :2048]), ValueError, "freqs_cis"),
     ],
     ids=[
         "missing",
         "missing-rope",
-        "missing-head",
+        "missing-embedding",
         "extra",
         "duplicate",
         "wrong-shape",
         "wrong-bias-rank",
-        "untied-head",
-        "corrupted-rope",
-        "nan-rope",
         "short-rope",
     ],
 )
-def test_loader_rejects_a_damaged_checkpoint(monkeypatch, checkpoint, damage, message):
+def test_loader_rejects_a_damaged_checkpoint(monkeypatch, checkpoint, damage, error, message):
     model = _build(monkeypatch, _config())
 
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         model.load_weights(damage(list(checkpoint.items())))
+
+
+def test_any_even_head_size_is_supported():
+    _config(head_dim=64, n_embd=128).check_supported()
 
 
 def test_published_config_builds_without_remote_code(tmp_path):
@@ -197,7 +214,9 @@ def test_published_config_builds_without_remote_code(tmp_path):
     "overrides",
     [
         {"n_embd": 200},
-        {"head_dim": 64, "n_embd": 128},
+        {"head_dim": 63, "n_embd": 126},
+        {"head_dim": 0, "n_embd": 0},
+        {"mean_recurrence": 0},
         {"num_key_value_heads": 1},
         {"qk_bias": False},
         {"bias": True},

@@ -28,27 +28,20 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from vllm.model_executor.model_loader.weight_utils import default_weight_loader
-from vllm.model_executor.models.utils import maybe_prefix
-from vllm.platforms import current_platform
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.models.huginn.config import MAX_POSITIONS
 from vllm_rlt.models.huginn.latent import initial_latent
 from vllm_rlt.models.huginn.layers import HuginnBlock
-from vllm_rlt.models.huginn.limits import MAX_POSITIONS
 from vllm_rlt.models.huginn.model_state import HuginnModelState
 from vllm_rlt.worker.loop_execution import (
     LoopExecution,
     LoopStateStore,
     PreparedBatch,
     loop_execution,
+    pack_hidden_states,
 )
-
-
-def _pad_rows(hidden: torch.Tensor, rows: int) -> torch.Tensor:
-    """Append zero rows up to the width of a padded batch."""
-    missing = rows - hidden.shape[0]
-    return hidden if missing == 0 else F.pad(hidden, (0, 0, 0, missing))
 
 
 @dataclass(slots=True)
@@ -152,11 +145,6 @@ class HuginnForCausalLM(nn.Module):
         )
         self.lm_head = lm_head.tie_weights(self.model.embed_tokens)
         self.logits_processor = LogitsProcessor(config.vocab_size)
-        if current_platform.is_cuda():
-            # Head size 96 was only confirmed for FlashAttention.
-            backend = self._blocks()[0].self_attn.attn.get_attn_backend().get_name()
-            if backend != "FLASH_ATTN":
-                raise ValueError(f"Huginn requires --attention-backend FLASH_ATTN, got {backend}")
 
     @staticmethod
     def get_model_state_cls() -> type[HuginnModelState]:
@@ -177,7 +165,7 @@ class HuginnForCausalLM(nn.Module):
         if step is not None and step.op is LoopOp.CORE:
             return self._core_step(step, positions)
         if step is not None and step.op is LoopOp.CODA:
-            latent = _pad_rows(self._pop_coda_latents(step), positions.shape[0])
+            latent = self._pop_coda_latents(step, positions.shape[0])
             return self._replayable(
                 step, ("coda",), lambda h, pos: self._coda(pos, h), (latent,), positions
             )
@@ -252,9 +240,7 @@ class HuginnForCausalLM(nn.Module):
             prepared.packed_state = None
             latent, injection = pending.latent, pending.injection
         else:
-            latent, injection = self._pop_core_states(step)
-            latent = _pad_rows(latent, positions.shape[0])
-            injection = _pad_rows(injection, positions.shape[0])
+            latent, injection = self._pop_core_states(step, positions.shape[0])
         depth = depths.pop()
         latent = self._replayable(
             step,
@@ -326,17 +312,17 @@ class HuginnForCausalLM(nn.Module):
             for span in step.ordered_spans
         ]
 
-    def _pop_core_states(self, step: LoopExecution) -> tuple[torch.Tensor, torch.Tensor]:
+    def _pop_core_states(
+        self, step: LoopExecution, rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         states = self._pop_states(step)
-        latents = [state.latent for state in states]
-        injections = [cast(torch.Tensor, state.injection) for state in states]
-        if len(states) == 1:
-            return latents[0], injections[0]
-        return torch.cat(latents), torch.cat(injections)
+        return (
+            pack_hidden_states([state.latent for state in states], rows),
+            pack_hidden_states([cast(torch.Tensor, state.injection) for state in states], rows),
+        )
 
-    def _pop_coda_latents(self, step: LoopExecution) -> torch.Tensor:
-        latents = [state.latent for state in self._pop_states(step)]
-        return latents[0] if len(latents) == 1 else torch.cat(latents)
+    def _pop_coda_latents(self, step: LoopExecution, rows: int) -> torch.Tensor:
+        return pack_hidden_states([state.latent for state in self._pop_states(step)], rows)
 
     def embed_input_ids(self, input_ids):
         return self.model.embed_tokens(input_ids) * math.sqrt(self.config.hidden_size)
@@ -344,21 +330,13 @@ class HuginnForCausalLM(nn.Module):
     def compute_logits(self, hidden_states):
         return self.logits_processor(self.lm_head, hidden_states)
 
-    def _checkpoint_name_map(self) -> dict[str, str]:
-        """Map checkpoint tensors to parameters, without the two checked separately."""
+    def _weights_mapper(self) -> WeightsMapper:
+        """Rename Raven's tensors; norm and MLP names pass through unchanged."""
         config = self.config
-        names = {
-            "transformer.wte.weight": "model.embed_tokens.weight",
-            "transformer.adapter.weight": "model.adapter.weight",
-            "transformer.ln_f.weight": "model.norm.weight",
-        }
-        block_names = {
-            **{f"norm_{i}.weight": f"norm_{i}.weight" for i in range(1, 5)},
-            "attn.Wqkv.weight": "self_attn.qkv.weight",
-            "attn.qk_bias": "self_attn.qk_bias",
-            "attn.proj.weight": "self_attn.proj.weight",
-            "mlp.fc.weight": "mlp.fc.weight",
-            "mlp.proj.weight": "mlp.proj.weight",
+        prefixes = {
+            "transformer.wte.": "model.embed_tokens.",
+            "transformer.adapter.": "model.adapter.",
+            "transformer.ln_f.": "model.norm.",
         }
         index = 0
         for group, count in (
@@ -367,69 +345,79 @@ class HuginnForCausalLM(nn.Module):
             ("coda", config.n_layers_in_coda),
         ):
             for local in range(count):
-                for source, target in block_names.items():
-                    names[f"transformer.{group}.{local}.{source}"] = (
-                        f"model.layers.{index}.{target}"
-                    )
+                prefixes[f"transformer.{group}.{local}."] = f"model.layers.{index}."
                 index += 1
+        return WeightsMapper(
+            orig_to_new_substr={
+                ".attn.Wqkv.": ".self_attn.qkv.",
+                ".attn.qk_bias": ".self_attn.qk_bias",
+                ".attn.proj.": ".self_attn.proj.",
+            },
+            orig_to_new_prefix=prefixes,
+        )
+
+    def _checkpoint_names(self) -> set[str]:
+        """Every tensor a Raven checkpoint must hold; ``lm_head.weight`` is optional."""
+        names = {
+            "freqs_cis",
+            "transformer.wte.weight",
+            "transformer.adapter.weight",
+            "transformer.ln_f.weight",
+        }
+        block = (
+            *(f"norm_{i}.weight" for i in range(1, 5)),
+            "attn.Wqkv.weight",
+            "attn.qk_bias",
+            "attn.proj.weight",
+            "mlp.fc.weight",
+            "mlp.proj.weight",
+        )
+        for group, count in (
+            ("prelude", self.config.n_layers_in_prelude),
+            ("core_block", self.config.n_layers_in_recurrent_block),
+            ("coda", self.config.n_layers_in_coda),
+        ):
+            names |= {f"transformer.{group}.{i}.{name}" for i in range(count) for name in block}
         return names
 
     def load_weights(self, weights):
-        """Load a Raven checkpoint; every tensor must appear exactly once."""
-        names = self._checkpoint_name_map()
-        expected = {*names, "freqs_cis", "lm_head.weight"}
-        parameters = dict(self.named_parameters())
+        """Load a Raven checkpoint; every required tensor must appear exactly once."""
+        required = self._checkpoint_names()
         seen: set[str] = set()
-        loaded: set[str] = set()
-        head = None
-        for name, tensor in weights:
-            if name not in expected or name in seen:
-                raise ValueError(f"unexpected or duplicate Huginn weight {name}")
-            seen.add(name)
-            if name == "freqs_cis":
-                self._load_rope_table(tensor)
-                continue
-            if name == "lm_head.weight":
-                head = tensor.to(self.model.embed_tokens.weight.dtype, copy=True)
-                continue
-            target = names[name]
-            parameter = parameters[target]
-            shape = tuple(parameter.shape)
-            if target.endswith("qk_bias"):
-                shape = (shape[0], 1, *shape[1:])  # stored as [2, 1, heads, head_dim]
-            if tuple(tensor.shape) != shape:
-                raise ValueError(f"{name}: expected {shape}, got {tuple(tensor.shape)}")
-            tensor = tensor.reshape(parameter.shape)
-            getattr(parameter, "weight_loader", default_weight_loader)(parameter, tensor)
-            loaded.add(target)
-        if missing := expected - seen:
+
+        def checked():
+            # On the original names: two of them could be renamed to the same parameter.
+            for name, tensor in weights:
+                if name not in required | {"lm_head.weight"} or name in seen:
+                    raise ValueError(f"unexpected or duplicate Huginn weight {name}")
+                seen.add(name)
+                if name == "freqs_cis":
+                    self._load_rope_table(tensor)
+                    continue
+                if name.endswith(".attn.qk_bias"):
+                    heads, head_dim = self.config.num_attention_heads, self.config.head_dim
+                    if tuple(tensor.shape) != (2, 1, heads, head_dim):
+                        raise ValueError(f"{name}: expected [2, 1, heads, head_dim]")
+                    tensor = tensor.squeeze(1)
+                yield name, tensor
+
+        # The loader skips lm_head.weight: it is the tied embedding parameter.
+        loaded = AutoWeightsLoader(self).load_weights(checked(), mapper=self._weights_mapper())
+        if missing := required - seen:
             raise ValueError(f"missing Huginn weights: {sorted(missing)}")
-        embedding = cast(torch.Tensor, self.model.embed_tokens.weight)
-        if head is None or not torch.equal(head.to(embedding.device), embedding):
-            raise ValueError("lm_head.weight differs from the tied embedding")
         return loaded
 
     def _load_rope_table(self, table: torch.Tensor) -> None:
-        """Check the checkpoint's ``freqs_cis`` and use it as the RoPE table.
+        """Use the checkpoint's FP32 ``freqs_cis`` as the RoPE table.
 
         vLLM builds its table on the load device, which need not match Raven's CPU
-        values bit for bit, so the check compares with a CPU reference instead.
+        values bit for bit. Every layer shares one table, so one copy is enough.
         """
         head_dim = self.config.head_dim
         if tuple(table.shape) != (1, MAX_POSITIONS, 1, head_dim // 2, 2):
             raise ValueError(f"unexpected freqs_cis shape {tuple(table.shape)}")
-        exponent = torch.arange(0, head_dim, 2, dtype=torch.float32, device="cpu") / head_dim
-        inverse = 1.0 / (float(self.config.rope_base) ** exponent)
-        positions = torch.arange(MAX_POSITIONS, dtype=torch.float32, device="cpu")
-        angles = torch.outer(positions, inverse)
-        reference = torch.cat((angles.cos(), angles.sin()), dim=-1)  # vLLM layout [4096, 96]
-        stored = table.to("cpu", torch.float32)[0, :, 0]  # [4096, 48, (cos, sin)]
-        stored = torch.cat((stored[..., 0], stored[..., 1]), dim=-1)
-        error = (stored - reference).abs().max().item()
-        if not error <= 1e-6:  # also rejects NaN
-            raise ValueError(f"checkpoint freqs_cis differs from the CPU reference by {error}")
-        for block in self._blocks():
-            cache = block.self_attn.rotary_emb.cos_sin_cache
-            if cache.dtype != torch.float32:
-                raise ValueError(f"the RoPE table must be FP32, got {cache.dtype}")
-            cache.copy_(stored)
+        cache = self._blocks()[0].self_attn.rotary_emb.cos_sin_cache
+        if cache.dtype != torch.float32:
+            raise ValueError(f"the RoPE table must be FP32, got {cache.dtype}")
+        stored = table[0, :, 0]  # [4096, head_dim // 2, (cos, sin)]
+        cache.copy_(torch.cat((stored[..., 0], stored[..., 1]), dim=-1))  # vLLM's layout

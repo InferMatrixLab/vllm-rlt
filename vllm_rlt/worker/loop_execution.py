@@ -61,6 +61,28 @@ class DPFullStepState:
     extra_inputs: dict[str, Any] | None = None
 
 
+def pack_hidden_states(states: list[torch.Tensor], total_rows: int) -> torch.Tensor:
+    """Concatenate row blocks into ``total_rows`` rows, zeroing the padding tail.
+
+    A single block that already has ``total_rows`` rows is returned as is.
+    """
+    first = states[0]
+    if len(states) == 1 and first.shape[0] == total_rows:
+        return first
+    if len(states) == total_rows:
+        return torch.cat(states)
+    packed = first.new_empty((total_rows, *first.shape[1:]))
+    if len(states) == 1:
+        live_rows = first.shape[0]
+        packed[:live_rows].copy_(first)
+    else:
+        live_rows = sum(tensor.shape[0] for tensor in states)
+        torch.cat(states, out=packed[:live_rows])
+    if live_rows < total_rows:
+        packed[live_rows:].zero_()
+    return packed
+
+
 @dataclass(slots=True)
 class PreparedBatch:
     # All views borrow MRv2's most recently prepared input and backend buffers.

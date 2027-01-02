@@ -26,13 +26,6 @@ def _set(section, name, value):
     return mutate
 
 
-def _depth(depth):
-    def mutate(config):
-        config.model_config.hf_text_config.mean_recurrence = depth
-
-    return mutate
-
-
 def _dtype(name):
     def mutate(config):
         import torch
@@ -56,8 +49,6 @@ REFUSED = {
         _set("model_config", "runner_type", "draft"),
         "--runner must be generate, got draft",
     ),
-    "depth 31": (_depth(31), "mean_recurrence must be 32, got 31"),
-    "depth 4": (_depth(4), "mean_recurrence must be 32, got 4"),
     "long context": (
         _set("model_config", "max_model_len", 4097),
         "set --max-model-len to at most 4096",
@@ -82,14 +73,14 @@ REFUSED = {
 
 @pytest.mark.parametrize("case", REFUSED)
 def test_the_check_refuses_an_unsupported_option(scheduler_config_factory, case):
-    from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
+    from vllm_rlt.models.huginn.config import HuginnConfigHook
 
     mutate, message = REFUSED[case]
     config, _ = huginn_scheduler_config(scheduler_config_factory)
     mutate(config)
 
     with pytest.raises(ValueError, match=f"^Huginn: .*{re.escape(message)}"):
-        validate_huginn_runtime(config)
+        HuginnConfigHook.verify_and_update_config(config)
 
 
 @pytest.mark.parametrize("name", ["pipeline_parallel_size", "data_parallel_size"])
@@ -119,13 +110,21 @@ def test_rlt_itself_refuses_pipeline_and_data_parallelism(scheduler_config_facto
 def test_the_check_names_every_problem_at_once(scheduler_config_factory):
     import torch
 
-    from vllm_rlt.models.huginn.runtime import validate_huginn_runtime
+    from vllm_rlt.models.huginn.config import HuginnConfigHook
 
     config, _ = huginn_scheduler_config(scheduler_config_factory, prefix=True)
     config.model_config.dtype = torch.float16
 
     with pytest.raises(ValueError, match="use --dtype bfloat16; pass --no-enable-prefix-caching"):
-        validate_huginn_runtime(config)
+        HuginnConfigHook.verify_and_update_config(config)
+
+
+@pytest.mark.parametrize("depth", [1, 8, 40])
+def test_config_hook_accepts_any_depth(scheduler_config_factory, depth):
+    from vllm_rlt.models.huginn.config import HuginnConfigHook
+
+    config, _ = huginn_scheduler_config(scheduler_config_factory, depth=depth)
+    HuginnConfigHook.verify_and_update_config(config)
 
 
 @pytest.mark.parametrize(
@@ -208,7 +207,7 @@ WORKER = "vllm_rlt.worker.gpu_worker.LoopWorker"
 
 
 def _hook(scheduler_config_factory, scheduler_cls, worker_cls):
-    from vllm_rlt.models.huginn.runtime import HuginnConfigHook
+    from vllm_rlt.models.huginn.config import HuginnConfigHook
 
     config, _ = huginn_scheduler_config(scheduler_config_factory)
     config.scheduler_config.scheduler_cls = scheduler_cls

@@ -67,8 +67,7 @@ def register() -> None:
     from vllm_rlt.compat.output_patch import patch_output_processor
     from vllm_rlt.compat.request_patch import replace_request_class
     from vllm_rlt.models.arloop.config import ARLoopConfig
-    from vllm_rlt.models.huginn.config import HuginnRavenConfig
-    from vllm_rlt.models.huginn.runtime import HuginnConfigHook
+    from vllm_rlt.models.huginn.config import HuginnConfigHook, HuginnRavenConfig
     from vllm_rlt.models.looped_qwen4 import register_looped_qwen4
     from vllm_rlt.models.ouro.config import OuroConfig
     from vllm_rlt.models.sensenova import register_sensenova
