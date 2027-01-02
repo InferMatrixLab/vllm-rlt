@@ -15,7 +15,11 @@ from vllm.v1.worker.gpu.model_states.default import DefaultModelState
 from vllm_rlt.config import supports_packed_cross_depth_decode
 from vllm_rlt.core.loop_types import LoopOp
 from vllm_rlt.models.ouro.packed import OuroPackedDecode, _OuroGraphCapture, _OuroState
-from vllm_rlt.worker.loop_execution import loop_execution, prepare_cached_attn_metadata
+from vllm_rlt.worker.loop_execution import (
+    loop_execution,
+    pack_hidden_states,
+    prepare_cached_attn_metadata,
+)
 
 
 def _backfill_kv(layer, key, value):
@@ -271,7 +275,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 else state.hidden_states
                 for state in packed_states
             ]
-            hidden_states = self._pack_hidden_states(hidden_list, batch_size)
+            hidden_states = pack_hidden_states(hidden_list, batch_size)
         (hidden_states, kv), used_graph, gate_out = self._execute_pass(
             step,
             positions,
@@ -325,24 +329,6 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                     return hidden_states
                 if kv:
                     self._backfill(depth, kv, backfill, counts)
-        return hidden_states
-
-    @staticmethod
-    def _pack_hidden_states(hidden_list: list[torch.Tensor], total_rows: int) -> torch.Tensor:
-        first = hidden_list[0]
-        if len(hidden_list) == 1 and first.shape[0] == total_rows:
-            return first
-        if len(hidden_list) == total_rows:
-            return torch.cat(hidden_list)
-        hidden_states = first.new_empty((total_rows, *first.shape[1:]))
-        if len(hidden_list) == 1:
-            live_rows = first.shape[0]
-            hidden_states[:live_rows].copy_(first)
-        else:
-            live_rows = sum(tensor.shape[0] for tensor in hidden_list)
-            torch.cat(hidden_list, out=hidden_states[:live_rows])
-        if live_rows < total_rows:
-            hidden_states[live_rows:].zero_()
         return hidden_states
 
     def _execute_pass(

@@ -363,7 +363,8 @@ def test_plugin_registers_qwen4_engram_and_model_config_contracts(monkeypatch):
     for arch, target in LOOPED_QWEN4_MODELS.items():
         assert registered_models[arch] == target
         assert ngram_fields[arch] == "ple_layer_ids"
-    assert config_calls == [(arch, qwen4_cfg_cls) for arch in LOOPED_QWEN4_MODELS] * 2
+    qwen4_calls = [call for call in config_calls if call[0] in LOOPED_QWEN4_MODELS]
+    assert qwen4_calls == [(arch, qwen4_cfg_cls) for arch in LOOPED_QWEN4_MODELS] * 2
 
 
 @pytest.mark.parametrize(

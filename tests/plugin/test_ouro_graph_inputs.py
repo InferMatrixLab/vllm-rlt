@@ -8,6 +8,7 @@ import torch
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin.test_ordinary_inputs import _ordinary_state
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
+from vllm_rlt.worker.loop_execution import pack_hidden_states
 
 
 def test_ouro_pads_and_reuses_native_decode_inputs(monkeypatch):
@@ -222,19 +223,17 @@ def test_ouro_padded_replay_isolates_continuing_hidden_and_backfill_masks_paddin
     assert masked_slot_writes == [("d2", [-1, 11, -1, -1]), ("d3", [-1, 11, -1, -1])]
 
 
-def test_ouro_pack_hidden_states_preserves_single_unpadded_and_pads_once():
+def test_pack_hidden_states_preserves_single_unpadded_and_pads_once():
     pytest.importorskip("vllm")
-    from vllm_rlt.models.ouro.model import LoopOuroForCausalLM
-
     single = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
-    assert LoopOuroForCausalLM._pack_hidden_states([single], 2) is single
+    assert pack_hidden_states([single], 2) is single
 
-    padded_single = LoopOuroForCausalLM._pack_hidden_states([single], 3)
+    padded_single = pack_hidden_states([single], 3)
     assert padded_single.tolist() == [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0]]
 
     multi = [torch.tensor([[1.0, 2.0]]), torch.tensor([[3.0, 4.0]])]
-    assert LoopOuroForCausalLM._pack_hidden_states(multi, 2).tolist() == [[1.0, 2.0], [3.0, 4.0]]
-    padded_multi = LoopOuroForCausalLM._pack_hidden_states(multi, 4)
+    assert pack_hidden_states(multi, 2).tolist() == [[1.0, 2.0], [3.0, 4.0]]
+    padded_multi = pack_hidden_states(multi, 4)
     assert padded_multi.tolist() == [[1.0, 2.0], [3.0, 4.0], [0.0, 0.0], [0.0, 0.0]]
 
 

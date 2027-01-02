@@ -16,14 +16,14 @@ vLLM-RLT supports. The evidence column lists the checks run for each setup.
 
 ## Model and Feature Matrix
 
-| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen3.8-27B (v3.1) | ARLoop (0.6B / 1.2B) | Looped Qwen4-35B-A3B | Nanbeige4.2-3B |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) | Three by default (`loop_count`) | Three by default (`num_passes`) | Two configured passes |
-| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | At most the checkpoint depth | Configured depth only | Configured depth only | Configured depth only |
-| Learned per-token early exit | No | No | Yes, for decode | No | No | No | No | No |
-| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path (same-depth Core & unified Coda enabled) | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path |
-| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | FULL decode and eligible PIECEWISE prefill | Not qualified (no loop capture hooks; runs eager) | Per-op `FULL_DECODE_ONLY` capture (`num_passes + 2` graphs/size; `5` at default `T=3`) | FULL-decode loop CUDA Graphs (`LoopARLoopModelState`) | Not qualified (runs eager) | FULL decode and eligible PIECEWISE prefill (`LoopGraphCapture`) |
-| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | Block mode with more than one candidate | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) |
+| Capability | Inkling Fixed | Inkling VarLoop | Ouro-1.4B | Nemotron-Labs-Dory1.0-4B | Looped Qwen3.8-27B (v3.1) | ARLoop (0.6B / 1.2B) | Looped Qwen4-35B-A3B | Nanbeige4.2-3B | Huginn-0125 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Text generation | Three configured passes | Three by default | Four by default for the released checkpoint | Two by default (`n_recurrent_loops`) | Three by default (`num_passes`) | Three by default (`loop_count`) | Three by default (`num_passes`) | Two configured passes | 32 passes by default |
+| Per-request decode depth | Configured depth only | At most the checkpoint depth | At most the checkpoint depth | Configured depth only | At most the checkpoint depth | Configured depth only | Configured depth only | Configured depth only | At most the checkpoint depth |
+| Learned per-token early exit | No | No | Yes, for decode | No | No | No | No | No | No |
+| Cross-depth Core and mixed prefill/decode | Eligible on the per-pass path | Eligible on the per-pass path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path (same-depth Core & unified Coda enabled) | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path | Outside the Inkling packed path |
+| RLT loop CUDA Graphs | Inkling adapter supports capture | Inkling adapter supports capture | FULL decode and eligible PIECEWISE prefill | Not qualified (no loop capture hooks; runs eager) | Per-op `FULL_DECODE_ONLY` capture (`num_passes + 2` graphs/size; `5` at default `T=3`) | FULL-decode loop CUDA Graphs (`LoopARLoopModelState`) | Not qualified (runs eager) | FULL decode and eligible PIECEWISE prefill (`LoopGraphCapture`) | Per-op `FULL_DECODE_ONLY` capture (34 graphs/size); prefill runs eager |
+| RLT single-candidate and block self-speculation | Eligible Inkling path | Eligible Inkling path | Block mode with more than one candidate | Not qualified (rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) | Not qualified (rejected by scheduler validation) | Not qualified (no Coda path; rejected by scheduler validation) | Not qualified (rejected by startup validation) |
 
 Fixed Inkling and VarLoop both have real-checkpoint smoke evidence on B300
 with the pinned vLLM build. Graph, batching, and speculation entries describe
@@ -60,6 +60,15 @@ See [model recipes](model-recipes.md) and [performance](performance.md).
   compilation/warmup and still executes loop operations eagerly), and
   asynchronous chunked prefill requires the `LoopModelRunner` lookahead
   position-pool allocation fix.
+- `RavenForCausalLM` (`Huginn-0125`) runs 32 passes by default, and a request
+  can lower its decode depth with `rlt_target_loops`. It has no learned early
+  exit, keeps one KV history per Core pass, and takes its starting latent from
+  the request `seed` and token position. It is refused at startup, naming each
+  option, unless the server uses RLT's scheduler and worker with
+  `--no-enable-prefix-caching`, `--max-model-len` at most 4096, BF16 weights
+  (FP32 also passes this check, for CPU tests only), no quantization, and
+  TP=PP=DP=1 with no LoRA, speculative decoding or KV transfer. The attention
+  backend is vLLM's choice; the full checkpoint was run only with FlashAttention.
 - Cross-depth CODA batching is decoupled from the Inkling prefill pipeline and
   is controlled by `LoopRuntimeConfig.unified_coda` (default `True`) for any
   model with a CODA stage (`layout.has_coda`), including Inkling (even when

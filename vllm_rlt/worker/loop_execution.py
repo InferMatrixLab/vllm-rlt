@@ -6,11 +6,12 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, TypeVar, cast
 
+import torch
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     import numpy as np
-    import torch
     from numpy.typing import NDArray
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -59,6 +60,28 @@ class DPFullStepState:
     attn_metadata: dict[str, Any]
     slot_mappings: torch.Tensor
     extra_inputs: dict[str, Any] | None = None
+
+
+def pack_hidden_states(states: list[torch.Tensor], total_rows: int) -> torch.Tensor:
+    """Concatenate row blocks into ``total_rows`` rows, zeroing the padding tail.
+
+    A single block that already has ``total_rows`` rows is returned as is.
+    """
+    first = states[0]
+    if len(states) == 1 and first.shape[0] == total_rows:
+        return first
+    if len(states) == total_rows:
+        return torch.cat(states)
+    packed = first.new_empty((total_rows, *first.shape[1:]))
+    if len(states) == 1:
+        live_rows = first.shape[0]
+        packed[:live_rows].copy_(first)
+    else:
+        live_rows = sum(tensor.shape[0] for tensor in states)
+        torch.cat(states, out=packed[:live_rows])
+    if live_rows < total_rows:
+        packed[live_rows:].zero_()
+    return packed
 
 
 @dataclass(slots=True)

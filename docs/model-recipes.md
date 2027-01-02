@@ -18,6 +18,7 @@ after checking output at the chosen loop depth.
 | Nemotron-Labs-Dory1.0-4B | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-BF16) | NVIDIA CUDA, single-GPU eager correctness scope | Two by default, fixed configured depth |
 | ARLoop (0.6B / 1.2B) | [OSU-NLP-Group/ARLoop](https://github.com/OSU-NLP-Group/ARLoop) | NVIDIA CUDA (H100), eager + FULL-decode loop CUDA Graphs | Three by default (`loop_count`), fixed configured depth |
 | [ARLoop (Ascend NPU)](recipes/arloop-ascend.md) | osunlp/ARLoop-0.6B and osunlp/ARLoop-1.2B | Ascend 950DT (A5), single-device BF16 eager and ACLGraph decode with async scheduling | Three fixed passes with independent per-pass KV |
+| Huginn-0125 | [tomg-group-umd/huginn-0125](https://huggingface.co/tomg-group-umd/huginn-0125) | NVIDIA CUDA, single-GPU; correctness on L4, throughput on L40S | 32 passes; fewer per request for decode |
 | Looped Qwen3.8-27B (v3.1) | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) + [sliderforthewin/Looped-Qwen3.8-27B](https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B) | NVIDIA CUDA, single-GPU A100 smoke-verified on pinned `0.35.0rc0` + partial 3-wave qualification | Three by default (`1..T`, `T <= 8`) |
 | Looped Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) + [sliderforthewin/Looped-Qwen4-35B-A3B](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B) | NVIDIA CUDA, single-GPU eager | Three by default, fixed configured depth |
 | GLM-5.4 | [zai-org/GLM-5.4-FP8](https://huggingface.co/zai-org/GLM-5.4-FP8) / [canada-quant/GLM-5.4-Hopper-W4A8](https://huggingface.co/canada-quant/GLM-5.4-Hopper-W4A8) | NVIDIA CUDA (`8×H20-3e` FP8 `DP8+EP8` `fp8_ds_mla` & `TP8+EP8` BF16/`fp8_ds_mla`; `4×H20-3e` W4A8 `TP4+EP4`/`DP4+EP4` auto KV; `vllm/vllm-openai:glm54`) | Two cycles (fixed; 26 Prelude + 28×2 Core + 24 Coda) |
@@ -164,6 +165,67 @@ recipe yet):
 - **CUDA Graphs:** Loop CUDA Graph capture is not yet implemented for Dory
   (`--enforce-eager` is recommended; `enforce_eager=False` only warms up
   startup compilation while loop execution remains eager).
+
+## Huginn-0125
+
+Huginn-0125 (`RavenForCausalLM`) runs two Prelude blocks, four Core blocks
+repeated for 32 passes, and two Coda blocks. The plugin runs 32 passes by
+default, as Raven does. Each Core pass
+keeps its own KV history (132 attention histories with shared weights, about
+2.79 MB of BF16 KV per token). A request can lower its decode depth; there is
+no learned early exit.
+
+```bash
+hf download tomg-group-umd/huginn-0125 \
+  --revision bb6621b65e90b6a4b9b29ef88dc83866d450470c --local-dir ./huginn-0125
+vllm-rlt serve ./huginn-0125 --served-model-name huginn --dtype bfloat16 \
+  --no-enable-prefix-caching --max-model-len 4096
+```
+
+The config class is registered by the plugin, so the checkpoint's Python files
+never run and `trust_remote_code` is not needed. Unsupported options are
+refused at startup with a message naming each one.
+
+Current support scope (adapter and correctness scope; no performance recipe):
+
+- **Depth:** `rlt_target_loops` (1 to `mean_recurrence`, 32 for this checkpoint) sets how many passes a request runs
+  while decoding. Prefill always runs 32, so the Coda history holds prompt rows
+  from depth 32 and generated rows from the requested depth. Output quality at
+  reduced depth has not been evaluated.
+- **KV pressure:** A reduced-depth request that has generated a token cannot be
+  preempted, because replay would recompute it at full depth. If only such
+  requests are running and KV memory runs out, scheduling stops until one is
+  aborted. Size the KV pool for them, or use full depth.
+- **Context length:** `--max-model-len` at most 4096, the checkpoint's RoPE table.
+- **Execution:** BF16, single GPU, no prefix caching. The full checkpoint (head
+  size 96) was run only with FlashAttention; `TRITON_ATTN` was run only on a
+  tiny random model. Async scheduling is supported. CUDA Graphs
+  cover FULL decode only; prefill runs eagerly, and `--enforce-eager` turns
+  graphs off. Requests at different passes are served in separate Core calls.
+- **Compile mode:** Huginn's layers are not compiled, so the plugin defaults
+  vLLM's compile mode to `NONE`, which selects the fused norm kernels. A mode
+  set by the user is kept.
+- **Not supported:** PIECEWISE graphs, quantization, tensor, pipeline or data
+  parallelism, LoRA, speculative decoding, KV transfer, self-speculation.
+- **Seeding:** The starting latent is a function of the request `seed` and the
+  token position. Without a `seed` it comes from the request ID, so identical
+  requests can differ, even with greedy sampling. Pass `seed` for repeatable
+  output.
+- **Evidence:** On L4, eager, CUDA Graph and graph-plus-async runs, with a
+  cancel and a forced preemption, chose the same token as a dense reference
+  forward in FP32 wherever its top two logits differed by more than 0.5: the
+  real checkpoint at depths 32, 8 and 4 (commit `c314296`), and a tiny random
+  model at depths 32, 4 and 1 (commit `c178d7e`). Earlier runs compared the real
+  checkpoint with the pinned Raven module on L4 and measured throughput on L40S
+  (commits `ace8a1f` and `8e07853`, before graphs, async and per-request depth);
+  one BF16 parity check there, on a 32-token random prompt, exceeds its 5e-2
+  gate. No speed-up is claimed for graphs or async, and no task-accuracy
+  evaluation was run. At commit `34a4586` the real checkpoint on L4 was compared
+  with commit `a9fb2a4`: where token sequences first differed, the top two log
+  probabilities were within 0.063, as between eager and graph runs of the older
+  code, and decode steps were 1.1% to 1.8% faster (random-token prompts).
+
+[Compatibility](compatibility.md#feature-gates)
 
 ## Looped Qwen3.8-27B (v3.1)
 
