@@ -396,7 +396,7 @@ def test_packed_state_is_bitwise_identical_and_skips_copies(monkeypatch, weights
         core_pass = model._core_pass
 
         def record(positions, latent, injection, depth):
-            inputs.append((latent, injection))
+            inputs.append((latent.data_ptr(), injection.data_ptr(), latent, injection))
             results.append(core_pass(positions, latent, injection, depth))
             return results[-1]
 
@@ -436,11 +436,10 @@ def test_packed_state_is_bitwise_identical_and_skips_copies(monkeypatch, weights
     for index, (left, right) in enumerate(zip(plain, kept, strict=True)):
         assert torch.equal(left, right), index
 
-    # An unchanged group receives the previous forward's tensors themselves.
+    # An unchanged group keeps working in the same stack.
     for later, earlier in ((1, 0), (4, 3), (5, 4)):
-        assert inputs[later][0] is results[earlier]
-        assert inputs[later][1] is inputs[earlier][1]
-    assert inputs[2][0] is not results[1]  # reordered rows are cut apart and rejoined
+        assert inputs[later][:2] == inputs[earlier][:2]
+    assert inputs[2][:2] != inputs[1][:2]  # reordered rows are cut apart and rejoined
 
 
 def _engine(monkeypatch, scheduler, model, *, greedy=False):
@@ -739,44 +738,62 @@ def test_async_scheduling_with_lookahead_matches_dense(
 class _ReplayPool:
     """Stands in for FULL decode graphs on CPU.
 
-    A graph's function is kept from its first call, its inputs are copied into
-    persistent buffers, and every graph writes its output to one shared buffer.
+    Like the real manager, graphs with the same stack shape share one input buffer,
+    and one output buffer is reused. Whatever is dead is filled with NaN.
     """
 
     warming_up = False
 
     def __init__(self, width):
         self.full_decode_sizes = (width,)
-        self.graphs, self.calls = {}, []
-        self.pool = torch.empty(width, WIDTH)
+        self.graphs, self.calls, self.stacks = {}, [], {}
+        self.output = None
 
     def mode_for(self, step):
         from vllm.config.compilation import CUDAGraphMode
 
         return CUDAGraphMode.FULL
 
-    def run(self, variant, step, function, *inputs, mode, positions_index, **stacks):
-        assert positions_index == len(inputs) - 1
+    def run(self, variant, step, function, stack, *inputs, mode, positions_index, **blocks):
+        assert positions_index == len(inputs)
+        stack_in, stack_out = blocks["stack_input_blocks"], blocks["stack_output_blocks"]
         if variant not in self.graphs:
             self.graphs[variant] = function, [tensor.clone() for tensor in inputs]
         function, buffers = self.graphs[variant]
-        for buffer, tensor in zip(buffers, inputs, strict=True):
-            buffer.copy_(tensor)
-        self.pool.copy_(function(*buffers))
+        buffer = self.stacks.setdefault(stack.shape, torch.empty_like(stack))
+        if stack is not buffer:
+            buffer[:stack_in].copy_(stack[:stack_in])
+        for target, source in zip(buffers, inputs, strict=True):
+            target.copy_(source)
+        if self.output is not None:
+            self.output.fill_(float("nan"))
+        result = function(buffer, *buffers)
         self.calls.append(variant)
-        return self.pool, True
+        prepared = step.prepared_batch
+        if stack_out:
+            if prepared is not None and prepared.keep_model_state:
+                step.graph_stack = buffer
+                return result, True
+            if stack is not buffer:
+                stack[:stack_out].copy_(buffer[:stack_out])
+            buffer.fill_(float("nan"))
+            return result, True
+        self.output = result.clone()
+        buffer.fill_(float("nan"))
+        return self.output, True
 
 
 @pytest.mark.parametrize("packed", [False, True])
 @torch.inference_mode()
-def test_replayed_graphs_with_padded_rows_match_dense(monkeypatch, weights, packed):
-    """Two batches take turns, so each replay overwrites what the last one returned."""
+def test_replayed_graphs_with_shared_buffers_match_dense(monkeypatch, weights, packed):
+    """Two padded batches take turns, and each runs some passes in a row."""
     width = 4
-    groups = [[("a", 0, 1), ("b", 0, 1)], [("c", 0, 1)]]
-    tokens = {"a": [3], "b": [14], "c": [15]}
+    groups = [[("a", 0, 1), ("b", 0, 1)], [("c", 0, 1), ("d", 0, 1)]]
+    tokens = {"a": [3], "b": [14], "c": [15], "d": [9]}
+    seeds = {"a": 5, "b": -7, "c": 11, "d": 0}
     with _huginn(monkeypatch, weights, seeded=True) as model:
         pool = _ReplayPool(width)
-        prepared = [_Prepared() if packed else None for _ in groups]
+        prepared = _Prepared() if packed else None  # the runner keeps one at a time
         states = {}
 
         def run(index, op, depth):
@@ -784,39 +801,47 @@ def test_replayed_graphs_with_padded_rows_match_dense(monkeypatch, weights, pack
             rows = len(spans)
             step = LoopExecution(op, tuple(spans), states, {}, pool)
             step.ordered_spans = tuple(spans)
-            if prepared[index] is not None:
-                prepared[index].bind(spans)
-                step.prepared_batch = prepared[index]
-            input_ids = seeds = None
+            if prepared is not None:
+                prepared.bind(spans)
+                step.prepared_batch = prepared
+            input_ids = row_seeds = None
             if op is LoopOp.PRELUDE:
                 input_ids = torch.tensor(
                     [tokens[s.request_id][0] for s in spans] + [0] * (width - rows)
                 )
-                seeds = torch.zeros(width, dtype=torch.int64)
+                row_seeds = torch.tensor(
+                    [seeds[s.request_id] for s in spans] + [0] * (width - rows)
+                )
             HistoryAttention.rows = [(s.request_id, 0, 1) for s in spans] + [
                 (f"pad{index}{row}", 0, 1) for row in range(width - rows)
             ]
             context = loop_execution.set(step)
             try:
                 positions = torch.zeros(width, dtype=torch.int64)
-                return model(input_ids, positions, latent_seeds=seeds)
+                return model(input_ids, positions, latent_seeds=row_seeds)
             finally:
                 loop_execution.reset(context)
 
+        run(0, LoopOp.PRELUDE, 0)
+        run(1, LoopOp.PRELUDE, 0)
+        for index, depth in ((0, 0), (0, 1), (1, 0), (1, 1), (0, 2), (0, 3)):
+            run(index, LoopOp.CORE, depth)
         outputs = {}
-        for index in range(2):
-            run(index, LoopOp.PRELUDE, 0)
-        for depth in range(4):
-            for index in range(2):
-                run(index, LoopOp.CORE, depth)
-        for index, group in enumerate(groups):
+
+        def coda(index):
             result = run(index, LoopOp.CODA, 3)
-            for row, (name, _, _) in enumerate(group):
+            for row, (name, _, _) in enumerate(groups[index]):
                 outputs[name] = model.compute_logits(result[row : row + 1].clone())
+
+        coda(0)
+        for depth in (2, 3):
+            run(1, LoopOp.CORE, depth)
+        coda(1)
 
     assert set(pool.calls) == {("prelude",), ("coda",), *(("core", d) for d in range(4))}
     for name, token in tokens.items():
-        _close(outputs[name], _oracle(weights, token, _seeded(0, [0]), 4, (4,))[4][1])
+        expected = _oracle(weights, token, _seeded(seeds[name], [0]), 4, (4,))[4][1]
+        _close(outputs[name], expected)
 
 
 PROMPTS = {"a": [1, 2, 3, 4, 5], "b": [6, 7, 8, 9, 10]}

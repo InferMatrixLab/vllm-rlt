@@ -1,10 +1,11 @@
 """Huginn-0125 (``RavenForCausalLM``): 2 Prelude, 4 recurrent Core and 2 Coda blocks.
 
-Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent:
+Token ``p`` has a fixed injection (the Prelude output) and a recurrent latent.
+While a batch stays the same they are one ``[2, rows, hidden]`` stack:
 
-* PRELUDE saves ``(latent, injection)``, two separate ``[rows, hidden]`` tensors.
+* PRELUDE makes the stack ``(latent, injection)``.
 * CORE pass ``k`` runs ``adapter(cat([latent, injection]))`` and the Core blocks
-  against the KV history of pass ``k``, and saves the new latent.
+  against the KV history of pass ``k``, and writes the new latent into ``stack[0]``.
 * CODA applies ``ln_f``, the Coda blocks and ``ln_f`` again to the last latent.
 
 The starting latent is a function of the request's seed and the token's absolute
@@ -61,39 +62,38 @@ def _store_states(
 ) -> None:
     """Cut a forward's ``[rows, hidden]`` tensors into states that own their rows.
 
-    A finished span keeps its latent only, so that nothing keeps the injection
-    alive until CODA.
+    The tensors may be views of a graph's buffer, so every span gets a copy. A
+    finished span keeps its latent only.
     """
-    whole = len(spans) == 1 and latent.shape[0] == spans[0].token_count
     offset = 0
     for span, last in zip(spans, finished, strict=True):
         end = offset + span.token_count
-        part = latent if whole else latent[offset:end].clone()
-        kept = None
-        if not last:
-            kept = injection if whole else injection[offset:end].clone()
         states_by_request.setdefault(span.request_id, {})[span.token_start] = _HuginnState(
-            part, kept
+            latent[offset:end].clone(), None if last else injection[offset:end].clone()
         )
         offset = end
 
 
 @dataclass(slots=True)
 class _HuginnBatchState:
-    """The packed state kept across passes while a PreparedBatch stays live."""
+    """The packed state kept across forwards while a PreparedBatch stays live.
 
-    latent: torch.Tensor
-    injection: torch.Tensor
+    ``stack`` can be the buffer that CORE graphs share, so ``unpack`` has to run
+    before a forward for another batch.
+    """
+
+    stack: torch.Tensor  # [(latent, injection), rows, hidden]
     spans: tuple[LoopSpan, ...]
     states_by_request: LoopStateStore
+    finished: bool  # every span ran its last pass: only the latent is still needed
 
     def unpack(self) -> None:
         _store_states(
             self.states_by_request,
             self.spans,
-            self.latent,
-            self.injection,
-            (False,) * len(self.spans),
+            self.stack[0],
+            self.stack[1],
+            (self.finished,) * len(self.spans),
         )
 
 
@@ -165,10 +165,7 @@ class HuginnForCausalLM(nn.Module):
         if step is not None and step.op is LoopOp.CORE:
             return self._core_step(step, positions)
         if step is not None and step.op is LoopOp.CODA:
-            latent = self._pop_coda_latents(step, positions.shape[0])
-            return self._replayable(
-                step, ("coda",), lambda h, pos: self._coda(pos, h), (latent,), positions
-            )
+            return self._coda_step(step, positions)
 
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -179,23 +176,34 @@ class HuginnForCausalLM(nn.Module):
             for depth in range(self.config.mean_recurrence):
                 latent = self._core_pass(positions, latent, injection, depth)
             return self._coda(positions, latent)
+        return self._prelude_step(step, positions, inputs_embeds, latent_seeds)
+
+    def _prelude_step(
+        self,
+        step: LoopExecution,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor,
+        seeds: torch.Tensor | None,
+    ) -> torch.Tensor:
         graphs = step.cudagraph_manager
-        if latent_seeds is None and not (graphs is not None and graphs.warming_up):
-            raise RuntimeError("Huginn PRELUDE needs latent_seeds from HuginnModelState")
+        if seeds is None:
+            if not (graphs is not None and graphs.warming_up):
+                raise RuntimeError("Huginn PRELUDE needs latent_seeds from HuginnModelState")
+            # The buffer that a replay later copies each batch's seeds into.
+            seeds = torch.zeros_like(positions, dtype=torch.int64)
         prepared = self._live_prepared(step)
         if prepared is not None:
             prepared.unpack_state()
-        injection = self._replayable(
-            step,
-            ("prelude",),
-            lambda h, pos: self._prelude(pos, h),
-            (inputs_embeds,),
-            positions,
+
+        def prelude(embeds, seeds, positions):
+            latent = self._initial_latent(positions, seeds)
+            return torch.stack((latent, self._prelude(positions, embeds[0])))
+
+        stack = self._replayable(
+            step, ("prelude",), prelude, inputs_embeds[None], seeds, positions
         )
-        # Outside the graph, so that a replay always sees this batch's seeds.
-        latent = self._initial_latent(positions, latent_seeds)
-        self._save_states(step, latent, injection)
-        return injection
+        self._save_states(step, stack)
+        return stack[1]
 
     def _initial_latent(self, positions: torch.Tensor, seeds: torch.Tensor | None) -> torch.Tensor:
         """Return the ``[rows, hidden]`` starting latent, never the injection.
@@ -232,78 +240,99 @@ class HuginnForCausalLM(nn.Module):
         depths = {span.depth for span in step.ordered_spans}
         if len(depths) != 1:
             raise RuntimeError(f"Huginn CORE batch mixes depths {sorted(depths)}")
+        depth = depths.pop()
         prepared = self._live_prepared(step)
         pending = prepared.packed_state if prepared is not None else None
         if pending is not None:
-            assert isinstance(pending, _HuginnBatchState)
+            assert isinstance(pending, _HuginnBatchState) and not pending.finished
             assert prepared is not None
             prepared.packed_state = None
-            latent, injection = pending.latent, pending.injection
+            stack = pending.stack
         else:
-            latent, injection = self._pop_core_states(step, positions.shape[0])
-        depth = depths.pop()
-        latent = self._replayable(
+            stack = torch.stack(self._pop_core_states(step, positions.shape[0]))
+
+        def core(stack, positions):
+            stack[0].copy_(self._core_pass(positions, stack[0], stack[1], depth))
+            return stack[0]
+
+        step.graph_stack = None
+        self._replayable(step, ("core", depth), core, stack, positions, output_blocks=1)
+        # A replay that keeps state leaves the result in the graph's own buffer.
+        if step.graph_stack is not None:
+            stack = step.graph_stack
+        self._save_states(step, stack)
+        return stack[0]
+
+    def _coda_step(self, step: LoopExecution, positions: torch.Tensor) -> torch.Tensor:
+        prepared = self._live_prepared(step)
+        pending = prepared.packed_state if prepared is not None else None
+        if pending is not None:
+            assert isinstance(pending, _HuginnBatchState) and pending.finished
+            assert prepared is not None
+            prepared.packed_state = None
+            latent = pending.stack[0]
+        else:
+            latent = self._pop_coda_latents(step, positions.shape[0])
+        return self._replayable(
             step,
-            ("core", depth),
-            lambda h, inj, pos: self._core_pass(pos, h, inj, depth),
-            (latent, injection),
+            ("coda",),
+            lambda stack, positions: self._coda(positions, stack[0]),
+            latent[None],
             positions,
         )
-        self._save_states(step, latent, injection)
-        return latent
 
     @staticmethod
     def _replayable(
         step: LoopExecution,
         variant: tuple,
         function: Callable[..., torch.Tensor],
-        hidden: tuple[torch.Tensor, ...],
-        positions: torch.Tensor,
+        stack: torch.Tensor,
+        *inputs: torch.Tensor,
+        output_blocks: int = 0,
     ) -> torch.Tensor:
-        """Run ``function(*hidden, positions)``; ``hidden`` tensors are ``[rows, width]``.
+        """Run ``function(stack, *inputs)``; ``stack`` is ``[blocks, rows, width]``.
 
-        A FULL decode CUDA Graph replays it when this batch width was captured.
+        A FULL decode CUDA Graph replays it when this batch width was captured. With
+        ``output_blocks`` the function writes its result into ``stack`` in place.
+        ``positions`` is the last input.
         """
         graphs = step.cudagraph_manager
         if (
             graphs is None
             or graphs.mode_for(step) is not CUDAGraphMode.FULL
-            or not (graphs.warming_up or hidden[0].shape[0] in graphs.full_decode_sizes)
+            or not (graphs.warming_up or stack.shape[1] in graphs.full_decode_sizes)
         ):
-            return function(*hidden, positions)
-        # One stack, so that every graph shares the same input buffer.
+            return function(stack, *inputs)
         output, _ = graphs.run(
             variant,
             step,
-            lambda stack, pos: function(*stack.unbind(0), pos),
-            torch.stack(hidden),
-            positions,
+            function,
+            stack,
+            *inputs,
             mode=CUDAGraphMode.FULL,
-            stack_input_blocks=len(hidden),
-            stack_output_blocks=0,
-            positions_index=1,
+            stack_input_blocks=stack.shape[0],
+            stack_output_blocks=output_blocks,
+            positions_index=len(inputs),
         )
-        # The graph owns its output, and the next replay overwrites it.
-        return output.clone()
+        # Otherwise the graph owns its output, and the next replay overwrites it.
+        return output if output_blocks else output.clone()
 
     @staticmethod
     def _live_prepared(step: LoopExecution) -> PreparedBatch | None:
         prepared = step.prepared_batch
         return prepared if prepared is not None and prepared.keep_model_state else None
 
-    def _save_states(
-        self, step: LoopExecution, latent: torch.Tensor, injection: torch.Tensor
-    ) -> None:
-        """Keep the batch packed for the next pass, or cut it into per-span states."""
+    def _save_states(self, step: LoopExecution, stack: torch.Tensor) -> None:
+        """Keep the batch packed for the next forward, or cut it into per-span states."""
         spans = step.ordered_spans
         finished = tuple(step.op is LoopOp.CORE and span.last_core for span in spans)
         prepared = self._live_prepared(step)
-        if prepared is not None and not any(finished):
+        if prepared is not None and (all(finished) or not any(finished)):
             prepared.packed_state = _HuginnBatchState(
-                latent, injection, spans, step.states_by_request
+                stack, spans, step.states_by_request, all(finished)
             )
         else:
-            _store_states(step.states_by_request, spans, latent, injection, finished)
+            _store_states(step.states_by_request, spans, stack[0], stack[1], finished)
 
     @staticmethod
     def _pop_states(step: LoopExecution) -> list[_HuginnState]:
