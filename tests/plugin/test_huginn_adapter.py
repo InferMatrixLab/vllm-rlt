@@ -9,8 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tests.plugin._huginn_helpers import ReferenceAttention, cpu_vllm
-from tests.reference.raven_literal import RavenLiteral, precompute_freqs_cis
+from tests.plugin._huginn_helpers import ReferenceAttention, cpu_vllm, raven_checkpoint
 from vllm_rlt.core.loop_types import LoopLayout
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -40,21 +39,7 @@ def _build(monkeypatch, config, *, max_model_len=4096, options=None):
 
 @pytest.fixture(scope="module")
 def checkpoint():
-    """A tiny checkpoint with Raven's tensor names and shapes."""
-    torch.manual_seed(125)
-    raven = RavenLiteral(
-        n_heads=2,
-        n_layers_in_prelude=2,
-        n_layers_in_recurrent_block=4,
-        n_layers_in_coda=2,
-        **TINY,
-    )
-    with torch.no_grad():
-        for parameter in raven.parameters():
-            parameter.normal_(0, 0.05)
-    tensors = dict(raven.state_dict())
-    tensors["freqs_cis"] = precompute_freqs_cis(96, 4096, 50_000.0)
-    return tensors
+    return raven_checkpoint(**TINY)
 
 
 def _attentions(model):

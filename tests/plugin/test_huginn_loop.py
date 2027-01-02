@@ -1,7 +1,8 @@
-"""Huginn loop forward and recurrent state routing against the dense oracle, on CPU.
+"""Huginn loop forward and recurrent state routing against one dense sequence, on CPU.
 
 Attention is a dense reference with one KV history per physical block and pass, so
-these tests say nothing about paged KV or FlashAttention. Most tests supply their own
+these tests say nothing about paged KV or FlashAttention, and the reference runs the
+adapter's own layers, so they do not check Raven's equations. Most tests supply their own
 starting latents; ``seeded=True`` keeps the model's generator.
 """
 
@@ -18,24 +19,22 @@ from tests.plugin._huginn_helpers import (
     huginn_request,
     make_huginn_scheduler,
     prepare_for_forward,
+    raven_checkpoint,
 )
 from tests.plugin._runner_helpers import _make_runner
 from tests.plugin._scheduler_helpers import complete, request
-from tests.reference.huginn_depths import _block, _linear, _norm, dense_huginn_depths
-from tests.reference.raven_literal import precompute_freqs_cis
-from tests.test_huginn_depths import TINY, VOCAB, _randomized_literal
 from vllm_rlt.core.loop_types import LoopOp, LoopSpan
 from vllm_rlt.models.huginn.latent import initial_latent, latent_seed
 from vllm_rlt.worker.loop_execution import LoopExecution, loop_execution
 
-ATOL = 1e-5  # FP32 tolerance against the dense oracle
-WIDTH = TINY["n_embd"]
+ATOL = 1e-5  # FP32 tolerance against the dense reference
+WIDTH, VOCAB = 192, 64
 
 
 @pytest.fixture(scope="module")
 def weights():
     """Raven-named tensors with random norm weights and non-zero Q/K bias."""
-    return dict(_randomized_literal().state_dict())
+    return raven_checkpoint()
 
 
 class _Prepared:
@@ -69,7 +68,7 @@ def _huginn(monkeypatch, weights, passes=4, *, seeded=False, packed=False):
 
     config = HuginnRavenConfig(
         n_embd=WIDTH,
-        intermediate_size=TINY["intermediate_size"],
+        intermediate_size=64,
         vocab_size=VOCAB,
         n_heads=2,
         num_key_value_heads=2,
@@ -86,8 +85,7 @@ def _huginn(monkeypatch, weights, passes=4, *, seeded=False, packed=False):
         from vllm_rlt.models.huginn.model import HuginnForCausalLM
 
         model = HuginnForCausalLM(vllm_config=vllm_config)
-        freqs_cis = precompute_freqs_cis(96, 4096, 50_000.0)
-        model.load_weights([*weights.items(), ("freqs_cis", freqs_cis)])
+        model.load_weights(weights.items())
         prepare_for_forward(model)
         model.latents = {}
         model.seed_of = {}
@@ -192,25 +190,43 @@ def _run_batch(model, states, tokens, chunks, orders=None):
     return latents, coda
 
 
-def _oracle(weights, tokens, latents, passes, depths):
-    return dense_huginn_depths(
-        torch.tensor(tokens),
-        latents[: len(tokens)],
-        weights,
-        **TINY,
-        mean_recurrence=passes,
-        depths=depths,
-    )
+@contextmanager
+def _one_sequence(length):
+    """Point the attention stand-in at a dense sequence of its own."""
+    rows, HistoryAttention.rows = HistoryAttention.rows, [("dense", 0, length)]
+    try:
+        yield
+    finally:
+        HistoryAttention.rows = rows
 
 
-def _dense_coda(weights, states):
+@torch.inference_mode()
+def _oracle(model, tokens, latents, passes, depths):
+    """``depth -> (latent, logits)`` of one sequence run densely through the layers.
+
+    Calls the class's methods, which tests may have wrapped on the instance.
+    """
+    adapter = type(model)
+    tokens = torch.tensor(tokens)
+    positions = torch.arange(tokens.numel())
+    outputs = {}
+    with _one_sequence(tokens.numel()):
+        injection = adapter._prelude(model, positions, model.embed_input_ids(tokens))
+        latent = latents[: tokens.numel()].clone()
+        for depth in range(1, passes + 1):
+            latent = adapter._core_pass(model, positions, latent, injection, depth - 1)
+            if depth in depths:
+                coda = adapter._coda(model, positions, latent.clone())
+                outputs[depth] = latent.clone(), model.compute_logits(coda)
+    return outputs
+
+
+@torch.inference_mode()
+def _dense_coda(model, states):
     """Logits from the last recurrent state of every position of one sequence."""
-    positions = torch.arange(states.shape[0])
-    settings = dict(n_heads=TINY["n_heads"], head_dim=96, norm_eps=1e-6, rope_base=50_000.0)
-    hidden = _norm(states, weights, "transformer.ln_f", 1e-6)
-    for index in range(TINY["n_layers_in_coda"]):
-        hidden = _block(hidden, positions, weights, f"transformer.coda.{index}", **settings)
-    return _linear(_norm(hidden, weights, "transformer.ln_f", 1e-6), weights, "lm_head")
+    with _one_sequence(states.shape[0]):
+        coda = type(model)._coda(model, torch.arange(states.shape[0]), states.clone())
+        return model.compute_logits(coda)
 
 
 def _depths(passes):
@@ -232,7 +248,7 @@ def test_loop_matches_dense_oracle(monkeypatch, weights, passes, packed):
         latents, coda = _run_batch(model, {}, tokens, [("a", 0, 5)])
         logits = model.compute_logits(coda["a"])
 
-    expected = _oracle(weights, tokens["a"], _latent_bank(7), passes, depths)
+    expected = _oracle(model, tokens["a"], _latent_bank(7), passes, depths)
     for depth in depths:
         _close(latents["a"][depth], expected[depth][0])
     _close(logits, expected[passes][1])
@@ -258,7 +274,7 @@ def test_chunked_prefill_then_decode_matches_dense(monkeypatch, weights, passes,
             logits.append(model.compute_logits(coda["a"]))
 
     assert not any(states.values())  # a batch that stayed packed made no entry
-    expected = _oracle(weights, tokens["a"], _latent_bank(7), passes, depths)
+    expected = _oracle(model, tokens["a"], _latent_bank(7), passes, depths)
     for depth in depths:
         _close(torch.cat(states_at[depth]), expected[depth][0])
     _close(torch.cat(logits), expected[passes][1])
@@ -272,7 +288,7 @@ def test_dense_forward_matches_oracle(monkeypatch, weights):
         HistoryAttention.rows = [("dense", 0, 5)]
         logits = model.compute_logits(model(torch.tensor(tokens), torch.arange(5)))
 
-    _close(logits, _oracle(weights, tokens, _latent_bank(7), 32, (32,))[32][1])
+    _close(logits, _oracle(model, tokens, _latent_bank(7), 32, (32,))[32][1])
 
 
 def _seeded(seed, positions):
@@ -300,7 +316,7 @@ def test_dense_forward_uses_seed_zero(monkeypatch, weights):
         HistoryAttention.rows = [("dense", 0, 5)]
         logits = model.compute_logits(model(torch.tensor(tokens), torch.arange(5)))
 
-    _close(logits, _oracle(weights, tokens, _seeded(0, range(5)), 32, (32,))[32][1])
+    _close(logits, _oracle(model, tokens, _seeded(0, range(5)), 32, (32,))[32][1])
 
 
 CHUNKS = [("a", 0, 2), ("b", 0, 3), ("c", 0, 4)]
@@ -527,13 +543,13 @@ def _engine(monkeypatch, scheduler, model, *, greedy=False):
     )
 
 
-def _assert_request_matches_oracle(engine, model, weights, name, seed):
+def _assert_request_matches_oracle(engine, model, name, seed):
     """Every CODA output of the request against one dense pass over its tokens."""
     positions = sorted(position for owner, position in engine.outputs if owner == name)
     count = positions[-1] + 1
     assert positions == list(range(count))
     tokens = engine.requests[name].all_token_ids[:count]
-    expected = _oracle(weights, tokens, _latent_bank(seed, 32), 4, (4,))[4][1]
+    expected = _oracle(model, tokens, _latent_bank(seed, 32), 4, (4,))[4][1]
     actual = model.compute_logits(
         torch.stack([engine.outputs[name, position] for position in positions])
     )
@@ -564,8 +580,8 @@ def test_runner_finish_leaves_no_state(monkeypatch, weights, huginn_scheduler):
         _drain(engine, huginn_scheduler)
 
         assert engine.runner._loop_states == {}
-        _assert_request_matches_oracle(engine, model, weights, "a", 1)
-        _assert_request_matches_oracle(engine, model, weights, "b", 2)
+        _assert_request_matches_oracle(engine, model, "a", 1)
+        _assert_request_matches_oracle(engine, model, "b", 2)
         cores = [spans for op, spans in engine.forwards if op is LoopOp.CORE]
         assert any(len(spans) > 1 for spans in cores)
 
@@ -608,7 +624,7 @@ def test_runner_abort_with_spans_in_flight_and_reused_id(monkeypatch, weights, h
         _drain(engine, huginn_scheduler)
 
         assert engine.runner._loop_states == {}
-        _assert_request_matches_oracle(engine, model, weights, "a", 4)
+        _assert_request_matches_oracle(engine, model, "a", 4)
 
 
 @torch.inference_mode()
@@ -635,7 +651,7 @@ def test_runner_preemption_drops_state_before_replay(monkeypatch, weights, hugin
         _drain(engine, huginn_scheduler)
 
         assert engine.runner._loop_states == {}
-        _assert_request_matches_oracle(engine, model, weights, "a", 1)
+        _assert_request_matches_oracle(engine, model, "a", 1)
 
 
 @torch.inference_mode()
@@ -659,13 +675,13 @@ def test_runner_decodes_each_request_at_its_own_depth(monkeypatch, weights, hugi
             count = len(engine.requests[name].all_token_ids) - 1
             tokens = engine.requests[name].all_token_ids[:count]
             depth = target or 4
-            expected = _oracle(weights, tokens, _latent_bank(seed + 1, 32), 4, (depth, 4))
+            expected = _oracle(model, tokens, _latent_bank(seed + 1, 32), 4, (depth, 4))
             prompt = len(prompts[name])
             assert count > prompt
             # Each pass has a history of its own, so a state after `depth` passes is
             # the dense one. The Coda has one history: its prompt rows stay full depth.
             states = torch.cat((expected[4][0][:prompt], expected[depth][0][prompt:]))
-            logits = _dense_coda(weights, states)
+            logits = _dense_coda(model, states)
             actual = model.compute_logits(
                 torch.stack([engine.outputs[name, p] for p in range(count)])
             )
@@ -730,7 +746,7 @@ def test_async_scheduling_with_lookahead_matches_dense(
             actual = model.compute_logits(
                 torch.stack([engine.outputs[name, p] for p in range(len(tokens))])
             )
-            _close(actual, _oracle(weights, tokens, latents, 4, (4,))[4][1])
+            _close(actual, _oracle(model, tokens, latents, 4, (4,))[4][1])
         if num_kv_blocks == 5:
             assert any(r.num_preemptions for r in engine.requests.values())
 
@@ -840,7 +856,7 @@ def test_replayed_graphs_with_shared_buffers_match_dense(monkeypatch, weights, p
 
     assert set(pool.calls) == {("prelude",), ("coda",), *(("core", d) for d in range(4))}
     for name, token in tokens.items():
-        expected = _oracle(weights, token, _seeded(seeds[name], [0]), 4, (4,))[4][1]
+        expected = _oracle(model, token, _seeded(seeds[name], [0]), 4, (4,))[4][1]
         _close(outputs[name], expected)
 
 
@@ -913,6 +929,7 @@ def _serve(monkeypatch, weights, scheduler, *, reset_after=None, seeds=SEEDS):
         tokens={name: list(r.output_token_ids) for name, r in engine.requests.items()},
         all_tokens={name: list(r.all_token_ids) for name, r in engine.requests.items()},
         preemptions={name: r.num_preemptions for name, r in engine.requests.items()},
+        model=model,
         latent_seeds=dict(model.seed_of),
         latents=latents,
         states=states,
@@ -977,7 +994,7 @@ def test_served_requests_match_the_oracle_with_their_seeds(
     for name, seed in served.latent_seeds.items():
         tokens = served.all_tokens[name][:-1]  # the last sampled token is never an input
         latents = _seeded(seed, range(len(tokens)))
-        _close(served.logits[name], _oracle(weights, tokens, latents, 4, (4,))[4][1])
+        _close(served.logits[name], _oracle(served.model, tokens, latents, 4, (4,))[4][1])
     # The client seed changes request a and leaves the unseeded request b alone.
     assert (other.states["a", 0, 3][0] - served.states["a", 0, 3][0]).abs().max() > 100 * ATOL
     _close(other.states["b", 0, 3][0], served.states["b", 0, 3][0])

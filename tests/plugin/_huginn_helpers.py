@@ -66,6 +66,42 @@ class HistoryAttention(ReferenceAttention):
         return torch.cat(outputs)
 
 
+def rope_table(head_dim=96, length=4096, base=50_000.0):
+    """A checkpoint's ``freqs_cis``: FP32 ``[1, length, 1, head_dim // 2, (cos, sin)]``."""
+    inverse = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
+    angles = torch.outer(torch.arange(length, dtype=torch.float32), inverse)
+    return torch.stack((angles.cos(), angles.sin()), dim=-1)[None, :, None]
+
+
+def raven_checkpoint(*, n_embd=192, n_heads=2, intermediate_size=64, vocab_size=64):
+    """A tiny checkpoint with Raven's tensor names and shapes, and random values."""
+    generator = torch.Generator().manual_seed(125)
+
+    def normal(*shape):
+        return torch.randn(shape, generator=generator) * 0.05
+
+    def scale():
+        return 0.8 + 0.4 * torch.rand(n_embd, generator=generator)
+
+    tensors = {
+        "transformer.wte.weight": normal(vocab_size, n_embd),
+        "transformer.adapter.weight": normal(n_embd, 2 * n_embd),
+        "transformer.ln_f.weight": scale(),
+        "freqs_cis": rope_table(n_embd // n_heads),
+    }
+    tensors["lm_head.weight"] = tensors["transformer.wte.weight"]
+    for group, count in (("prelude", 2), ("core_block", 4), ("coda", 2)):
+        for layer in range(count):
+            prefix = f"transformer.{group}.{layer}."
+            tensors.update({f"{prefix}norm_{i}.weight": scale() for i in range(1, 5)})
+            tensors[f"{prefix}attn.Wqkv.weight"] = normal(3 * n_embd, n_embd)
+            tensors[f"{prefix}attn.qk_bias"] = normal(2, 1, n_heads, n_embd // n_heads)
+            tensors[f"{prefix}attn.proj.weight"] = normal(n_embd, n_embd)
+            tensors[f"{prefix}mlp.fc.weight"] = normal(2 * intermediate_size, n_embd)
+            tensors[f"{prefix}mlp.proj.weight"] = normal(n_embd, intermediate_size)
+    return tensors
+
+
 @contextmanager
 def cpu_vllm(
     monkeypatch,
